@@ -1,0 +1,13 @@
+[package]
+name = "sql-editor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+egui.workspace = true
+theme.workspace = true
+
+[dev-dependencies]
+egui = { workspace = true, features = ["default_fonts"] }

@@ -1,0 +1,416 @@
+//! A PostgreSQL editor with a fixed line-number gutter and independent tab state.
+
+mod sql;
+
+use egui::{
+    Align2, Color32, FontId, Frame, Id, Layout, ScrollArea, Shape, Stroke, TextEdit, TextFormat,
+    Ui, UiBuilder, pos2,
+    text::{CCursorRange, LayoutJob},
+    vec2,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
+use theme::Palette;
+
+const TEXT_SIZE: f32 = 16.0;
+const PADDING: i8 = 14;
+
+pub struct SqlEditor {
+    pub text: String,
+    id: Id,
+    focus: bool,
+    selection: CCursorRange,
+    position: (usize, usize),
+    highlighted: Option<(bool, LayoutJob)>,
+}
+
+impl Default for SqlEditor {
+    fn default() -> Self {
+        Self::new("")
+    }
+}
+
+impl SqlEditor {
+    pub fn new(text: impl Into<String>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let text = text.into();
+        Self {
+            text,
+            id: Id::unique(("sql-editor", NEXT_ID.fetch_add(1, Ordering::Relaxed))),
+            focus: false,
+            selection: CCursorRange::default(),
+            position: (1, 1),
+            highlighted: None,
+        }
+    }
+
+    /// Explicit selections can span multiple statements.
+    pub fn current_sql(&self) -> String {
+        if !self.selection.is_empty() {
+            return self.selection.slice_str(&self.text).trim_ascii().to_owned();
+        }
+        let cursor = self
+            .text
+            .char_indices()
+            .nth(self.selection.primary.index.0)
+            .map_or(self.text.len(), |(byte, _)| byte);
+        sql::statement(&self.text, cursor).to_owned()
+    }
+
+    /// One-based line and column in Unicode scalar values.
+    pub fn cursor(&self) -> (usize, usize) {
+        self.position
+    }
+
+    pub fn request_focus(&mut self) {
+        self.focus = true;
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        let palette = Palette::new(ui.visuals().dark_mode);
+        let (_, area) = ui.allocate_space(ui.available_size());
+        let galley = layout(ui, &self.text, &mut self.highlighted);
+        let digits = galley.rows.len().max(1).ilog10() as f32 + 1.0;
+        let gutter = (24.0 + digits * 9.0).max(48.0).min(area.width());
+        let mut body = area;
+        body.min.x += gutter;
+        let painter = ui.painter_at(area);
+        let line_bg = painter.add(Shape::Noop);
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .max_rect(body)
+                .layout(Layout::top_down(egui::Align::Min)),
+        );
+        child.shrink_clip_rect(body);
+        if std::mem::take(&mut self.focus) {
+            child.memory_mut(|m| m.request_focus(self.id));
+        }
+        let result = ScrollArea::both()
+            .id_salt(self.id)
+            .min_scrolled_height(0.0)
+            .min_scrolled_width(0.0)
+            .auto_shrink([false, false])
+            .animated(false)
+            .show_viewport(&mut child, |ui, viewport| {
+                let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
+                    if text.as_str() == galley.text() {
+                        Arc::clone(&galley)
+                    } else {
+                        layout(ui, text.as_str(), &mut self.highlighted)
+                    }
+                };
+                let width = viewport.width().max(galley.size().x + 2.0 * PADDING as f32);
+                TextEdit::multiline(&mut self.text)
+                    .id(self.id)
+                    .code_editor()
+                    .font(FontId::monospace(TEXT_SIZE))
+                    .frame(Frame::NONE.inner_margin(PADDING))
+                    .cursor_at_end(false)
+                    .align(Align2::LEFT_TOP)
+                    .desired_rows(1)
+                    .min_size(vec2(width, viewport.height()))
+                    .layouter(&mut layouter)
+                    .show(ui)
+            });
+        let out = result.inner;
+        if out.response.has_focus()
+            && let Some(range) = out.state.cursor.range(&out.galley)
+        {
+            // Retain the selection while the user clicks the Run button.
+            self.selection = range;
+        }
+        let caret = out.galley.layout_from_cursor(self.selection.primary);
+        self.position = (caret.row + 1, caret.column.0 + 1);
+        let divider = Stroke::new(1.0, palette.line);
+        painter.line_segment([body.left_top(), body.left_bottom()], divider);
+        let blurred = (!out.response.has_focus() && !self.selection.is_empty()).then(|| {
+            self.selection
+                .sorted_cursors()
+                .map(|c| out.galley.layout_from_cursor(c))
+        });
+        let rows = &out.galley.rows;
+        let y = out.galley_pos.y;
+        let start = rows.partition_point(|r| y + r.rect().bottom() < area.top());
+        for (index, row) in rows.iter().enumerate().skip(start) {
+            let mut bounds = row.rect().translate(out.galley_pos.to_vec2());
+            if bounds.top() >= result.inner_rect.bottom() {
+                break;
+            }
+            let active = index == caret.row && out.response.has_focus();
+            if active && self.selection.is_empty() {
+                bounds.min.x = area.left();
+                bounds.max.x = result.inner_rect.right();
+                painter.set(
+                    line_bg,
+                    Shape::rect_filled(bounds, 0.0, palette.accent.gamma_multiply(0.06)),
+                );
+            } else if let Some([from, to]) = blurred
+                && (from.row..=to.row).contains(&index)
+            {
+                // egui only highlights the selection while editing. Keep a
+                // muted highlight when it's still the target of Run.
+                if index == to.row {
+                    bounds.max.x = bounds.min.x + row.x_offset(to.column);
+                }
+                if index == from.row {
+                    bounds.min.x += row.x_offset(from.column);
+                }
+                if bounds.intersects(result.inner_rect) {
+                    painter.rect_filled(
+                        bounds.intersect(result.inner_rect),
+                        0.0,
+                        palette.accent.gamma_multiply(0.13),
+                    );
+                }
+            }
+            painter.text(
+                pos2(body.left() - 13.0, bounds.center().y),
+                Align2::RIGHT_CENTER,
+                (index + 1).to_string(),
+                FontId::monospace(14.0),
+                if active {
+                    palette.accent
+                } else {
+                    palette.muted
+                },
+            );
+        }
+    }
+}
+
+fn layout(ui: &Ui, text: &str, cache: &mut Option<(bool, LayoutJob)>) -> Arc<egui::Galley> {
+    let dark = ui.visuals().dark_mode;
+    if cache
+        .as_ref()
+        .is_none_or(|(mode, job)| *mode != dark || job.text != text)
+    {
+        *cache = Some((dark, highlight(text, dark)));
+    }
+    let job = &cache.as_ref().unwrap().1;
+    ui.fonts_mut(|f| f.layout_job(job.clone()))
+}
+
+fn highlight(text: &str, dark: bool) -> LayoutJob {
+    use sql::Kind::*;
+    let mut job = LayoutJob {
+        keep_trailing_whitespace: true,
+        ..Default::default()
+    };
+    let tone = |light, night| if dark { night } else { light };
+    let palette = Palette::new(dark);
+    let mut format = TextFormat {
+        font_id: FontId::monospace(TEXT_SIZE),
+        line_height: Some(24.0),
+        color: palette.text,
+        ..Default::default()
+    };
+    if text.is_empty() {
+        job.append("", 0.0, format);
+        return job;
+    }
+    for (kind, token) in sql::tokens(text) {
+        let tail = &text[job.text.len() + token.len()..];
+        format.color = match kind {
+            Word if keyword(token) => tone(
+                Color32::from_rgb(87, 67, 191),
+                Color32::from_rgb(184, 157, 250),
+            ),
+            Word if tail.trim_start().starts_with('(') => tone(
+                Color32::from_rgb(0, 112, 168),
+                Color32::from_rgb(97, 196, 242),
+            ),
+            Comment => palette.muted,
+            Literal => tone(
+                Color32::from_rgb(0, 126, 97),
+                Color32::from_rgb(77, 210, 171),
+            ),
+            Number => tone(
+                Color32::from_rgb(177, 81, 21),
+                Color32::from_rgb(248, 179, 114),
+            ),
+            _ => palette.text,
+        };
+        job.append(token, 0.0, format.clone());
+    }
+    job
+}
+
+#[rustfmt::skip]
+const KEYWORDS: &[&str] = &[
+    "ALL", "ALTER", "ANALYZE", "AND", "ANY", "ARRAY", "AS", "ASC", "AUTHORIZATION", "BEGIN",
+    "BETWEEN", "BY", "CALL", "CASCADE", "CASE", "CAST", "CHECK", "CHECKPOINT", "COLLATE",
+    "COLUMN", "COMMIT", "CONFLICT", "CONSTRAINT", "COPY", "CREATE", "CROSS", "CURRENT_DATE",
+    "CURRENT_SCHEMA", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "DATABASE", "DECLARE",
+    "DEFAULT", "DELETE", "DESC", "DESCRIBE", "DISTINCT", "DO", "DOMAIN", "DROP", "ELSE", "END",
+    "EXCEPT", "EXCEPTION", "EXECUTE", "EXISTS", "EXPLAIN", "EXTENSION", "FALSE", "FETCH",
+    "FILTER", "FIRST", "FOR", "FOREIGN", "FROM", "FULL", "FUNCTION", "GENERATED", "GRANT",
+    "GROUP", "HAVING", "IDENTITY", "IF", "ILIKE", "IN", "INDEX", "INHERITS", "INNER", "INSERT",
+    "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN", "KEY", "LANGUAGE", "LAST", "LATERAL", "LEFT",
+    "LIKE", "LIMIT", "LISTEN", "LOCK", "MATERIALIZED", "MERGE", "NEXT", "NOT", "NOTHING",
+    "NOTIFY", "NULL", "NULLIF", "NULLS", "OFFSET", "ON", "ONLY", "OR", "ORDER", "OUTER", "OVER",
+    "PARTITION", "PREPARE", "PRIMARY", "PROCEDURE", "RAISE", "RECURSIVE", "REFERENCES", "REFRESH",
+    "RENAME", "REPLACE", "RETURNING", "RETURNS", "REVOKE", "RIGHT", "ROLE", "ROLLBACK", "ROW",
+    "ROWS", "RULE", "SAVEPOINT", "SCHEMA", "SELECT", "SEQUENCE", "SESSION_USER", "SET", "SHOW",
+    "STORED", "TABLE", "THEN", "TO", "TRANSACTION", "TRIGGER", "TRUE", "TRUNCATE", "TYPE",
+    "UNION", "UNIQUE", "UNLOGGED", "UPDATE", "USER", "USING", "VACUUM", "VALUES", "VIEW",
+    "VIRTUAL", "WHEN", "WHERE", "WINDOW", "WITH", "WITHOUT", "ZONE",
+];
+
+fn keyword(word: &str) -> bool {
+    KEYWORDS
+        .binary_search(&word.to_ascii_uppercase().as_str())
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, Event, Key, Modifiers, RawInput, Rect, text::CCursor};
+
+    #[test]
+    fn highlights_preserve_utf8_and_change_with_theme() {
+        let sql = "SELECT 'água', f(1), $tag$;\n$tag$ -- ç\nFROM t;";
+        let light = highlight(sql, false);
+        let dark = highlight(sql, true);
+        assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]));
+        assert_eq!(light.text, sql);
+        assert_eq!(dark.text, sql);
+        assert_ne!(
+            light.sections[0].format.color,
+            dark.sections[0].format.color
+        );
+        assert_ne!(
+            light.sections[0].format.color,
+            light.sections[2].format.color
+        );
+    }
+
+    #[test]
+    fn reversed_selection_can_contain_several_queries() {
+        let first = "select '🍉';\n";
+        let selected = "select 2; select 'á';";
+        let mut editor = SqlEditor::new(format!("{first}{selected}\nselect 4;"));
+        let start = first.chars().count();
+        editor.selection = CCursorRange::two(
+            CCursor::new(start + selected.chars().count()),
+            CCursor::new(start),
+        );
+        assert_eq!(editor.current_sql(), selected);
+        editor.selection = CCursorRange::one(CCursor::new(start));
+        assert_eq!(editor.current_sql(), "select 2;");
+    }
+
+    #[test]
+    fn selecting_in_one_tab_does_not_leak_into_another() {
+        let ctx = Context::default();
+        let mut first = SqlEditor::new("select 1; select 2;");
+        let mut second = SqlEditor::new("select 3; select 4;");
+        let frame = |editor: &mut SqlEditor, events| {
+            ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    editor.show(ui);
+                },
+            )
+            .drop_without_applying_deltas();
+        };
+        first.request_focus();
+        frame(&mut first, vec![]);
+        frame(
+            &mut first,
+            vec![Event::Key {
+                key: Key::A,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(first.current_sql(), first.text);
+        second.request_focus();
+        frame(&mut second, vec![]);
+        assert_eq!(second.current_sql(), "select 3;");
+        frame(&mut first, vec![]);
+        assert_eq!(first.current_sql(), first.text);
+    }
+
+    #[test]
+    fn both_axes_scroll_to_cursor_without_moving_the_gutter() {
+        let ctx = Context::default();
+        let mut editor = SqlEditor::default();
+        editor.request_focus();
+        let screen = Rect::from_min_size(Default::default(), vec2(360.0, 140.0));
+        let sql = format!("{}select '{}';", "select 1;\n".repeat(9), "a".repeat(180));
+        let mut frame = |events| {
+            let input = RawInput {
+                events,
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| editor.show(ui))
+        };
+        frame(vec![]).drop_without_applying_deltas();
+        frame(vec![Event::Paste(sql.clone())]).drop_without_applying_deltas();
+        frame(vec![]).drop_without_applying_deltas();
+        let mut out = frame(vec![]);
+        out.textures_delta.clear();
+        let shape = |s: &str| {
+            out.shapes
+                .iter()
+                .find_map(|c| match &c.shape {
+                    Shape::Text(t) if t.galley.text() == s => Some(t),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let text = shape(&sql);
+        let gutter = shape("10");
+        let caret = text.pos
+            + text
+                .galley
+                .pos_from_cursor(text.galley.end())
+                .center()
+                .to_vec2();
+        assert!(screen.contains(caret), "{caret:?}");
+        assert!(gutter.pos.x >= 0. && gutter.pos.x < 48.);
+        assert!((gutter.pos.y + gutter.galley.size().y / 2. - caret.y).abs() < 1.0);
+    }
+
+    #[test]
+    fn focused_field_accepts_paste_tab_and_long_lines() {
+        let ctx = Context::default();
+        let mut editor = SqlEditor::default();
+        let mut frame = |events| {
+            let rect = Rect::from_min_size(Default::default(), vec2(360.0, 90.0));
+            let input = RawInput {
+                events,
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                editor.request_focus();
+                editor.show(ui);
+                assert!(rect.contains_rect(ui.min_rect()));
+            })
+            .drop_without_applying_deltas();
+        };
+        frame(vec![]);
+        let sql = format!("select '{}';\nselect 'ação';", "a".repeat(200));
+        frame(vec![Event::Paste(sql.clone())]);
+        frame(vec![Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }]);
+        assert_eq!(editor.text, format!("{sql}\t"));
+        assert_eq!(editor.cursor(), (2, 16));
+        assert_eq!(editor.current_sql(), "select 'ação';");
+    }
+}

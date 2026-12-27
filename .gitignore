@@ -1,0 +1,7 @@
+/target/
+**/*.pdb
+*.pem
+.env
+*.key
+.vscode/
+.idea/

@@ -1,0 +1,23 @@
+[package]
+name = "restgo-dbadmin"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+theme.workspace = true
+database.workspace = true
+
+ui.workspace = true
+settings.workspace = true
+sql-editor.workspace = true
+explorer.workspace = true
+data-grid.workspace = true
+restgo-postgres.workspace = true
+rfd = "0.17"
+
+[dev-dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }

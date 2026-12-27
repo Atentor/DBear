@@ -1,0 +1,349 @@
+//! Single-session native PostgreSQL client. All I/O runs off the UI thread.
+mod catalog;
+mod query;
+mod tls;
+
+use database::{Command, Event, Profile, ServerInfo, TlsMode};
+use std::cell::Cell;
+use std::error::Error as _;
+use std::sync::mpsc;
+use std::time::Duration;
+use tokio::sync::mpsc as channel;
+use tokio::time::timeout;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::error::ErrorPosition;
+use tokio_postgres::tls::MakeTlsConnect;
+use tokio_postgres::{Client, Config, Error, NoTls, Socket};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Connecting,
+    Ready,
+    Running,
+    Cancelling,
+    Closed,
+}
+
+enum Request {
+    Run(Command),
+    Cancel,
+}
+
+/// Dropping the sole request sender stops the worker even during login or a query.
+pub struct Session {
+    requests: channel::UnboundedSender<Request>,
+    events: mpsc::Receiver<Event>,
+    state: Cell<State>,
+}
+
+impl Session {
+    pub fn connect(
+        profile: Profile,
+        password: String,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (requests, inbox) = channel::unbounded_channel();
+        let (sender, events) = mpsc::channel();
+        let worker = sender.clone();
+        let started = std::thread::Builder::new()
+            .name("postgres".into())
+            .spawn(move || {
+                let emit = |event| {
+                    if worker.send(event).is_ok() {
+                        wake();
+                    }
+                };
+                let result = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|e| e.to_string())
+                    .and_then(|rt| rt.block_on(connect(profile, password, inbox, &emit)));
+                if let Err(error) = result {
+                    emit(Event::Disconnected(error));
+                }
+            });
+        if let Err(error) = started {
+            let _ = sender.send(Event::Disconnected(error.to_string()));
+        }
+        Self {
+            requests,
+            events,
+            state: Cell::new(State::Connecting),
+        }
+    }
+
+    /// No queuing or automatic replay, including after connection loss.
+    pub fn send(&self, command: Command) -> Result<(), String> {
+        match self.state.get() {
+            State::Connecting => return Err("A conexão ainda está em andamento.".into()),
+            State::Closed => return Err("A conexão foi encerrada.".into()),
+            State::Running => return Err("Aguarde o término da operação atual.".into()),
+            State::Cancelling => return Err("Aguarde o término do cancelamento.".into()),
+            State::Ready => {}
+        }
+        if let Command::Execute(sql) = &command
+            && sql.contains('\0')
+        {
+            return Err("O SQL contém um caractere nulo.".into());
+        }
+        self.requests
+            .send(Request::Run(command))
+            .map_err(|_| "A conexão foi encerrada.".to_owned())?;
+        self.state.set(State::Running);
+        Ok(())
+    }
+
+    pub fn try_recv(&self) -> Option<Event> {
+        let event = match self.events.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::TryRecvError::Disconnected) if self.state.get() != State::Closed => {
+                Event::Disconnected("A sessão PostgreSQL foi interrompida.".into())
+            }
+            Err(_) => return None,
+        };
+        self.state.set(match &event {
+            Event::Disconnected(_) => State::Closed,
+            _ => State::Ready,
+        });
+        Some(event)
+    }
+
+    pub fn cancel(&self) {
+        if self.state.get() == State::Running {
+            self.state.set(State::Cancelling);
+            let _ = self.requests.send(Request::Cancel);
+        }
+    }
+}
+
+fn config(profile: &Profile, password: String) -> Result<Config, String> {
+    if profile.host.trim().is_empty()
+        || profile.port == 0
+        || profile.database.trim().is_empty()
+        || profile.user.trim().is_empty()
+    {
+        return Err("Informe host, porta, banco de dados e usuário.".into());
+    }
+    let mut config = Config::new();
+    config
+        .host(profile.host.trim())
+        .port(profile.port)
+        .dbname(&profile.database)
+        .user(&profile.user)
+        .password(password)
+        .application_name("RestGO DBAdmin")
+        .connect_timeout(CONNECT_TIMEOUT)
+        .ssl_mode(match profile.tls {
+            TlsMode::VerifyFull => SslMode::Require,
+            TlsMode::Disable => SslMode::Disable,
+        });
+    Ok(config)
+}
+
+async fn connect(
+    profile: Profile,
+    password: String,
+    inbox: channel::UnboundedReceiver<Request>,
+    emit: &impl Fn(Event),
+) -> Result<(), String> {
+    let config = config(&profile, password)?;
+    match profile.tls {
+        TlsMode::VerifyFull => {
+            let tls = tls::connector(profile.ca_file.trim())?;
+            serve(config, tls, inbox, emit).await
+        }
+        TlsMode::Disable => serve(config, NoTls, inbox, emit).await,
+    }
+}
+
+async fn serve<T: MakeTlsConnect<Socket> + Clone>(
+    config: Config,
+    tls: T,
+    mut inbox: channel::UnboundedReceiver<Request>,
+    emit: &impl Fn(Event),
+) -> Result<(), String> {
+    let login = async move {
+        let (client, connection) = config.connect(tls.clone()).await.map_err(describe)?;
+        let info = ServerInfo {
+            version: connection
+                .parameter("server_version")
+                .unwrap_or_default()
+                .split_whitespace()
+                .next()
+                .unwrap_or_default()
+                .to_owned(),
+            user: config.get_user().unwrap_or_default().to_owned(),
+            database: config.get_dbname().unwrap_or_default().to_owned(),
+        };
+        Ok::<_, String>((client, connection, info, tls))
+    };
+    // Until the first event, closing the window is the only possible input.
+    let (client, connection, info, tls) = tokio::select! {
+        _ = inbox.recv() => return Ok(()),
+        result = timeout(CONNECT_TIMEOUT, login) => {
+            result.map_err(|_| "Tempo esgotado ao conectar ao PostgreSQL.".to_owned())??
+        }
+    };
+    emit(Event::Connected(info));
+    tokio::select! {
+        result = connection => Err(result.err().map(describe)
+            .unwrap_or_else(|| "O PostgreSQL encerrou a conexão.".into())),
+        result = process(&client, tls, inbox, emit) => result,
+    }
+}
+
+async fn process<T: MakeTlsConnect<Socket> + Clone>(
+    client: &Client,
+    tls: T,
+    mut inbox: channel::UnboundedReceiver<Request>,
+    emit: &impl Fn(Event),
+) -> Result<(), String> {
+    while let Some(request) = inbox.recv().await {
+        // Discard a cancellation that arrived after completion, before the next command.
+        let Request::Run(command) = request else {
+            continue;
+        };
+        // A tab can close or cancel between enqueue and the first poll of the
+        // operation. In that case do not dispatch any SQL to the server.
+        match inbox.try_recv() {
+            Ok(Request::Cancel) => {
+                emit(Event::Error("Operação cancelada antes da execução.".into()));
+                continue;
+            }
+            Err(channel::error::TryRecvError::Disconnected) => return Ok(()),
+            Err(channel::error::TryRecvError::Empty) => {}
+            Ok(Request::Run(_)) => return Err("Comandos sobrepostos na mesma sessão.".into()),
+        }
+        let executing_sql = matches!(command, Command::Execute(_));
+        let operation = async {
+            match command {
+                Command::LoadCatalog => catalog::load(client).await.map(Event::Catalog),
+                Command::Execute(sql) => query::run(client, &sql).await.map(Event::Finished),
+            }
+        };
+        tokio::pin!(operation);
+        let outcome = tokio::select! {
+            biased;
+            result = &mut operation => result,
+            request = inbox.recv() => {
+                // Cancel through a separate socket, with the original TLS policy. Keep
+                // the session busy until PostgreSQL reports the actual query outcome.
+                let token = client.cancel_token();
+                let result = timeout(CANCEL_TIMEOUT, token.cancel_query(tls.clone())).await;
+                if request.is_none() {
+                    return Ok(());
+                }
+                if !matches!(result, Ok(Ok(()))) {
+                    return Err("Não foi possível confirmar o cancelamento. Sessão encerrada. Confira o resultado antes de reenviar o SQL.".into());
+                }
+                // Only a session drop can interrupt this wait. Never send a second cancel.
+                tokio::select! {
+                    result = &mut operation => result,
+                    _ = inbox.recv() => return Ok(()),
+                }
+            }
+        };
+        match outcome {
+            Ok(event) => emit(event),
+            Err(error) if error.as_db_error().is_some() => emit(Event::Error(describe(error))),
+            // The simple-query stream reports CopyIn/CopyOut as an unexpected
+            // protocol message without a source. In particular, a server waiting
+            // for STDIN cannot accept the next query. Drop the socket immediately.
+            Err(error) if executing_sql && !error.is_closed() && error.source().is_none() => {
+                return Err("Resposta incompatível com o editor SQL. A sessão foi encerrada. COPY FROM STDIN e COPY TO STDOUT não são suportados.".into());
+            }
+            Err(error) => return Err(describe(error)),
+        }
+    }
+    Ok(())
+}
+
+fn describe(error: Error) -> String {
+    if let Some(db) = error.as_db_error() {
+        let mut text = format!("[{}] {db}", db.code().code());
+        if let Some(ErrorPosition::Original(position)) = db.position() {
+            text.push_str(&format!(" (posição {position})"));
+        }
+        return text;
+    }
+    match error.source() {
+        Some(source) => format!("Falha no PostgreSQL. {error}: {source}"),
+        None => format!("Falha no PostgreSQL. {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> Profile {
+        Profile {
+            host: "localhost".into(),
+            user: "proprietário".into(),
+            database: "Banco RestGo".into(),
+            ..Profile::default()
+        }
+    }
+
+    #[test]
+    fn requires_explicit_database_and_tls_by_default() {
+        let mut profile = profile();
+        let config_tls = config(&profile, String::new()).unwrap();
+        assert_eq!(config_tls.get_ssl_mode(), SslMode::Require);
+        assert_eq!(config_tls.get_dbname(), Some("Banco RestGo"));
+        assert_eq!(config_tls.get_user(), Some("proprietário"));
+        profile.tls = TlsMode::Disable;
+        assert_eq!(
+            config(&profile, String::new()).unwrap().get_ssl_mode(),
+            SslMode::Disable
+        );
+        profile.database.clear();
+        assert!(config(&profile, String::new()).is_err());
+    }
+
+    #[test]
+    fn cancellation_is_idempotent_until_the_terminal_event_is_consumed() {
+        let (requests, mut inbox) = channel::unbounded_channel();
+        let (sender, events) = mpsc::channel();
+        let session = Session {
+            requests,
+            events,
+            state: Cell::new(State::Ready),
+        };
+        session.cancel();
+        session.send(Command::Execute("SELECT 1".into())).unwrap();
+        for _ in 0..5 {
+            session.cancel();
+        }
+        assert!(matches!(inbox.try_recv(), Ok(Request::Run(_))));
+        assert!(matches!(inbox.try_recv(), Ok(Request::Cancel)));
+        assert!(inbox.is_empty());
+        sender.send(Event::Error("cancelado".into())).unwrap();
+        session.cancel();
+        assert!(inbox.is_empty());
+        assert!(session.send(Command::LoadCatalog).is_err());
+        assert!(matches!(session.try_recv(), Some(Event::Error(_))));
+        session.send(Command::LoadCatalog).unwrap();
+        session.cancel();
+        assert!(matches!(inbox.try_recv(), Ok(Request::Run(_))));
+        assert!(matches!(inbox.try_recv(), Ok(Request::Cancel)));
+    }
+
+    #[test]
+    fn connection_failure_wakes_ui_once_without_echoing_the_password() {
+        let (wake, receiver) = mpsc::channel();
+        let session = Session::connect(Profile::default(), "not-for-display".into(), move || {
+            wake.send(()).unwrap();
+        });
+        receiver.recv_timeout(Duration::from_secs(3)).unwrap();
+        let Some(Event::Disconnected(message)) = session.try_recv() else {
+            panic!("expected a terminal error");
+        };
+        assert!(!message.contains("not-for-display"));
+        assert!(session.try_recv().is_none());
+        assert!(session.send(Command::LoadCatalog).is_err());
+    }
+}
