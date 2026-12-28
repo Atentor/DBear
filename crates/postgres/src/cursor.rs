@@ -1,0 +1,99 @@
+//! One forward-only cursor per shared session. A new command releases it
+//! before running, so editor commands never inherit our transaction.
+use super::query::{self, Mode};
+use database::{GridCursor, MAX_ROWS, QueryResult};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+use tokio_postgres::{Client, Error};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+pub(super) const IDLE: Duration = Duration::from_secs(120);
+
+pub(super) struct Cursor {
+    pub id: u64,
+    pub released: oneshot::Receiver<()>,
+    owned: bool,
+}
+
+// The driver does not expose the transaction status in ReadyForQuery.
+// Two independent protocol Syncs share a virtual transaction ID only in
+// an explicit transaction. This also works on read-only standby servers.
+async fn transaction_open(client: &Client) -> Result<bool, Error> {
+    const VXID: &str = "SELECT virtualxid FROM pg_catalog.pg_locks
+        WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'virtualxid'
+        AND mode = 'ExclusiveLock' AND granted";
+    let (first, second) = tokio::try_join!(
+        client.query_typed_one(VXID, &[]),
+        client.query_typed_one(VXID, &[]),
+    )?;
+    Ok(first.try_get::<_, &str>(0)? == second.try_get::<_, &str>(0)?)
+}
+
+impl Cursor {
+    pub async fn close(self, client: &Client) -> Result<(), Error> {
+        if self.owned {
+            client.batch_execute("COMMIT").await
+        } else {
+            client
+                .batch_execute(&format!("CLOSE dbear_grid_{}", self.id))
+                .await
+        }
+    }
+
+    pub async fn open(
+        client: &Client,
+        sql: &str,
+        active: &mut Option<Self>,
+    ) -> Result<QueryResult, Error> {
+        let start = Instant::now();
+        let owned = !transaction_open(client).await?;
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let (lease, released) = oneshot::channel();
+        if owned {
+            client.batch_execute("BEGIN").await?;
+        }
+        *active = Some(Self {
+            id,
+            released,
+            owned,
+        });
+        // Extended protocol rejects multiple statements even if the SQL
+        // parser and server disagree on statement boundaries.
+        let declare = format!("DECLARE dbear_grid_{id} NO SCROLL CURSOR FOR {sql}");
+        client.execute_typed(&declare, &[]).await?;
+        let mut result = Self::fetch(client, active, GridCursor { id, lease }).await?;
+        result.elapsed = start.elapsed();
+        Ok(result)
+    }
+
+    pub async fn fetch(
+        client: &Client,
+        active: &mut Option<Self>,
+        handle: GridCursor,
+    ) -> Result<QueryResult, Error> {
+        let sql = format!("FETCH FORWARD {MAX_ROWS} FROM dbear_grid_{}", handle.id);
+        let mut result = query::run(client, &sql, Mode::Batch).await?;
+        if result
+            .sets
+            .first()
+            .is_some_and(|set| set.rows.len() == MAX_ROWS)
+        {
+            result.cursor = Some(handle);
+        } else if let Some(cursor) = active.take() {
+            cursor.close(client).await?;
+        }
+        Ok(result)
+    }
+
+    pub async fn failed(self, client: &Client) -> Result<(), Error> {
+        // On a server error a user transaction must remain in its original
+        // error state until the user rolls back or returns to a savepoint.
+        if self.owned {
+            client.batch_execute("ROLLBACK").await?;
+        }
+        Ok(())
+    }
+}

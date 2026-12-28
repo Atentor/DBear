@@ -109,7 +109,7 @@ impl Changes {
 
     pub fn toggle_delete(&mut self, set: &mut ResultSet, row: usize) {
         if self.added(row) {
-            // New rows form a contiguous suffix. Removing one shifts only that suffix.
+            // Additional result pages can follow an inserted row.
             self.0.remove(&row);
             set.rows.remove(row);
             let tail = self.0.split_off(&row);

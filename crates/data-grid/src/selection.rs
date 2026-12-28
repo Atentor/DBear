@@ -38,14 +38,18 @@ impl DataGrid {
             return;
         }
         let s = &mut self.selection;
-        if !extend || s.anchor.is_none() {
+        let start = !extend || s.anchor.is_none();
+        if start {
             s.anchor = Some(cell);
             if add {
                 s.base.clone_from(&s.mask)
             } else {
                 s.base.clear()
             }
-            s.base.resize(h * w, false);
+        }
+        // Shift can extend a selection into a batch appended since the click.
+        s.base.resize(h * w, false);
+        if start {
             s.remove = add
                 && match axis {
                     Axis::Cell => s.base[cell.0 * w + cell.1],

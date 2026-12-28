@@ -118,17 +118,45 @@ pub fn tokens(mut sql: &str) -> impl Iterator<Item = (Kind, &str)> {
     })
 }
 
-/// Byte offsets are used only internally. Never fall back to the entire
-/// script when the cursor is on an empty line or a standalone comment.
-pub fn statement(sql: &str, cursor: usize) -> &str {
+/// End of the first line and start of the last line in a whitespace token.
+/// A Windows CRLF counts as a single line break.
+fn blank_lines(space: &str) -> Option<(usize, usize)> {
+    let first = space.find(['\r', '\n'])?;
+    let after = first
+        + if space[first..].starts_with("\r\n") {
+            2
+        } else {
+            1
+        };
+    let last = space[after..].rfind(['\r', '\n'])?;
+    Some((first, after + last + 1))
+}
+
+/// Untrimmed byte range of the cursor's command, shared by execution and completion.
+pub fn command_range(sql: &str, cursor: usize) -> std::ops::Range<usize> {
     let mut start = 0;
     let mut end = 0;
-    let mut first_code = None;
     let mut parens = 0_usize;
     let mut block_depth = 0_usize;
     let mut begin = false;
     for (kind, token) in tokens(sql) {
+        let offset = end;
         end += token.len();
+        if kind == Kind::Space
+            && parens == 0
+            && block_depth == 0
+            && let Some((before, after)) = blank_lines(token)
+        {
+            if cursor <= offset + before {
+                return start..offset + before;
+            }
+            if cursor < offset + after {
+                return cursor..cursor;
+            }
+            start = offset + after;
+            begin = false;
+            continue;
+        }
         if matches!(kind, Kind::Space | Kind::Comment) {
             continue;
         }
@@ -149,23 +177,36 @@ pub fn statement(sql: &str, cursor: usize) -> &str {
                 let after = &sql[end..];
                 if cursor < end
                     || (cursor == end && after.starts_with(char::is_whitespace))
-                    || after.trim_ascii_start().is_empty()
+                    || (after.trim_ascii_start().is_empty() && blank_lines(after).is_none())
                 {
                     break;
                 }
-                first_code = None;
                 start = end;
                 continue;
             }
             _ => {}
         }
-        first_code.get_or_insert(end - token.len());
     }
-    let Some(first) = first_code else { return "" };
-    if cursor < first && !sql[cursor..first].trim_matches([' ', '\t']).is_empty() {
-        return "";
+    start..end
+}
+
+pub fn statement(sql: &str, cursor: usize) -> &str {
+    let range = command_range(sql, cursor);
+    let block = &sql[range.clone()];
+    let mut first = range.start;
+    for (kind, token) in tokens(block) {
+        if matches!(kind, Kind::Space | Kind::Comment) {
+            first += token.len();
+            continue;
+        }
+        if token == ";"
+            || (cursor < first && !sql[cursor..first].trim_matches([' ', '\t']).is_empty())
+        {
+            break;
+        }
+        return block.trim_ascii();
     }
-    sql[start..end].trim_ascii()
+    ""
 }
 
 #[cfg(test)]
@@ -174,6 +215,44 @@ mod tests {
 
     fn at(sql: &str, needle: &str) -> String {
         statement(sql, sql.find(needle).unwrap()).to_owned()
+    }
+
+    #[test]
+    fn blank_lines_separate_commands_but_not_ordinary_line_breaks() {
+        for newline in ["\n", "\r\n", "\r"] {
+            let first = format!("select *{newline}  from tbvideos a");
+            let sql = format!("{first}{newline} \t {newline}{newline}  where a.title = 'ação';");
+            assert_eq!(statement(&sql, first.len()), first);
+            assert_eq!(at(&sql, "\t"), "");
+            assert_eq!(at(&sql, "  where"), "where a.title = 'ação';");
+            assert_eq!(at(&sql, "ação"), "where a.title = 'ação';");
+        }
+        let sql = "select 1\n\nselect 2; select 3\n\nselect 4";
+        for (at_text, expected) in [
+            ("1", "select 1"),
+            ("2", "select 2;"),
+            ("3", "select 3"),
+            ("4", "select 4"),
+        ] {
+            assert_eq!(at(sql, at_text), expected);
+        }
+        assert_eq!(statement("select 1;\n\n", 11), "");
+    }
+
+    #[test]
+    fn embedded_blank_lines_stay_inside_their_construct() {
+        for block in [
+            "select 'a\n\nb'",
+            "select \"a\n\nb\" from t",
+            "select /* outer /* x\n\ny */ */ 1",
+            "select * from (select 1\n\nunion all select 2) t",
+            "do $tag$ begin\n\nperform 1; end $tag$;",
+            "create procedure p() language sql begin atomic select 1;\n\nselect 2; end;",
+        ] {
+            let sql = format!("{block}\n\nselect 42");
+            assert_eq!(at(&sql, "\n\n"), block);
+            assert_eq!(at(&sql, "42"), "select 42");
+        }
     }
 
     #[test]

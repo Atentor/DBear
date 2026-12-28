@@ -43,12 +43,25 @@ Clique duas vezes ou pressione **Enter** no objeto selecionado. A aba fica ao la
 ![Propriedades de uma tabela do banco de demonstração](docs/objeto.png)
 
 - **Propriedades** mostra a estrutura da tabela. Escolha uma seção para ver colunas, restrições, chaves estrangeiras, índices, dependências, referências, partições, triggers, regras, políticas, estatísticas, permissões ou DDL. Clique em um valor do resumo para copiá-lo.
-- **Dados** consulta as linhas em páginas de 200 e oferece a mesma [grade editável](#editar-dados-na-grade) dos resultados SQL. Em tabelas com chave primária, a consulta usa essa chave para ordenar as páginas. Sem uma ordenação determinada, as linhas podem mudar de página entre consultas.
+- **Dados** abre 200 linhas e acrescenta o próximo lote ao rolar até o fim da [grade](#editar-dados-na-grade). As setas permitem trocar de página. **Exibir todos** consulta a tabela ou view desde o início, sem o limite da página. A consulta ordena tabelas pela chave primária quando disponível. Sem uma ordem definida ou se os dados mudarem entre consultas, uma linha pode mudar de página.
 - **[Diagrama](docs/diagrama.png)** exibe as chaves estrangeiras diretas, tanto de entrada como de saída. Use a roda do mouse para ampliar, arraste para mover e clique duas vezes no título de outra tabela para abri-la em uma aba.
 
 As seções variam conforme o objeto. Por exemplo, um esquema lista tabelas, views, índices, sequências e rotinas. Uma função mostra parâmetros, definição e dependências. Uma coluna oferece valores, restrições e valores distintos.
 
-O menu **…** da aba oferece as ações do objeto. **F5** atualiza a seção visível. O ícone de terminal abre a consulta usada pela seção em um editor SQL, sem executá-la. Na seção **DDL**, **Abrir SQL** leva a definição para revisão. O DDL de tabelas e views é uma reconstrução parcial. Confira sequências, objetos associados e permissões antes de usá-lo.
+O menu **…** da aba oferece as ações do objeto. **F5** atualiza a seção visível. O ícone de terminal abre a consulta usada pela seção em um editor SQL, sem executá-la.
+
+### DDL de um objeto
+
+Use **Ver definição** no Explorador ou abra **Propriedades → DDL**. **Copiar DDL** e **Abrir SQL** usam o mesmo script exibido na aba. O DBear consulta os catálogos na sessão atual e só executa a definição se você mandar executar o SQL no editor.
+
+- Em tabelas, o script inclui colunas, valores padrão, identidade, colunas geradas, sequências próprias, restrições, chaves estrangeiras, índices, partições, triggers, regras, políticas de RLS, estatísticas estendidas, proprietário, comentários e permissões de tabela e coluna. Um índice criado por uma restrição aparece com a própria restrição.
+- Em views e views materializadas, o script preserva a consulta, as opções e os objetos associados. Uma view materializada criada com `WITH DATA` consulta os dados disponíveis no destino.
+- Também há definições individuais para índices, sequências, tipos, domínios, funções, procedures, agregados e componentes das tabelas. Para objetos herdados, confira a tabela de origem indicada no SQL.
+- A DDL de banco ou de esquema cria o próprio objeto. Para transferir todos os objetos e dependências do banco, use **Gerar backup → Só estrutura**.
+
+Antes de executar, confira a conexão e os objetos externos que o script referencia, como esquemas, papéis, tipos, tabelas de destino de chaves estrangeiras, funções de trigger e servidores estrangeiros. A DDL não copia registros nem o valor corrente de sequências. Para `CREATE DATABASE` e `CREATE TABLESPACE`, execute a criação separadamente, fora de uma transação, antes dos comandos seguintes.
+
+Senhas de papéis e dados de autenticação de servidores estrangeiros são configurados separadamente. A definição indica quando omite opções de conexão ou parâmetros potencialmente privados. Assinaturas de replicação exigem a conexão do publicador e não têm geração de DDL. Revise corpos de funções e comentários antes de compartilhar scripts.
 
 ### Menu do Explorador
 
@@ -206,13 +219,19 @@ As sugestões aparecem enquanto você digita. Use **Ctrl + Espaço** para abrir 
 
 Ao aceitar uma tabela em `FROM`, após uma vírgula na lista de tabelas ou em `JOIN`, o editor escolhe o primeiro apelido livre em ordem alfabética. Por exemplo, ao completar três tabelas, você obtém `FROM clientes a, pedidos b, itens c`. Digite `a.` para ver as colunas de `clientes`. O editor preserva os apelidos que você escreveu.
 
-O editor reconhece instruções separadas por ponto e vírgula, strings, identificadores entre aspas, comentários e corpos de funções entre delimitadores como `$$`. Para comandos complexos, selecione explicitamente o trecho desejado ou execute o script completo. O editor pressupõe `standard_conforming_strings = on`.
+Sem seleção, **Ctrl + Enter** executa o comando sob o cursor. Um ponto e vírgula ou uma linha em branco separa comandos. Uma quebra de linha simples mantém o comando unido. Linhas em branco dentro de parênteses, textos entre aspas, comentários de bloco e corpos de funções delimitados por `$$` ou `BEGIN ATOMIC` são preservadas. O editor pressupõe `standard_conforming_strings = on`.
+
+Se houver uma linha em branco antes do `WHERE`, **Ctrl + Enter** no bloco de cima executa o comando sem o filtro. Mantenha o `WHERE` junto do `UPDATE` ou `DELETE` para evitar alterar todas as linhas. Com uma seleção, **Ctrl + Enter** envia apenas o trecho selecionado, mesmo que ele contenha linhas em branco. **Ctrl + Shift + Enter** envia o script inteiro ao PostgreSQL.
 
 As abas SQL de um perfil compartilham uma sessão do PostgreSQL, incluindo transações, tabelas temporárias e parâmetros. Uma operação pode rodar por vez nessa sessão. Para executar consultas independentes em paralelo, abra perfis diferentes. O gerenciador de sessões abre uma conexão adicional enquanto sua aba estiver aberta, o que permite acompanhar uma consulta em andamento no editor. Confira o perfil no seletor antes de executar SQL.
 
 Se você pedir uma execução enquanto o perfil está desconectado e a senha estiver salva, a consulta aguarda a conexão na aba de origem. É possível cancelar antes do envio. Se a conexão falhar, a IDE descarta o pedido de execução e mantém o texto no editor. Se a sessão cair após o envio, a IDE não repete o comando. Confira o estado do banco antes de reenviar SQL. A próxima ação que precisar do banco inicia uma nova sessão.
 
 ## Editar dados na grade
+
+Nos **Resultados** do editor SQL, um `SELECT` compatível abre um cursor no PostgreSQL e traz até 1.000 linhas. Ao rolar até o fim da grade, o DBear pede o próximo lote. **Exibir todos** busca os lotes restantes em sequência, respeitando o `LIMIT` da consulta. A busca, a ordenação local, a cópia e a exportação usam as linhas carregadas.
+
+Cada sessão compartilhada mantém um cursor de leitura do editor por vez. A leitura termina ao chegar ao fim, fechar a aba, iniciar outra operação na mesma sessão ou ficar dois minutos sem buscar um lote. As linhas já recebidas continuam disponíveis enquanto o resultado estiver aberto. Para continuar após o encerramento do cursor, execute a consulta novamente. Se a sessão já estava em uma transação, o DBear fecha apenas o cursor e deixa o controle da transação com o usuário.
 
 No cabeçalho, **PK** indica uma chave primária e **FK** indica uma chave estrangeira. Uma coluna pode ter os dois indicadores. Clique no ícone de abrir ao lado da FK para acessar a tabela referenciada na mesma conexão. Se a tabela já estiver aberta, a IDE ativa a aba existente. Quando houver mais de uma referência, escolha o destino no menu.
 
@@ -257,7 +276,8 @@ Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruçõ
 
 ## Limites desta etapa
 
-- O cliente exibe até 1.000 linhas, 100 conjuntos de resultados e aproximadamente 16 MiB por execução, somados entre todos os comandos. Um aviso identifica resultados parciais. O limite de exibição não restringe a execução nem a transferência do servidor. Use filtros ou `LIMIT` para consultas grandes.
+- O DBear não grava os resultados SQL em arquivos temporários locais. **Exibir todos** mantém as linhas na memória e pode consumir muita RAM. Consultas com ordenação ou agregação podem exigir processamento no servidor antes de o primeiro lote ficar pronto.
+- Scripts com vários comandos, escritas com `RETURNING`, consultas com bloqueio como `FOR UPDATE` e comandos que o editor não reconhece como uma consulta de leitura única são executados uma vez, sem cursor. O DBear recebe a resposta completa e guarda até 100 resultados e cerca de 16 MiB nesses casos. Um aviso identifica resultados parciais.
 - Para inspecionar o valor completo de uma célula sem editá-la, escolha **Ver conteúdo** no menu do botão direito.
 - O histórico guarda na memória até 40 envios de até 256 KiB cada, incluindo comandos que falharam. O histórico e os resultados não são gravados no perfil. Scripts salvos pelo usuário contêm o texto digitado.
 - O editor envia SQL diretamente ao servidor. Metacomandos do `psql` e os fluxos interativos `COPY FROM STDIN` e `COPY TO STDOUT` não são suportados. Estes dois fluxos encerram a sessão se enviados.
@@ -304,6 +324,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL indisponível.' }
     cargo test --locked -p restgo-postgres --test native --test grid -- --ignored
     if ($LASTEXITCODE -ne 0) { throw 'Falha na integração PostgreSQL.' }
+    cargo test --locked -p explorer -- --ignored
+    if ($LASTEXITCODE -ne 0) { throw 'Falha na inspeção ou recriação de objetos.' }
     cargo run --locked --example smoke
     if ($LASTEXITCODE -ne 0) { throw 'Falha na interface nativa.' }
 } finally {
@@ -322,7 +344,7 @@ Para validar as abas de criação e edição, defina `$env:DBADMIN_TEST_DESIGN =
 
 A tabela e o banco permanecem até o descarte da instância. A conta de teste precisa de permissão para criar bancos e objetos no esquema `public`. Para testar o SQL gerado pelos editores, incluindo os tipos e arrays disponíveis no catálogo, execute `cargo test --release --locked -p dbear --bin DBear designer:: -- --include-ignored` com a mesma instância em execução.
 
-Para validar os menus, a grade e as abas, use `DBADMIN_TEST_MENUS=1` com um banco descartável que tenha uma tabela com colunas em `public` e permissão de criação no esquema. O teste edita, insere e exclui linhas em uma tabela temporária, confirma a gravação e consulta o resultado. Também abre a primeira tabela, alterna entre propriedades, dados, diagrama e DDL e abre uma coluna em outra aba. Use `DBADMIN_SMALL=1` para conferir a janela de 800 × 550. A renomeação confirmada usa uma tabela criada pelo teste em uma transação revertida. O teste nativo de `explorer` usa um esquema próprio e também reverte as alterações.
+Para validar os menus, a grade e as abas, use `DBADMIN_TEST_MENUS=1` com um banco descartável que tenha uma tabela com colunas em `public` e permissão de criação no esquema. O teste edita, insere e exclui linhas em uma tabela temporária, confirma a gravação e consulta o resultado. Também abre a primeira tabela, alterna entre propriedades, dados, diagrama e DDL, abre uma coluna em outra aba e compara a definição exibida com o texto enviado ao editor por **Abrir SQL**. Use `DBADMIN_SMALL=1` para conferir a janela de 800 × 550. A renomeação confirmada usa uma tabela criada pelo teste em uma transação revertida. Os testes nativos de `explorer` usam esquemas próprios, recriam objetos a partir das DDLs, comparam as definições e revertem as alterações.
 
 Para exercitar a integração com TLS, configure um servidor de teste com certificado apropriado e execute o teste `native` com `PGSSLMODE=verify-full`, `PGHOST` correspondente ao certificado e `PGSSLROOTCERT` apontando para a CA PEM. Opcionalmente, `DBADMIN_TEST_MISMATCH_HOST` indica um segundo endereço do mesmo servidor ausente no certificado para validar a rejeição. Para testar **Exigir criptografia**, use `PGSSLMODE=require` sem configurar `PGSSLROOTCERT`. O teste confere o uso de TLS em `pg_stat_ssl`.
 

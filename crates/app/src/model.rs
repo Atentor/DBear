@@ -104,6 +104,12 @@ pub enum Saving {
     Sent,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Fetch {
+    Next,
+    All,
+}
+
 pub struct Tab {
     pub id: Id,
     pub name: String,
@@ -117,6 +123,7 @@ pub struct Tab {
     pub output: Output,
     pub grid: DataGrid,
     pub saving: Option<Saving>,
+    pub fetch: Option<Fetch>,
     pub set: usize,
     pub messages: bool,
     pub maintenance_log: Option<(String, String)>,
@@ -125,6 +132,38 @@ pub struct Tab {
 }
 
 impl Tab {
+    fn finish_fetch(&mut self, batch: Result<QueryResult, String>) {
+        let all = self.fetch.take() == Some(Fetch::All);
+        let Output::Finished(result) = &mut self.output else {
+            return;
+        };
+        let mut batch = match batch {
+            Ok(batch) => batch,
+            Err(err) => {
+                result.cursor = None;
+                result.truncated = true;
+                result.notices.push_str(&format!("\n{err}"));
+                self.grid.failed(err, false);
+                return;
+            }
+        };
+        let set = &mut result.sets[0];
+        if batch.sets.len() != 1 || batch.sets[0].columns != set.columns {
+            result.truncated = true;
+            self.grid
+                .failed("O lote recebido não corresponde à consulta.".into(), false);
+            return;
+        }
+        self.grid.append(set, batch.sets.remove(0).rows);
+        result.elapsed += batch.elapsed;
+        result.affected += batch.affected;
+        result.notices.push_str(&batch.notices);
+        result.cursor = batch.cursor;
+        if all && result.cursor.is_some() {
+            self.fetch = Some(Fetch::All);
+        }
+    }
+
     pub(crate) fn sql_tab(&self) -> bool {
         self.object.is_none() && self.design.is_none() && self.sessions.is_none()
     }
@@ -134,6 +173,8 @@ impl Tab {
     pub fn running(&self) -> bool {
         self.design.as_ref().is_some_and(|form| form.pending())
             || self.saving.is_some()
+            || self.fetch.is_some()
+            || self.object.as_ref().is_some_and(|o| o.fetching)
             || matches!(self.output, Output::Waiting(_) | Output::Running(_))
     }
 }
@@ -336,6 +377,7 @@ impl App {
             output: Output::Idle,
             grid: DataGrid::default(),
             saving: None,
+            fetch: None,
             set: 0,
             messages: false,
             maintenance_log: None,
@@ -869,10 +911,10 @@ impl App {
         else {
             return;
         };
-        let command = if tab.object.as_ref().is_none_or(|o| o.data_page()) {
-            Command::GridQuery(sql.clone())
-        } else {
-            Command::Execute(sql.clone())
+        let command = match &tab.object {
+            None => Command::GridQuery(sql.clone()),
+            Some(o) if o.data_page() => Command::TableData(sql.clone()),
+            Some(_) => Command::Execute(sql.clone()),
         };
         if let Err(e) = live.session.send(command) {
             tab.output = Output::Error(e);
@@ -891,6 +933,16 @@ impl App {
         self.notice = None;
     }
     pub fn cancel(&mut self) {
+        if let Some(tab) = self.tab_mut()
+            && tab.fetch.is_some()
+        {
+            if matches!(&tab.output, Output::Finished(result) if result.cursor.is_some()) {
+                tab.fetch = None;
+                return;
+            }
+            // A late cancel should also stop scheduling subsequent batches.
+            tab.fetch = Some(Fetch::Next);
+        }
         if self
             .tab()
             .is_some_and(|t| t.design.as_ref().is_some_and(|f| f.pending()))
@@ -1004,7 +1056,46 @@ impl App {
         }
     }
 
+    fn poll_cursors(&mut self) {
+        for tab in &mut self.tabs {
+            let Output::Finished(result) = &mut tab.output else {
+                continue;
+            };
+            let Some(handle) = &result.cursor else {
+                continue;
+            };
+            if handle.lease.is_closed() {
+                result.cursor = None;
+                result.truncated = true;
+                result.notices.push_str("\nCursor encerrado por inatividade ou por outra operação na sessão. Execute a consulta novamente para ler mais linhas.");
+                tab.fetch = None;
+                continue;
+            }
+            if tab.fetch.is_none() {
+                continue;
+            }
+            let Some(live) = self
+                .connections
+                .iter_mut()
+                .find(|c| Some(c.id) == tab.connection)
+                .and_then(|c| c.live.as_mut())
+            else {
+                tab.finish_fetch(Err("A conexão foi encerrada.".into()));
+                continue;
+            };
+            if live.busy() {
+                continue;
+            }
+            let cursor = result.cursor.take().unwrap();
+            match live.session.send(Command::FetchRows(cursor)) {
+                Ok(()) => live.running = Some(tab.id),
+                Err(err) => tab.finish_fetch(Err(err)),
+            }
+        }
+    }
+
     pub fn poll(&mut self) {
+        self.poll_cursors();
         let mut failed_login = None;
         let mut designed = Vec::new();
         for conn in &mut self.connections {
@@ -1068,6 +1159,15 @@ impl App {
                     }
                     Event::Finished(mut result) => {
                         if let Some(tab) = tab {
+                            if tab.fetch.is_some() {
+                                tab.finish_fetch(Ok(result));
+                                self.ctx.request_repaint();
+                                continue;
+                            }
+                            if tab.object.as_ref().is_some_and(|o| o.fetching) {
+                                tab.finish_more(Ok(result));
+                                continue;
+                            }
                             tab.output = if let Some(object) = &mut tab.object
                                 && let Err(err) = object.receive(&mut result)
                             {
@@ -1098,7 +1198,11 @@ impl App {
                     }
                     Event::Error(err) => {
                         if let Some(tab) = tab {
-                            if tab.saving.take().is_some() {
+                            if tab.fetch.is_some() {
+                                tab.finish_fetch(Err(err));
+                            } else if tab.object.as_ref().is_some_and(|o| o.fetching) {
+                                tab.finish_more(Err(err));
+                            } else if tab.saving.take().is_some() {
                                 tab.grid.failed(err, false);
                             } else {
                                 tab.output = Output::Error(err);
@@ -1109,7 +1213,11 @@ impl App {
                     }
                     Event::Disconnected(err) => {
                         if let Some(tab) = tab {
-                            if tab.saving.take().is_some() {
+                            if tab.fetch.is_some() {
+                                tab.finish_fetch(Err(err.clone()));
+                            } else if tab.object.as_ref().is_some_and(|o| o.fetching) {
+                                tab.finish_more(Err(err.clone()));
+                            } else if tab.saving.take().is_some() {
                                 tab.grid.failed("A conexão caiu durante a gravação. Confira os dados no banco antes de fazer novas alterações.".into(),true);
                             } else {
                                 tab.output = Output::Error(format!(

@@ -38,6 +38,8 @@ pub struct DataGrid {
     detail_page: Option<usize>,
     selection: Selection,
     row_count: usize,
+    near_end: bool,
+    pending_reorder: bool,
     changes: changes::Changes,
     editor: Option<Editor>,
     intent: Option<Intent>,
@@ -51,6 +53,29 @@ pub struct DataGrid {
 }
 
 impl DataGrid {
+    pub fn near_end(&self) -> bool {
+        self.near_end
+    }
+
+    /// Appending is not a new result. Keep scroll position, widths and edits.
+    pub fn append(&mut self, set: &mut ResultSet, rows: Vec<Vec<Option<String>>>) {
+        let start = set.rows.len();
+        set.rows.extend(rows);
+        if self.row_count != start || self.widths.len() != set.columns.len() {
+            return; // The first draw will prepare this result.
+        }
+        self.near_end = false;
+        self.row_count = set.rows.len();
+        if self.sorting.is_none() && self.search.is_empty() && self.exact.is_none() {
+            self.order.extend(start..self.row_count);
+        } else if self.editor.is_some() {
+            // A multi-cell edit still needs its original selection.
+            self.pending_reorder = true;
+        } else {
+            self.reorder(set);
+        }
+    }
+
     /// Physical index of the active row, including after a local sort.
     pub fn selected_row(&self) -> Option<usize> {
         self.cell().map(|(row, _)| row)
@@ -84,6 +109,8 @@ impl DataGrid {
                 row_count: set.rows.len(),
                 ..Self::default()
             };
+        } else if self.pending_reorder && self.editor.is_none() {
+            self.reorder(set);
         }
 
         new_set
@@ -172,6 +199,9 @@ impl DataGrid {
             // row numbers stay fixed while both axes share a single scroll area.
             let first = (viewport.top() / ROW).floor() as usize;
             let end = ((viewport.bottom() - HEADER) / ROW).ceil() as usize;
+            self.near_end = !self.pending_reorder
+                && end.saturating_add(3) >= self.order.len()
+                && (viewport.top() > 0. || (self.search.is_empty() && self.exact.is_none()));
             let body = area.with_min_y(header.bottom());
             let content = area.with_min_x(area.left() + GUTTER);
             let mut x = ui.max_rect().left() + GUTTER;
@@ -576,6 +606,7 @@ impl DataGrid {
     }
 
     fn reorder(&mut self, set: &ResultSet) {
+        self.pending_reorder = false;
         self.selected = None;
         self.selection = Selection::default();
         let needle = self.search.trim().to_lowercase();

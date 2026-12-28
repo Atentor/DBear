@@ -8,6 +8,19 @@ use ui::{Kind, action, bar, glyph, palette, tool};
 
 const RESULTS_HEADER_HEIGHT: f32 = 32.;
 
+pub(crate) fn show_all_button(ui: &mut Ui) -> bool {
+    let label = if ui.available_width() >= 128. {
+        "Exibir todos"
+    } else {
+        ""
+    };
+    action(ui, Icon::ChevronsDown, label, Kind::Plain)
+        .on_hover_text(
+            "Exibir todos os registros na grade. Resultados grandes podem consumir muita memória.",
+        )
+        .clicked()
+}
+
 // Equal slots prevent fragments of adjacent tabs when scrolling to the active query.
 fn tab_width(available: f32, count: usize) -> (f32, bool) {
     let slots = ((available / 116.).floor() as usize).max(1);
@@ -42,8 +55,7 @@ fn tab_button(
         let underline = Rect::from_min_size(rect.left_bottom() - vec2(0., 2.), vec2(w, 2.));
         ui.painter().rect_filled(underline, 0, p.accent);
     } else if resp.hovered() {
-        ui.painter()
-            .rect_filled(rect.shrink2(vec2(2., 5.)), 5, p.hover);
+        ui.painter().rect_filled(rect, 0, p.hover);
     }
     let at = rect.left_center();
     glyph(
@@ -435,6 +447,7 @@ impl App {
 impl Tab {
     fn results(&mut self, ui: &mut Ui, destination: &str) {
         let p = palette(ui);
+        let mut show_all = false;
         bar(ui, RESULTS_HEADER_HEIGHT, 6., p.subtle, |ui| {
             let compact = ui.available_width() < 515.;
             if action(
@@ -498,20 +511,36 @@ impl Tab {
                     self.collapsed = !self.collapsed;
                 }
                 if let Output::Finished(result) = &self.output {
-                    ui.label(
-                        RichText::new(milliseconds(result.elapsed))
-                            .size(12.5)
-                            .color(p.muted),
-                    );
-                    if let Some(set) = result.sets.get(self.set)
-                        && ui.available_width() > 85.
-                    {
-                        ui::spacer(ui);
+                    let more = result.cursor.is_some() || self.fetch.is_some();
+                    if !more || ui.available_width() > 315. {
                         ui.label(
-                            RichText::new(format!("{} linhas", set.rows.len()))
+                            RichText::new(milliseconds(result.elapsed))
                                 .size(12.5)
                                 .color(p.muted),
                         );
+                    }
+                    if let Some(set) = result.sets.get(self.set)
+                        && ui.available_width() > if more { 185. } else { 85. }
+                    {
+                        ui::spacer(ui);
+                        let n = set.rows.len();
+                        let count = if more {
+                            format!("{n} linhas carregadas")
+                        } else {
+                            format!("{n} linhas")
+                        };
+                        ui.label(RichText::new(count).size(12.5).color(p.muted));
+                    }
+                    if more {
+                        if self.fetch.is_some() {
+                            ui.spinner();
+                        } else {
+                            show_all = show_all_button(ui);
+                            if show_all {
+                                self.messages = false;
+                                self.collapsed = false;
+                            }
+                        }
                     }
                 }
             });
@@ -561,8 +590,13 @@ impl Tab {
             Output::Finished(result) => {
                 if result.truncated {
                     bar(ui, 28., 10., p.subtle, |ui| {
-                        ui.label(RichText::new("Resultado parcial. Use LIMIT ou filtre a consulta.").size(13.).color(p.warning))
-                            .on_hover_text("Limite por script de 1.000 linhas, 100 resultados e aproximadamente 16 MiB.");
+                        ui.label(
+                            RichText::new(
+                                "Resultado parcial. Confira as mensagens ou restrinja a consulta.",
+                            )
+                            .size(13.)
+                            .color(p.warning),
+                        );
                     });
                 }
                 if self.messages || result.sets.is_empty() {
@@ -586,6 +620,14 @@ impl Tab {
                             destination,
                         )
                     });
+                    if (show_all || self.grid.near_end())
+                        && result.cursor.is_some()
+                        && self.fetch.is_none()
+                        && self.saving.is_none()
+                    {
+                        self.fetch = Some(if show_all { Fetch::All } else { Fetch::Next });
+                        ui.ctx().request_repaint();
+                    }
                 }
             }
         }

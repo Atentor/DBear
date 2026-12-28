@@ -151,10 +151,19 @@ pub struct ColumnDetails {
     pub comment: String,
 }
 
+/// The worker owns the portal. Dropping this handle releases it even when
+/// the tab is closed without sending another command.
+#[derive(Debug)]
+pub struct GridCursor {
+    pub id: u64,
+    pub lease: tokio::sync::oneshot::Sender<()>,
+}
+
 #[derive(Debug, Default)]
 pub struct QueryResult {
     pub notices: String,
     pub sets: Vec<ResultSet>,
+    pub cursor: Option<GridCursor>,
     /// Only UI data queries carry column provenance or a read-only reason.
     pub grid: Option<Result<GridTarget, String>>,
     pub affected: u64,
@@ -305,6 +314,9 @@ pub enum Command {
     ExplainSession(SessionTarget),
     Execute(String),
     GridQuery(String),
+    FetchRows(GridCursor),
+    /// Generated table browser query. LIMIT is supplied by the browser.
+    TableData(String),
     SaveGrid(GridBatch),
 }
 

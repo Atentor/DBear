@@ -119,7 +119,7 @@ fn qualified(schema: &str, name: &str) -> String {
     format!("{}.{}", quote(schema), quote(name))
 }
 
-fn literal(s: &str) -> String {
+pub(crate) fn literal(s: &str) -> String {
     format!("E'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
 }
 
@@ -192,6 +192,12 @@ impl Menu {
                 sql: sql.into(),
             },
         );
+    }
+    fn properties(&mut self, target: Target<'_>, sql: impl Into<String>) {
+        self.query(Icon::Info, "Propriedades", sql);
+        if let Some(sql) = crate::ddl::query(target) {
+            self.query(Icon::FileCode, "Ver definição", sql);
+        }
     }
     fn script(&mut self, icon: Icon, label: &'static str, sql: impl Into<String>, ddl: bool) {
         self.add(
@@ -354,7 +360,7 @@ const SIZES: &str = "SELECT schemaname, relname, pg_catalog.pg_size_pretty(pg_ca
 
 fn database_menu(menu: &mut Menu, name: &str) {
     menu.create(Group::new(""), DATABASE_KINDS);
-    menu.query(Icon::Info,"Propriedades",
+    menu.properties(Target::Database(name),
         r#"SELECT datname AS "Banco", pg_catalog.pg_get_userbyid(datdba) AS "Proprietário",
        pg_catalog.pg_encoding_to_char(encoding) AS "Codificação", datcollate AS "Collation", datctype AS "LC_CTYPE",
        pg_catalog.pg_size_pretty(pg_catalog.pg_database_size(oid)) AS "Tamanho",
@@ -424,7 +430,7 @@ fn schema_menu(menu: &mut Menu, name: &str) {
     let q = quote(name);
     let literal = literal(name);
     menu.create(Group::schema("", name), SCHEMA_KINDS);
-    menu.query(Icon::Info,"Propriedades",format!(r#"SELECT nspname AS "Esquema", pg_catalog.pg_get_userbyid(nspowner) AS "Proprietário",
+    menu.properties(Target::Schema(name),format!(r#"SELECT nspname AS "Esquema", pg_catalog.pg_get_userbyid(nspowner) AS "Proprietário",
        nspacl AS "Permissões", pg_catalog.obj_description(oid, 'pg_namespace') AS "Comentário", oid AS "OID"
 FROM pg_catalog.pg_namespace WHERE nspname = {literal};"#));
     menu.query(Icon::Table2,"Listar objetos",format!(r#"SELECT c.relname AS "Nome", CASE c.relkind
@@ -527,40 +533,19 @@ JOIN pg_catalog.pg_am am ON am.oid=c.relam WHERE i.indexrelid={oid};"#
         ),
         _ => crate::relation::summary(obj),
     };
-    menu.query(Icon::Info, "Propriedades", properties);
+    menu.properties(Target::Object(schema, obj), properties);
     let mut tools = Menu::default();
     match obj.kind {
-        Kind::View | Kind::MaterializedView => {
-            menu.query(
-                Icon::FileCode,
-                "Ver definição",
-                format!("SELECT pg_catalog.pg_get_viewdef({oid}::oid, true) AS definicao;"),
-            );
-            if obj.kind == Kind::MaterializedView {
-                tools.script(
-                    Icon::RefreshCw,
-                    "Atualizar dados",
-                    format!("REFRESH MATERIALIZED VIEW {q};"),
-                    true,
-                );
-            }
-        }
-        Kind::Function | Kind::Procedure => {
-            menu.query(
-                Icon::FileCode,
-                "Ver definição",
-                format!("SELECT pg_catalog.pg_get_functiondef({oid}::oid) AS definicao;"),
+        Kind::MaterializedView => {
+            tools.script(
+                Icon::RefreshCw,
+                "Atualizar dados",
+                format!("REFRESH MATERIALIZED VIEW {q};"),
+                true,
             );
         }
-        Kind::Aggregate => {
-            menu.query(Icon::FileCode,"Ver definição",format!("SELECT aggkind, aggtransfn, aggfinalfn, aggtranstype::regtype, agginitval\nFROM pg_catalog.pg_aggregate WHERE aggfnoid = {oid};"));
-        }
+        Kind::View | Kind::Function | Kind::Procedure | Kind::Aggregate => {}
         Kind::Index => {
-            menu.query(
-                Icon::FileCode,
-                "Ver definição",
-                format!("SELECT pg_catalog.pg_get_indexdef({oid}::oid) AS definicao;"),
-            );
             tools.script(
                 Icon::Wrench,
                 "Reindexar",
@@ -704,9 +689,8 @@ fn column_menu(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
     let parent = qualified(schema, &obj.name);
     let name = quote(&col.name);
     let full = format!("{parent}.{name}");
-    menu.query(
-        Icon::Info,
-        "Propriedades",
+    menu.properties(
+        Target::Column(schema, obj, col),
         columns(obj.oid, Some(&col.name)),
     );
     menu.query(
@@ -906,7 +890,7 @@ fn item_menu(menu: &mut Menu, group: Group<'_>, name: &str) {
         let sql = match group.label {
             "Índices" => {
                 let index = qualified(schema, name);
-                menu.query(Icon::FileCode,"Ver definição",format!("SELECT pg_catalog.pg_get_indexdef(i.indexrelid) AS definicao FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid WHERE i.indrelid={oid} AND c.relname={val};"));
+                menu.properties(Target::Item(group, name),format!("SELECT pg_catalog.pg_get_indexdef(i.indexrelid) AS definicao FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid WHERE i.indrelid={oid} AND c.relname={val};"));
                 menu.common(name, Some(&index), None);
                 menu.ddl("INDEX", name, &index);
                 return;
@@ -967,7 +951,7 @@ fn item_menu(menu: &mut Menu, group: Group<'_>, name: &str) {
                 "SELECT conrelid::regclass AS tabela, conname, pg_catalog.pg_get_constraintdef(oid) AS definicao FROM pg_catalog.pg_constraint WHERE confrelid={oid} AND conrelid::regclass::text || ' · ' || conname = {val};"
             ),
         };
-        menu.query(Icon::Info, "Propriedades", sql);
+        menu.properties(Target::Item(group, name), sql);
         menu.common(name, None, Some(format!("{parent} · {name}")));
         if let Some((rename, drop)) = change {
             menu.change(name, &format!("{parent} · {q}"), Some(rename), drop, false);
@@ -991,7 +975,7 @@ FROM pg_catalog.pg_roles WHERE rolname={val};"#),
         "Bloqueios"=>format!("SELECT pid, relation::regclass, mode, granted, pg_catalog.pg_blocking_pids(pid) AS bloqueadores FROM pg_catalog.pg_locks WHERE pid::text=pg_catalog.split_part({val}, ' · ', 1) AND mode=pg_catalog.split_part({val}, ' · ', 2);"),
         _=>"SELECT current_database(), current_user, pg_catalog.version(), pg_catalog.inet_server_addr(), pg_catalog.inet_server_port();".into(),
     };
-    menu.query(Icon::Info, "Propriedades", sql);
+    menu.properties(Target::Item(group, name), sql);
     if group.label == "Papéis" {
         menu.query(Icon::Shield,"Ver associações",format!("SELECT pg_catalog.pg_get_userbyid(roleid) AS papel, admin_option FROM pg_catalog.pg_auth_members WHERE member = (SELECT oid FROM pg_catalog.pg_roles WHERE rolname={val});"));
     }

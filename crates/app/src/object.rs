@@ -1,7 +1,7 @@
 //! Object inspectors share the profile's session, but never run the SQL editor
 //! or add their metadata queries to its history.
 use crate::{diagram, model::*};
-use database::{Catalog, QueryResult, ResultSet};
+use database::{Catalog, Command, QueryResult, ResultSet};
 use egui::{Align, FontId, Layout, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, vec2};
 use explorer::ObjectSpec;
 use theme::{Icon, bold};
@@ -13,6 +13,7 @@ const BATCH: usize = 200;
 enum Page {
     Properties(usize),
     Data(usize),
+    All,
     Diagram,
 }
 
@@ -22,6 +23,9 @@ pub(crate) struct ObjectState {
     detail: usize,
     offset: usize,
     more: bool,
+    next_offset: usize,
+    pub(crate) fetching: bool,
+    paused: bool,
     summary: Option<ResultSet>,
     diagram: diagram::Diagram,
     missing: bool,
@@ -29,7 +33,7 @@ pub(crate) struct ObjectState {
 
 impl ObjectState {
     pub(crate) fn data_page(&self) -> bool {
-        matches!(self.page, Page::Data(_))
+        matches!(self.page, Page::Data(_) | Page::All)
     }
 
     fn new(spec: Box<ObjectSpec>) -> Self {
@@ -39,6 +43,9 @@ impl ObjectState {
             detail: 0,
             offset: 0,
             more: false,
+            next_offset: 0,
+            fetching: false,
+            paused: false,
             summary: None,
             diagram: Default::default(),
             missing: false,
@@ -62,7 +69,7 @@ impl ObjectState {
     pub fn page_label(&self) -> &'static str {
         match self.page {
             Page::Properties(index) => self.spec.sections[index].0,
-            Page::Data(_) => "Dados",
+            Page::Data(_) | Page::All => "Dados",
             Page::Diagram => "Diagrama",
         }
     }
@@ -76,13 +83,25 @@ impl ObjectState {
                     None => sql.clone(),
                 }
             }
-            Page::Data(offset) => format!(
-                "{}\nLIMIT {} OFFSET {offset};",
-                self.spec.data.as_ref().unwrap(),
-                BATCH + 1
-            ),
+            Page::Data(offset) => self.batch_query(offset),
+            Page::All => format!("{};", self.spec.data.as_ref().unwrap()),
             Page::Diagram => diagram::query(self.spec.diagram.unwrap()),
         }
+    }
+
+    fn batch_query(&self, offset: usize) -> String {
+        format!(
+            "{}\nLIMIT {} OFFSET {offset};",
+            self.spec.data.as_ref().unwrap(),
+            BATCH + 1
+        )
+    }
+
+    fn take_batch(&mut self, set: &mut ResultSet, offset: usize) {
+        self.more = set.rows.len() > BATCH;
+        set.rows.truncate(BATCH);
+        self.next_offset = offset + set.rows.len();
+        self.paused = false;
     }
 
     pub fn receive(&mut self, result: &mut QueryResult) -> Result<(), String> {
@@ -98,9 +117,10 @@ impl ObjectState {
             return Err("O PostgreSQL não retornou a seção solicitada.".into());
         };
         match self.page {
-            Page::Data(_) => {
-                self.more = set.rows.len() > BATCH;
-                set.rows.truncate(BATCH);
+            Page::Data(offset) => self.take_batch(set, offset),
+            Page::All => {
+                self.more = false;
+                self.next_offset = set.rows.len();
             }
             Page::Properties(_) if self.page_label() == "Geral" && set.rows.len() == 1 => {
                 // Key/value rows also expose long definitions through the grid's cell viewer.
@@ -120,6 +140,40 @@ impl ObjectState {
 }
 
 impl Tab {
+    pub(crate) fn finish_more(&mut self, result: Result<QueryResult, String>) {
+        let Some(o) = &mut self.object else { return };
+        o.fetching = false;
+        let Output::Finished(current) = &mut self.output else {
+            return;
+        };
+        let mut batch = match result {
+            Ok(result) => result,
+            Err(error) => {
+                o.paused = true;
+                self.grid.failed(error, false);
+                return;
+            }
+        };
+        let set = &mut current.sets[0];
+        if batch.truncated
+            || batch.sets.len() != 1
+            || batch.sets[0].columns != set.columns
+            || batch.sets[0].column_types != set.column_types
+            || batch.grid.as_ref().and_then(|g| g.as_ref().ok())
+                != current.grid.as_ref().and_then(|g| g.as_ref().ok())
+        {
+            o.paused = true;
+            self.grid.failed(
+                "A estrutura do resultado mudou. Atualize a aba Dados.".into(),
+                false,
+            );
+            return;
+        }
+        let mut next = batch.sets.remove(0);
+        o.take_batch(&mut next, o.next_offset);
+        self.grid.append(set, next.rows);
+    }
+
     pub(crate) fn properties(&self, spec: &ObjectSpec) -> Option<&ResultSet> {
         let o = self.object.as_ref().filter(|o| o.spec.same_object(spec))?;
         if let Some(summary) = &o.summary {
@@ -238,6 +292,7 @@ impl App {
         match page {
             Page::Properties(index) => o.detail = index,
             Page::Data(offset) => o.offset = offset,
+            Page::All => o.offset = 0,
             Page::Diagram => {}
         }
         // poll() dispatches this once, even when another tab is still running.
@@ -248,6 +303,32 @@ impl App {
     pub(crate) fn reload_object(&mut self) {
         if let Some(o) = self.tab().and_then(|t| t.object.as_ref()) {
             self.load_page(o.page);
+        }
+    }
+
+    fn load_more(&mut self, connection: Id) {
+        let Some(live) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.id == connection)
+            .and_then(|c| c.live.as_mut())
+            .filter(|l| !l.busy())
+        else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|t| Some(t.id) == self.active) else {
+            return;
+        };
+        let Some(o) = &mut tab.object else { return };
+        match live
+            .session
+            .send(Command::TableData(o.batch_query(o.next_offset)))
+        {
+            Ok(()) => {
+                o.fetching = true;
+                live.running = Some(tab.id);
+            }
+            Err(error) => tab.finish_more(Err(error)),
         }
     }
 
@@ -280,6 +361,7 @@ impl App {
             .inner;
         match command {
             Some(Task::Load(page)) => self.load_page(page),
+            Some(Task::More) => self.load_more(connection),
             Some(Task::Cancel) => self.cancel(),
             Some(Task::Menu(explorer::Action::Refresh)) => self.reload_object(),
             Some(Task::Menu(cmd)) => self.object_action(ui.ctx(), connection, cmd),
@@ -295,6 +377,7 @@ impl App {
 
 enum Task {
     Load(Page),
+    More,
     Cancel,
     Editor(String, bool),
     Menu(explorer::Action),
@@ -319,7 +402,8 @@ impl Tab {
                 {
                     continue;
                 }
-                let selected = page == o.page;
+                let selected =
+                    page == o.page || (o.page == Page::All && matches!(page, Page::Data(_)));
                 if action(
                     ui,
                     icon,
@@ -359,7 +443,7 @@ impl Tab {
                             o.spec.data.as_ref().unwrap()
                         ),
                         Page::Properties(index) => o.spec.sections[index].1.clone(),
-                        Page::Diagram => o.query(),
+                        Page::Diagram | Page::All => o.query(),
                     };
                     task = Some(Task::Editor(sql, false));
                 }
@@ -461,9 +545,11 @@ impl Tab {
                         .flatten();
                     bar(ui, 32., 9., p.subtle, |ui| {
                         let n = set.rows.len();
-                        if let Page::Data(offset) = o.page {
+                        if o.page == Page::All {
+                            ui.label(format!("{n} linhas"));
+                        } else if let Page::Data(offset) = o.page {
                             let prev = ui
-                                .add_enabled_ui(offset > 0, |ui| {
+                                .add_enabled_ui(offset > 0 && !busy, |ui| {
                                     tool(ui, Icon::ChevronLeft, "Página anterior")
                                 })
                                 .inner;
@@ -476,16 +562,20 @@ impl Tab {
                                 format!("{} – {}", offset + 1, offset + n)
                             });
                             let next = ui
-                                .add_enabled_ui(o.more, |ui| {
+                                .add_enabled_ui(o.more && !busy, |ui| {
                                     tool(ui, Icon::ChevronRight, "Próxima página")
                                 })
                                 .inner;
                             if next {
-                                task = Some(Task::Load(Page::Data(offset + BATCH)));
+                                task = Some(Task::Load(Page::Data(o.next_offset)));
                             }
-                            if ui.available_width() > 230. {
+                            if o.fetching {
+                                ui.spinner();
+                            } else if (o.more || offset > 0) && !busy {
                                 ui::spacer(ui);
-                                ui.colored_label(p.muted, "200 por página");
+                                if crate::workspace::show_all_button(ui) {
+                                    task = Some(Task::Load(Page::All));
+                                }
                             }
                         } else {
                             ui.label(RichText::new(o.page_label()).font(bold(13.)));
@@ -616,6 +706,15 @@ impl Tab {
                                     self.saving.is_some(),
                                     path,
                                 );
+                                if o.more
+                                    && !o.paused
+                                    && !busy
+                                    && !o.missing
+                                    && self.grid.near_end()
+                                    && task.is_none()
+                                {
+                                    task = Some(Task::More);
+                                }
                             } else if let Some(catalog) = catalog
                                 && !o.missing
                                 && self.design.is_none()

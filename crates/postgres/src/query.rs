@@ -1,12 +1,12 @@
 use database::{MAX_ROWS, QueryResult, ResultSet};
 use futures_util::TryStreamExt;
 use sqlparser::{
-    ast::{Query, Statement},
+    ast::{Expr, Query, Select, SetExpr, Statement, Value, Visit, Visitor},
     dialect::PostgreSqlDialect,
     parser::Parser,
     tokenizer::Tokenizer,
 };
-use std::time::Instant;
+use std::{ops::ControlFlow, time::Instant};
 use tokio_postgres::{Client, Error, SimpleQueryMessage};
 
 const MAX_SETS: usize = 100;
@@ -35,16 +35,71 @@ pub(super) fn single_query(sql: &str) -> Option<Box<Query>> {
     }
 }
 
+pub(super) fn is_read_query(sql: &str) -> bool {
+    let Some(query) = single_query(sql) else {
+        return false;
+    };
+    matches!(
+        query.body.as_ref(),
+        SetExpr::Select(_) | SetExpr::SetOperation { .. } | SetExpr::Query(_)
+    ) && query.visit(&mut ReadOnlySelect).is_continue()
+}
+
+struct ReadOnlySelect;
+
+impl Visitor for ReadOnlySelect {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+        if !query.locks.is_empty() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        if select.into.is_some() {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+        if matches!(expr, Expr::Value(v) if matches!(v.value, Value::Placeholder(_))) {
+            return ControlFlow::Break(());
+        }
+        ControlFlow::Continue(())
+    }
+
+    // A statement below the top-level Query can be a writable CTE.
+    fn pre_visit_statement(&mut self, _: &Statement) -> ControlFlow<()> {
+        ControlFlow::Break(())
+    }
+}
+
+#[derive(Default, PartialEq)]
+pub(super) enum Mode {
+    #[default]
+    Limited,
+    Script,
+    // FETCH and the object browser set their own limits in SQL.
+    Batch,
+}
+
 /// Shared across the whole script. A large cell is never silently cut in half.
 #[derive(Default)]
 struct Results {
     result: QueryResult,
     bytes: usize,
     rows: usize,
+    mode: Mode,
 }
 
 impl Results {
     fn reserve(&mut self, bytes: usize) -> bool {
+        if self.mode == Mode::Batch {
+            return true;
+        }
         if bytes > MAX_BYTES - self.bytes {
             self.result.truncated = true;
             return false;
@@ -72,7 +127,7 @@ impl Results {
         &mut self,
         cells: impl ExactSizeIterator<Item = Result<Option<&'a str>, Error>>,
     ) -> Result<(), Error> {
-        if self.rows == MAX_ROWS {
+        if self.mode == Mode::Limited && self.rows == MAX_ROWS {
             self.result.truncated = true;
             return Ok(());
         }
@@ -95,11 +150,14 @@ impl Results {
     }
 }
 
-pub(super) async fn run(client: &Client, sql: &str) -> Result<QueryResult, Error> {
+pub(super) async fn run(client: &Client, sql: &str, mode: Mode) -> Result<QueryResult, Error> {
     let start = Instant::now();
     let stream = client.simple_query_raw(sql).await?;
     tokio::pin!(stream);
-    let mut results = Results::default();
+    let mut results = Results {
+        mode,
+        ..Default::default()
+    };
     // Drain to ReadyForQuery even after the display cap. Never change the SQL,
     // lose a later error in the same script, or reissue a write to get results.
     while let Some(message) = stream.try_next().await? {
@@ -115,6 +173,9 @@ pub(super) async fn run(client: &Client, sql: &str) -> Result<QueryResult, Error
             }
             _ => {}
         }
+    }
+    if results.result.truncated && results.mode == Mode::Script {
+        results.result.notices.push_str("Resultado parcial. Comandos sem cursor guardam até 100 resultados e aproximadamente 16 MiB por execução. Execute o SELECT separadamente para usar a rolagem sob demanda.\n");
     }
     results.result.elapsed = start.elapsed();
     Ok(results.result)

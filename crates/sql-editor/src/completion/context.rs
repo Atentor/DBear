@@ -55,11 +55,12 @@ fn at<'a>(tokens: &[&'a str], i: usize) -> &'a str {
 
 impl<'a> Context<'a> {
     pub fn parse(text: &'a str, cursor: usize) -> Option<Self> {
+        let range = sql::command_range(text, cursor);
         let mut tokens = Vec::new();
-        let mut offset = 0;
+        let mut offset = range.start;
         let mut replace = cursor..cursor;
         let mut marked = false;
-        for (kind, token) in sql::tokens(text) {
+        for (kind, token) in sql::tokens(&text[range]) {
             let start = offset;
             offset += token.len();
             if token == ";" {

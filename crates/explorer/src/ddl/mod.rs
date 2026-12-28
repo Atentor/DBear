@@ -1,0 +1,199 @@
+//! A definition is one catalog query returning one SQL script. Compose the
+//! same fragments for the relation, its child items and the schema tree.
+mod global;
+
+use crate::{Target, menu::literal};
+use database::{DbObject, ObjectKind as Kind};
+
+const ACL: &str = include_str!("acl.sql");
+const RELATIONS: &str = include_str!("relations.sql");
+const COLUMNS: &str = include_str!("columns.sql");
+const ATTRIBUTES: &str = include_str!("attributes.sql");
+const TABLE: &str = include_str!("table.sql");
+const VIEW: &str = include_str!("view.sql");
+const EXTRAS: &str = include_str!("extras.sql");
+const SCRIPT: &str = include_str!("script.sql");
+// A table includes its partitions. Individual items need only their declaring
+// relation, even if it happens to have thousands of partitions.
+const PARTITIONS: &str = "tree(oid, depth) AS (
+    SELECT $oid, 0
+    UNION ALL
+    SELECT i.inhrelid, t.depth + 1 FROM tree t
+    JOIN pg_catalog.pg_inherits i ON i.inhparent = t.oid
+    JOIN pg_catalog.pg_class child ON child.oid = i.inhrelid AND child.relispartition
+)";
+const SINGLE: &str = "tree(oid, depth) AS (SELECT $oid, 0)";
+
+fn with_acl(ctes: &str) -> String {
+    format!(
+        r#"WITH {ctes}, {ACL}
+SELECT pg_catalog.concat_ws(E'\n', o.ddl, p.ddl) AS "DDL"
+FROM objects o LEFT JOIN privileges p USING (kind, identity)"#
+    )
+}
+
+// Bind object names after expanding every template. A name may itself
+// contain a placeholder, quotes, backslashes or a statement delimiter.
+fn scoped(target: &str, sql: &str) -> String {
+    include_str!("scoped.sql")
+        .replace("$body", &sql.replace("$oid", "ctx.object_oid"))
+        .replace("$target", target)
+}
+
+fn sequences(filter: &str) -> String {
+    include_str!("sequence.sql").replace("$sequence_filter", filter)
+}
+
+fn indexes(roots: &str) -> String {
+    include_str!("index.sql").replace("$index_roots", roots)
+}
+
+const SEQUENCE_ACL: &str = r#"'SEQUENCE' AS kind, qname AS identity, relowner AS owner_id,
+    relacl AS acl, 's'::pg_catalog."char" AS acl_type, relnamespace AS namespace_id"#;
+
+fn sequence() -> String {
+    let seq = sequences("s.oid = $oid");
+    with_acl(&format!(
+        r#"{seq}, objects AS (
+        SELECT pg_catalog.concat_ws(E'\n', creation, nullif(metadata, '')) AS ddl, {SEQUENCE_ACL}
+        FROM sequence_defs
+    )"#
+    ))
+}
+
+// Child indexes are emitted by traversing their parent. This also skips the
+// indexes PostgreSQL creates automatically for a single selected partition.
+const INDEX_ROOTS: &str = "SELECT i.indexrelid AS oid FROM relations c
+    JOIN pg_catalog.pg_index i ON i.indrelid = c.oid
+    WHERE NOT EXISTS (SELECT FROM pg_catalog.pg_inherits h WHERE h.inhrelid = i.indexrelid)";
+
+fn index(roots: &str) -> String {
+    let indexes = indexes(roots);
+    format!(
+        r#"WITH RECURSIVE {indexes}
+SELECT pg_catalog.concat_ws(E'\n',
+    pg_catalog.string_agg(ddl, E'\n' ORDER BY depth, qname),
+    pg_catalog.string_agg(attach, E'\n' ORDER BY depth DESC, qname),
+    pg_catalog.string_agg(nullif(settings, ''), E'\n' ORDER BY depth, qname)) AS "DDL"
+FROM index_defs HAVING pg_catalog.count(*) > 0"#
+    )
+}
+
+fn relation_script(obj: &DbObject, column: bool) -> String {
+    let seq = sequences("d.refobjid IN (SELECT oid FROM relations)");
+    let tree = if column { SINGLE } else { PARTITIONS };
+    let definitions = match obj.kind {
+        Kind::View | Kind::MaterializedView => VIEW,
+        _ => TABLE,
+    };
+    let indexes = indexes(INDEX_ROOTS);
+    // Typed tables, like views, derive their column list from another
+    // definition and cannot execute an independent ADD COLUMN.
+    let script = if column {
+        let sql = include_str!("column.sql");
+        format!(
+            r#"SELECT CASE WHEN EXISTS (SELECT FROM relations WHERE reloftype <> 0)
+            THEN (WITH {SCRIPT}) ELSE ({sql}) END AS "DDL""#
+        )
+    } else {
+        format!("WITH {SCRIPT}")
+    };
+    format!(
+        r#"WITH RECURSIVE {tree}, {RELATIONS}, {seq}, {COLUMNS}, {ATTRIBUTES}, {EXTRAS}, {definitions},
+{indexes}, objects AS (
+    SELECT {SEQUENCE_ACL} FROM sequence_defs
+    UNION ALL SELECT 'TABLE', qname, relowner, relacl, 'r', relnamespace FROM relations
+), {ACL}
+SELECT * FROM ({script}) script"#
+    )
+}
+
+pub(super) fn relation(obj: &DbObject) -> String {
+    scoped(&oid(obj), &relation_script(obj, false))
+}
+
+fn oid(obj: &DbObject) -> String {
+    format!("{}::pg_catalog.oid", obj.oid)
+}
+
+fn child(obj: &DbObject, label: &str, name: &str) -> Option<String> {
+    let mut target = oid(obj);
+    let sql = match label {
+        "Colunas" if matches!(obj.kind, Kind::Table | Kind::ForeignTable) => {
+            target = format!("(WITH RECURSIVE ancestors(oid, depth) AS (
+                SELECT {target}, 0 UNION ALL SELECT h.inhparent, a.depth + 1 FROM ancestors a
+                JOIN pg_catalog.pg_inherits h ON h.inhrelid = a.oid)
+                SELECT a.oid FROM ancestors a JOIN pg_catalog.pg_attribute c ON c.attrelid = a.oid
+                WHERE c.attname = $name AND c.attislocal AND NOT c.attisdropped ORDER BY depth, a.oid LIMIT 1)");
+            relation_script(obj, true)
+        }
+        "Colunas" => return Some(relation(obj)),
+        "Índices" => index("SELECT i.indexrelid AS oid FROM pg_catalog.pg_index i
+            JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = $oid AND c.relname = $name"),
+        "Restrições" | "Chaves estrangeiras" | "Referências" => {
+            let filter = if label == "Referências" {
+                // Resolve the tree's regclass spelling before scoping search_path.
+                format!("k.contype = 'f' AND k.confrelid = {target} AND
+                    k.conrelid::pg_catalog.regclass::text || ' · ' || k.conname = $name")
+            } else {
+                format!("k.conrelid = {target} AND k.conname = $name")
+            };
+            target = format!("({})", include_str!("constraint.sql").replace("$constraint_filter", &filter));
+            let indexes = index("SELECT conindid AS oid FROM pg_catalog.pg_constraint
+                WHERE oid = $oid AND contype IN ('p','u','x')");
+            format!(r#"WITH tree(oid, depth) AS (SELECT conrelid, 0 FROM pg_catalog.pg_constraint WHERE oid = $oid),
+                {RELATIONS}, {EXTRAS}
+                SELECT e.ddl AS "DDL" FROM extras e JOIN pg_catalog.pg_constraint k
+                    ON k.oid = $oid AND k.conrelid = e.relid AND k.conname = e.name
+                WHERE e.kind = CASE WHEN k.contype = 't' THEN 'TRIGGER' ELSE 'CONSTRAINT' END
+                UNION ALL SELECT * FROM ({indexes}) backing"#)
+        }
+        "Triggers" | "Regras" | "Políticas" => {
+            let kind = match label {
+                "Triggers" => {
+                    target = format!("(WITH RECURSIVE triggers AS (
+                        SELECT tgrelid, tgparentid FROM pg_catalog.pg_trigger WHERE tgrelid = {target} AND tgname = $name
+                        UNION ALL SELECT t.tgrelid, t.tgparentid FROM triggers s
+                        JOIN pg_catalog.pg_trigger t ON t.oid = s.tgparentid)
+                        SELECT tgrelid FROM triggers WHERE tgparentid = 0)");
+                    "TRIGGER"
+                }
+                "Regras" => "RULE",
+                _ => "POLICY",
+            };
+            format!(r#"WITH {SINGLE}, {RELATIONS}, {EXTRAS}
+                SELECT ddl AS "DDL" FROM extras WHERE relid = $oid AND kind = '{kind}' AND name = $name"#)
+        }
+        _ => return None,
+    };
+    Some(scoped(&target, &sql).replace("$name", &literal(name)))
+}
+
+pub(super) fn query(target: Target<'_>) -> Option<String> {
+    let sql = match target {
+        Target::Object(_, obj) => {
+            let sql = match obj.kind {
+                Kind::Function | Kind::Procedure | Kind::Aggregate => {
+                    with_acl(include_str!("routine.sql"))
+                }
+                Kind::DataType => with_acl(include_str!("type.sql")),
+                Kind::Sequence => sequence(),
+                Kind::Index => index("SELECT $oid AS oid"),
+                _ => return Some(relation(obj)),
+            };
+            return Some(scoped(&oid(obj), &sql));
+        }
+        Target::Column(_, obj, col) => return child(obj, "Colunas", &col.name),
+        Target::Item(group, name) => match group.parent {
+            Some(obj) => return child(obj, group.label, name),
+            None => global::query(group.label, name)?,
+        },
+        Target::Schema(name) => global::query("SCHEMA", name)?,
+        Target::Database(name) => global::query("DATABASE", name)?,
+        Target::Folder(_) => return None,
+    };
+    Some(format!(
+        "SELECT * FROM ({}) definition;",
+        sql.trim().trim_end_matches(';')
+    ))
+}

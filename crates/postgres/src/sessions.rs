@@ -1,6 +1,5 @@
+use super::query::is_read_query;
 use database::{Event, SessionAction, SessionActivity, SessionTarget};
-use sqlparser::ast::{Expr, Query, Select, SetExpr, Statement, Value, Visit, Visitor};
-use std::ops::ControlFlow;
 use tokio_postgres::{Client, Error};
 
 pub(super) async fn list(client: &Client) -> Result<Vec<SessionActivity>, Error> {
@@ -104,7 +103,7 @@ pub(super) async fn explain(client: &mut Client, target: SessionTarget) -> Resul
         ));
     }
     let sql: &str = source.try_get("query")?;
-    if !is_explainable(sql) {
+    if !is_read_query(sql) {
         return Ok(Event::Error("O plano estimado exige um único SELECT suportado, sem escrita, bloqueio ou parâmetros.".into()));
     }
     let statement = format!("EXPLAIN (ANALYZE FALSE, FORMAT TEXT) {sql}");
@@ -117,56 +116,14 @@ pub(super) async fn explain(client: &mut Client, target: SessionTarget) -> Resul
     Ok(Event::SessionPlan(lines))
 }
 
-fn is_explainable(sql: &str) -> bool {
-    let Some(query) = super::query::single_query(sql) else {
-        return false;
-    };
-    matches!(
-        query.body.as_ref(),
-        SetExpr::Select(_) | SetExpr::SetOperation { .. } | SetExpr::Query(_)
-    ) && query.visit(&mut ReadOnlySelect).is_continue()
-}
-
-struct ReadOnlySelect;
-
-impl Visitor for ReadOnlySelect {
-    type Break = ();
-
-    fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
-        if !query.locks.is_empty() {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
-        if select.into.is_some() {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-
-    fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if matches!(expr, Expr::Value(v) if matches!(v.value, Value::Placeholder(_))) {
-            return ControlFlow::Break(());
-        }
-        ControlFlow::Continue(())
-    }
-
-    // A statement below the top-level Query can be a writable CTE.
-    fn pre_visit_statement(&mut self, _: &Statement) -> ControlFlow<()> {
-        ControlFlow::Break(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::is_explainable;
+    use super::is_read_query;
 
     #[test]
     fn estimates_only_single_read_queries() {
-        assert!(is_explainable("WITH x AS (SELECT 1) SELECT * FROM x;"));
-        assert!(is_explainable("SELECT 1 UNION SELECT 2"));
+        assert!(is_read_query("WITH x AS (SELECT 1) SELECT * FROM x;"));
+        assert!(is_read_query("SELECT 1 UNION SELECT 2"));
         for sql in [
             "SELECT 1; DELETE FROM logs",
             "WITH x AS (DELETE FROM logs RETURNING *) SELECT * FROM x",
@@ -175,7 +132,7 @@ mod tests {
             "EXPLAIN ANALYZE SELECT 1",
             "SELECT $1::int",
         ] {
-            assert!(!is_explainable(sql), "{sql}");
+            assert!(!is_read_query(sql), "{sql}");
         }
     }
 }

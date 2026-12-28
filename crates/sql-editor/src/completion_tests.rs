@@ -129,6 +129,11 @@ fn columns_respect_qualified_names_aliases_and_unicode() {
 #[test]
 fn aliases_are_local_to_the_statement_and_query_block() {
     assert_eq!(
+        first("select * from tbvideos a\n \nselect * from tb|"),
+        "tbvideos a"
+    );
+    assert!(options("select * from tbvideos a\n\nselect a.|", false).is_empty());
+    assert_eq!(
         first("select ';' from x a; select * from /* x a; */ tb|"),
         "tbvideos a"
     );

@@ -8,6 +8,7 @@ use theme::Icon;
 use ui::{glyph, palette};
 
 mod create;
+mod ddl;
 pub use create::Design;
 mod menu;
 mod relation;

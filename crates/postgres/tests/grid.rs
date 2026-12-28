@@ -89,6 +89,121 @@ fn cell(value: &str) -> Option<String> {
 
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn grid_fetches_only_when_requested_on_the_original_session() {
+    let db = Worker::connect();
+    db.execute("CREATE TEMP TABLE stream(id int PRIMARY KEY); INSERT INTO stream SELECT generate_series(1,7231)");
+    let mut result = db.query(Command::GridQuery(
+        "select * from stream order by id limit 7012;".into(),
+    ));
+    assert!(matches!(result.grid, Some(Ok(_))));
+    let mut rows = result.sets.remove(0).rows;
+    assert_eq!(rows.len(), 1000);
+    while let Some(cursor) = result.cursor.take() {
+        result = db.query(Command::FetchRows(cursor));
+        assert!(result.sets[0].rows.len() <= 1000);
+        rows.extend(result.sets.remove(0).rows);
+    }
+    assert_eq!(rows.len(), 7012);
+    assert!(
+        rows.iter()
+            .enumerate()
+            .all(|(i, row)| row[0] == Some((i + 1).to_string()))
+    );
+
+    // Row 1001 must not even be evaluated before the first scroll.
+    let mut first = db.query(Command::GridQuery(
+        "SELECT 1 / (i - 1001) FROM generate_series(1, 2000) i".into(),
+    ));
+    assert_eq!(first.sets[0].rows.len(), 1000);
+    db.session
+        .send(Command::FetchRows(first.cursor.take().unwrap()))
+        .unwrap();
+    assert!(matches!(db.next(), Event::Error(e) if e.contains("22012")));
+    assert_eq!(db.execute("select 42").sets[0].rows[0][0], cell("42"));
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn grid_closes_only_its_cursor_and_preserves_user_transactions() {
+    let db = Worker::connect();
+    db.execute("CREATE TEMP TABLE txcheck(id int)");
+    db.execute("BEGIN; INSERT INTO txcheck VALUES (5); DECLARE own CURSOR FOR SELECT 33");
+    let first = db.query(Command::GridQuery("SELECT generate_series(1,2000)".into()));
+    let stale = first.cursor.unwrap();
+    assert_eq!(
+        db.execute("FETCH NEXT FROM own").sets[0].rows[0][0],
+        cell("33")
+    );
+    assert!(stale.lease.is_closed());
+    db.execute("ROLLBACK");
+    assert_eq!(
+        db.execute("select count(*) from txcheck").sets[0].rows[0][0],
+        cell("0")
+    );
+    let mut current = db.query(Command::GridQuery("SELECT generate_series(1,1001)".into()));
+    db.session.send(Command::FetchRows(stale)).unwrap();
+    assert!(matches!(db.next(), Event::Error(_)));
+    let last = db.query(Command::FetchRows(current.cursor.take().unwrap()));
+    assert_eq!(last.sets[0].rows[0][0], cell("1001"));
+    assert!(last.cursor.is_none());
+    drop(db.query(Command::GridQuery("SELECT generate_series(1,5000)".into())));
+    assert_eq!(
+        db.execute("select count(*) from pg_cursors").sets[0].rows[0][0],
+        cell("0")
+    );
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn cancelling_a_slow_fetch_releases_the_automatic_transaction() {
+    let db = Worker::connect();
+    let mut result = db.query(Command::GridQuery(
+        "SELECT i, CASE WHEN i = 1001 THEN pg_sleep(8) END FROM generate_series(1,2000) i".into(),
+    ));
+    assert_eq!(result.sets[0].rows.len(), 1000);
+    db.session
+        .send(Command::FetchRows(result.cursor.take().unwrap()))
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    db.session.cancel();
+    assert!(matches!(db.next(),Event::Error(e) if e.contains("57014")));
+    assert_eq!(
+        db.execute("SELECT count(*) FROM pg_cursors").sets[0].rows[0][0],
+        cell("0")
+    );
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn grid_scripts_run_once_and_preserve_later_errors() {
+    let db = Worker::connect();
+    db.execute("CREATE TEMP TABLE once_only(id int)");
+    let result = db.query(Command::GridQuery(
+        "INSERT INTO once_only SELECT generate_series(1, 7231) RETURNING id;
+         SELECT i, NULL, '', E'ação\\n\\t' FROM generate_series(1, 1030) i LIMIT 1010;"
+            .into(),
+    ));
+    assert!(!result.truncated && result.cursor.is_none());
+    assert_eq!(result.sets.len(), 2);
+    assert_eq!(result.sets[0].rows.len(), 7231);
+    assert_eq!(
+        result.sets[1].rows[1009],
+        [cell("1010"), None, cell(""), cell("ação\n\t")]
+    );
+    assert_eq!(
+        db.execute("SELECT count(*) FROM once_only").sets[0].rows[0][0],
+        cell("7231")
+    );
+    db.session
+        .send(Command::GridQuery(
+            "SELECT generate_series(1, 1200); SELECT 1/0".into(),
+        ))
+        .unwrap();
+    assert!(matches!(db.next(), Event::Error(e) if e.contains("22012")));
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_keys_follow_projected_origins_and_composite_references() {
     let db = Worker::connect();
     db.execute(

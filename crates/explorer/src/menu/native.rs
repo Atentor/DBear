@@ -18,9 +18,7 @@ fn actions(menu: Menu) -> Vec<Action> {
     items
 }
 
-#[test]
-#[ignore = "Requires a disposable database and PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD"]
-fn native_menu_sql() {
+fn connect() -> (Session, mpsc::Receiver<()>) {
     let profile = Profile {
         host: env::var("PGHOST").unwrap(),
         port: env::var("PGPORT").unwrap().parse().unwrap(),
@@ -39,6 +37,13 @@ fn native_menu_sql() {
     let session = Session::connect(profile, env::var("PGPASSWORD").unwrap(), move || {
         let _ = wake.send(());
     });
+    (session, events)
+}
+
+#[test]
+#[ignore = "Requires a disposable database and PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD"]
+fn native_menu_sql() {
+    let (session, events) = connect();
     let next = || {
         events.recv_timeout(Duration::from_secs(15)).unwrap();
         session.try_recv().unwrap()
@@ -99,14 +104,12 @@ fn native_menu_sql() {
                     assert!(!result.rows.is_empty(), "{sql}");
                     expected = None;
                 }
-                if relation && *title == "DDL" {
-                    assert_eq!(result.columns.len(), 1);
+                if *title == "DDL" {
+                    assert_eq!(result.columns, ["DDL"]);
                     assert_eq!(result.rows.len(), 1);
-                    assert!(
-                        result.rows[0][0]
-                            .as_deref()
-                            .is_some_and(|ddl| ddl.starts_with("CREATE "))
-                    );
+                    assert!(result.rows[0][0].as_deref().is_some_and(
+                        |ddl| ddl.ends_with(';') && (!relation || ddl.starts_with("CREATE "))
+                    ));
                 }
                 reads += 1;
             }
@@ -220,5 +223,268 @@ fn native_menu_sql() {
         let obj = objects.iter().find(|o| o.name == name).unwrap();
         check(Target::Object(&schema, obj), 0);
     }
+    execute("ROLLBACK");
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL 18 database with CREATE on the database"]
+fn native_ddl_round_trip() {
+    let (session, events) = connect();
+    let next = || {
+        events.recv_timeout(Duration::from_secs(15)).unwrap();
+        session.try_recv().unwrap()
+    };
+    assert!(matches!(next(), Event::Connected(_)));
+    let execute = |sql: &str| {
+        session.send(DbCommand::Execute(sql.into())).unwrap();
+        match next() {
+            Event::Finished(result) => result,
+            Event::Error(e) | Event::Disconnected(e) => panic!("{e}\n{sql}"),
+            _ => panic!("expected SQL result"),
+        }
+    };
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("ddl_{stamp}");
+    let get_ddl = |name: &str| {
+        session.send(DbCommand::LoadCatalog).unwrap();
+        let Event::Catalog(catalog) = next() else {
+            panic!("catalog unavailable")
+        };
+        let objects = &catalog
+            .schemas
+            .iter()
+            .find(|s| s.name == schema)
+            .unwrap()
+            .objects;
+        let obj = objects
+            .iter()
+            .find(|o| o.name == name || o.routine_name.as_deref() == Some(name))
+            .unwrap();
+        let target = Target::Object(&schema, obj);
+        let Action::Inspect { spec, page } = target.route(
+            actions(build(target))
+                .into_iter()
+                .find(|a| matches!(a, Action::Query {title, ..} if title == "Ver definição"))
+                .unwrap(),
+        ) else {
+            panic!("expected DDL page")
+        };
+        assert_eq!(page, Some("DDL"));
+        let (_, sql) = spec
+            .sections
+            .iter()
+            .find(|(label, _)| *label == "DDL")
+            .unwrap();
+        let result = execute(sql);
+        assert_eq!(result.sets.len(), 1);
+        assert_eq!(result.sets[0].rows.len(), 1);
+        assert_eq!(
+            execute("SHOW search_path").sets[0].rows[0][0].as_deref(),
+            Some(schema.as_str())
+        );
+        result.sets[0].rows[0][0].clone().unwrap()
+    };
+    execute(&format!(
+        "BEGIN; CREATE SCHEMA {schema}; SET LOCAL search_path = {schema};"
+    ));
+    execute(include_str!("ddl_fixture.sql"));
+    execute(&format!(
+        "ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT DELETE ON TABLES TO PUBLIC;"
+    ));
+    let round_trip = |name: &str, drop: &str, expected: &[&str]| {
+        let script = get_ddl(name);
+        for part in expected {
+            assert!(script.contains(part), "missing {part}:\n{script}");
+        }
+        execute(&format!("SAVEPOINT ddl; DROP {drop};\n{script}"));
+        assert_eq!(get_ddl(name), script);
+        execute("ROLLBACK TO ddl; RELEASE ddl;");
+    };
+    round_trip(
+        "videos",
+        "TABLE videos",
+        &[
+            "CREATE SEQUENCE",
+            "OWNED BY",
+            "AS IDENTITY",
+            "NOT NULL",
+            "GENERATED ALWAYS AS",
+            "PRIMARY KEY",
+            "UNIQUE",
+            "NOT VALID",
+            "REFERENCES",
+            "CREATE INDEX",
+            "CREATE TRIGGER",
+            "ENABLE ALWAYS TRIGGER",
+            "CREATE RULE",
+            "DISABLE RULE",
+            "CREATE POLICY",
+            "FORCE ROW LEVEL SECURITY",
+            "COMMENT ON TABLE",
+            "COMMENT ON COLUMN",
+            "GRANT SELECT",
+            "GRANT UPDATE",
+            "WITH GRANT OPTION",
+            "CREATE STATISTICS",
+            "REPLICA IDENTITY USING INDEX",
+            "OWNER TO",
+        ],
+    );
+    round_trip(
+        "historico",
+        "TABLE historico",
+        &[
+            "PARTITION BY",
+            "PARTITION OF",
+            "ATTACH PARTITION",
+            "CREATE TRIGGER",
+        ],
+    );
+    round_trip(
+        "vista",
+        "VIEW vista",
+        &[
+            "CREATE VIEW",
+            "SET DEFAULT",
+            "security_barrier",
+            "CREATE RULE",
+            "GRANT SELECT",
+            "COMMENT ON COLUMN",
+        ],
+    );
+    round_trip(
+        "resumo",
+        "MATERIALIZED VIEW resumo",
+        &[
+            "WITH NO DATA",
+            "CREATE UNIQUE INDEX",
+            "COMMENT ON INDEX",
+            "SET STATISTICS 83",
+        ],
+    );
+    round_trip(
+        "privado",
+        "TABLE privado",
+        &["REVOKE DELETE", "FROM PUBLIC"],
+    );
+    round_trip("intervalos", "TABLE intervalos", &["EXCLUDE USING gist"]);
+    round_trip("vazia", "TABLE vazia", &["vazia ()"]);
+    round_trip("tipada", "TABLE tipada", &["ALTER TABLE", " OF "]);
+    round_trip("herdada", "TABLE herdada", &["INHERITS", "DEFAULT"]);
+    round_trip(
+        "sequencia",
+        "SEQUENCE sequencia",
+        &["CREATE SEQUENCE", "INCREMENT BY -2", "GRANT USAGE"],
+    );
+    round_trip(
+        "estado",
+        "TYPE estado",
+        &["CREATE TYPE", "AS ENUM", "COMMENT ON TYPE"],
+    );
+    round_trip(
+        "codigo",
+        "DOMAIN codigo",
+        &["CREATE DOMAIN", "CHECK", "REVOKE USAGE"],
+    );
+    round_trip(
+        "soma",
+        "AGGREGATE soma(ORDER BY int)",
+        &["CREATE AGGREGATE", "ORDER BY", "SFUNC"],
+    );
+    round_trip(
+        "dobro",
+        "FUNCTION dobro(int)",
+        &["CREATE OR REPLACE FUNCTION", "REVOKE EXECUTE"],
+    );
+    round_trip(
+        "salvar",
+        "PROCEDURE salvar(int)",
+        &["CREATE OR REPLACE PROCEDURE", "COMMENT ON PROCEDURE"],
+    );
+    if execute("SHOW is_superuser").sets[0].rows[0][0].as_deref() == Some("on") {
+        // A dummy FDW has no handler, validator, user mapping or network access.
+        execute(&format!(
+            "CREATE FOREIGN DATA WRAPPER {schema};
+             CREATE SERVER {schema} FOREIGN DATA WRAPPER {schema} OPTIONS (password 'fake_secret');
+             CREATE FOREIGN TABLE remota (chave int NOT NULL, rotulo text OPTIONS (column_name 'nome'))
+                 SERVER {schema} OPTIONS (table_name 'origem');
+             COMMENT ON FOREIGN TABLE remota IS 'lado local';"
+        ));
+        round_trip(
+            "remota",
+            "FOREIGN TABLE remota",
+            &[
+                "CREATE FOREIGN TABLE",
+                "SERVER",
+                "column_name",
+                "table_name",
+                "COMMENT ON FOREIGN TABLE",
+            ],
+        );
+        let server = Target::Item(Group::new("Servidores estrangeiros"), &schema);
+        let query = crate::ddl::query(server).unwrap();
+        let ddl = execute(&query).sets[0].rows[0][0].clone().unwrap();
+        assert!(ddl.contains("CREATE SERVER") && !ddl.contains("fake_secret"));
+    }
+    // The tree also exposes each component individually. Check inherited
+    // objects at the leaf and both sides of a foreign key on a visible schema.
+    session.send(DbCommand::LoadCatalog).unwrap();
+    let Event::Catalog(catalog) = next() else {
+        panic!("catalog unavailable")
+    };
+    let objects = &catalog
+        .schemas
+        .iter()
+        .find(|s| s.name == schema)
+        .unwrap()
+        .objects;
+    let object = |name: &str| objects.iter().find(|o| o.name == name).unwrap();
+    let script = |target| {
+        let query = crate::ddl::query(target).unwrap();
+        let result = execute(&query);
+        assert_eq!(result.sets[0].rows.len(), 1, "{query}");
+        result.sets[0].rows[0][0].clone().unwrap()
+    };
+    let item = |parent: &str, label, name| {
+        script(Target::Item(
+            Group::table(label, &schema, object(parent)),
+            name,
+        ))
+    };
+    let fk = item("videos", "Chaves estrangeiras", "fk");
+    let typed = object("tipada");
+    assert_eq!(
+        script(Target::Column(&schema, typed, &typed.columns[0])),
+        get_ddl("tipada")
+    );
+    assert!(fk.contains(&format!("REFERENCES {schema}.destino")));
+    assert_eq!(item("destino", "Referências", "videos · fk"), fk);
+    assert!(item("h2", "Triggers", "t").contains(&format!(" ON {schema}.historico ")));
+    assert!(item("h2", "Restrições", "historico_id_check").contains("ADD CONSTRAINT"));
+    assert!(item("videos", "Restrições", "chave").contains("COMMENT ON CONSTRAINT"));
+    assert!(item("videos", "Políticas", "restritiva").contains("AS RESTRICTIVE FOR UPDATE"));
+    assert!(item("videos", "Regras", "cancelar").contains("DISABLE RULE"));
+    let videos = object("videos");
+    let col = videos
+        .columns
+        .iter()
+        .find(|c| c.name == "contador")
+        .unwrap();
+    let add = script(Target::Column(&schema, videos, col));
+    assert!(add.contains("CREATE SEQUENCE") && add.contains("OWNED BY"));
+    execute(&format!(
+        "SAVEPOINT add_col; ALTER TABLE videos DROP COLUMN contador CASCADE; {add} ROLLBACK TO add_col;"
+    ));
+    // A dropped object yields no script. The lookup must still restore the path.
+    execute("DROP TABLE privado");
+    let stale = crate::ddl::relation(object("privado"));
+    assert!(execute(&stale).sets[0].rows.is_empty());
+    assert_eq!(
+        execute("SHOW search_path").sets[0].rows[0][0].as_deref(),
+        Some(schema.as_str())
+    );
     execute("ROLLBACK");
 }

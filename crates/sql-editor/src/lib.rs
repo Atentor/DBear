@@ -352,6 +352,25 @@ mod tests {
     }
 
     #[test]
+    fn execution_uses_only_the_current_block_unless_selected() {
+        let block = "select *\n  from tbvideos a";
+        let sql = format!("select 0\n\n{block}\n\nwhere a.");
+        let mut editor = SqlEditor::new(&sql);
+        let start = sql.find(block).unwrap();
+        let end = start + block.len();
+        for cursor in [start, end] {
+            editor.selection = CCursorRange::one(CCursor::new(cursor));
+            assert_eq!(editor.current_sql(), block);
+        }
+        editor.selection = CCursorRange::one(CCursor::new(end + 1));
+        assert_eq!(editor.current_sql(), "");
+        editor.selection = CCursorRange::one(CCursor::new(sql.len()));
+        assert_eq!(editor.current_sql(), "where a.");
+        editor.selection = CCursorRange::two(CCursor::new(start), CCursor::new(sql.len()));
+        assert_eq!(editor.current_sql(), &sql[start..]);
+    }
+
+    #[test]
     fn reversed_selection_can_contain_several_queries() {
         let first = "select '🍉';\n";
         let selected = "select 2; select 'á';";

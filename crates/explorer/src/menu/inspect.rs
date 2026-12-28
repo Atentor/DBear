@@ -204,9 +204,6 @@ impl ObjectSpec {
             };
             let label = match entry.title {
                 "Propriedades" => "Geral",
-                "Ver definição" if matches!(target, Target::Object(_, obj) if obj.kind == Kind::Aggregate) => {
-                    "Definição"
-                }
                 "Ver definição" => "DDL",
                 "Ver associações" => "Associações",
                 "Listar objetos" => "Objetos",
@@ -350,9 +347,6 @@ impl Target<'_> {
         let label = match title.as_str() {
             "Propriedades" | "Listar detalhes" => "Propriedades",
             "Visualizar 200 linhas" | "Visualizar valores" => "Dados",
-            "Ver definição" if matches!(self, Target::Object(_, obj) if obj.kind == Kind::Aggregate) => {
-                "Definição"
-            }
             "Ver definição" => "DDL",
             "Ver colunas" => "Colunas",
             "Ver associações" => "Associações",

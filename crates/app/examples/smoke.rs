@@ -161,30 +161,16 @@ impl eframe::App for Smoke {
                 if self.small { 369. } else { 499. },
                 egui::PointerButton::Primary,
             )),
-            648 => {
-                let modal = ctx
-                    .memory(|m| m.area_rect(egui::Id::unique("grid-review")))
-                    .expect("grid confirmation");
-                Some((
-                    modal.right() - 40.,
-                    modal.bottom() - 20.,
-                    egui::PointerButton::Primary,
-                ))
-            }
-            202 => Some((101., 199., egui::PointerButton::Secondary)),
-            273 => Some((101., 279., egui::PointerButton::Secondary)),
-            303 => Some((
-                172.,
-                if self.small { 153. } else { 343. },
-                egui::PointerButton::Primary,
-            )),
-            316 | 344 | 365 | 381 => Some((140., 279., egui::PointerButton::Primary)),
+            202 => Some((101., 157., egui::PointerButton::Secondary)),
+            273 => Some((101., 237., egui::PointerButton::Secondary)),
+            316 | 344 | 365 | 381 => Some((140., 237., egui::PointerButton::Primary)),
             501 => Some((480., 60., egui::PointerButton::Primary)),
             507 => Some((570., 60., egui::PointerButton::Primary)),
             513 => Some((390., 60., egui::PointerButton::Primary)),
-            519 => Some((350., 513., egui::PointerButton::Primary)),
-            525 | 526 => Some((140., 319., egui::PointerButton::Primary)),
-            533 | 534 => Some((140., 279., egui::PointerButton::Primary)),
+            // The compact inspector shows icons without text.
+            519 if self.small => Some((348., 512., egui::PointerButton::Primary)),
+            525 | 526 => Some((140., 277., egui::PointerButton::Primary)),
+            533 | 534 => Some((140., 237., egui::PointerButton::Primary)),
             540 => Some((
                 if self.small { 720. } else { 1180. },
                 60.,
@@ -196,7 +182,7 @@ impl eframe::App for Smoke {
                 .map(|pos| (pos.x, pos.y, egui::PointerButton::Primary)),
         };
         if self.tick == 234 {
-            raw.events.push(Event::PointerMoved(egui::pos2(170., 240.)));
+            raw.events.push(Event::PointerMoved(egui::pos2(170., 198.)));
         }
         if let Some((x, y, button)) = click {
             let pos = egui::pos2(x, y);
@@ -864,6 +850,27 @@ impl eframe::App for Smoke {
                     screenshot(&ctx, file);
                 }
             }
+            539 => {
+                let editor = self.app.tab().unwrap();
+                let source = self
+                    .app
+                    .tabs
+                    .iter()
+                    .find(|t| t.object.as_ref().is_some_and(|o| o.page_label() == "DDL"))
+                    .unwrap();
+                let Output::Finished(result) = &source.output else {
+                    panic!("missing DDL")
+                };
+                let ddl = result.sets[0].rows[0][0].as_deref().unwrap();
+                assert!(ddl.contains("CREATE ") && ddl.ends_with(';'));
+                assert_eq!(editor.editor.text, ddl);
+                assert!(editor.object.is_none() && !editor.running());
+                assert_eq!(editor.connection, source.connection);
+                let original = source.id;
+                self.app.close_tab(editor.id, true);
+                self.app.activate(Some(original));
+                println!("OK full DDL opened in SQL editor without execution");
+            }
             529 => {
                 let tab = self.app.tab().unwrap();
                 let o = tab.object.as_ref().unwrap();
@@ -1066,6 +1073,10 @@ impl eframe::App for Smoke {
         }
         self.app.ui(ui, frame);
         match self.tick {
+            302 => self.click_next = Some(editor_label(&ctx, "Contar linhas")),
+            518 if !self.small => self.click_next = Some(editor_label(&ctx, "DDL")),
+            537 => self.click_next = Some(editor_label(&ctx, "Abrir SQL")),
+            647 => self.click_next = Some(editor_label(&ctx, "Salvar")),
             991 => self.click_next = Some(editor_label(&ctx, "text")),
             // Try to add a second PK. The checkbox should stay disabled.
             1000 => self.click_next = Some(editor_label(&ctx, "PK")),

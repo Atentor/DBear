@@ -608,6 +608,30 @@ mod tests {
         (grid, set, target)
     }
     #[test]
+    fn appending_preserves_edits_widths_and_the_local_view() {
+        let (mut g, mut set, t) = sample();
+        g.widths[0] = 175.;
+        g.select((0, 1), false);
+        g.handle(&mut set, Some(&t), Intent::Paste("Ana Maria".into()))
+            .unwrap();
+        g.append(&mut set, vec![vec![Some("3".into()), None, None]]);
+        assert!(!g.prepare(&set));
+        assert_eq!(g.widths[0], 175.);
+        assert_eq!(g.order, [0, 1, 2]);
+        g.select((2, 1), true);
+        assert_eq!(g.selection.count, 3);
+        g.search = "ana".into();
+        g.sort(&set, 0);
+        g.append(
+            &mut set,
+            vec![vec![Some("0".into()), Some("Ana".into()), None]],
+        );
+        assert_eq!(g.order, [3, 0]);
+        assert_eq!(g.batch(&set, &t).unwrap().changes.len(), 1);
+        assert_eq!(set.rows[0][1].as_deref(), Some("Ana Maria"));
+    }
+
+    #[test]
     fn disjoint_paste_reset_and_copy_skip_holes() {
         let (mut g, mut set, t) = sample();
         g.sort(&set, 0);

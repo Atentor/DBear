@@ -1,12 +1,14 @@
 //! Native PostgreSQL sessions and logical backups. All I/O runs off the UI thread.
 pub mod backup;
 mod catalog;
+mod cursor;
 mod grid_save;
 mod grid_source;
 mod query;
 mod sessions;
 mod tls;
 
+use cursor::Cursor;
 use database::{Command, Event, Profile, ServerInfo, TlsMode};
 use std::cell::{Cell, RefCell};
 use std::error::Error as _;
@@ -123,7 +125,7 @@ impl Session {
         {
             return Err("Operação incompatível com o tipo de conexão.".into());
         }
-        if let Command::Execute(sql) | Command::GridQuery(sql) = &command
+        if let Command::Execute(sql) | Command::GridQuery(sql) | Command::TableData(sql) = &command
             && sql.contains('\0')
         {
             return Err("O SQL contém um caractere nulo.".into());
@@ -271,11 +273,34 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
     show_all_databases: bool,
 ) -> Result<(), String> {
     let token = client.cancel_token();
-    while let Some(request) = inbox.recv().await {
+    let mut active: Option<Cursor> = None;
+    loop {
+        let request = if let Some(cursor) = &mut active {
+            tokio::select! {
+                request = inbox.recv() => request,
+                _ = timeout(cursor::IDLE, &mut cursor.released) => {
+                    active.take().unwrap().close(client).await.map_err(describe)?;
+                    continue;
+                }
+            }
+        } else {
+            inbox.recv().await
+        };
+        let Some(request) = request else { break };
         // Discard a cancellation that arrived after completion, before the next command.
         let Request::Run(command) = request else {
             continue;
         };
+        if let Command::FetchRows(handle) = &command {
+            if handle.lease.is_closed() || active.as_ref().is_none_or(|c| c.id != handle.id) {
+                emit(Event::Error(
+                    "Cursor encerrado. Execute a consulta novamente.".into(),
+                ));
+                continue;
+            }
+        } else if let Some(cursor) = active.take() {
+            cursor.close(client).await.map_err(describe)?;
+        }
         // A tab can close or cancel between enqueue and the first poll of the
         // operation. In that case do not dispatch any SQL to the server.
         match inbox.try_recv() {
@@ -287,61 +312,85 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             Err(channel::error::TryRecvError::Empty) => {}
             Ok(Request::Run(_)) => return Err("Comandos sobrepostos na mesma sessão.".into()),
         }
-        let executing_sql = matches!(command, Command::Execute(_) | Command::GridQuery(_));
+        let executing_sql = matches!(
+            command,
+            Command::Execute(_) | Command::GridQuery(_) | Command::TableData(_)
+        );
+        let table = matches!(command, Command::TableData(_));
         notices.borrow_mut().clear();
-        let operation = async {
-            match command {
-                Command::LoadCatalog => catalog::load(client, show_all_databases)
-                    .await
-                    .map(Event::Catalog),
-                Command::ListDatabases => catalog::databases(client).await.map(Event::Databases),
-                Command::ListSessions => sessions::list(client).await.map(Event::Sessions),
-                Command::ControlSession(target, action) => {
-                    sessions::control(client, target, action).await
-                }
-                Command::ExplainSession(target) => sessions::explain(client, target).await,
-                Command::Execute(sql) => query::run(client, &sql).await.map(Event::Finished),
-                Command::GridQuery(sql) => {
-                    let mut result = query::run(client, &sql).await?;
-                    result.grid = Some(match result.sets.as_mut_slice() {
-                        [set] => grid_source::identify(client, &sql, set).await,
-                        _ => Err("A edição requer um único resultado de uma tabela.".into()),
-                    });
-                    Ok(Event::Finished(result))
-                }
-                Command::SaveGrid(batch) => Ok(match grid_save::apply(client, batch).await {
-                    Ok(saved) => Event::GridSaved(saved),
-                    Err(grid_save::SaveError::Rejected(message)) => Event::Error(message),
-                    Err(grid_save::SaveError::Uncertain(message)) => {
-                        Event::GridSaveUncertain(message)
+        let outcome = {
+            let operation = async {
+                match command {
+                    Command::LoadCatalog => catalog::load(client, show_all_databases)
+                        .await
+                        .map(Event::Catalog),
+                    Command::ListDatabases => {
+                        catalog::databases(client).await.map(Event::Databases)
                     }
-                }),
+                    Command::ListSessions => sessions::list(client).await.map(Event::Sessions),
+                    Command::ControlSession(target, action) => {
+                        sessions::control(client, target, action).await
+                    }
+                    Command::ExplainSession(target) => sessions::explain(client, target).await,
+                    Command::Execute(sql) => query::run(client, &sql, query::Mode::Limited)
+                        .await
+                        .map(Event::Finished),
+                    Command::FetchRows(handle) => Cursor::fetch(client, &mut active, handle)
+                        .await
+                        .map(Event::Finished),
+                    Command::GridQuery(sql) | Command::TableData(sql) => {
+                        let mut result = if table {
+                            query::run(client, &sql, query::Mode::Batch).await?
+                        } else if query::is_read_query(&sql) {
+                            Cursor::open(client, &sql, &mut active).await?
+                        } else {
+                            query::run(client, &sql, query::Mode::Script).await?
+                        };
+                        result.grid = Some(match result.sets.as_mut_slice() {
+                            [set] => grid_source::identify(client, &sql, set).await,
+                            _ => Err("A edição requer um único resultado de uma tabela.".into()),
+                        });
+                        Ok(Event::Finished(result))
+                    }
+                    Command::SaveGrid(batch) => Ok(match grid_save::apply(client, batch).await {
+                        Ok(saved) => Event::GridSaved(saved),
+                        Err(grid_save::SaveError::Rejected(message)) => Event::Error(message),
+                        Err(grid_save::SaveError::Uncertain(message)) => {
+                            Event::GridSaveUncertain(message)
+                        }
+                    }),
+                }
+            };
+            tokio::pin!(operation);
+            tokio::select! {
+                biased;
+                result = &mut operation => result,
+                request = inbox.recv() => {
+                    // Cancel through a separate socket, with the original TLS policy. Keep
+                    // the session busy until PostgreSQL reports the actual query outcome.
+                    let result = timeout(CANCEL_TIMEOUT, token.cancel_query(tls.clone())).await;
+                    if request.is_none() {
+                        return Ok(());
+                    }
+                    if !matches!(result, Ok(Ok(()))) {
+                        return Err("Não foi possível confirmar o cancelamento. Sessão encerrada. Confira o resultado antes de reenviar o SQL.".into());
+                    }
+                    // Only a session drop can interrupt this wait. Never send a second cancel.
+                    tokio::select! {
+                        result = &mut operation => result,
+                        _ = inbox.recv() => return Ok(()),
+                    }
+                }
             }
         };
-        tokio::pin!(operation);
-        let outcome = tokio::select! {
-            biased;
-            result = &mut operation => result,
-            request = inbox.recv() => {
-                // Cancel through a separate socket, with the original TLS policy. Keep
-                // the session busy until PostgreSQL reports the actual query outcome.
-                let result = timeout(CANCEL_TIMEOUT, token.cancel_query(tls.clone())).await;
-                if request.is_none() {
-                    return Ok(());
-                }
-                if !matches!(result, Ok(Ok(()))) {
-                    return Err("Não foi possível confirmar o cancelamento. Sessão encerrada. Confira o resultado antes de reenviar o SQL.".into());
-                }
-                // Only a session drop can interrupt this wait. Never send a second cancel.
-                tokio::select! {
-                    result = &mut operation => result,
-                    _ = inbox.recv() => return Ok(()),
-                }
-            }
-        };
+        if outcome.is_err()
+            && let Some(cursor) = active.take()
+        {
+            cursor.failed(client).await.map_err(describe)?;
+        }
         match outcome {
             Ok(Event::Finished(mut result)) => {
-                result.notices = notices.take();
+                result.notices.push_str(&notices.take());
                 emit(Event::Finished(result));
             }
             Ok(event) => emit(event),
