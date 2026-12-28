@@ -14,8 +14,8 @@ use std::sync::{
 };
 use theme::Palette;
 
-const TEXT_SIZE: f32 = 16.0;
-const PADDING: i8 = 14;
+const TEXT_SIZE: f32 = 15.0;
+const PADDING: i8 = 9;
 
 pub struct SqlEditor {
     pub text: String,
@@ -73,7 +73,7 @@ impl SqlEditor {
         let (_, area) = ui.allocate_space(ui.available_size());
         let galley = layout(ui, &self.text, &mut self.highlighted);
         let digits = galley.rows.len().max(1).ilog10() as f32 + 1.0;
-        let gutter = (24.0 + digits * 9.0).max(48.0).min(area.width());
+        let gutter = (18.0 + digits * 8.0).max(38.0).min(area.width());
         let mut body = area;
         body.min.x += gutter;
         let painter = ui.painter_at(area);
@@ -166,10 +166,10 @@ impl SqlEditor {
                 }
             }
             painter.text(
-                pos2(body.left() - 13.0, bounds.center().y),
+                pos2(body.left() - 9.0, bounds.center().y),
                 Align2::RIGHT_CENTER,
                 (index + 1).to_string(),
-                FontId::monospace(14.0),
+                FontId::monospace(13.0),
                 if active {
                     palette.accent
                 } else {
@@ -202,7 +202,7 @@ fn highlight(text: &str, dark: bool) -> LayoutJob {
     let palette = Palette::new(dark);
     let mut format = TextFormat {
         font_id: FontId::monospace(TEXT_SIZE),
-        line_height: Some(24.0),
+        line_height: Some(20.0),
         color: palette.text,
         ..Default::default()
     };

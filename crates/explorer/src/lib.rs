@@ -1,19 +1,24 @@
 //! PostgreSQL object browser.
 
 use database::{Catalog, ObjectKind};
+use egui::Id;
 use egui::{Align2, FontId, Rect, Response, Sense, Ui, vec2};
 use std::collections::HashSet;
 use theme::Icon;
 use ui::{glyph, palette};
 
-pub struct Preview {
-    pub title: String,
-    pub sql: String,
-}
+mod create;
+pub use create::Design;
+mod menu;
+mod relation;
+pub use menu::{Action, Change, Group, ObjectSpec, Target};
 
 #[derive(Default)]
 pub struct Tree {
-    toggled: HashSet<egui::Id>,
+    toggled: HashSet<Id>,
+    selected: Option<Id>,
+    action: Option<Action>,
+    scope: u64,
 }
 
 fn quote(name: &str) -> String {
@@ -25,9 +30,12 @@ fn group(kind: ObjectKind) -> (&'static str, Icon) {
         ObjectKind::Table => ("Tabelas", Icon::Table2),
         ObjectKind::View => ("Views", Icon::Eye),
         ObjectKind::MaterializedView => ("Views materializadas", Icon::Layers),
-        ObjectKind::ForeignTable => ("Tabelas externas", Icon::Server),
+        ObjectKind::ForeignTable => ("Tabelas estrangeiras", Icon::Server),
         ObjectKind::Function => ("Funções", Icon::SquareFunction),
         ObjectKind::Procedure => ("Procedures", Icon::Braces),
+        ObjectKind::Index => ("Índices", Icon::ListOrdered),
+        ObjectKind::DataType => ("Tipos de dados", Icon::Braces),
+        ObjectKind::Aggregate => ("Funções agregadas", Icon::SquareFunction),
         ObjectKind::Sequence => ("Sequências", Icon::ListOrdered),
     }
 }
@@ -41,14 +49,14 @@ fn row(
     suffix: &str,
 ) -> Response {
     let p = palette(ui);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.), Sense::click());
     if !ui.is_rect_visible(r) {
         return resp;
     }
     if resp.hovered() || resp.has_focus() {
         ui.painter().rect_filled(r, 5, p.hover);
     }
-    let at = r.left_center() + vec2(10. + depth as f32 * 14., 0.);
+    let at = r.left_center() + vec2(9. + depth as f32 * 13., 0.);
     if let Some(open) = expanded {
         glyph(
             ui,
@@ -64,10 +72,10 @@ fn row(
     }
     let c = match icon {
         Icon::KeyRound => p.warning,
-        Icon::Layers | Icon::Table2 | Icon::Eye | Icon::SquareFunction => p.accent,
+        Icon::Database | Icon::Layers | Icon::Table2 | Icon::Eye | Icon::SquareFunction => p.accent,
         _ => p.muted,
     };
-    glyph(ui, at + vec2(18., 0.), icon, 15., c);
+    glyph(ui, at + vec2(16., 0.), icon, 14., c);
     let max_width = if suffix.is_empty() {
         0.
     } else {
@@ -94,13 +102,13 @@ fn row(
                 .intersect(Rect::from_min_max(r.min, egui::pos2(right, r.max.y))),
         )
         .text(
-            at + vec2(32., 0.),
+            at + vec2(28., 0.),
             Align2::LEFT_CENTER,
             label,
             if depth == 0 {
-                theme::bold(14.)
+                theme::bold(13.)
             } else {
-                FontId::proportional(14.)
+                FontId::proportional(13.)
             },
             p.text,
         );
@@ -118,70 +126,295 @@ impl Tree {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, catalog: &Catalog, filter: &str) -> Option<Preview> {
-        let mut preview = None;
+    fn folder(
+        &mut self,
+        ui: &mut Ui,
+        depth: usize,
+        key: Id,
+        group: Group<'_>,
+        default: bool,
+        force: bool,
+    ) -> bool {
+        let open = force || (default ^ self.toggled.contains(&key));
+        let icon = if open { Icon::FolderOpen } else { Icon::Folder };
+        let resp = row(ui, depth, Some(open), icon, group.label, "");
+        self.context(&resp, key, Target::Folder(group));
+        if resp.clicked() && !resp.double_clicked() && !force {
+            self.toggle(key);
+        }
+        open
+    }
+
+    fn section(
+        &mut self,
+        ui: &mut Ui,
+        depth: usize,
+        key: Id,
+        group: Group<'_>,
+        items: Option<&Vec<String>>,
+        needle: &str,
+    ) -> bool {
+        let items = items.map_or(&[][..], Vec::as_slice);
+        let all = group.label.to_lowercase().contains(needle);
+        let mut matches = items
+            .iter()
+            .filter(|s| all || s.to_lowercase().contains(needle))
+            .peekable();
+        if !all && matches.peek().is_none() {
+            return false;
+        }
+        if self.folder(ui, depth, key, group, false, !needle.is_empty()) {
+            if items.is_empty() {
+                row(ui, depth + 1, None, Icon::ListOrdered, "Nenhum item", "");
+            }
+            for item in matches {
+                let resp = row(ui, depth + 1, None, Icon::Braces, item, "");
+                self.context(&resp, key.with(item), Target::Item(group, item));
+                resp.on_hover_text("Duplo clique para abrir  ·  Ctrl+C para copiar");
+            }
+        }
+        true
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        database: &str,
+        catalog: &Catalog,
+        filter: &str,
+    ) -> Option<Action> {
         let needle = filter.trim().to_lowercase();
+        let search = !needle.is_empty();
+        self.scope = ui.scope_id().value();
+        let mut found = false;
+        let root = Id::unique("server");
+        let db = root.with(("db", database));
+        let sections = &catalog.sections;
+        let visible = |names: &[&str]| {
+            !search
+                || names.iter().any(|name| {
+                    name.to_lowercase().contains(&needle)
+                        || sections.get(*name).is_some_and(|items| {
+                            items
+                                .iter()
+                                .any(|item| item.to_lowercase().contains(&needle))
+                        })
+                })
+        };
+        if self.folder(
+            ui,
+            1,
+            root.with("dbs"),
+            Group::new("Bancos de dados"),
+            true,
+            search,
+        ) {
+            let multiple = catalog.databases.iter().any(|name| name != database);
+            let open = search || (!multiple ^ self.toggled.contains(&db));
+            found |= search && database.to_lowercase().contains(&needle);
+            let resp = row(
+                ui,
+                2,
+                Some(open),
+                Icon::Database,
+                database,
+                if multiple { "Conectado" } else { "" },
+            );
+            self.context(&resp, db, Target::Database(database));
+            if resp.clicked() && !resp.double_clicked() && !search {
+                self.toggle(db);
+            }
+            if open {
+                if self.folder(
+                    ui,
+                    3,
+                    db.with("schemas"),
+                    Group::new("Esquemas"),
+                    true,
+                    search,
+                ) {
+                    found |= self.schemas(ui, catalog, &needle);
+                }
+                for name in [
+                    "Triggers de evento",
+                    "Publicações",
+                    "Assinaturas",
+                    "Extensões",
+                ] {
+                    found |= self.section(
+                        ui,
+                        3,
+                        db.with(name),
+                        Group::new(name),
+                        sections.get(name),
+                        &needle,
+                    );
+                }
+                let storage = ["Espaços de tabelas", "Servidores estrangeiros"];
+                if visible(&storage)
+                    && self.folder(
+                        ui,
+                        3,
+                        db.with("storage"),
+                        Group::new("Armazenamento"),
+                        false,
+                        search,
+                    )
+                {
+                    for name in storage {
+                        found |= self.section(
+                            ui,
+                            4,
+                            db.with(name),
+                            Group::new(name),
+                            sections.get(name),
+                            &needle,
+                        );
+                    }
+                }
+                found |= self.section(
+                    ui,
+                    3,
+                    db.with("info"),
+                    Group::new("Informações do sistema"),
+                    sections.get("Banco"),
+                    &needle,
+                );
+                found |= self.section(
+                    ui,
+                    3,
+                    db.with("roles"),
+                    Group::new("Papéis"),
+                    sections.get("Papéis"),
+                    &needle,
+                );
+            }
+            for name in &catalog.databases {
+                if name == database || (search && !name.to_lowercase().contains(&needle)) {
+                    continue;
+                }
+                found = true;
+                let resp = row(ui, 2, None, Icon::Database, name, "Abrir")
+                    .on_hover_text("Abrir uma conexão com este banco de dados");
+                if resp.clicked() {
+                    self.action = Some(Action::OpenDatabase(name.clone()));
+                }
+            }
+        }
+        let admin = ["Sessões", "Bloqueios"];
+        if visible(&admin)
+            && self.folder(
+                ui,
+                1,
+                root.with("admin"),
+                Group::new("Administrar"),
+                false,
+                search,
+            )
+        {
+            for name in admin {
+                found |= self.section(
+                    ui,
+                    2,
+                    root.with(name),
+                    Group::new(name),
+                    sections.get(name),
+                    &needle,
+                );
+            }
+        }
+        found |= self.section(
+            ui,
+            1,
+            root.with("info"),
+            Group::new("Informações do sistema"),
+            sections.get("Servidor"),
+            &needle,
+        );
+        if search && !found {
+            ui.colored_label(palette(ui).muted, "Nenhum objeto encontrado");
+        }
+        let mut action = self.action.take();
+        if let Some(Action::Inspect { spec, .. }) = &mut action {
+            spec.resolve_index(catalog);
+        }
+        action
+    }
+
+    fn schemas(&mut self, ui: &mut Ui, catalog: &Catalog, needle: &str) -> bool {
         let searching = !needle.is_empty();
         let mut found = false;
         for schema in &catalog.schemas {
-            let schema_match = schema.name.to_lowercase().contains(&needle);
-            let matches = |name: &str| schema_match || name.to_lowercase().contains(&needle);
-            if !schema_match && !schema.objects.iter().any(|o| matches(&o.name)) {
+            let schema_match = !searching || schema.name.to_lowercase().contains(needle);
+            let matches = |obj: &database::DbObject| {
+                schema_match
+                    || obj.name.to_lowercase().contains(needle)
+                    || obj
+                        .columns
+                        .iter()
+                        .any(|c| c.name.to_lowercase().contains(needle))
+                    || obj
+                        .sections
+                        .values()
+                        .flatten()
+                        .any(|s| s.to_lowercase().contains(needle))
+            };
+            if !schema_match && !schema.objects.iter().any(matches) {
                 continue;
             }
             found = true;
-            let schema_id = egui::Id::unique(&schema.name);
+            let schema_id = Id::unique(("schema", &schema.name));
             let open = searching
                 || ((schema.name == "public" || catalog.schemas.len() == 1)
                     ^ self.toggled.contains(&schema_id));
-            if row(ui, 0, Some(open), Icon::Layers, &schema.name, "").clicked() {
+            let resp = row(ui, 4, Some(open), Icon::Layers, &schema.name, "");
+            self.context(&resp, schema_id, Target::Schema(&schema.name));
+            if resp.clicked() && !resp.double_clicked() && !searching {
                 self.toggle(schema_id);
             }
             if !open {
                 continue;
             }
-            if schema.objects.is_empty() {
-                ui.label(egui::RichText::new("          Schema vazio").color(palette(ui).muted));
-            }
             for kind in [
                 ObjectKind::Table,
+                ObjectKind::ForeignTable,
                 ObjectKind::View,
                 ObjectKind::MaterializedView,
-                ObjectKind::ForeignTable,
+                ObjectKind::Index,
                 ObjectKind::Function,
                 ObjectKind::Procedure,
                 ObjectKind::Sequence,
+                ObjectKind::DataType,
+                ObjectKind::Aggregate,
             ] {
                 let (label, icon) = group(kind);
-                let objects = schema
+                let mut objects = schema
                     .objects
                     .iter()
-                    .filter(|o| o.kind == kind && matches(&o.name));
-                let count = objects.clone().count();
-                if count == 0 {
+                    .filter(|o| o.kind == kind && matches(o))
+                    .peekable();
+                let empty = objects.peek().is_none();
+                if searching && empty {
                     continue;
                 }
                 let group_id = schema_id.with(kind);
-                let open =
-                    searching || ((kind == ObjectKind::Table) ^ self.toggled.contains(&group_id));
-                if row(
+                if !self.folder(
                     ui,
-                    1,
-                    Some(open),
-                    if open { Icon::FolderOpen } else { Icon::Folder },
-                    label,
-                    &count.to_string(),
-                )
-                .clicked()
-                {
-                    self.toggle(group_id);
-                }
-                if !open {
+                    5,
+                    group_id,
+                    Group::schema(label, &schema.name),
+                    kind == ObjectKind::Table && !empty,
+                    searching,
+                ) {
                     continue;
                 }
+                if empty {
+                    row(ui, 6, None, icon, "Nenhum item", "");
+                }
                 for obj in objects {
-                    let key = group_id.with(&obj.name);
-                    let open = self.toggled.contains(&key);
+                    let key = group_id.with(obj.oid);
+                    let all = schema_match || obj.name.to_lowercase().contains(needle);
+                    let open = !all || self.toggled.contains(&key);
                     let can_read = matches!(
                         kind,
                         ObjectKind::Table
@@ -189,83 +422,97 @@ impl Tree {
                             | ObjectKind::View
                             | ObjectKind::MaterializedView
                     );
+                    if self.selected == Some(key) {
+                        let r = egui::Rect::from_min_size(
+                            ui.next_widget_position(),
+                            vec2(ui.available_width(), 20.),
+                        );
+                        ui.painter().rect_filled(r, 3, palette(ui).tint);
+                    }
                     let resp = row(
                         ui,
-                        2,
-                        (!obj.columns.is_empty()).then_some(open),
+                        6,
+                        can_read.then_some(open),
                         icon,
                         &obj.name,
-                        "",
+                        obj.size.as_deref().unwrap_or(""),
                     );
-                    let qualified = if matches!(kind, ObjectKind::Function | ObjectKind::Procedure)
-                    {
-                        format!("{}.{}", quote(&schema.name), obj.name)
-                    } else {
-                        format!("{}.{}", quote(&schema.name), quote(&obj.name))
-                    };
-                    let mut read = can_read && resp.double_clicked();
-                    if resp.clicked() && !obj.columns.is_empty() {
+                    self.context(&resp, key, Target::Object(&schema.name, obj));
+                    if can_read && resp.clicked() && !resp.double_clicked() {
                         self.toggle(key);
                     }
-                    resp.context_menu(|ui| {
-                        ui.spacing_mut().item_spacing.y = 4.;
-                        if can_read && ui.button("Visualizar 200 linhas").clicked() {
-                            read = true;
-                            ui.close();
-                        }
-                        if ui.button("Copiar nome qualificado").clicked() {
-                            ui.ctx().copy_text(qualified.clone());
-                            ui.close();
-                        }
-                    });
-                    if can_read {
-                        resp.on_hover_text("Clique para ver as colunas. Clique duas vezes para consultar 200 linhas.");
-                    }
-                    if read {
-                        preview = Some(Preview {
-                            title: obj.name.clone(),
-                            sql: format!("SELECT *\nFROM {qualified}\nLIMIT 200;"),
-                        });
-                    }
-                    if open {
-                        for col in &obj.columns {
-                            let info = format!(
-                                "{}  ·  {}{}",
-                                col.data_type,
-                                if col.nullable { "NULL" } else { "NOT NULL" },
-                                if col.primary_key { "  ·  PK" } else { "" }
-                            );
-                            let resp = row(
+                    resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
+
+                    if open && can_read {
+                        if (all
+                            || obj
+                                .columns
+                                .iter()
+                                .any(|c| c.name.to_lowercase().contains(needle)))
+                            && self.folder(
                                 ui,
-                                3,
-                                None,
-                                if col.primary_key {
-                                    Icon::KeyRound
-                                } else {
-                                    Icon::Columns2
-                                },
-                                &col.name,
-                                &col.data_type,
-                            );
-                            if resp.on_hover_text(info).double_clicked() {
-                                ui.ctx().copy_text(quote(&col.name));
+                                7,
+                                key.with("cols"),
+                                Group::table("Colunas", &schema.name, obj),
+                                true,
+                                !all,
+                            )
+                        {
+                            for col in &obj.columns {
+                                if !all && !col.name.to_lowercase().contains(needle) {
+                                    continue;
+                                }
+                                let info = format!(
+                                    "{}  ·  {}{}",
+                                    col.data_type,
+                                    if col.nullable { "NULL" } else { "NOT NULL" },
+                                    if col.primary_key { "  ·  PK" } else { "" }
+                                );
+                                let resp = row(
+                                    ui,
+                                    8,
+                                    None,
+                                    if col.primary_key {
+                                        Icon::KeyRound
+                                    } else {
+                                        Icon::Columns2
+                                    },
+                                    &col.name,
+                                    &col.data_type,
+                                );
+                                self.context(
+                                    &resp,
+                                    key.with(("column", &col.name)),
+                                    Target::Column(&schema.name, obj, col),
+                                );
+                                resp.on_hover_text(format!(
+                                    "{info}\nDuplo clique para abrir a coluna"
+                                ));
                             }
+                        }
+                        for name in [
+                            "Restrições",
+                            "Chaves estrangeiras",
+                            "Referências",
+                            "Índices",
+                            "Triggers",
+                            "Políticas",
+                            "Regras",
+                        ] {
+                            self.section(
+                                ui,
+                                7,
+                                key.with(name),
+                                Group::table(name, &schema.name, obj),
+                                obj.sections.get(name),
+                                if all { "" } else { needle },
+                            );
                         }
                     }
                 }
             }
         }
-        if !found {
-            ui.colored_label(
-                palette(ui).muted,
-                if searching {
-                    "Nenhum objeto encontrado"
-                } else {
-                    "Nenhum schema disponível"
-                },
-            );
-        }
-        preview
+        found
     }
 }
 

@@ -1,3 +1,5 @@
+pub mod credentials;
+
 use database::Profile;
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
@@ -12,6 +14,8 @@ use std::{
 pub struct Settings {
     pub dark: bool,
     pub profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub postgres_bin: Option<PathBuf>,
 }
 
 fn location() -> io::Result<PathBuf> {
@@ -58,16 +62,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
         let mut settings = Settings::read(&file).unwrap();
-        settings.profiles.push(Profile {
-            name: "produção".into(),
-            ..Default::default()
-        });
+        use database::TlsMode;
+        for tls in [TlsMode::VerifyFull, TlsMode::Require, TlsMode::Disable] {
+            settings.profiles.push(Profile {
+                name: "produção".into(),
+                show_all_databases: true,
+                tls,
+                ..Default::default()
+            });
+        }
         settings.write(&file).unwrap();
         settings.dark = true;
+        settings.postgres_bin = Some(PathBuf::from("PostgreSQL 18/bin"));
         settings.write(&file).unwrap();
         let loaded = Settings::read(&file).unwrap();
         assert_eq!(loaded.profiles, settings.profiles);
+        let mut legacy = serde_json::to_value(&loaded.profiles[0]).unwrap();
+        legacy.as_object_mut().unwrap().remove("show_all_databases");
+        assert!(
+            !serde_json::from_value::<Profile>(legacy)
+                .unwrap()
+                .show_all_databases
+        );
         assert!(loaded.dark);
+        assert_eq!(loaded.postgres_bin, settings.postgres_bin);
         assert!(!fs::read_to_string(file).unwrap().contains("password"));
     }
 }

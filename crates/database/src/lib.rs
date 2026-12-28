@@ -8,6 +8,8 @@ pub const MAX_ROWS: usize = 1000;
 pub enum TlsMode {
     #[default]
     VerifyFull,
+    /// Mandatory TLS without CA or hostname validation (PostgreSQL sslmode=require).
+    Require,
     Disable,
 }
 
@@ -18,10 +20,15 @@ pub struct Profile {
     pub host: String,
     pub port: u16,
     pub database: String,
+    #[serde(default)]
+    pub show_all_databases: bool,
     pub user: String,
     pub tls: TlsMode,
     #[serde(default)]
     pub ca_file: String,
+    /// Opaque reference to a credential in the operating system's vault.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
 }
 
 impl Default for Profile {
@@ -31,9 +38,11 @@ impl Default for Profile {
             host: String::new(),
             port: 5432,
             database: String::new(),
+            show_all_databases: false,
             user: String::new(),
             tls: TlsMode::default(),
             ca_file: String::new(),
+            credential_id: None,
         }
     }
 }
@@ -43,12 +52,31 @@ pub struct ServerInfo {
     pub version: String,
     pub database: String,
     pub user: String,
+    /// Time from opening the connection through PostgreSQL startup and authentication.
+    pub connect_elapsed: Duration,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
+    pub databases: Vec<String>,
+    /// PostgreSQL server_version_num. Zero until the first catalog load.
+    pub server_version_num: u32,
     pub schemas: Vec<Schema>,
+    pub sections: Sections,
+    /// Column types available to this role, separate from the explorer tree.
+    pub field_types: Vec<FieldType>,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FieldType {
+    pub schema: String,
+    pub name: String,
+    /// The server has an array type corresponding to this scalar type.
+    pub array: bool,
+    pub enum_labels: Vec<String>,
+}
+
+pub type Sections = std::collections::BTreeMap<String, Vec<String>>;
 
 #[derive(Debug, Clone, Default)]
 pub struct Schema {
@@ -58,9 +86,32 @@ pub struct Schema {
 
 #[derive(Debug, Clone)]
 pub struct DbObject {
+    /// Local to this database and the object's catalog (pg_class, pg_type or pg_proc).
+    pub oid: u32,
     pub name: String,
     pub kind: ObjectKind,
+    /// Raw pg_proc identifier. Quote separately from its schema when composing SQL.
+    pub routine_name: Option<String>,
+    pub return_type: Option<String>,
+    /// Input signature for DDL on an existing routine, without parentheses.
+    /// Ordered-set aggregates use the abbreviated identity accepted by ALTER/DROP.
+    /// This is neither a call expression nor a CREATE declaration.
+    pub routine_args: Option<String>,
+    pub is_domain: bool,
+    pub ordered_set: bool,
     pub columns: Vec<Column>,
+    pub table_options: Option<TableOptions>,
+    pub size: Option<String>,
+    pub sections: Sections,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableOptions {
+    pub owner: String,
+    pub comment: String,
+    pub tablespace: String,
+    pub row_security: bool,
+    pub force_security: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -72,6 +123,9 @@ pub enum ObjectKind {
     Function,
     Procedure,
     Sequence,
+    Index,
+    DataType,
+    Aggregate,
 }
 
 #[derive(Debug, Clone)]
@@ -80,11 +134,29 @@ pub struct Column {
     pub data_type: String,
     pub nullable: bool,
     pub primary_key: bool,
+    pub details: ColumnDetails,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ColumnDetails {
+    /// Raw catalog identity, independent of search_path and format_type aliases.
+    /// An array refers to its element. A domain retains its own identity.
+    pub type_schema: String,
+    pub type_name: String,
+    pub is_array: bool,
+    pub identity: String,
+    pub generated: String,
+    /// The expression for the default, or for a generated column.
+    pub default_sql: Option<String>,
+    pub comment: String,
 }
 
 #[derive(Debug, Default)]
 pub struct QueryResult {
+    pub notices: String,
     pub sets: Vec<ResultSet>,
+    /// Only UI data queries carry column provenance or a read-only reason.
+    pub grid: Option<Result<GridTarget, String>>,
     pub affected: u64,
     pub elapsed: Duration,
     pub truncated: bool,
@@ -93,19 +165,90 @@ pub struct QueryResult {
 #[derive(Debug, Default)]
 pub struct ResultSet {
     pub columns: Vec<String>,
+    /// PostgreSQL type names in projection order, when available.
+    pub column_types: Vec<String>,
+    /// Physical constraints, independent of the key chosen for saving edits.
+    pub column_keys: Vec<ColumnKeys>,
     pub rows: Vec<Vec<Option<String>>>,
+}
+
+#[derive(Debug, Default)]
+pub struct ColumnKeys {
+    pub primary: bool,
+    pub references: Vec<ForeignReference>,
+}
+
+#[derive(Debug)]
+pub struct ForeignReference {
+    pub oid: u32,
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridTarget {
+    pub oid: u32,
+    pub schema: String,
+    pub table: String,
+    /// Ordered like the projection. Names here are physical, not aliases.
+    pub columns: Vec<GridColumn>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GridColumn {
+    pub name: String,
+    pub attnum: i16,
+    pub key: bool,
+    pub generated: bool,
+    pub defaulted: bool,
+    pub data_type: String,
+    pub nullable: bool,
+}
+
+#[derive(Debug)]
+pub struct GridBatch {
+    pub target: GridTarget,
+    pub changes: Vec<GridChange>,
+}
+
+/// An absent field on insert requests DEFAULT. An explicit None means SQL NULL.
+#[derive(Debug)]
+pub enum GridChange {
+    Insert {
+        values: Vec<(usize, Option<String>)>,
+    },
+    Update {
+        original: Vec<Option<String>>,
+        values: Vec<(usize, Option<String>)>,
+    },
+    Delete {
+        original: Vec<Option<String>>,
+    },
+}
+
+#[derive(Debug)]
+pub struct GridSaved {
+    pub rows: Vec<Option<Vec<Option<String>>>>,
+    pub in_transaction: bool,
 }
 
 pub enum Command {
     LoadCatalog,
+    ListDatabases,
     Execute(String),
+    GridQuery(String),
+    SaveGrid(GridBatch),
 }
 
 #[derive(Debug)]
 pub enum Event {
     Connected(ServerInfo),
+    Databases(Vec<String>),
     Catalog(Catalog),
     Finished(QueryResult),
+    GridSaved(GridSaved),
+    GridSaveUncertain(String),
     Error(String),
     Disconnected(String),
 }

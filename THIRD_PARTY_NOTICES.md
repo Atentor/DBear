@@ -2,7 +2,7 @@
 
 ## Ícones Lucide
 
-O RestGO DBAdmin incorpora a fonte `lucide.ttf` fornecida pela biblioteca
+O DBear incorpora a fonte `lucide.ttf` fornecida pela biblioteca
 [lucide-icons 1.96.0](https://crates.io/crates/lucide-icons/1.96.0) de WhySoBad.
 O código Rust usa a constante `LUCIDE_FONT_BYTES` e as definições de ícones da
 biblioteca, cuja licença declarada é `MIT AND ISC`.

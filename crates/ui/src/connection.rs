@@ -1,11 +1,13 @@
-use crate::{Kind, action, glyph, palette, tool};
+use crate::{ACTION_HEIGHT, Kind, action, dialog, dialog_body_height, glyph, palette, tool};
 use database::{Profile, TlsMode};
-use egui::{Color32, Frame, RichText, TextEdit, Ui, vec2};
+use egui::{RichText, TextEdit, Ui, vec2};
 use theme::{Icon, bold};
+use zeroize::Zeroize;
 
 pub enum ConnectAction {
     Cancel,
     Test(Profile),
+    ListDatabases(Profile),
     Connect(Profile),
     PickCa,
 }
@@ -15,21 +17,88 @@ pub struct ConnectionForm {
     port: String,
     pub password: String,
     pub remember: bool,
+    pub remember_password: bool,
     pub status: Option<Result<String, String>>,
+    pub available_databases: Option<Vec<String>>,
+    // Keep the original binding separate from the editable connection parameters.
+    saved_profile: Option<Profile>,
     focus: bool,
     show_password: bool,
 }
 
+impl Drop for ConnectionForm {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+fn hba_rejection(message: &str) -> bool {
+    message.starts_with("[28000]") && message.contains("pg_hba.conf")
+}
+
+fn certificate_hint(message: &str) -> Option<&'static str> {
+    let (_, reason) = message.split_once("invalid peer certificate: ")?;
+    match reason {
+        reason if reason.contains("CaUsedAsEndEntity") => Some(
+            "O servidor apresentou um certificado de CA. O primeiro certificado da cadeia deve identificar o servidor (CA:FALSE).",
+        ),
+        "UnknownIssuer" => Some(
+            "Emissor desconhecido. Confira os certificados intermediários no servidor. Se a CA for privada, selecione o arquivo PEM da CA.",
+        ),
+        _ => None,
+    }
+}
+
 impl ConnectionForm {
-    pub fn new(profile: Profile, remember: bool) -> Self {
+    pub fn new(mut profile: Profile, remember: bool) -> Self {
+        let saved_profile = profile.credential_id.as_ref().map(|_| profile.clone());
+        profile.credential_id = None;
         Self {
             port: profile.port.to_string(),
+            remember_password: cfg!(windows) && remember && saved_profile.is_some(),
+            saved_profile,
             profile,
             password: String::new(),
             remember,
             status: None,
+            available_databases: None,
             focus: true,
             show_password: false,
+        }
+    }
+
+    /// Reuse the vault entry only while the original destination and TLS policy match.
+    fn saved_reference(&self) -> Option<&str> {
+        let saved = self.saved_profile.as_ref()?;
+        let draft = &self.profile;
+        if saved.host == draft.host.trim()
+            && Some(saved.port) == self.port.trim().parse::<u16>().ok()
+            && saved.database == draft.database
+            && saved.user == draft.user
+            && saved.tls == draft.tls
+            && saved.ca_file == draft.ca_file.trim()
+        {
+            saved.credential_id.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn using_saved_password(&self) -> bool {
+        self.password.is_empty() && self.saved_reference().is_some()
+    }
+
+    pub fn saved_password_unavailable(&mut self, message: String) {
+        self.saved_profile = None;
+        self.show_password = false;
+        self.status = Some(Err(message));
+    }
+
+    fn set_tls(&mut self, mode: TlsMode) {
+        if mode != self.profile.tls {
+            self.profile.tls = mode;
+            self.available_databases = None;
+            self.status = None;
         }
     }
 
@@ -43,6 +112,9 @@ impl ConnectionForm {
             .filter(|port| *port > 0)
             .ok_or("Informe uma porta de 1 a 65535.")?;
         p.host = p.host.trim().to_string();
+        if p.show_all_databases && p.database.trim().is_empty() {
+            p.database = "postgres".into();
+        }
         if p.host.is_empty() || p.database.trim().is_empty() || p.user.trim().is_empty() {
             return Err("Informe host, banco de dados e usuário.".into());
         }
@@ -53,45 +125,49 @@ impl ConnectionForm {
         if p.name.is_empty() {
             p.name = format!("{} · {}", p.database, p.host);
         }
-        p.ca_file = p.ca_file.trim().to_string();
+        if p.tls == TlsMode::Require {
+            p.ca_file.clear();
+        } else {
+            p.ca_file = p.ca_file.trim().to_string();
+        }
+        p.credential_id = self.saved_reference().map(str::to_owned);
         Ok(p)
     }
 
     pub fn show(&mut self, ctx: &egui::Context, busy: bool) -> Option<ConnectAction> {
         let mut act = None;
-        let modal = egui::Modal::new(egui::Id::unique("connect"))
-            .frame(
-                Frame::popup(&ctx.global_style())
-                    .inner_margin(22)
-                    .corner_radius(12),
-            )
-            .backdrop_color(Color32::from_black_alpha(90))
-            .show(ctx, |ui| {
-                let p = palette(ui);
-                ui.set_width(444.);
-                ui.spacing_mut().item_spacing = vec2(10., 8.);
-                ui.horizontal(|ui| {
-                    let (r, _) = ui.allocate_exact_size(vec2(38., 38.), egui::Sense::hover());
-                    ui.painter().rect_filled(r, 9, p.tint);
-                    glyph(ui, r.center(), Icon::Database, 21., p.accent);
-                    ui.vertical(|ui| {
-                        ui.spacing_mut().item_spacing.y = 1.;
-                        ui.label(RichText::new("Conexão PostgreSQL").font(bold(19.)));
-                        ui.label(
-                            RichText::new("Use as credenciais do banco no RestGo.")
-                                .size(13.)
-                                .color(p.muted),
-                        );
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if tool(ui, Icon::X, "Fechar") {
-                            act = Some(ConnectAction::Cancel)
-                        }
-                    });
+        let short_window = ctx.content_rect().height() < 600.;
+        let id = egui::Id::unique("connect");
+        let modal = dialog(ctx, id, 560., |ui| {
+            let p = palette(ui);
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(32., 32.), egui::Sense::hover());
+                ui.painter().rect_filled(r, 6, p.tint);
+                glyph(ui, r.center(), Icon::Database, 16., p.accent);
+                ui.label(RichText::new("Conexão PostgreSQL").font(bold(20.)));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if tool(ui, Icon::X, "Fechar") {
+                        act = Some(ConnectAction::Cancel)
+                    }
                 });
-                ui.add_space(3.);
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() - 170.).max(190.))
+            });
+            let feedback_height = match self.status {
+                Some(Err(_)) => {
+                    if short_window {
+                        82.
+                    } else {
+                        120.
+                    }
+                }
+                _ if self.status.is_some() || busy => 32.,
+                _ => 0.,
+            };
+            let mut body_height = dialog_body_height(ctx);
+            if feedback_height > 0. {
+                body_height -= feedback_height + ui.spacing().item_spacing.y;
+            }
+            egui::ScrollArea::vertical()
+                    .max_height(body_height.max(1.))
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
@@ -103,41 +179,43 @@ impl ConnectionForm {
                                 "Nome da conexão",
                                 &mut self.profile.name,
                                 "Ex. Produção",
-                                false,
                             );
                             if focus && !edit {
                                 a.request_focus();
                             }
-                            changed |= a.changed();
+                            if a.changed() {
+                                self.status = None;
+                            }
                             ui.horizontal(|ui| {
-                                let width = ui.available_width();
+                                let width = ui.available_width() - ui.spacing().item_spacing.x;
+                                let port_width = 96.;
                                 ui.vertical(|ui| {
-                                    ui.set_width(width - 105.);
+                                    ui.set_width(width - port_width);
                                     changed |= field(
                                         ui,
                                         "Host",
                                         &mut self.profile.host,
                                         "Servidor ou endereço IP",
-                                        false,
                                     )
                                     .changed();
                                 });
                                 ui.vertical(|ui| {
-                                    ui.set_width(95.);
+                                    ui.set_width(port_width);
                                     changed |=
-                                        field(ui, "Porta", &mut self.port, "5432", false).changed();
+                                        field(ui, "Porta", &mut self.port, "5432").changed();
                                 });
                             });
+                            ui.separator();
+                            ui.label(RichText::new("Acesso ao banco").font(bold(15.)));
                             ui.horizontal(|ui| {
-                                let width = (ui.available_width() - 10.) / 2.;
+                                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
                                 ui.vertical(|ui| {
                                     ui.set_width(width);
                                     changed |= field(
                                         ui,
                                         "Banco de dados",
                                         &mut self.profile.database,
-                                        "Nome do banco",
-                                        false,
+                                        if self.profile.show_all_databases { "Padrão: postgres" } else { "Nome do banco" },
                                     )
                                     .changed();
                                 });
@@ -148,74 +226,108 @@ impl ConnectionForm {
                                         "Usuário",
                                         &mut self.profile.user,
                                         "Usuário PostgreSQL",
-                                        false,
                                     )
                                     .changed();
                                 });
                             });
-                            ui.horizontal(|ui| {
-                                let w = ui.available_width() - 42.;
-                                ui.vertical(|ui| {
-                                    ui.set_width(w);
-                                    let resp = field(
-                                        ui,
-                                        "Senha",
-                                        &mut self.password,
-                                        "Senha do banco",
-                                        !self.show_password,
-                                    );
-                                    if focus && edit {
-                                        resp.request_focus();
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.checkbox(&mut self.profile.show_all_databases, "Exibir todos os bancos de dados").changed() {
+                                    self.status = None;
+                                    self.available_databases = None;
+                                }
+                                if self.profile.show_all_databases
+                                    && action(ui, Icon::List, "Listar bancos", Kind::Outline)
+                                        .on_hover_text("Consultar os bancos disponíveis com o usuário e a senha informados.")
+                                        .clicked()
+                                {
+                                    match self.validated() {
+                                        Ok(profile) => act = Some(ConnectAction::ListDatabases(profile)),
+                                        Err(error) => self.status = Some(Err(error)),
                                     }
-                                    changed |= resp.changed();
-                                });
-                                if tool(
-                                    ui,
-                                    if self.show_password {
-                                        Icon::EyeOff
-                                    } else {
-                                        Icon::Eye
-                                    },
-                                    "Mostrar ou ocultar senha",
-                                ) {
-                                    self.show_password = !self.show_password;
                                 }
                             });
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("TLS").font(bold(13.)));
-                                changed |= ui
-                                    .radio_value(
-                                        &mut self.profile.tls,
-                                        TlsMode::VerifyFull,
-                                        "Verificar certificado e host",
-                                    )
-                                    .changed();
-                                changed |= ui
-                                    .radio_value(
-                                        &mut self.profile.tls,
-                                        TlsMode::Disable,
-                                        "Desativado",
-                                    )
-                                    .changed();
+                            if let Some(names) = &self.available_databases {
+                                if names.is_empty() {
+                                    ui.label("Nenhum banco disponível para este usuário.");
+                                } else {
+                                    egui::ComboBox::from_id_salt("available-databases")
+                                        .selected_text("Selecionar banco de dados…")
+                                        .width(ui.available_width())
+                                        .show_ui(ui, |ui| {
+                                            for name in names {
+                                                if ui.selectable_value(&mut self.profile.database, name.clone(), name).clicked() {
+                                                    self.status = None;
+                                                }
+                                            }
+                                        });
+                                }
+                            }
+                            let saved = self.using_saved_password();
+                            if saved {
+                                self.show_password = false;
+                            }
+                            let eye = if self.show_password { Icon::EyeOff } else { Icon::Eye };
+                            // The mask is only visual. It is never sent to PostgreSQL or written to the vault.
+                            let hint = if saved {
+                                RichText::new("••••••••••••").color(p.text)
+                            } else {
+                                RichText::new("Senha do banco")
+                            };
+                            let (resp, toggle) = labeled_input(
+                                ui,
+                                if saved { "Senha · salva no Windows" } else { "Senha" },
+                                TextEdit::singleline(&mut self.password)
+                                    .password(!self.show_password)
+                                    .hint_text(hint),
+                                (!saved).then_some((eye, "Mostrar ou ocultar senha")),
+                            );
+                            // Do not retain a previous dialog's password in egui's undo history.
+                            if let Some(mut state) = TextEdit::load_state(ui.ctx(), resp.id) {
+                                state.clear_undoer();
+                                state.store(ui.ctx(), resp.id);
+                            }
+                            if focus && edit {
+                                resp.request_focus();
+                            }
+                            if resp.changed() {
+                                self.status = None;
+                                self.available_databases = None;
+                            }
+                            if saved {
+                                resp.on_hover_text("A senha salva será usada automaticamente. Digite uma nova para substituí-la ao conectar.");
+                            }
+                            if toggle {
+                                self.show_password = !self.show_password;
+                            }
+                            let mut tls = self.profile.tls;
+                            ui.separator();
+                            ui.label(RichText::new("Segurança da conexão (TLS)").font(bold(15.)));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.radio_value(&mut tls, TlsMode::VerifyFull, "Verificar certificado e host")
+                                    .on_hover_text("verify-full · Exige TLS e verifica a identidade do servidor.");
+                                ui.radio_value(&mut tls, TlsMode::Require, "Exigir criptografia")
+                                    .on_hover_text("require · Exige TLS sem validar a CA ou o nome do servidor.");
+                                ui.radio_value(&mut tls, TlsMode::Disable, "Desativado")
+                                    .on_hover_text("disable · Conecta sem TLS.");
                             });
+                            self.set_tls(tls);
                             if self.profile.tls == TlsMode::VerifyFull {
-                                ui.horizontal(|ui| {
-                                    let w = ui.available_width() - 42.;
-                                    ui.vertical(|ui| {
-                                        ui.set_width(w);
-                                        changed |= field(
-                                            ui,
-                                            "Certificado CA opcional",
-                                            &mut self.profile.ca_file,
-                                            "Usar certificados do sistema",
-                                            false,
-                                        )
-                                        .changed();
-                                    });
-                                    if tool(ui, Icon::FolderOpen, "Selecionar arquivo PEM") {
-                                        act = Some(ConnectAction::PickCa);
-                                    }
-                                });
+                                let (resp, browse) = labeled_input(
+                                    ui,
+                                    "Certificado CA opcional",
+                                    TextEdit::singleline(&mut self.profile.ca_file)
+                                        .hint_text("Usar certificados do sistema"),
+                                    Some((Icon::FolderOpen, "Selecionar arquivo PEM")),
+                                );
+                                changed |= resp.changed();
+                                if browse {
+                                    act = Some(ConnectAction::PickCa);
+                                }
+                            } else if self.profile.tls == TlsMode::Require {
+                                ui.colored_label(
+                                    p.warning,
+                                    "Tráfego criptografado. A identidade do servidor não será verificada.",
+                                );
                             } else {
                                 ui.colored_label(
                                     p.warning,
@@ -224,53 +336,73 @@ impl ConnectionForm {
                             }
                             if changed {
                                 self.status = None;
+                                self.available_databases = None;
                             }
-                            ui.checkbox(
-                                &mut self.remember,
-                                "Salvar perfil neste computador, sem a senha",
-                            );
-                        });
-                        if busy {
+                            ui.separator();
                             ui.horizontal(|ui| {
-                                ui.spinner();
-                                ui.label("Conectando ao PostgreSQL…");
+                                ui.checkbox(&mut self.remember, "Salvar perfil");
+                                if !self.remember {
+                                    self.remember_password = false;
+                                }
+                                #[cfg(windows)]
+                                ui.add_enabled(
+                                    self.remember,
+                                    egui::Checkbox::new(&mut self.remember_password, "Salvar senha"),
+                                )
+                                .on_hover_text("Guarda a senha no Gerenciador de Credenciais do Windows após conectar. Testar não salva alterações.");
                             });
-                        } else if let Some(status) = &self.status {
-                            match status {
-                                Ok(ok) => ui.colored_label(p.accent, ok),
-                                Err(err) => ui.colored_label(p.danger, err),
-                            };
-                        }
+                            if cfg!(windows) && self.saved_profile.is_some() && !self.remember_password {
+                                ui.colored_label(p.muted,"Ao conectar, a senha salva será removida.");
+                            } else if self.saved_profile.is_some() && self.saved_reference().is_none() && self.password.is_empty() {
+                                ui.colored_label(p.muted,"O destino ou o TLS mudou. Digite a senha para esta conexão.");
+                            }
+                        });
                     });
-                ui.separator();
+            if busy {
                 ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Conectando ao PostgreSQL…");
+                });
+            } else if let Some(status) = &self.status {
+                let enable_tls = egui::ScrollArea::vertical()
+                    .id_salt("connection-status")
+                    .max_height(feedback_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| feedback(ui, status, self.profile.tls))
+                    .inner;
+                if enable_tls {
+                    self.set_tls(TlsMode::VerifyFull);
+                }
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.add_enabled_ui(!busy, |ui| {
+                    if action(ui, Icon::Cable, "Testar", Kind::Outline).clicked() {
+                        match self.validated() {
+                            Ok(p) => act = Some(ConnectAction::Test(p)),
+                            Err(e) => self.status = Some(Err(e)),
+                        }
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add_enabled_ui(!busy, |ui| {
-                        if action(ui, Icon::Cable, "Testar", Kind::Outline).clicked() {
+                        if action(ui, Icon::Plug, "Conectar", Kind::Primary).clicked()
+                            || (!busy
+                                && act.is_none()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        {
                             match self.validated() {
-                                Ok(p) => act = Some(ConnectAction::Test(p)),
+                                Ok(p) => act = Some(ConnectAction::Connect(p)),
                                 Err(e) => self.status = Some(Err(e)),
                             }
                         }
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_enabled_ui(!busy, |ui| {
-                            if action(ui, Icon::Plug, "Conectar", Kind::Primary).clicked()
-                                || (!busy
-                                    && act.is_none()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            {
-                                match self.validated() {
-                                    Ok(p) => act = Some(ConnectAction::Connect(p)),
-                                    Err(e) => self.status = Some(Err(e)),
-                                }
-                            }
-                        });
-                        if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
-                            act = Some(ConnectAction::Cancel);
-                        }
-                    });
+                    if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                        act = Some(ConnectAction::Cancel);
+                    }
                 });
             });
+        });
         if modal.should_close() {
             return Some(ConnectAction::Cancel);
         }
@@ -278,23 +410,73 @@ impl ConnectionForm {
     }
 }
 
-fn field(
+fn feedback(ui: &mut Ui, status: &Result<String, String>, tls: TlsMode) -> bool {
+    let p = palette(ui);
+    let mut enable = false;
+    match status {
+        Ok(ok) => {
+            ui.colored_label(p.accent, ok);
+        }
+        Err(err) if hba_rejection(err) => {
+            if tls == TlsMode::Disable {
+                ui.horizontal(|ui| {
+                    ui.colored_label(p.danger, "O PostgreSQL recusou a conexão sem TLS.");
+                    enable = ui
+                        .button("Ativar TLS")
+                        .on_hover_text("Verificar certificado e host")
+                        .clicked();
+                });
+            } else {
+                ui.colored_label(p.danger,"Acesso recusado. Confira o banco, o usuário e a rede de origem autorizada no servidor.");
+            }
+            ui.collapsing("Detalhes do servidor", |ui| {
+                ui.label(err);
+            });
+        }
+        Err(err) if let Some(hint) = certificate_hint(err) => {
+            ui.colored_label(p.danger, hint);
+            ui.collapsing("Detalhes do TLS", |ui| {
+                ui.label(err);
+            });
+        }
+        Err(err) if err.contains("error performing TLS handshake: server does not support TLS") => {
+            ui.colored_label(p.danger, "O servidor não aceita TLS nesta porta. A conexão exige criptografia e foi interrompida.");
+        }
+        Err(err) => {
+            ui.colored_label(p.danger, err);
+        }
+    }
+    enable
+}
+
+fn field(ui: &mut Ui, label: &str, value: &mut String, hint: &str) -> egui::Response {
+    labeled_input(ui, label, TextEdit::singleline(value).hint_text(hint), None).0
+}
+
+fn labeled_input(
     ui: &mut Ui,
     label: &str,
-    value: &mut String,
-    hint: &str,
-    password: bool,
-) -> egui::Response {
+    edit: TextEdit<'_>,
+    button: Option<(Icon, &str)>,
+) -> (egui::Response, bool) {
     ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.;
+        ui.spacing_mut().item_spacing.y = 4.;
         ui.label(RichText::new(label).font(bold(13.)));
-        ui.add(
-            TextEdit::singleline(value)
-                .password(password)
-                .hint_text(hint)
-                .margin(egui::Margin::symmetric(9, 7))
-                .desired_width(f32::INFINITY),
-        )
+        let edit = edit
+            .margin(egui::Margin::symmetric(10, 7))
+            .desired_width(f32::INFINITY);
+        if let Some((icon, hint)) = button {
+            ui.horizontal(|ui| {
+                let width = ui.available_width() - ACTION_HEIGHT - ui.spacing().item_spacing.x;
+                (
+                    ui.add_sized([width, ACTION_HEIGHT], edit),
+                    tool(ui, icon, hint),
+                )
+            })
+            .inner
+        } else {
+            (ui.add(edit), false)
+        }
     })
     .inner
 }
@@ -302,6 +484,183 @@ fn field(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn small_window_keeps_feedback_and_actions_visible_while_scrolling_the_form() {
+        use egui::{Event, MouseWheelUnit, Pos2, RawInput, Rect, Shape};
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 550.));
+        let mut form = ConnectionForm::new(Profile::default(), true);
+        let message = "Informe os dados da conexão.";
+        form.status = Some(Err(message.into()));
+        let mut render = |events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    form.show(ui.ctx(), false);
+                },
+            )
+        };
+        let visible = |out: &egui::FullOutput, label| {
+            out.shapes.iter().any(|s| {
+                let Shape::Text(t) = &s.shape else {
+                    return false;
+                };
+                let rect = Rect::from_min_size(t.pos, t.galley.size());
+                t.galley.text() == label && s.clip_rect.intersect(screen).contains_rect(rect)
+            })
+        };
+        render(vec![]).drop_without_applying_deltas();
+        let first = render(vec![]);
+        for label in ["Nome da conexão", message, "Cancelar", "Testar", "Conectar"] {
+            assert!(visible(&first, label), "{label}");
+        }
+        first.drop_without_applying_deltas();
+
+        let mut at_bottom = false;
+        for _ in 0..24 {
+            let out = render(vec![
+                Event::PointerMoved(screen.center()),
+                Event::MouseWheel {
+                    unit: MouseWheelUnit::Point,
+                    source: egui::MouseWheelSource::Unknown,
+                    delta: vec2(0., -100.),
+                    modifiers: Default::default(),
+                    phase: egui::TouchPhase::Move,
+                },
+            ]);
+            at_bottom = visible(&out, "Salvar perfil");
+            assert!(visible(&out, message) && visible(&out, "Conectar"));
+            out.drop_without_applying_deltas();
+            if at_bottom {
+                break;
+            }
+        }
+        assert!(at_bottom);
+    }
+
+    #[test]
+    fn distinguishes_a_ca_used_as_server_from_an_untrusted_issuer() {
+        let prefix =
+            "Falha no PostgreSQL. error performing TLS handshake: invalid peer certificate: ";
+        let ca_as_server = format!("{prefix}Other(OtherError(CaUsedAsEndEntity))");
+        assert!(
+            certificate_hint(&ca_as_server)
+                .unwrap()
+                .contains("CA:FALSE")
+        );
+        assert!(
+            certificate_hint(&format!("{prefix}UnknownIssuer"))
+                .unwrap()
+                .contains("PEM")
+        );
+        assert!(certificate_hint(&format!("{prefix}NotValidForName")).is_none());
+        assert!(certificate_hint("[28P01] FATAL: password authentication failed").is_none());
+    }
+
+    #[test]
+    fn new_profiles_do_not_save_passwords_by_default() {
+        let form = ConnectionForm::new(Profile::default(), true);
+        assert!(!form.remember_password);
+        assert!(!form.using_saved_password());
+    }
+
+    #[test]
+    fn discovery_defaults_only_an_unspecified_database_to_postgres() {
+        let mut form = ConnectionForm::new(
+            Profile {
+                host: "localhost".into(),
+                user: "leitor".into(),
+                ..Default::default()
+            },
+            true,
+        );
+        assert!(form.validated().is_err());
+        form.profile.show_all_databases = true;
+        assert_eq!(form.validated().unwrap().database, "postgres");
+        form.profile.database = "Loja Sul".into();
+        assert_eq!(form.validated().unwrap().database, "Loja Sul");
+    }
+
+    #[test]
+    fn hba_rejection_is_distinct_from_password_failure() {
+        assert!(hba_rejection(
+            "[28000] FATAL: pg_hba.conf rejects connection for host, no encryption"
+        ));
+        assert!(!hba_rejection(
+            "[28P01] FATAL: password authentication failed"
+        ));
+    }
+
+    fn saved_form() -> ConnectionForm {
+        ConnectionForm::new(
+            Profile {
+                host: "db.example.org".into(),
+                database: "loja".into(),
+                user: "teste".into(),
+                credential_id: Some("ref".into()),
+                ca_file: "root.pem".into(),
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn require_is_explicit_and_does_not_reuse_a_verified_password_or_ca() {
+        let mut form = saved_form();
+        form.status = Some(Err("certificate error".into()));
+        form.set_tls(TlsMode::Require);
+        let profile = form.validated().unwrap();
+        assert_eq!(profile.tls, TlsMode::Require);
+        assert!(profile.credential_id.is_none() && !form.using_saved_password());
+        assert!(profile.ca_file.is_empty() && form.status.is_none());
+        form.set_tls(TlsMode::VerifyFull);
+        assert_eq!(form.remember_password, cfg!(windows));
+        assert!(form.using_saved_password());
+        assert_eq!(form.validated().unwrap().ca_file, "root.pem");
+    }
+
+    #[test]
+    fn reversible_edits_restore_only_the_matching_credential() {
+        let mut form = saved_form();
+        form.profile.name = "Novo nome".into();
+        assert!(form.using_saved_password());
+        assert!(form.password.is_empty());
+        form.profile.host.push('x');
+        assert!(form.validated().unwrap().credential_id.is_none());
+        form.profile.host.pop();
+        form.port = "5433".into();
+        assert!(!form.using_saved_password());
+        form.port = "5432".into();
+        form.profile.database.push('x');
+        assert!(!form.using_saved_password());
+        form.profile.database.pop();
+        form.profile.user.push('x');
+        assert!(!form.using_saved_password());
+        form.profile.user.pop();
+        form.profile.ca_file.push('x');
+        assert!(!form.using_saved_password());
+        form.profile.ca_file.pop();
+        assert_eq!(
+            form.validated().unwrap().credential_id.as_deref(),
+            Some("ref")
+        );
+        form.password = "replacement".into();
+        assert!(!form.using_saved_password());
+        form.password.clear();
+        assert!(form.using_saved_password());
+        form.saved_password_unavailable("indisponível".into());
+        assert!(!form.using_saved_password());
+        assert!(form.validated().unwrap().credential_id.is_none());
+        assert_eq!(form.remember_password, cfg!(windows));
+    }
     #[test]
     fn validates_address_and_preserves_identifier_case() {
         let mut form = ConnectionForm::new(

@@ -1,31 +1,175 @@
-# RestGO DBAdmin
+# DBear
 
-IDE desktop para bancos PostgreSQL 18 do RestGo. A interface, o editor, a grade e a lógica de conexão são escritos em Rust. A aplicação usa egui e eframe, a fonte de ícones Lucide, Tokio, tokio-postgres e Rustls. A conexão é feita pelo protocolo nativo do PostgreSQL.
+IDE desktop para PostgreSQL, com suporte ao PostgreSQL 18 do RestGo e a servidores independentes. A interface, o editor, a grade e a lógica de conexão são escritos em Rust. A aplicação usa egui e eframe, a fonte de ícones Lucide, Tokio, tokio-postgres e Rustls. A conexão é feita pelo protocolo nativo do PostgreSQL.
 
-![Editor do RestGO DBAdmin no Windows com dados fictícios de um PostgreSQL local](docs/consulta.png)
+![Editor do DBear no Windows com dados fictícios de um PostgreSQL local](docs/consulta.png)
 
 [Tela inicial](docs/inicio.png) · [Tema escuro](docs/tema-escuro.png)
 
 ## Executar no Windows
 
-Use Rust estável 1.95 ou mais recente com o alvo MSVC e as ferramentas de compilação do Visual Studio para Windows. Na raiz deste repositório, execute `cargo run --locked` para desenvolvimento.
+Para compilar, use Rust estável 1.95 ou mais recente com o alvo MSVC e as ferramentas de compilação do Visual Studio para Windows. Na raiz deste repositório, execute `cargo run --locked` para desenvolvimento.
 
 Para gerar o executável local otimizado, use PowerShell.
 
 ```powershell
 cargo build --release --locked
-.\target\release\restgo-dbadmin.exe
+.\target\release\DBear.exe
 ```
 
-Os ícones ficam incorporados ao executável. No Windows, a interface usa Segoe UI e Consolas quando disponíveis. O aplicativo não requer Node.js, WebView, Java, AWP ou instalação local do servidor PostgreSQL. Consulte os [avisos de licença dos ícones](THIRD_PARTY_NOTICES.md).
+**Para executar em outro computador com Windows x64**, copie `target\release\DBear.exe`. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável no alvo `x86_64-pc-windows-msvc`. O aplicativo usa as bibliotecas do próprio Windows e dispensa a instalação do Visual C++ Redistributable e do Rust. Somente [backup e restauração](#reindexar-gerar-e-restaurar-backups) precisam dos utilitários de linha de comando do PostgreSQL.
 
-## Conectar ao RestGo
+O aplicativo usa Segoe UI e Consolas quando disponíveis e dispensa Node.js, WebView, Java, AWP e servidor PostgreSQL local. Se a verificação do servidor depender de uma CA privada ausente no sistema, disponibilize também o certificado PEM no computador de destino.
 
-1. No painel do RestGo, obtenha o **host externo**, a **porta externa**, o nome do **banco**, o **usuário**, a **senha** e o modo **TLS PostgreSQL**. O acesso direto precisa estar habilitado para a rede do cliente.
+A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de licença dos ícones](THIRD_PARTY_NOTICES.md).
+
+## Conectar ao PostgreSQL
+
+1. Obtenha o host, a porta, o banco, o usuário, a senha e o modo TLS com o administrador do PostgreSQL ou no painel do RestGo. O acesso direto precisa estar habilitado para a rede do cliente.
 2. Em **Nova conexão**, informe o DNS ou IP e a porta do PostgreSQL. Use o nome real do banco provisionado. A porta HTTP, o slug da API e a credencial Master não servem para essa conexão.
-3. Mantenha **Verificar certificado e host** para validar a cadeia e o nome do servidor. Para uma autoridade certificadora privada, selecione o arquivo PEM da CA. O modo **Desativado** envia tráfego sem criptografia e deve ficar restrito a ambientes de teste ou redes internas confiáveis configuradas para esse modo.
-4. **Testar** abre uma conexão temporária. **Conectar** inicia a sessão e carrega o catálogo. Marque **Salvar perfil** para guardar os dados da conexão sem a senha. O arquivo de preferências no Windows fica em `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\config\settings.json`.
-5. Expanda um schema e clique na tabela para ver colunas, tipos e chaves primárias. Clique duas vezes na tabela para abrir e executar uma prévia de até 200 linhas. O menu de contexto permite copiar o nome qualificado. Atualize o catálogo após alterar a estrutura.
+3. Escolha o modo TLS conforme a política do servidor. A opção padrão é **Verificar certificado e host**.
+4. **Testar** abre uma conexão temporária sem alterar o perfil ou a senha. **Conectar** inicia a sessão e carrega o catálogo. **Salvar perfil** guarda os parâmetros da conexão. No Windows, marque também **Salvar senha** se quiser reutilizá-la nas próximas conexões.
+5. No Explorador, siga **Bancos de dados → banco do perfil → Esquemas → esquema → Tabelas**. Clique uma vez para expandir a estrutura ou duas vezes para abrir a tabela em uma aba. O tamanho inclui índices e armazenamento auxiliar.
+6. Busque objetos e colunas pelo nome. Em **Administrar**, consulte as sessões e os bloqueios do banco. O botão de atualização do Explorador recarrega o catálogo do perfil.
+
+Para navegar por vários bancos, marque **Exibir todos os bancos de dados** em **Acesso ao banco**. Preencha o usuário e a senha e clique em **Listar bancos** para escolher o banco inicial, ou clique em **Conectar** para ver a lista no Explorador. Com a opção marcada, o campo de banco vazio usa `postgres` para o primeiro acesso. Se o usuário só puder entrar em outro banco, informe esse nome.
+
+O Explorador lista os bancos que aceitam conexões e para os quais o usuário tem a permissão `CONNECT`, excluindo os bancos modelo. Clique em **Abrir** ao lado do banco desejado. O DBear reutiliza um perfil compatível ou abre o formulário com o novo destino preenchido. Nesse caso, informe a senha e marque **Salvar perfil** se quiser guardá-lo. As abas já abertas continuam vinculadas ao banco de origem.
+
+### Abas de objetos
+
+Clique duas vezes ou pressione **Enter** no objeto selecionado. A aba fica ao lado dos scripts SQL. Reabrir o mesmo objeto recupera a aba e a seção selecionada. Objetos de perfis ou esquemas diferentes têm abas independentes, mesmo quando o nome é igual. Passe o mouse sobre uma aba para conferir o caminho completo.
+
+![Propriedades de uma tabela do banco de demonstração](docs/objeto.png)
+
+- **Propriedades** mostra a estrutura da tabela. Escolha uma seção para ver colunas, restrições, chaves estrangeiras, índices, dependências, referências, partições, triggers, regras, políticas, estatísticas, permissões ou DDL. Clique em um valor do resumo para copiá-lo.
+- **Dados** consulta as linhas em páginas de 200 e oferece a mesma [grade editável](#editar-dados-na-grade) dos resultados SQL. Em tabelas com chave primária, a consulta usa essa chave para ordenar as páginas. Sem uma ordenação determinada, as linhas podem mudar de página entre consultas.
+- **[Diagrama](docs/diagrama.png)** exibe as chaves estrangeiras diretas, tanto de entrada como de saída. Use a roda do mouse para ampliar, arraste para mover e clique duas vezes no título de outra tabela para abri-la em uma aba.
+
+As seções variam conforme o objeto. Por exemplo, um esquema lista tabelas, views, índices, sequências e rotinas. Uma função mostra parâmetros, definição e dependências. Uma coluna oferece valores, restrições e valores distintos.
+
+O menu **…** da aba oferece as ações do objeto. **F5** atualiza a seção visível. O ícone de terminal abre a consulta usada pela seção em um editor SQL, sem executá-la. Na seção **DDL**, **Abrir SQL** leva a definição para revisão. O DDL de tabelas e views é uma reconstrução parcial. Confira sequências, objetos associados e permissões antes de usá-lo.
+
+### Menu do Explorador
+
+Clique com o botão direito no objeto. As ações são vinculadas ao perfil desse objeto, mesmo quando outra aba SQL está ativa.
+
+| Seleção | Ações principais |
+| --- | --- |
+| Banco | Editor SQL, criar objetos, propriedades, tamanhos, sessões, bloqueios, parâmetros, vacuum, reindexação, backup e restauração |
+| Esquema e pastas | Listar objetos, buscar e criar objetos pela aba correspondente |
+| Tabela | Prévia de 200 linhas, contagem, colunas, scripts de leitura e escrita, análise e reindexação |
+| Coluna | Prévia de valores, valores distintos, contagem de nulos, edição, criação de índice e ajuste de obrigatoriedade quando aplicável |
+| View, índice, função e procedure | Propriedades e definição SQL. Views materializadas permitem atualizar os dados |
+| Sequência, tipo e agregado | Consultar valor, atributos ou definição conforme o objeto |
+| Restrições, triggers, políticas e regras | Propriedades e comandos de alteração vinculados à tabela |
+
+**Propriedades** e **Visualizar 200 linhas** abrem a seção correspondente na aba do objeto. Consultas avulsas, como **Contar linhas**, abrem uma aba SQL com o resultado. **Criar** usa uma aba de propriedades. A manutenção mostra o destino e o comando para confirmação dentro da aba. **Gerar SQL** continua disponível para escrever scripts. Os modelos de UPDATE e DELETE começam com `WHERE FALSE`. Substitua essa condição pelo filtro desejado.
+
+**Renomear** e **Excluir** exibem o destino e o SQL na própria aba. Confira o destino e clique em **Excluir** para confirmar. Ctrl + S não confirma exclusões. **Abrir SQL** permite revisar ou editar o comando sem executá-lo. A árvore é atualizada após o sucesso das alterações geradas pelo menu. As permissões do PostgreSQL continuam valendo. Para renomear ou excluir o banco em uso, a IDE gera o SQL. Selecione outro banco do mesmo servidor na aba, desconecte o banco de destino e só então execute.
+
+### Reindexar, gerar e restaurar backups
+
+Clique com o botão direito no **banco** no Explorador e abra **Ferramentas**.
+
+**Reindexar**, **Analisar**, **Vacuum** e **Vacuum e análise** usam `VERBOSE` no banco e nos objetos compatíveis. **Vacuum** executa a limpeza sem chamar `ANALYZE`. **Analisar** atualiza as estatísticas sem executar vacuum. Ao concluir, a aba do objeto exibe as mensagens do PostgreSQL em um painel redimensionável com opção de copiar. No editor SQL, consulte **Mensagens**. O limite é de 1 MiB por execução.
+
+- **Reindexar** abre a aba do banco com `REINDEX DATABASE`. Confira o comando e clique em **Executar** fora de uma transação. A reconstrução pode bloquear gravações. Para limitar a operação a uma tabela ou índice, use o menu desse objeto.
+- **Gerar backup…** usa [pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html). Escolha o arquivo local e selecione **Estrutura e dados**, **Só estrutura** ou **Só dados**. O formato personalizado compactado inclui apenas alterações confirmadas. O DBear grava em um arquivo temporário na mesma pasta e só substitui o destino após a conclusão.
+- **Restaurar backup…** usa [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html). Selecione um arquivo confiável em formato personalizado (`.backup` ou `.dump`), clique em **Revisar restauração** e confira o banco de destino antes de confirmar. Scripts `.sql` não são aceitos. Um backup pode executar código no servidor.
+
+Para restaurar uma cópia completa em outro banco, crie um banco vazio, conecte um perfil a ele e abra **Restaurar backup…** nesse perfil. Por padrão, a operação usa o usuário conectado como proprietário dos objetos novos e ignora as permissões do arquivo. Marque **Restaurar proprietários e permissões** se os papéis já existirem no destino e seu usuário tiver os privilégios necessários.
+
+**Excluir antes de recriar os objetos do backup** começa desmarcado. Ativar essa opção pode apagar dados atuais dos objetos recriados. Para uma cópia só de dados, prepare as tabelas antes e considere que os registros serão acrescentados. O DBear usa uma única transação e interrompe a restauração no primeiro erro. Após o sucesso, atualiza o catálogo. Use **F5** nas abas abertas para recarregar os dados. Se cancelar a restauração ou perder a conexão, confira o banco antes de repetir.
+
+#### Configurar os utilitários
+
+No Windows x64, você pode copiar apenas `DBear.exe`. Ao abrir **Gerar backup** ou **Restaurar backup**, o DBear verifica a pasta escolhida anteriormente, `pgsql\bin` ao lado do executável, as instalações padrão do Windows e o `PATH`. Se faltar o utilitário solicitado, o DBear prepara automaticamente `pg_dump`, `pg_restore` e suas DLLs para a versão principal do servidor, do PostgreSQL 15 ao 19.
+
+O download usa o Windows PowerShell em segundo plano e mostra o progresso na janela. O DBear tenta o GitHub Releases do projeto. Se o pacote estiver indisponível, baixa apenas os trechos necessários do [arquivo oficial da EDB](https://www.enterprisedb.com/download-postgresql-binaries). No PostgreSQL 18 são cerca de 4,6 MB de transferência. O DBear confere os hashes SHA-256 incorporados ao aplicativo e as assinaturas digitais da EnterpriseDB antes de executar os utilitários.
+
+Os arquivos ficam em `%LOCALAPPDATA%\DBear\tools\postgresql\<versão>\bin`, sem alterar o `PATH`. A pasta validada pode ser reutilizada sem internet. Fechar a janela cancela o download. Se a rede bloquear o acesso, o PowerShell estiver indisponível ou a versão não tiver pacote automático, clique em **Escolher** e indique uma pasta confiável, como `C:\Program Files\PostgreSQL\18\bin`. O DBear lembra a escolha após uma operação bem-sucedida.
+
+<details>
+<summary>Preparar e testar o pacote opcional do GitHub Releases</summary>
+
+Com os utilitários instalados pelo DBear, execute `./scripts/package-pg-tools.ps1 -Major 18` no PowerShell. Para usar outra pasta de origem, acrescente `-Bin 'C:\caminho\bin'`. O script confere os arquivos descritos no [manifesto](crates/app/src/pg_tools.json) e gera `target\postgresql-tools-18.7-4\pgsql-windows-x64.zip`. A pasta indica o nome exato da tag que o aplicativo procura em `Atentor/RestGO_DBAdmin`. O script não publica arquivos. Antes de redistribuir, confira as licenças dos binários e inclua os avisos aplicáveis.
+
+Para validar o download em pastas temporárias, execute `cargo test --locked -p dbear --bin DBear pg_tools -- --include-ignored`. O teste usa a rede, confere a reutilização das cinco versões e verifica a recuperação de uma DLL alterada.
+
+</details>
+
+Conecte o perfil antes de gerar ou restaurar um backup. O DBear usa a senha salva no Windows ou, se você conectou sem salvá-la, a senha do login atual, mantida em memória até a desconexão. Cada utilitário abre outra conexão com o usuário, banco e modo TLS do perfil. Finalize as transações pendentes antes de iniciar. O DBear usa um [arquivo de senha temporário](https://www.postgresql.org/docs/18/libpq-pgpass.html) no diretório local do usuário e o remove ao terminar. A senha fica fora da linha de comando e das configurações.
+
+### Criar e editar objetos
+
+No Explorador, clique com o botão direito em **Tabelas → Criar → Tabela**. Na aba **Propriedades**, confira o perfil e o esquema, informe o nome, ajuste as colunas iniciais e use as seções à esquerda. **Salvar** ou **Ctrl + S** envia as alterações ao PostgreSQL. Depois da gravação, a mesma aba mostra a tabela criada e o Explorador é atualizado.
+
+O ponto na aba indica uma edição pendente. Você pode mudar de aba sem perder o rascunho. **Reverter** descarta a edição atual ou fecha o rascunho de um objeto novo. **Prévia SQL** mostra o comando gerado. **Abrir SQL** copia o script para outra aba sem executá-lo. Ao executar essa cópia, descarte o rascunho original para evitar aplicar a operação duas vezes.
+
+![Editor visual de tabela](docs/criar-tabela.png)
+
+- **Colunas** permite adicionar, duplicar, reordenar e remover colunas. Marque **PK** para a chave primária, **NN** para exigir um valor e **UQ** para unicidade. Marque várias colunas como PK para uma chave composta. Selecione o número da coluna para configurar tamanho, precisão, array, padrão, identidade e comentário.
+- **Restrições**, **Chaves estrangeiras**, **Índices**, **Triggers**, **Regras** e **Políticas** podem ser incluídos no rascunho da tabela. Selecione a seção, crie o item e configure suas propriedades. A criação é enviada em conjunto.
+- **Tabelas existentes** permitem criar, editar, renomear ou excluir um item por vez em **Propriedades**. Use o botão de criação da seção ou selecione uma linha e clique no lápis ou na lixeira. Também é possível dar [duplo clique no nome da coluna](docs/editar-coluna.png) para editar. Em janelas largas o editor aparece ao lado da lista, com largura ajustável. Em janelas menores ele ocupa a área da aba.
+- **Editar propriedades** oferece opções conforme o objeto, como validação de restrições, adiamento de chaves estrangeiras, execução de triggers, predicados de políticas, tablespace de índices e parâmetros de sequências. Para trocar as colunas ou as ações de uma chave estrangeira existente, recrie a chave.
+- **[Chave estrangeira](docs/criar-fk.png)** permite escolher o esquema e a tabela de destino. Confira os pares de colunas sugeridos, a ordem e as ações ao atualizar e excluir. A opção CASCADE pode alterar ou excluir registros relacionados.
+- **Trigger** permite selecionar uma função compatível, eventos, momento e execução por linha ou comando. **Atualizar data e hora** cria a função e o trigger para registrar o horário em uma coluna de data. O menu do trigger permite ativar e desativar.
+- **Editar tabela** altera nome, comentário, proprietário, tablespace e segurança em nível de linha. Confira o destino e as políticas antes de aplicar. O PostgreSQL valida privilégios e compatibilidade.
+- **Banco de dados** permite escolher proprietário, modelo, codificação, tablespace e limite de conexões. Crie o banco fora de transação e abra uma conexão para o novo banco quando precisar acessá-lo.
+- Também há abas para esquemas, views, views materializadas, tabelas estrangeiras, funções, procedures, sequências, tipos enumerados, agregados, extensões, papéis, publicações, assinaturas, triggers de evento, políticas e regras. Views podem ser montadas selecionando as colunas de uma origem. Lógica personalizada de rotinas, expressões avançadas e consultas livres usam SQL. Papéis são criados sem senha. Assinaturas usam um serviço configurado no servidor e começam desconectadas.
+
+Cada aba usa a sessão do perfil de origem. Se já existir uma transação aberta, os comandos permitidos nela dependem do seu `COMMIT` ou `ROLLBACK`. Depois de reverter, atualize o catálogo. Erros de validação e do servidor preservam o rascunho na aba. Em caso de perda da conexão durante a aplicação, verifique o resultado antes de repetir.
+
+### Tipos e valores de colunas
+
+Abra o [seletor de tipo](docs/tipos.png), digite o nome ou um apelido e pressione **Enter** para escolher o primeiro resultado. Por exemplo, `int8` encontra `bigint`, `decimal` encontra `numeric` e `bool` encontra `boolean`. A lista inclui os tipos acessíveis na conexão, como intervalos, tipos de rede, domínios, enumerações, tipos compostos e tipos de extensões instaladas. Use **F5** para atualizar o catálogo após mudanças externas.
+
+| Objetivo | Como configurar |
+|---|---|
+| Adicionar uma coluna opcional | Escolha **Sem padrão** e deixe **NN** desmarcado. |
+| Gerar um número em uma tabela que já tem chave primária | Escolha `bigint` e **Identidade · se omitido**. A chave existente é preservada. Marque **UQ** se o novo valor também precisar ser único. |
+| Definir um padrão fixo | Digite o valor sem aspas. Para um inteiro, digite um número. Em um campo de texto, deixar **Valor fixo** vazio grava uma string vazia. Para uma enumeração, escolha um dos valores do catálogo. |
+| Armazenar decimais ou horários | Em `numeric`, configure precisão e escala. Em `time`, `timestamp` e suas variantes com fuso, escolha a precisão dos segundos. |
+| Criar um vetor de valores | Marque **Array** e, se desejar, escolha **Array vazio** ou informe um valor como `{1,2,3}`. |
+| Calcular o valor com outras colunas | Escolha **Gerada · armazenada** ou **Gerada · virtual** e informe uma expressão como `quantidade * preco`. A segunda opção requer PostgreSQL 18 ou posterior e tipos nativos. |
+| Mudar o tipo de uma coluna | Marque **Alterar tipo**. Use **USING** para conversões específicas, como `codigo::integer`. Confira também se o padrão atual é compatível com o novo tipo. |
+
+O botão **Salvar** e o atalho **Ctrl + S** usam as mesmas validações. O PostgreSQL faz a verificação final de expressões, elementos de arrays, regras de domínios e compatibilidade com os dados existentes.
+
+### Modos TLS
+
+| Opção no perfil | Modo PostgreSQL | Comportamento |
+| --- | --- | --- |
+| Verificar certificado e host | `verify-full` | Exige TLS e verifica a cadeia de confiança e o nome do servidor. Aceita uma CA adicional em PEM. |
+| Exigir criptografia | `require` | Exige TLS sem verificar a identidade do servidor. Dispensa o arquivo de CA. |
+| Desativado | `disable` | Envia o tráfego sem TLS. Reserve para testes ou redes internas confiáveis. |
+
+**Exigir criptografia** protege o tráfego contra escuta passiva, mas permite que um intermediário se passe pelo servidor. Prefira **Verificar certificado e host** em redes públicas. A barra de status identifica o modo ativo. Se o servidor recusar TLS, os dois modos criptografados interrompem a conexão antes da autenticação. A IDE nunca troca de modo automaticamente.
+
+### Senha salva no Windows
+
+**Salvar senha** começa desmarcado em perfis novos. Após uma conexão bem-sucedida, a IDE grava a senha no Gerenciador de Credenciais do usuário do Windows, neste computador. Para preservar os perfis existentes, o DBear mantém a pasta e os identificadores de credenciais do RestGO DBAdmin. O arquivo `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\config\settings.json` guarda apenas uma referência à credencial junto dos parâmetros do perfil. Ao copiar o perfil para outro computador, digite a senha novamente.
+
+Com a senha salva, a IDE conecta em segundo plano ao clicar no perfil, buscar objetos no perfil selecionado, atualizar o catálogo (F5), abrir uma consulta ou executar SQL. Com apenas um perfil, a IDE já o deixa selecionado ao iniciar. Se houver vários e nenhum estiver selecionado, escolha o banco para a ação solicitada. Abrir um arquivo ou uma consulta rápida prepara o editor e a conexão. O SQL só é enviado quando você pede para executar.
+
+Para alterar os dados de um perfil desconectado, clique nele com o botão direito e escolha **Editar e conectar**. Quando a credencial está disponível, o campo exibe **Senha · salva no Windows** e uma máscara de tamanho fixo. Para substituí-la, digite a nova senha e clique em **Conectar** com **Salvar senha** marcado. **Testar** preserva a senha anterior.
+
+A senha salva só é usada quando o host, a porta, o banco, o usuário, o modo TLS e o caminho da CA coincidem com o perfil original. Se desfizer uma alteração nesses campos, a senha volta a ficar disponível. Se a credencial estiver ausente no Windows, a IDE pede a senha novamente.
+
+Para excluir a senha mesmo sem acesso ao servidor, clique com o botão direito no perfil e selecione **Esquecer senha**. Também é possível desmarcar **Salvar senha** e conectar novamente. Remover o perfil exclui a credencial associada.
+
+### Erro 28000 com `pg_hba.conf` e `no encryption`
+
+O PostgreSQL recusou a conexão sem criptografia antes de verificar a senha. Clique em **Ativar TLS**, confira o nome do servidor e clique em **Testar**. Se o servidor usar uma CA privada, informe o arquivo PEM. Se a recusa do `pg_hba.conf` persistir com TLS, confira no servidor se o IP de origem e o par de banco e usuário estão autorizados.
+
+### Erro TLS `CaUsedAsEndEntity`
+
+O serviço que atende a porta do PostgreSQL apresentou um certificado marcado como autoridade certificadora (`CA:TRUE`) para identificar o servidor. A conexão parou antes de validar a senha. Mantenha **Verificar certificado e host**. Adicionar a CA na IDE não corrige esse erro.
+
+1. No servidor, confira o primeiro certificado de `server.crt`. Ele precisa ser um certificado de servidor (`CA:FALSE`) válido para o DNS ou IP do campo **Host** no `subjectAltName` e corresponder à chave privada. Coloque os certificados intermediários depois dele, conforme a [documentação do PostgreSQL 18](https://www.postgresql.org/docs/18/ssl-tcp.html).
+2. No Compose do RestGo, confira `RESTGO_POSTGRES_TLS_CERT_SOURCE` e `RESTGO_POSTGRES_TLS_KEY_SOURCE`. Após corrigir os arquivos, recrie o serviço preservando o volume de dados. O RestGo copia o par ao iniciar. A opção de regerar o certificado do AWP atua em outro serviço.
+3. Na IDE, clique em **Testar**. Se aparecer `UnknownIssuer`, confira se o servidor envia a cadeia intermediária completa. Para uma CA privada ausente no sistema, selecione o certificado público da CA em **Certificado CA opcional**. A chave privada fica no servidor.
 
 ## Trabalhar com SQL
 
@@ -41,22 +185,72 @@ Os ícones ficam incorporados ao executável. No Windows, a interface usa Segoe 
 | Próxima aba ou aba anterior | Ctrl + Tab ou Ctrl + Shift + Tab |
 | Fechar aba | Ctrl + W |
 | Alternar explorador | Ctrl + B |
-| Atualizar catálogo selecionado | F5 |
+| Atualizar a seção da aba de objeto ou o catálogo nas demais abas | F5 |
+| Abrir ou reativar o objeto selecionado no Explorador | Enter |
+| Propriedades do objeto no Explorador | F4 |
+| Editar um item na seção da tabela | Duplo clique ou Enter sobre o nome |
+| Salvar alterações do objeto | Ctrl + S |
+| Renomear objeto | F2 |
+| Solicitar exclusão de objeto | Delete |
+| Copiar nome ou informações, quando disponíveis | Ctrl + C ou Ctrl + Shift + C |
 | Copiar célula selecionada | Ctrl + C |
 
 O editor reconhece instruções separadas por ponto e vírgula, strings, identificadores entre aspas, comentários e corpos de funções entre delimitadores como `$$`. Para comandos complexos, selecione explicitamente o trecho desejado ou execute o script completo. O editor pressupõe `standard_conforming_strings = on`.
 
 Cada conexão mantém uma única sessão do PostgreSQL. As abas vinculadas a ela compartilham transações, tabelas temporárias e parâmetros da sessão. Só uma operação pode rodar por vez nessa conexão. Para executar consultas independentes em paralelo, abra perfis diferentes. Confira o perfil no seletor antes de executar SQL.
 
-**A grade é somente leitura.** O editor aceita SQL de escrita e de administração conforme as permissões do usuário. As alterações seguem a semântica do PostgreSQL. Para revisar uma alteração antes de efetivá-la, use `BEGIN` e depois `COMMIT` ou `ROLLBACK` na mesma conexão. A desconexão encerra a sessão e desfaz transações abertas. Se a sessão cair, reconecte manualmente e confira o estado do banco antes de reenviar SQL. A IDE não repete comandos automaticamente.
+Se você pedir uma execução enquanto o perfil está desconectado e a senha estiver salva, a consulta aguarda a conexão na aba de origem. É possível cancelar antes do envio. Se a conexão falhar, a IDE descarta o pedido de execução e mantém o texto no editor. Se a sessão cair após o envio, a IDE não repete o comando. Confira o estado do banco antes de reenviar SQL. A próxima ação que precisar do banco inicia uma nova sessão.
+
+## Editar dados na grade
+
+No cabeçalho, **PK** indica uma chave primária e **FK** indica uma chave estrangeira. Uma coluna pode ter os dois indicadores. Clique no ícone de abrir ao lado da FK para acessar a tabela referenciada na mesma conexão. Se a tabela já estiver aberta, a IDE ativa a aba existente. Quando houver mais de uma referência, escolha o destino no menu.
+
+Abra **Dados** em uma tabela ou execute um `SELECT` simples de uma única tabela. Inclua todas as colunas da chave primária ou uma coluna com índice único simples e `NOT NULL`. Por exemplo, se `id` for a chave de `public.clientes`, execute o seguinte comando.
+
+```sql
+SELECT id, nome, email, ativo
+FROM public.clientes
+ORDER BY id
+LIMIT 200;
+```
+
+![Grade com uma célula alterada, uma exclusão e uma inclusão pendentes](docs/grade.png)
+
+| Ação na grade | Como usar |
+| --- | --- |
+| Editar uma célula | Duplo clique, Enter ou F2. Enter aplica à grade e Esc cancela a edição |
+| Editar texto longo | Shift + Enter ou botão do lápis. Ctrl + Enter aplica à grade |
+| Alternar booleano | Clique na caixa de seleção ou pressione Espaço |
+| Inserir ou duplicar uma linha | Insert ou botões da barra. A duplicação omite a chave e as colunas geradas |
+| Marcar uma linha para exclusão ou desmarcá-la | Delete. Em uma linha nova, a ação cancela a inclusão |
+| Definir `NULL` | Ctrl + Delete nas células que aceitam nulos |
+| Restaurar os valores selecionados | Ctrl + Z com a grade em foco |
+| Selecionar um intervalo | Arraste o mouse, use Shift + clique ou Shift + setas |
+| Selecionar linhas ou colunas | Clique ou arraste pelos números das linhas ou nomes das colunas. A seta no cabeçalho ordena |
+| Incluir ou remover itens separados | Ctrl + clique em células, números ou cabeçalhos |
+| Selecionar tudo | Clique em # ou use Ctrl + A na grade. A seleção abrange as linhas carregadas que passam pelo filtro |
+| Preencher a seleção | F2 abre uma janela para aplicar o mesmo valor. Ctrl + V cola um valor ou um bloco de tamanho compatível |
+| Exportar só a seleção | Clique com o botão direito e escolha **Exportar seleção em CSV** |
+| Copiar ou colar um bloco de planilha | Ctrl + C ou Ctrl + V. A colagem precisa caber nas células editáveis carregadas |
+| Buscar, filtrar e exportar | Ctrl + F, menu da célula e botão de download em CSV. O filtro, a ordenação e a exportação usam as linhas carregadas |
+
+Em uma seleção descontínua, a cópia e a exportação mantêm as linhas e colunas selecionadas em ordem e deixam em branco as interseções fora da seleção. A colagem preserva essas células. Para duplicar ou excluir vários registros, selecione os números das linhas e use o menu do botão direito.
+
+**Salvar** ou **Ctrl + S** abre a confirmação da grade quando há alterações pendentes. Revise o destino e as quantidades antes de confirmar. A gravação inclui todas as alterações da grade, mesmo as ocultas por filtros. **Reverter** descarta as edições locais. Para trocar de página, mudar o perfil da aba ou executar outra consulta nela, salve ou reverta as alterações primeiro.
+
+Uma nova linha mostra `DEFAULT` nos campos ainda não informados. O banco resolve esses valores ao inserir. `NULL`, texto vazio e o texto literal `NULL` são valores distintos. Campos calculados e identidades `GENERATED ALWAYS` ficam protegidos.
+
+O PostgreSQL aplica as permissões e restrições da sessão. A gravação usa parâmetros e verifica a chave e os valores originais das colunas consultadas. Se uma alteração ou exclusão não encontrar a linha esperada, o lote é revertido e as edições ficam disponíveis para revisão. Se já havia uma transação aberta, a gravação usa um ponto de salvamento e mantém a transação aberta para `COMMIT` ou `ROLLBACK`. Após um rollback, recarregue a página ou execute novamente a consulta.
+
+Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruções, views ou origem ambígua permanecem em **Somente leitura**. Passe o mouse sobre o cadeado para ver o motivo.
 
 ## Limites desta etapa
 
 - O cliente exibe até 1.000 linhas, 100 conjuntos de resultados e aproximadamente 16 MiB por execução, somados entre todos os comandos. Um aviso identifica resultados parciais. O limite de exibição não restringe a execução nem a transferência do servidor. Use filtros ou `LIMIT` para consultas grandes.
-- A ordenação pelo cabeçalho atua nas linhas recebidas. Clique duas vezes em uma célula para inspecionar o valor completo. A grade diferencia `NULL` de texto vazio.
+- Para inspecionar o valor completo de uma célula sem editá-la, escolha **Ver conteúdo** no menu do botão direito.
 - O histórico guarda na memória até 40 envios de até 256 KiB cada, incluindo comandos que falharam. O histórico e os resultados não são gravados no perfil. Scripts salvos pelo usuário contêm o texto digitado.
 - O editor envia SQL diretamente ao servidor. Metacomandos do `psql` e os fluxos interativos `COPY FROM STDIN` e `COPY TO STDOUT` não são suportados. Estes dois fluxos encerram a sessão se enviados.
-- A edição de linhas pela grade, o designer visual de tabelas e o autocomplete de catálogo ficam para as próximas etapas.
+- O autocomplete de catálogo no editor SQL fica para uma próxima etapa.
 
 ## Organização do workspace
 
@@ -67,7 +261,7 @@ Cada conexão mantém uma única sessão do PostgreSQL. As abas vinculadas a ela
 | `database`, `postgres` | Contratos, driver assíncrono, TLS, catálogo e cancelamento |
 | `explorer` | Navegação, filtro e geração de prévias SQL |
 | `sql-editor` | Edição, realce e identificação de comandos |
-| `data-grid` | Visualização virtualizada, ordenação e cópia |
+| `data-grid` | Visualização virtualizada, edição, filtros, seleção, cópia e exportação |
 | `settings` | Persistência local de perfis e tema |
 
 ## Verificação
@@ -98,7 +292,7 @@ try {
         Start-Sleep -Seconds 1
     }
     if ($LASTEXITCODE -ne 0) { throw 'PostgreSQL indisponível.' }
-    cargo test --locked -p restgo-postgres --test native -- --ignored
+    cargo test --locked -p restgo-postgres --test native --test grid -- --ignored
     if ($LASTEXITCODE -ne 0) { throw 'Falha na integração PostgreSQL.' }
     cargo run --locked --example smoke
     if ($LASTEXITCODE -ne 0) { throw 'Falha na interface nativa.' }
@@ -108,6 +302,16 @@ try {
 }
 ```
 
-O exemplo `smoke` abre a janela nativa, usa apenas loopback, executa comandos e testa o cancelamento. As capturas ficam em `target/smoke`. Para repetir em 800 × 550, defina `$env:DBADMIN_SMALL = '1'` antes de executá-lo. As imagens dessa execução ficam em `target/smoke-small`.
+Para testar reindexação, backup e restauração, dentro do bloco `try` acima, defina `$env:DBADMIN_PG_BIN = 'C:\Program Files\PostgreSQL\18\bin'` conforme a instalação local e execute `cargo test --locked -p restgo-postgres --test backup -- --ignored`. O teste cria dois bancos descartáveis e verifica os dados, os índices, o cancelamento, a preservação do arquivo anterior e a reversão de conflitos. O usuário precisa de permissão para criar bancos.
 
-Para exercitar a integração com TLS, configure um servidor de teste com certificado apropriado e execute apenas o teste `native` com `PGSSLMODE=verify-full`, `PGHOST` correspondente ao certificado e `PGSSLROOTCERT` apontando para a CA PEM. Opcionalmente, `DBADMIN_TEST_MISMATCH_HOST` indica um segundo endereço do mesmo servidor ausente no certificado para validar a rejeição.
+O exemplo `smoke` abre a janela nativa, usa apenas loopback, executa comandos e testa o cancelamento. As capturas ficam em `target/smoke`. Para testar a interface em 800 × 550 ou com a janela maximizada, defina apenas `$env:DBADMIN_SMALL = '1'` ou `$env:DBADMIN_MAXIMIZED = '1'`, respectivamente. As imagens ficam em `target/smoke-small` ou `target/smoke-maximized`.
+
+Para validar as abas de criação e edição, defina `$env:DBADMIN_TEST_DESIGN = '1'` antes de executar o exemplo `smoke` no contêiner descartável acima. O teste cria a tabela `public.cadastro_formulario`, adiciona uma coluna e um índice, verifica a recuperação após um nome duplicado e cria o banco `banco_formulario`. Também abre a edição por duplo clique, renomeia e exclui a coluna criada. Por fim, busca `int8`, tenta marcar outra chave primária, verifica o bloqueio de **Valor fixo** vazio com **Ctrl + S** e salva a coluna como `bigint` com identidade.
+
+A tabela e o banco permanecem até o descarte da instância. A conta de teste precisa de permissão para criar bancos e objetos no esquema `public`. Para testar o SQL gerado pelos editores, incluindo os tipos e arrays disponíveis no catálogo, execute `cargo test --release --locked -p dbear --bin DBear designer:: -- --include-ignored` com a mesma instância em execução.
+
+Para validar os menus, a grade e as abas, use `DBADMIN_TEST_MENUS=1` com um banco descartável que tenha uma tabela com colunas em `public` e permissão de criação no esquema. O teste edita, insere e exclui linhas em uma tabela temporária, confirma a gravação e consulta o resultado. Também abre a primeira tabela, alterna entre propriedades, dados, diagrama e DDL e abre uma coluna em outra aba. Use `DBADMIN_SMALL=1` para conferir a janela de 800 × 550. A renomeação confirmada usa uma tabela criada pelo teste em uma transação revertida. O teste nativo de `explorer` usa um esquema próprio e também reverte as alterações.
+
+Para exercitar a integração com TLS, configure um servidor de teste com certificado apropriado e execute o teste `native` com `PGSSLMODE=verify-full`, `PGHOST` correspondente ao certificado e `PGSSLROOTCERT` apontando para a CA PEM. Opcionalmente, `DBADMIN_TEST_MISMATCH_HOST` indica um segundo endereço do mesmo servidor ausente no certificado para validar a rejeição. Para testar **Exigir criptografia**, use `PGSSLMODE=require` sem configurar `PGSSLROOTCERT`. O teste confere o uso de TLS em `pg_stat_ssl`.
+
+No Windows, `cargo test --release --locked --workspace --lib --bins -- --include-ignored` também executa os testes do cofre com credenciais temporárias. Para validar a interface e o cofre juntos, use uma instância descartável em `127.0.0.1` com uma regra `hostnossl` de rejeição antes de `hostssl` e autenticação por senha. Escolha `verify-full` ou `require` conforme descrito acima, defina `DBADMIN_TEST_VAULT=1` e execute `cargo run --release --locked --example smoke`. Esse teste verifica a recusa sem TLS, a conexão automática pelo Explorador e pelos atalhos, o cancelamento antes do envio, a reconexão após encerrar a própria sessão de teste e a rejeição de senha incorreta. Use apenas credenciais fictícias.

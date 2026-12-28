@@ -1,0 +1,368 @@
+//! Opt-in PostgreSQL grid tests. All objects belong to the test worker's temporary schema.
+use database::{
+    Command, Event, GridBatch, GridChange, GridSaved, GridTarget, Profile, QueryResult, TlsMode,
+};
+use restgo_postgres::Session;
+use std::{env, sync::mpsc, time::Duration};
+
+type Row = Vec<Option<String>>;
+
+struct Worker {
+    session: Session,
+    events: mpsc::Receiver<()>,
+}
+
+impl Worker {
+    fn connect() -> Self {
+        let profile = Profile {
+            host: env::var("PGHOST").unwrap(),
+            port: env::var("PGPORT").unwrap().parse().unwrap(),
+            database: env::var("PGDATABASE").unwrap(),
+            user: env::var("PGUSER").unwrap(),
+            tls: match env::var("PGSSLMODE").as_deref() {
+                Ok("disable") => TlsMode::Disable,
+                Ok("require") => TlsMode::Require,
+                Ok("verify-full") | Err(_) => TlsMode::VerifyFull,
+                _ => panic!("PGSSLMODE must be verify-full, require or disable"),
+            },
+            ca_file: env::var("PGSSLROOTCERT").unwrap_or_default(),
+            ..Default::default()
+        };
+        let (wake, events) = mpsc::channel();
+        let session = Session::connect(profile, env::var("PGPASSWORD").unwrap(), move || {
+            let _ = wake.send(());
+        });
+        let worker = Self { session, events };
+        match worker.next() {
+            Event::Connected(_) => worker,
+            event => panic!("expected a connection, got {event:?}"),
+        }
+    }
+
+    fn next(&self) -> Event {
+        self.events.recv_timeout(Duration::from_secs(15)).unwrap();
+        self.session.try_recv().unwrap()
+    }
+
+    fn query(&self, command: Command) -> QueryResult {
+        self.session.send(command).unwrap();
+        match self.next() {
+            Event::Finished(result) => result,
+            event => panic!("expected query results, got {event:?}"),
+        }
+    }
+
+    fn execute(&self, sql: &str) -> QueryResult {
+        self.query(Command::Execute(sql.into()))
+    }
+
+    fn editable(&self, sql: &str) -> (GridTarget, Vec<Row>) {
+        let mut result = self.query(Command::GridQuery(sql.into()));
+        let target = result
+            .grid
+            .expect("missing grid metadata")
+            .expect("read-only grid");
+        assert_eq!(result.sets.len(), 1);
+        let set = result.sets.pop().unwrap();
+        assert_eq!(target.columns.len(), set.columns.len());
+        (target, set.rows)
+    }
+
+    fn save(&self, target: &GridTarget, changes: Vec<GridChange>) -> Result<GridSaved, String> {
+        self.session
+            .send(Command::SaveGrid(GridBatch {
+                target: target.clone(),
+                changes,
+            }))
+            .unwrap();
+        match self.next() {
+            Event::GridSaved(saved) => Ok(saved),
+            Event::Error(message) => Err(message),
+            event => panic!("expected save results, got {event:?}"),
+        }
+    }
+}
+
+fn cell(value: &str) -> Option<String> {
+    Some(value.to_owned())
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn grid_keys_follow_projected_origins_and_composite_references() {
+    let db = Worker::connect();
+    db.execute(
+        "CREATE TEMP TABLE parents (a int, b int, PRIMARY KEY(a,b));
+        CREATE TEMP TABLE regions (id int PRIMARY KEY);
+        CREATE TEMP TABLE children (x int, y int, code text UNIQUE NOT NULL,
+            PRIMARY KEY(x,y), FOREIGN KEY(y,x) REFERENCES parents(a,b),
+            FOREIGN KEY(y) REFERENCES regions(id))",
+    );
+    let r = db.query(Command::GridQuery(
+        "SELECT c.y AS alias, c.x, c.code, p.a, 1 AS extra
+         FROM children c JOIN parents p ON p.a = c.y"
+            .into(),
+    ));
+    let keys = &r.sets[0].column_keys;
+    assert!(keys[0].primary && keys[1].primary && keys[3].primary);
+    assert!(!keys[2].primary && !keys[4].primary);
+    assert_eq!(keys[0].references.len(), 2);
+    assert_eq!(keys[0].references[0].column, "a");
+    assert_eq!(keys[1].references[0].column, "b");
+    assert_eq!(keys[0].references[1].table, "regions");
+    assert_ne!(keys[0].references[0].oid, keys[0].references[1].oid);
+    let r = db.query(Command::GridQuery("SELECT code FROM children".into()));
+    assert!(r.grid.unwrap().unwrap().columns[0].key);
+    assert!(!r.sets[0].column_keys[0].primary);
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn grid_preserves_native_types_and_refuses_a_replaced_table() {
+    let db = Worker::connect();
+    db.execute(r#"CREATE TEMP TABLE videos (
+        id uuid PRIMARY KEY, titulo text, publico boolean,
+        duracao numeric(12,6), detalhes jsonb, tags text[], dados bytea, criado timestamptz DEFAULT now());
+        INSERT INTO videos (id,titulo,publico,duracao,detalhes,tags,dados)
+        VALUES ('22222222-2222-4444-8888-222222222222','A',true,1.25,'{}','{a,b}','\x00ff');"#);
+    let sql = "SELECT v.id, titulo AS nome, publico, duracao, detalhes, tags, dados, criado FROM pg_temp.videos v";
+    let (target, rows) = db.editable(sql);
+    assert_eq!(target.columns[1].name, "titulo");
+    let changed = db
+        .save(
+            &target,
+            vec![GridChange::Update {
+                original: rows[0].clone(),
+                values: vec![
+                    (1, cell("vídeo")),
+                    (2, cell("f")),
+                    (3, cell("918.616667")),
+                    (4, cell(r#"{"ativo":true}"#)),
+                    (5, cell("{azul,verde}")),
+                    (6, cell(r"\x00eeff")),
+                ],
+            }],
+        )
+        .unwrap();
+    let current = db.execute(sql).sets.remove(0).rows.remove(0);
+    assert_eq!(current[3], cell("918.616667"));
+    assert_eq!(changed.rows, [Some(current.clone())]);
+    db.execute("ALTER TABLE videos RENAME TO antiga; CREATE TEMP TABLE videos (LIKE antiga INCLUDING ALL); INSERT INTO videos SELECT * FROM antiga");
+    assert!(
+        db.save(
+            &target,
+            vec![GridChange::Delete {
+                original: current.clone()
+            }]
+        )
+        .is_err()
+    );
+    assert_eq!(db.execute(sql).sets[0].rows, [current]);
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn grid_crud_returns_database_values_and_distinguishes_null_from_empty() {
+    let db = Worker::connect();
+    db.execute(
+        r#"CREATE TEMP TABLE grid_items (
+            id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+            nome text NOT NULL,
+            ativo boolean NOT NULL DEFAULT true,
+            descricao text DEFAULT 'padrão',
+            "Nome final" text GENERATED ALWAYS AS (nome || '!') STORED
+        )"#,
+    );
+    let sql = "SELECT * FROM grid_items ORDER BY id";
+    let (target, empty) = db.editable(sql);
+    assert!(empty.is_empty());
+    assert_eq!(target.table, "grid_items");
+    assert!(target.columns[0].key);
+    assert!(!target.columns[1].nullable);
+    assert!(target.columns[2].defaulted);
+    assert!(target.columns[3].nullable);
+    assert!(target.columns[4].generated);
+
+    let name = "D'Ávila; $1";
+    let saved = db
+        .save(
+            &target,
+            vec![
+                GridChange::Insert {
+                    values: vec![(1, cell(name)), (3, None)],
+                },
+                GridChange::Insert {
+                    values: vec![(1, cell("Lápis"))],
+                },
+            ],
+        )
+        .unwrap();
+    assert!(!saved.in_transaction);
+    let first = vec![cell("1"), cell(name), cell("t"), None, cell("D'Ávila; $1!")];
+    let second = vec![
+        cell("2"),
+        cell("Lápis"),
+        cell("t"),
+        cell("padrão"),
+        cell("Lápis!"),
+    ];
+    assert_eq!(saved.rows, [Some(first.clone()), Some(second.clone())]);
+    assert_eq!(
+        db.execute(sql).sets[0].rows,
+        [first.clone(), second.clone()]
+    );
+
+    let saved = db
+        .save(
+            &target,
+            vec![
+                GridChange::Update {
+                    original: first,
+                    values: vec![
+                        (1, cell("Outra 'linha'")),
+                        (2, cell("false")),
+                        (3, cell("")),
+                    ],
+                },
+                GridChange::Delete { original: second },
+            ],
+        )
+        .unwrap();
+    let updated = vec![
+        cell("1"),
+        cell("Outra 'linha'"),
+        cell("f"),
+        cell(""),
+        cell("Outra 'linha'!"),
+    ];
+    assert_eq!(saved.rows, [Some(updated.clone()), None]);
+    assert_eq!(db.execute(sql).sets[0].rows, [updated]);
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn grid_requires_an_unambiguous_table_and_complete_primary_key() {
+    let db = Worker::connect();
+    let empty = db.query(Command::GridQuery(
+        "SELECT NULL::uuid AS id, NULL::boolean AS ativo, NULL::integer[] AS ids WHERE false"
+            .into(),
+    ));
+    assert!(empty.sets[0].rows.is_empty());
+    assert_eq!(empty.sets[0].column_types, ["uuid", "bool", "int4[]"]);
+    db.execute(
+        "CREATE TEMP TABLE grid_lines (loja int, id int, nota text, PRIMARY KEY (loja,id));
+         INSERT INTO grid_lines VALUES (1,1,'A'), (1,2,'B'), (2,1,'C');
+         CREATE TEMP TABLE grid_labels (id int, label text);
+         INSERT INTO grid_labels VALUES (1,'teste');",
+    );
+    for sql in [
+        "SELECT * FROM grid_labels",
+        "SELECT id, nota FROM grid_lines",
+        "SELECT a.loja, a.id, b.label FROM grid_lines a JOIN grid_labels b ON a.id = b.id",
+        "SELECT count(*) FROM grid_lines",
+    ] {
+        let result = db.query(Command::GridQuery(sql.into()));
+        assert!(!result.sets[0].rows.is_empty(), "{sql}");
+        assert_eq!(
+            result.sets[0].column_types.len(),
+            result.sets[0].columns.len(),
+            "{sql}"
+        );
+        assert!(
+            matches!(result.grid, Some(Err(ref reason)) if !reason.is_empty()),
+            "expected a read-only result for {sql}, got {:?}",
+            result.grid
+        );
+    }
+
+    let sql = "SELECT * FROM grid_lines ORDER BY loja, id";
+    let (target, rows) = db.editable(sql);
+    assert!(target.columns[0].key && target.columns[1].key);
+    assert!(!target.columns[2].key);
+    let saved = db
+        .save(
+            &target,
+            vec![
+                GridChange::Update {
+                    original: rows[0].clone(),
+                    values: vec![(2, None)],
+                },
+                GridChange::Delete {
+                    original: rows[1].clone(),
+                },
+                GridChange::Insert {
+                    values: vec![(0, cell("3")), (1, cell("1")), (2, cell("D"))],
+                },
+            ],
+        )
+        .unwrap();
+    let updated = vec![cell("1"), cell("1"), None];
+    let inserted = vec![cell("3"), cell("1"), cell("D")];
+    assert_eq!(
+        saved.rows,
+        [Some(updated.clone()), None, Some(inserted.clone())]
+    );
+    assert_eq!(
+        db.execute(sql).sets[0].rows,
+        [updated, rows[2].clone(), inserted]
+    );
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn grid_rolls_back_a_conflicting_batch_and_preserves_the_outer_transaction() {
+    let db = Worker::connect();
+    db.execute(
+        "CREATE TEMP TABLE grid_stock (id int PRIMARY KEY, nota text);
+         INSERT INTO grid_stock VALUES (1,'A'),(2,NULL);",
+    );
+    let sql = "SELECT * FROM grid_stock ORDER BY id";
+    let (target, original) = db.editable(sql);
+    // A second connection cannot see a temporary table. Change the row after the
+    // snapshot in this same session to reproduce the stale original values.
+    db.execute("UPDATE grid_stock SET nota = 'outra versão' WHERE id = 2");
+    let update = || GridChange::Update {
+        original: original[0].clone(),
+        values: vec![(1, cell("alterado"))],
+    };
+    let conflict = db
+        .save(
+            &target,
+            vec![
+                update(),
+                GridChange::Delete {
+                    original: original[1].clone(),
+                },
+            ],
+        )
+        .unwrap_err();
+    assert!(!conflict.is_empty());
+    let baseline = vec![original[0].clone(), vec![cell("2"), cell("outra versão")]];
+    assert_eq!(db.execute(sql).sets[0].rows, baseline);
+
+    db.execute("BEGIN; INSERT INTO grid_stock VALUES (3,'fora do lote')");
+    let saved = db.save(&target, vec![update()]).unwrap();
+    assert!(saved.in_transaction);
+    let inside = vec![
+        vec![cell("1"), cell("alterado")],
+        baseline[1].clone(),
+        vec![cell("3"), cell("fora do lote")],
+    ];
+    assert_eq!(db.execute(sql).sets[0].rows, inside);
+    // Force an actual constraint error after a successful operation in this batch.
+    let failed = db.save(
+        &target,
+        vec![
+            GridChange::Delete {
+                original: baseline[1].clone(),
+            },
+            GridChange::Insert {
+                values: vec![(0, cell("1"))],
+            },
+        ],
+    );
+    assert!(failed.is_err());
+    assert_eq!(db.execute(sql).sets[0].rows, inside);
+    db.execute("ROLLBACK");
+    assert_eq!(db.execute(sql).sets[0].rows, baseline);
+}

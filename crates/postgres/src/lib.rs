@@ -1,13 +1,16 @@
-//! Single-session native PostgreSQL client. All I/O runs off the UI thread.
+//! Native PostgreSQL sessions and logical backups. All I/O runs off the UI thread.
+pub mod backup;
 mod catalog;
+mod grid_save;
+mod grid_source;
 mod query;
 mod tls;
 
 use database::{Command, Event, Profile, ServerInfo, TlsMode};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::error::Error as _;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc as channel;
 use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
@@ -84,7 +87,7 @@ impl Session {
             State::Cancelling => return Err("Aguarde o término do cancelamento.".into()),
             State::Ready => {}
         }
-        if let Command::Execute(sql) = &command
+        if let Command::Execute(sql) | Command::GridQuery(sql) = &command
             && sql.contains('\0')
         {
             return Err("O SQL contém um caractere nulo.".into());
@@ -134,10 +137,10 @@ fn config(profile: &Profile, password: String) -> Result<Config, String> {
         .dbname(&profile.database)
         .user(&profile.user)
         .password(password)
-        .application_name("RestGO DBAdmin")
+        .application_name("DBear")
         .connect_timeout(CONNECT_TIMEOUT)
         .ssl_mode(match profile.tls {
-            TlsMode::VerifyFull => SslMode::Require,
+            TlsMode::VerifyFull | TlsMode::Require => SslMode::Require,
             TlsMode::Disable => SslMode::Disable,
         });
     Ok(config)
@@ -150,13 +153,14 @@ async fn connect(
     emit: &impl Fn(Event),
 ) -> Result<(), String> {
     let config = config(&profile, password)?;
-    match profile.tls {
-        TlsMode::VerifyFull => {
-            let tls = tls::connector(profile.ca_file.trim())?;
-            serve(config, tls, inbox, emit).await
+    let tls = match profile.tls {
+        TlsMode::VerifyFull => tls::verify_full(profile.ca_file.trim())?,
+        TlsMode::Require => tls::require()?,
+        TlsMode::Disable => {
+            return serve(config, NoTls, inbox, emit, profile.show_all_databases).await;
         }
-        TlsMode::Disable => serve(config, NoTls, inbox, emit).await,
-    }
+    };
+    serve(config, tls, inbox, emit, profile.show_all_databases).await
 }
 
 async fn serve<T: MakeTlsConnect<Socket> + Clone>(
@@ -164,10 +168,13 @@ async fn serve<T: MakeTlsConnect<Socket> + Clone>(
     tls: T,
     mut inbox: channel::UnboundedReceiver<Request>,
     emit: &impl Fn(Event),
+    show_all_databases: bool,
 ) -> Result<(), String> {
     let login = async move {
+        let started = Instant::now();
         let (client, connection) = config.connect(tls.clone()).await.map_err(describe)?;
         let info = ServerInfo {
+            connect_elapsed: started.elapsed(),
             version: connection
                 .parameter("server_version")
                 .unwrap_or_default()
@@ -181,17 +188,40 @@ async fn serve<T: MakeTlsConnect<Socket> + Clone>(
         Ok::<_, String>((client, connection, info, tls))
     };
     // Until the first event, closing the window is the only possible input.
-    let (client, connection, info, tls) = tokio::select! {
+    let (client, mut connection, info, tls) = tokio::select! {
         _ = inbox.recv() => return Ok(()),
         result = timeout(CONNECT_TIMEOUT, login) => {
             result.map_err(|_| "Tempo esgotado ao conectar ao PostgreSQL.".to_owned())??
         }
     };
     emit(Event::Connected(info));
+    // The Connection future normally only logs notices. Poll messages directly
+    // so INFO from VERBOSE stays with the single command in flight.
+    let notices = RefCell::new(String::new());
+    let drive = async {
+        use tokio_postgres::AsyncMessage;
+        while let Some(message) = std::future::poll_fn(|cx| connection.poll_message(cx)).await {
+            if let AsyncMessage::Notice(info) = message.map_err(describe)? {
+                const LIMIT: usize = 1024 * 1024;
+                let mut log = notices.borrow_mut();
+                if log.len() >= LIMIT {
+                    continue;
+                }
+                let line = format!("{}: {}\n", info.severity(), info.message());
+                if log.len() + line.len() > LIMIT {
+                    let end = line.floor_char_boundary(LIMIT - log.len());
+                    log.push_str(&line[..end]);
+                    log.push_str("\nMensagens limitadas a 1 MiB.\n");
+                } else {
+                    log.push_str(&line);
+                }
+            }
+        }
+        Err("O PostgreSQL encerrou a conexão.".into())
+    };
     tokio::select! {
-        result = connection => Err(result.err().map(describe)
-            .unwrap_or_else(|| "O PostgreSQL encerrou a conexão.".into())),
-        result = process(&client, tls, inbox, emit) => result,
+        result = drive => result,
+        result = process(&client, tls, inbox, emit, &notices, show_all_databases) => result,
     }
 }
 
@@ -200,6 +230,8 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
     tls: T,
     mut inbox: channel::UnboundedReceiver<Request>,
     emit: &impl Fn(Event),
+    notices: &RefCell<String>,
+    show_all_databases: bool,
 ) -> Result<(), String> {
     while let Some(request) = inbox.recv().await {
         // Discard a cancellation that arrived after completion, before the next command.
@@ -217,11 +249,30 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             Err(channel::error::TryRecvError::Empty) => {}
             Ok(Request::Run(_)) => return Err("Comandos sobrepostos na mesma sessão.".into()),
         }
-        let executing_sql = matches!(command, Command::Execute(_));
+        let executing_sql = matches!(command, Command::Execute(_) | Command::GridQuery(_));
+        notices.borrow_mut().clear();
         let operation = async {
             match command {
-                Command::LoadCatalog => catalog::load(client).await.map(Event::Catalog),
+                Command::LoadCatalog => catalog::load(client, show_all_databases)
+                    .await
+                    .map(Event::Catalog),
+                Command::ListDatabases => catalog::databases(client).await.map(Event::Databases),
                 Command::Execute(sql) => query::run(client, &sql).await.map(Event::Finished),
+                Command::GridQuery(sql) => {
+                    let mut result = query::run(client, &sql).await?;
+                    result.grid = Some(match result.sets.as_mut_slice() {
+                        [set] => grid_source::identify(client, &sql, set).await,
+                        _ => Err("A edição requer um único resultado de uma tabela.".into()),
+                    });
+                    Ok(Event::Finished(result))
+                }
+                Command::SaveGrid(batch) => Ok(match grid_save::apply(client, batch).await {
+                    Ok(saved) => Event::GridSaved(saved),
+                    Err(grid_save::SaveError::Rejected(message)) => Event::Error(message),
+                    Err(grid_save::SaveError::Uncertain(message)) => {
+                        Event::GridSaveUncertain(message)
+                    }
+                }),
             }
         };
         tokio::pin!(operation);
@@ -247,6 +298,10 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             }
         };
         match outcome {
+            Ok(Event::Finished(mut result)) => {
+                result.notices = notices.take();
+                emit(Event::Finished(result));
+            }
             Ok(event) => emit(event),
             Err(error) if error.as_db_error().is_some() => emit(Event::Error(describe(error))),
             // The simple-query stream reports CopyIn/CopyOut as an unexpected
@@ -292,9 +347,15 @@ mod tests {
     fn requires_explicit_database_and_tls_by_default() {
         let mut profile = profile();
         let config_tls = config(&profile, String::new()).unwrap();
+        assert_eq!(config_tls.get_application_name(), Some("DBear"));
         assert_eq!(config_tls.get_ssl_mode(), SslMode::Require);
         assert_eq!(config_tls.get_dbname(), Some("Banco RestGo"));
         assert_eq!(config_tls.get_user(), Some("proprietário"));
+        profile.tls = TlsMode::Require;
+        assert_eq!(
+            config(&profile, String::new()).unwrap().get_ssl_mode(),
+            SslMode::Require
+        );
         profile.tls = TlsMode::Disable;
         assert_eq!(
             config(&profile, String::new()).unwrap().get_ssl_mode(),

@@ -1,0 +1,745 @@
+use super::*;
+use database::{GridBatch, GridSaved};
+use egui::{TextEdit, UiBuilder, text::CCursorRange};
+use ui::{Kind, action, bar};
+
+pub enum GridRequest {
+    Save,
+    OpenTable(u32),
+    Export(String),
+}
+
+pub(super) enum Intent {
+    Edit(bool),
+    Toggle,
+    Add(bool),
+    Delete,
+    Null,
+    Reset,
+    Paste(String),
+    Match,
+    Clear,
+}
+
+pub(super) struct Editor {
+    row: usize,
+    col: usize,
+    text: String,
+    modal: bool,
+    first: bool,
+    apply: bool,
+    cancel: bool,
+    modified: bool,
+    batch: usize,
+}
+
+impl DataGrid {
+    pub fn dirty(&self) -> bool {
+        self.changes.len() != 0 || self.editor.is_some()
+    }
+
+    pub fn take_request(&mut self) -> Option<GridRequest> {
+        self.request.take()
+    }
+
+    pub fn review(&mut self) {
+        if !self.uncertain {
+            if let Some(editor) = &mut self.editor {
+                editor.apply = true;
+            }
+            self.review = Some(true);
+        }
+    }
+
+    pub fn batch(&self, set: &ResultSet, target: &GridTarget) -> Option<GridBatch> {
+        (!self.uncertain && self.changes.len() > 0 && self.editor.is_none())
+            .then(|| self.changes.batch(set, target))
+    }
+
+    pub fn failed(&mut self, error: String, uncertain: bool) {
+        self.uncertain |= uncertain;
+        self.status = Some(Err(error));
+    }
+
+    pub fn applied(&mut self, set: &mut ResultSet, saved: GridSaved) {
+        let transaction = saved.in_transaction;
+        let n = saved.rows.len();
+        if self.changes.apply(set, saved) {
+            self.reset_view(set);
+            self.status = Some(Ok(if transaction {
+                "Aplicado na transação aberta. Use COMMIT ou ROLLBACK no editor SQL.".into()
+            } else {
+                format!("{n} alteração(ões) salva(s).")
+            }));
+        } else {
+            self.failed(
+                "Resposta inesperada ao salvar. Confira os dados no banco antes de continuar."
+                    .into(),
+                true,
+            );
+        }
+    }
+
+    fn reset_view(&mut self, set: &ResultSet) {
+        self.editor = None;
+        self.row_count = set.rows.len();
+        self.reorder(set);
+    }
+
+    pub fn interactive(
+        &mut self,
+        ui: &mut Ui,
+        set: &mut ResultSet,
+        source: Option<&Result<GridTarget, String>>,
+        saving: bool,
+        destination: &str,
+    ) {
+        let fresh = self.prepare(set);
+        let target = source
+            .and_then(|s| s.as_ref().ok())
+            .filter(|t| t.columns.len() == set.columns.len());
+        let p = ui::palette(ui);
+        if saving {
+            bar(ui, 32., 8., p.subtle, |ui| {
+                ui.spinner();
+                ui.label("Salvando alterações…");
+            });
+            ui.disable();
+        } else {
+            self.toolbar(
+                ui,
+                set,
+                target,
+                source.and_then(|s| s.as_ref().err()).map(String::as_str),
+            );
+        }
+        if let Some(message) = &self.status {
+            let (text, color) = match message {
+                Ok(m) => (m, p.accent),
+                Err(m) => (m, p.danger),
+            };
+            let dismiss = bar(ui, 27., 6., p.surface, |ui| {
+                let close = ui::tool(ui, Icon::X, "Fechar aviso");
+                ui.add(Label::new(RichText::new(text).color(color)).truncate())
+                    .on_hover_text(text);
+                close
+            });
+            if dismiss {
+                self.status = None;
+            }
+        }
+        let target = target.filter(|_| !self.uncertain && !saving);
+        self.draw(ui, set, target, fresh, &mut |_, _| false);
+        if saving {
+            return;
+        }
+        self.editor_modal(ui, set, target);
+        self.finish_input(ui, set);
+        if let Some(intent) = self.intent.take() {
+            if let Err(err) = self.handle(set, target, intent) {
+                self.status = Some(Err(err));
+            }
+            ui.ctx().request_repaint();
+        }
+        if let Some(save) = self.review.take()
+            && self.changes.len() > 0
+        {
+            self.confirm(ui, set, save, target, destination);
+        }
+    }
+
+    pub(super) fn cell(&self) -> Option<(usize, usize)> {
+        let (r, c) = self.selected?;
+        Some((*self.order.get(r)?, c))
+    }
+
+    fn handle(
+        &mut self,
+        set: &mut ResultSet,
+        target: Option<&GridTarget>,
+        intent: Intent,
+    ) -> Result<(), String> {
+        let cell = self.cell();
+        match intent {
+            Intent::Match | Intent::Clear => {
+                self.exact = if matches!(intent, Intent::Match) {
+                    cell.map(|(r, c)| (c, set.rows[r][c].clone()))
+                } else {
+                    None
+                };
+                self.search.clear();
+                self.reorder(set);
+                return Ok(());
+            }
+            _ => {}
+        }
+        let target = target.ok_or("Resultado somente leitura.")?;
+        self.status = None;
+        if let Intent::Add(duplicate) = intent {
+            let row = set.rows.len();
+            if duplicate {
+                cell.ok_or("Selecione as linhas que deseja duplicar.")?;
+                for &index in &self.selection.rows {
+                    self.changes.add(set, target, Some(self.order[index]));
+                }
+            } else {
+                self.changes.add(set, target, None);
+            }
+            self.search.clear();
+            self.exact = None;
+            self.sorting = None;
+            self.reset_view(set);
+            let col = target
+                .columns
+                .iter()
+                .position(|f| !f.generated && !f.defaulted)
+                .or_else(|| target.columns.iter().position(|f| !f.generated))
+                .unwrap_or(0);
+            self.select((row, col), false);
+            self.reveal = true;
+            return Ok(());
+        }
+        let (r, c) = cell.ok_or("Selecione uma célula.")?;
+        let s = &self.selection;
+        if matches!(intent, Intent::Delete) {
+            if s.axis == Axis::Column {
+                return Err("Para excluir registros, selecione as linhas pelo número.".into());
+            }
+            let mut selected: Vec<_> = s.rows.iter().map(|&i| self.order[i]).collect();
+            selected.sort_unstable();
+            for row in selected.into_iter().rev() {
+                self.changes.toggle_delete(set, row);
+            }
+            self.reset_view(set);
+            return Ok(());
+        }
+        let valid = |r: usize, c: usize| !target.columns[c].generated && !self.changes.deleted(r);
+        match intent {
+            Intent::Toggle => {
+                for &i in &s.rows {
+                    let row = self.order[i];
+                    for &col in &s.cols {
+                        if self.in_range(i, col)
+                            && !target.columns[col].generated
+                            && !self.changes.deleted(row)
+                            && target.columns[col].data_type == "boolean"
+                        {
+                            let checked =
+                                matches!(set.rows[row][col].as_deref(), Some("t" | "true"));
+                            self.changes.put(
+                                set,
+                                row,
+                                col,
+                                Some(if checked { "f" } else { "t" }.into()),
+                            );
+                        }
+                    }
+                }
+            }
+            Intent::Edit(expanded) => {
+                if !valid(r, c) {
+                    return Err("Célula protegida ou linha marcada para exclusão.".into());
+                }
+                let text = set.rows[r][c].clone().unwrap_or_default();
+                let batch = s.count;
+                if batch > 1
+                    && s.rows.iter().any(|&i| {
+                        s.cols
+                            .iter()
+                            .any(|&j| self.in_range(i, j) && !valid(self.order[i], j))
+                    })
+                {
+                    return Err(
+                        "A seleção contém campos protegidos ou linhas marcadas para exclusão."
+                            .into(),
+                    );
+                }
+                let modal =
+                    batch > 1 || expanded || text.contains(['\r', '\n']) || text.len() > 4096;
+                self.editor = Some(Editor {
+                    row: r,
+                    col: c,
+                    text,
+                    modal,
+                    first: true,
+                    apply: false,
+                    cancel: false,
+                    modified: false,
+                    batch,
+                });
+            }
+            Intent::Reset | Intent::Null => {
+                let mut applied = false;
+                for &i in &s.rows {
+                    let row = self.order[i];
+                    for &col in &s.cols {
+                        if !self.in_range(i, col) {
+                            continue;
+                        }
+                        let field = &target.columns[col];
+                        if field.generated || self.changes.deleted(row) {
+                            continue;
+                        }
+                        if matches!(intent, Intent::Null) {
+                            if !field.nullable {
+                                continue;
+                            }
+                            self.changes.put(set, row, col, None);
+                        } else {
+                            self.changes.reset_cell(set, row, col);
+                        }
+                        applied = true;
+                    }
+                }
+                if !applied {
+                    return Err("A seleção não permite essa operação.".into());
+                }
+            }
+            Intent::Paste(text) => {
+                let values = clipboard::parse(&text)?;
+                if s.count > 1 {
+                    let scalar = values.len() == 1 && values[0].len() == 1;
+                    if !scalar
+                        && (values.len() != s.rows.len()
+                            || values.iter().any(|line| line.len() != s.cols.len()))
+                    {
+                        return Err(
+                            "Cole um valor único ou um bloco do mesmo tamanho da seleção.".into(),
+                        );
+                    }
+                    if scalar && values[0][0].len().saturating_mul(s.count) > 16 * 1024 * 1024 {
+                        return Err("O preenchimento excede 16 MiB.".into());
+                    }
+                    for &i in &s.rows {
+                        if s.cols
+                            .iter()
+                            .any(|&j| self.in_range(i, j) && !valid(self.order[i], j))
+                        {
+                            return Err("A seleção contém uma célula protegida.".into());
+                        }
+                    }
+                    for (y, &i) in s.rows.iter().enumerate() {
+                        for (x, &j) in s.cols.iter().enumerate() {
+                            if self.in_range(i, j) {
+                                let value = if scalar { &values[0][0] } else { &values[y][x] };
+                                self.changes.put(set, self.order[i], j, Some(value.clone()));
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                let (top, left) = self.selected.unwrap();
+                // Validate the whole rectangle before changing even one cell.
+                for (dy, line) in values.iter().enumerate() {
+                    let Some(&row) = self.order.get(top + dy) else {
+                        return Err("A colagem ultrapassa as linhas carregadas.".into());
+                    };
+                    if left + line.len() > target.columns.len()
+                        || (left..left + line.len()).any(|col| !valid(row, col))
+                    {
+                        return Err(
+                            "A colagem ultrapassa a grade ou inclui um campo protegido.".into()
+                        );
+                    }
+                }
+                for (dy, line) in values.into_iter().enumerate() {
+                    for (dx, value) in line.into_iter().enumerate() {
+                        self.changes
+                            .put(set, self.order[top + dy], left + dx, Some(value));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    pub(super) fn inline(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        clip: Rect,
+        row: usize,
+        col: usize,
+        color: Color32,
+    ) -> bool {
+        let Some(editor) = self
+            .editor
+            .as_mut()
+            .filter(|e| !e.modal && e.row == row && e.col == col)
+        else {
+            return false;
+        };
+        let mut child = ui.new_child(UiBuilder::new().max_rect(rect));
+        child.set_clip_rect(clip.intersect(rect.shrink(1.)));
+        let id = ui.make_persistent_id(("edit", row, col));
+        let mut output = TextEdit::singleline(&mut editor.text)
+            .id(id)
+            .desired_width(rect.width())
+            .frame(Frame::NONE.inner_margin(egui::Margin::symmetric(CELL_PADDING, 0)))
+            .font(FontId::proportional(13.0))
+            .text_color(color)
+            .min_size(rect.size())
+            .align(Align2::LEFT_CENTER)
+            .show(&mut child);
+        editor.modified |= output.response.changed();
+        if editor.first {
+            output.response.request_focus();
+            output.state.cursor.set_char_range(Some(CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(editor.text.chars().count()),
+            )));
+            output.state.store(ui.ctx(), id);
+            editor.first = false;
+        } else {
+            editor.cancel |= ui.input(|i| i.key_pressed(Key::Escape));
+            editor.apply |= output.response.lost_focus() || ui.input(|i| i.key_pressed(Key::Enter));
+        }
+        true
+    }
+
+    fn editor_modal(&mut self, ui: &mut Ui, set: &ResultSet, target: Option<&GridTarget>) {
+        let Some(editor) = self.editor.as_mut().filter(|e| e.modal) else {
+            return;
+        };
+        let p = ui::palette(ui);
+        let field = target.map(|t| &t.columns[editor.col]);
+        let modal = ui::dialog(
+            ui.ctx(),
+            ui.make_persistent_id("value-editor"),
+            640.,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if editor.batch > 1 {
+                        ui.label(
+                            RichText::new(format!(
+                                "Preencher {} células com o mesmo valor",
+                                editor.batch
+                            ))
+                            .font(theme::bold(20.)),
+                        );
+                        return;
+                    }
+                    ui.add(
+                        Label::new(RichText::new(&set.columns[editor.col]).font(theme::bold(20.)))
+                            .truncate(),
+                    )
+                    .on_hover_text(&set.columns[editor.col]);
+                    if let Some(field) = field {
+                        ui.colored_label(p.muted, &field.data_type);
+                    }
+                });
+                ScrollArea::vertical()
+                    .max_height(ui.ctx().content_rect().height() * 0.45)
+                    .show(ui, |ui| {
+                        let response = ui.add(
+                            TextEdit::multiline(&mut editor.text)
+                                .margin(10)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(9)
+                                .font(egui::TextStyle::Monospace),
+                        );
+                        editor.modified |= response.changed();
+                        if editor.first {
+                            response.request_focus();
+                            editor.first = false;
+                        }
+                    });
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        p.muted,
+                        format!("{} caracteres", editor.text.chars().count()),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        editor.apply |= action(ui, Icon::Check, "Aplicar", Kind::Primary).clicked()
+                            || ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
+                        editor.cancel |= action(ui, Icon::X, "Cancelar", Kind::Plain).clicked();
+                    });
+                });
+            },
+        );
+        editor.cancel |= modal.should_close();
+    }
+
+    fn finish_input(&mut self, ui: &Ui, set: &mut ResultSet) {
+        if self.editor.as_ref().is_some_and(|e| e.cancel || e.apply) {
+            let e = self.editor.take().unwrap();
+            if !e.cancel && e.batch > 1 {
+                if e.text.len().saturating_mul(e.batch) > 16 * 1024 * 1024 {
+                    self.status = Some(Err("O preenchimento excede 16 MiB.".into()));
+                } else {
+                    for &i in &self.selection.rows {
+                        for &j in &self.selection.cols {
+                            if self.in_range(i, j) {
+                                self.changes
+                                    .put(set, self.order[i], j, Some(e.text.clone()));
+                            }
+                        }
+                    }
+                }
+            } else if !e.cancel && e.modified {
+                if let Some(width) = self.widths.get_mut(e.col) {
+                    *width =
+                        width.max((20. + 7. * e.text.chars().take(40).count() as f32).min(320.));
+                }
+                self.changes.put(set, e.row, e.col, Some(e.text));
+                self.status = None;
+            }
+            if !ui.input(|i| i.pointer.any_click()) {
+                self.reveal = true;
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn confirm(
+        &mut self,
+        ui: &Ui,
+        set: &mut ResultSet,
+        save: bool,
+        target: Option<&GridTarget>,
+        destination: &str,
+    ) {
+        let p = ui::palette(ui);
+        let [added, modified, deleted] = self.changes.counts();
+        let mut accept = false;
+        let modal = ui::dialog(ui.ctx(), egui::Id::unique("grid-review"), 480., |ui| {
+            ui.label(
+                RichText::new(if save {
+                    "Salvar alterações?"
+                } else {
+                    "Descartar alterações?"
+                })
+                .font(theme::bold(20.)),
+            );
+            if let Some(t) = target {
+                ui.add(Label::new(RichText::new(destination).color(p.muted)).truncate())
+                    .on_hover_text(destination);
+                ui.label(RichText::new(format!("{}.{}", t.schema, t.table)).color(p.accent));
+            }
+            ui.columns(3, |cols| {
+                for (col, (label, count)) in cols.iter_mut().zip([
+                    ("Novas", added),
+                    ("Alteradas", modified),
+                    ("Excluídas", deleted),
+                ]) {
+                    col.spacing_mut().item_spacing.y = 3.;
+                    col.colored_label(p.muted, label);
+                    col.label(RichText::new(count.to_string()).font(theme::bold(18.)));
+                }
+            });
+            if save && deleted > 0 {
+                ui.colored_label(p.warning, "As linhas marcadas serão excluídas do banco.");
+            }
+            if save && self.order.len() != set.rows.len() {
+                ui.colored_label(
+                    p.warning,
+                    "A gravação inclui alterações ocultas pelo filtro.",
+                );
+            }
+            if !save {
+                ui.label("As mudanças pendentes desta grade serão perdidas.");
+            }
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                accept = if save {
+                    action(ui, Icon::Save, "Salvar", Kind::Primary).clicked()
+                } else {
+                    action(ui, Icon::Undo2, "Descartar", Kind::Danger).clicked()
+                };
+                if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if accept {
+            if save && target.is_some() {
+                self.request = Some(GridRequest::Save);
+            } else if !save {
+                self.changes.revert(set);
+                self.uncertain = false;
+                self.reset_view(set);
+                self.status = None;
+            }
+        } else if !modal.should_close() {
+            self.review = Some(save);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database::{GridChange, GridColumn};
+
+    fn sample() -> (DataGrid, ResultSet, GridTarget) {
+        let set = ResultSet {
+            column_types: Vec::new(),
+            column_keys: Vec::new(),
+            columns: vec!["id".into(), "nome".into(), "ativo".into()],
+            rows: vec![
+                vec![Some("2".into()), Some("Ana".into()), Some("t".into())],
+                vec![Some("1".into()), None, Some("f".into())],
+            ],
+        };
+        let columns = set
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(c, name)| GridColumn {
+                name: name.clone(),
+                attnum: (c + 1) as i16,
+                key: c == 0,
+                generated: c == 0,
+                defaulted: c != 1,
+                data_type: ["integer", "text", "boolean"][c].into(),
+                nullable: c == 1,
+            })
+            .collect();
+        let target = GridTarget {
+            oid: 100,
+            schema: "public".into(),
+            table: "nomes".into(),
+            columns,
+        };
+        let mut grid = DataGrid::default();
+        grid.prepare(&set);
+        (grid, set, target)
+    }
+    #[test]
+    fn disjoint_paste_reset_and_copy_skip_holes() {
+        let (mut g, mut set, t) = sample();
+        g.sort(&set, 0);
+        g.select((0, 1), false);
+        g.pick((1, 2), Axis::Cell, false, true);
+        assert_eq!(
+            g.selection_text(&set, true, '\t'),
+            "nome\tativo\nNULL\t\n\tt"
+        );
+        g.handle(&mut set, Some(&t), Intent::Paste("A\tx\ny\tf".into()))
+            .unwrap();
+        assert_eq!(set.rows[1][1].as_deref(), Some("A"));
+        assert_eq!(set.rows[0][1].as_deref(), Some("Ana"));
+        assert_eq!(set.rows[0][2].as_deref(), Some("f"));
+        g.handle(&mut set, Some(&t), Intent::Reset).unwrap();
+        assert!(!g.dirty());
+        g.pick((1, 2), Axis::Cell, false, true);
+        assert_eq!(g.selection.count, 1);
+        assert_eq!(g.selected, Some((0, 1)));
+    }
+    #[test]
+    fn column_fill_null_toggle_and_protection() {
+        let (mut g, mut set, t) = sample();
+        g.pick((0, 1), Axis::Column, false, false);
+        g.handle(&mut set, Some(&t), Intent::Paste("Ana".into()))
+            .unwrap();
+        assert!(set.rows.iter().all(|r| r[1].as_deref() == Some("Ana")));
+        g.handle(&mut set, Some(&t), Intent::Null).unwrap();
+        assert!(set.rows.iter().all(|r| r[1].is_none()));
+        assert!(g.handle(&mut set, Some(&t), Intent::Delete).is_err());
+        g.pick((0, 2), Axis::Column, false, false);
+        g.handle(&mut set, Some(&t), Intent::Toggle).unwrap();
+        assert_eq!(set.rows[0][2].as_deref(), Some("f"));
+        assert_eq!(set.rows[1][2].as_deref(), Some("t"));
+        g.pick((0, 0), Axis::Column, false, true);
+        let before = set.rows.clone();
+        assert!(
+            g.handle(&mut set, Some(&t), Intent::Paste("x".into()))
+                .is_err()
+        );
+        assert_eq!(set.rows, before);
+    }
+    #[test]
+    fn row_range_duplicate_and_delete_once_per_row() {
+        let (mut g, mut set, t) = sample();
+        g.sort(&set, 0);
+        g.pick((0, 0), Axis::Row, false, false);
+        g.pick((1, 0), Axis::Row, true, false);
+        assert_eq!(g.selection.count, 6);
+        g.handle(&mut set, Some(&t), Intent::Add(true)).unwrap();
+        assert_eq!(set.rows.len(), 4);
+        assert_eq!(set.rows[2][1], None);
+        assert_eq!(set.rows[3][1].as_deref(), Some("Ana"));
+        g.pick((1, 0), Axis::Row, false, false);
+        g.pick((3, 0), Axis::Row, false, true);
+        g.handle(&mut set, Some(&t), Intent::Delete).unwrap();
+        assert_eq!(g.changes.counts(), [1, 0, 1]);
+        assert!(g.changes.deleted(1));
+        assert!(!g.changes.deleted(0));
+    }
+    #[test]
+    fn filtered_sorted_edits_use_original_keys_and_revert() {
+        let (mut grid, mut set, t) = sample();
+        grid.sort(&set, 0);
+        grid.select((0, 1), false);
+        grid.handle(
+            &mut set,
+            Some(&t),
+            Intent::Paste("Nome A\ttrue\nNome B\tfalse".into()),
+        )
+        .unwrap();
+        assert_eq!(set.rows[0][1].as_deref(), Some("Nome B"));
+        grid.search = "Nome A".into();
+        grid.reorder(&set);
+        assert_eq!(grid.order, [1]);
+        grid.select((0, 1), false);
+        grid.handle(&mut set, Some(&t), Intent::Delete).unwrap();
+        let batch = grid.batch(&set, &t).unwrap();
+        assert!(
+            matches!(&batch.changes[0],GridChange::Update{original,..} if original[0].as_deref()==Some("2"))
+        );
+        assert!(
+            matches!(&batch.changes[1],GridChange::Delete{original} if original[0].as_deref()==Some("1"))
+        );
+        grid.changes.revert(&mut set);
+        assert_eq!(set.rows, sample().1.rows);
+    }
+
+    #[test]
+    fn duplicate_and_insert_preserve_defaults_null_and_empty_string() {
+        let (mut grid, mut set, t) = sample();
+        grid.select((0, 1), false);
+        grid.handle(&mut set, Some(&t), Intent::Add(true)).unwrap();
+        grid.handle(&mut set, Some(&t), Intent::Add(false)).unwrap();
+        grid.handle(&mut set, Some(&t), Intent::Null).unwrap();
+        grid.handle(&mut set, Some(&t), Intent::Add(false)).unwrap();
+        grid.handle(&mut set, Some(&t), Intent::Paste(String::new()))
+            .unwrap();
+        let batch = grid.batch(&set, &t).unwrap();
+        let values: Vec<_> = batch
+            .changes
+            .into_iter()
+            .map(|c| match c {
+                GridChange::Insert { values } => values,
+                _ => unreachable!(),
+            })
+            .collect();
+        assert_eq!(values[0], [(1, Some("Ana".into())), (2, Some("t".into()))]);
+        assert_eq!(values[1], [(1, None)]);
+        assert_eq!(values[2], [(1, Some(String::new()))]);
+        grid.select((2, 1), false);
+        grid.handle(&mut set, Some(&t), Intent::Delete).unwrap();
+        grid.changes.revert(&mut set);
+        assert_eq!(set.rows, sample().1.rows);
+    }
+    #[test]
+    fn bad_paste_never_partially_writes_and_failed_save_keeps_changes() {
+        let (mut grid, mut set, t) = sample();
+        for col in [0, 2] {
+            grid.select((0, col), false);
+            assert!(
+                grid.handle(&mut set, Some(&t), Intent::Paste("1\t2".into()))
+                    .is_err()
+            );
+            assert!(!grid.dirty());
+        }
+        grid.handle(&mut set, Some(&t), Intent::Toggle).unwrap();
+        assert_eq!(set.rows[0][2].as_deref(), Some("f"));
+        grid.failed("conflito".into(), false);
+        assert!(grid.batch(&set, &t).is_some());
+        grid.failed("desconectado".into(), true);
+        assert!(grid.dirty());
+        assert!(grid.batch(&set, &t).is_none());
+    }
+}

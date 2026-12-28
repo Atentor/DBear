@@ -114,14 +114,14 @@ pub fn install(ctx: &egui::Context) {
         ctx.style_mut_of(theme, |s| {
             use egui::{Stroke, TextStyle, vec2};
             s.text_styles
-                .insert(TextStyle::Body, FontId::proportional(14.));
+                .insert(TextStyle::Body, FontId::proportional(13.));
             s.text_styles
-                .insert(TextStyle::Button, FontId::proportional(14.));
+                .insert(TextStyle::Button, FontId::proportional(13.));
             s.text_styles
                 .insert(TextStyle::Monospace, FontId::monospace(15.));
-            s.spacing.interact_size = vec2(28., 26.);
-            s.spacing.item_spacing = vec2(6., 5.);
-            s.spacing.button_padding = vec2(9., 5.);
+            s.spacing.interact_size = vec2(24., 22.);
+            s.spacing.item_spacing = vec2(5., 3.);
+            s.spacing.button_padding = vec2(7., 3.);
             let v = &mut s.visuals;
             v.window_shadow = egui::epaint::Shadow::NONE;
             v.popup_shadow = egui::epaint::Shadow::NONE;

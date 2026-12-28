@@ -10,3 +10,6 @@ egui.workspace = true
 theme.workspace = true
 database.workspace = true
 ui.workspace = true
+
+[dev-dependencies]
+restgo-postgres.workspace = true

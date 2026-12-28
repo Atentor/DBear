@@ -1,16 +1,25 @@
-//! Read-only view of an immutable PostgreSQL result set.
-use database::ResultSet;
+//! Virtualized result viewer and pending changes for a single result set.
+mod changes;
+mod clipboard;
+mod edit;
+mod selection;
+mod tools;
+use database::{GridTarget, ResultSet};
+pub use edit::GridRequest;
+use edit::{Editor, Intent};
 use egui::{
-    Align2, Color32, CursorIcon, Event, EventFilter, FontId, Frame, Key, Label, Modal, Painter,
-    Rect, RichText, ScrollArea, Sense, StrokeKind, Ui, Vec2, pos2,
+    Align2, Color32, CursorIcon, Event, EventFilter, FontId, Frame, Key, Label, Painter, Rect,
+    RichText, ScrollArea, Sense, StrokeKind, Ui, Vec2, pos2,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
+use selection::{Axis, Selection};
 use theme::{Icon, Palette, icon_font};
 
-const ROW: f32 = 30.0;
-const HEADER: f32 = 33.0;
-const GUTTER: f32 = 50.0;
+const ROW: f32 = 23.0;
+const CELL_PADDING: i8 = 7;
+const HEADER: f32 = 26.0;
+const GUTTER: f32 = 40.0;
 const PAGE_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -27,22 +36,68 @@ pub struct DataGrid {
     sorting: Option<(usize, Direction)>,
     selected: Option<(usize, usize)>,
     detail_page: Option<usize>,
+    selection: Selection,
+    row_count: usize,
+    changes: changes::Changes,
+    editor: Option<Editor>,
+    intent: Option<Intent>,
+    request: Option<GridRequest>,
+    review: Option<bool>,
+    search: String,
+    exact: Option<(usize, Option<String>)>,
+    reveal: bool,
+    status: Option<Result<String, String>>,
+    uncertain: bool,
 }
 
 impl DataGrid {
+    /// Physical index of the active row, including after a local sort.
+    pub fn selected_row(&self) -> Option<usize> {
+        self.cell().map(|(row, _)| row)
+    }
+
     pub fn show(&mut self, ui: &mut Ui, set: &ResultSet) {
-        let p = Palette::new(ui.visuals().dark_mode);
-        let new_set = self.widths.len() != set.columns.len() || self.order.len() != set.rows.len();
+        self.show_rows(ui, set, |_, _| false);
+    }
+
+    /// Let property lists handle actions on an object by physical row. A
+    /// double click on its name is equivalent to Enter. Returning false keeps
+    /// the normal read-only cell viewer.
+    pub fn show_rows(
+        &mut self,
+        ui: &mut Ui,
+        set: &ResultSet,
+        mut action: impl FnMut(usize, Key) -> bool,
+    ) {
+        let new_set = self.prepare(set);
+        self.draw(ui, set, None, new_set, &mut action);
+    }
+
+    fn prepare(&mut self, set: &ResultSet) -> bool {
+        let new_set = self.widths.len() != set.columns.len() || self.row_count != set.rows.len();
         if new_set {
             *self = Self {
                 widths: (0..set.columns.len())
                     .map(|col| suggested_width(set, col))
                     .collect(),
                 order: (0..set.rows.len()).collect(),
+                row_count: set.rows.len(),
                 ..Self::default()
             };
         }
 
+        new_set
+    }
+
+    fn draw(
+        &mut self,
+        ui: &mut Ui,
+        set: &ResultSet,
+        target: Option<&GridTarget>,
+        new_set: bool,
+        action: &mut dyn FnMut(usize, Key) -> bool,
+    ) {
+        let p = Palette::new(ui.visuals().dark_mode);
         let mut scroll = ScrollArea::both()
             .id_salt("data-grid")
             .content_margin(0)
@@ -73,10 +128,46 @@ impl DataGrid {
                 ui.make_persistent_id("grid-focus"),
                 Sense::focusable_noninteractive(),
             );
-            if focus.has_focus() && self.detail_page.is_none() {
-                self.keyboard(ui, focus.id, set);
+            let corner = ui
+                .interact(
+                    header.with_max_x(area.left() + GUTTER),
+                    focus.id.with("all"),
+                    Sense::click(),
+                )
+                .on_hover_text("Selecionar tudo · Ctrl+A");
+            if corner.clicked() {
+                self.select_all();
+                focus.request_focus();
+            }
+            if focus.has_focus() && self.detail_page.is_none() && self.editor.is_none() {
+                let handled = if target.is_none()
+                    && let Some((row, column)) = self.cell()
+                    && let Some(key) = ui.input(|i| {
+                        [Key::F2, Key::Delete, Key::Enter].into_iter().find(|&k| {
+                            i.modifiers.is_none()
+                                && i.key_pressed(k)
+                                && (column == 0 || k != Key::Enter)
+                        })
+                    }) {
+                    action(row, key)
+                } else {
+                    false
+                };
+                if !handled {
+                    self.keyboard(ui, focus.id, set, target);
+                }
             }
 
+            if std::mem::take(&mut self.reveal)
+                && let Some((r, c)) = self.selected
+            {
+                let start = ui.max_rect().min + vec2(self.widths[..c].iter().sum(), r as f32 * ROW);
+                ui.scroll_to_rect(
+                    Rect::from_min_size(start, vec2(GUTTER + self.widths[c], HEADER + ROW)),
+                    None,
+                );
+                focus.request_focus();
+            }
             // Only create widgets for cells inside the viewport. The header and
             // row numbers stay fixed while both axes share a single scroll area.
             let first = (viewport.top() / ROW).floor() as usize;
@@ -92,7 +183,7 @@ impl DataGrid {
                 let rect = Rect::from_min_size(pos2(x, area.top()), vec2(self.widths[col], HEADER));
                 x = rect.right();
                 if x > content.left() {
-                    self.header(ui, set, col, rect, content, p);
+                    self.header(ui, set, col, rect, content, target);
                     visible.push((col, rect.x_range()));
                 }
             }
@@ -100,15 +191,47 @@ impl DataGrid {
             for row in first..end.min(self.order.len()) {
                 let y = ui.max_rect().top() + HEADER + row as f32 * ROW;
                 let row_rect = Rect::from_x_y_ranges(body.x_range(), y..=y + ROW);
-                let selected_row = self.selected.is_some_and(|(r, _)| r == row);
+                let source = self.order[row];
+                let added = self.changes.added(source);
+                let deleted = self.changes.deleted(source);
                 let gutter = row_rect.with_max_x(content.left());
-                painter.rect_filled(gutter, 0, if selected_row { p.tint } else { p.subtle });
+                let number = ui
+                    .interact(
+                        gutter.intersect(body),
+                        focus.id.with(("row", row)),
+                        Sense::click_and_drag(),
+                    )
+                    .on_hover_text("Selecionar linha · Ctrl para alternar · Shift para estender");
+                self.gesture(&number, (row, 0), Axis::Row, focus.id);
+                number.context_menu(|ui| self.cell_menu(ui, set, target));
+                let selected_row = self.selection.rows.binary_search(&row).is_ok();
+                painter.rect_filled(
+                    gutter,
+                    0,
+                    if selected_row || added {
+                        p.tint
+                    } else {
+                        p.subtle
+                    },
+                );
                 painter.text(
                     gutter.center(),
                     Align2::CENTER_CENTER,
-                    row + 1,
+                    if deleted {
+                        "−".into()
+                    } else if added {
+                        "+".into()
+                    } else {
+                        (row + 1).to_string()
+                    },
                     FontId::monospace(12.0),
-                    if selected_row { p.accent } else { p.muted },
+                    if deleted {
+                        p.danger
+                    } else if selected_row || added {
+                        p.accent
+                    } else {
+                        p.muted
+                    },
                 );
                 for &(col, range) in &visible {
                     let rect = Rect::from_x_y_ranges(range, row_rect.y_range());
@@ -116,52 +239,101 @@ impl DataGrid {
                     if !clipped.is_positive() {
                         continue;
                     }
-                    let value = set.rows[self.order[row]][col].as_deref();
-                    let cell = ui.interact(clipped, focus.id.with((row, col)), Sense::CLICK);
-                    if cell.clicked() || cell.secondary_clicked() {
-                        self.selected = Some((row, col));
-                        focus.request_focus();
-                    }
-                    if cell.double_clicked() {
-                        self.detail_page = Some(0);
-                    }
-                    cell.context_menu(|ui| {
-                        if ui.button("Copiar valor").clicked() {
-                            ui.ctx().copy_text(value.unwrap_or("NULL").to_owned());
-                            ui.close();
-                        }
-                        if ui.button("Ver conteúdo").clicked() {
+                    let value = set.rows[source][col].as_deref();
+                    let cell =
+                        ui.interact(clipped, focus.id.with((row, col)), Sense::click_and_drag());
+                    self.gesture(&cell, (row, col), Axis::Cell, focus.id);
+                    let editable = target.is_some_and(|t| !t.columns[col].generated) && !deleted;
+                    let boolean = target.is_some_and(|t| t.columns[col].data_type == "boolean");
+                    let toggle = boolean
+                        && editable
+                        && cell.clicked()
+                        && !ui.input(|i| i.modifiers.shift || i.modifiers.command)
+                        && cell
+                            .interact_pointer_pos()
+                            .is_some_and(|pos| pos.x < rect.left() + 26.);
+                    if toggle && !cell.double_clicked() {
+                        self.intent = Some(Intent::Toggle);
+                    } else if cell.double_clicked()
+                        && !toggle
+                        && !ui.input(|i| i.modifiers.command || i.modifiers.shift)
+                    {
+                        if editable {
+                            self.intent = Some(if boolean {
+                                Intent::Toggle
+                            } else {
+                                Intent::Edit(false)
+                            });
+                        } else if col != 0 || !action(source, Key::Enter) {
                             self.detail_page = Some(0);
-                            ui.close();
                         }
-                    });
+                    }
+                    cell.context_menu(|ui| self.cell_menu(ui, set, target));
                     let painter = ui.painter_at(clipped);
-                    if self.selected == Some((row, col)) {
+                    let changed = self.changes.changed(set, source, col);
+                    if deleted {
+                        painter.rect_filled(rect, 0, p.danger.gamma_multiply(0.14));
+                    } else if changed && !added {
+                        painter.rect_filled(rect, 0, p.warning.gamma_multiply(0.15));
+                    } else if added || self.in_range(row, col) {
                         painter.rect_filled(rect, 0, p.tint);
+                    } else if cell.hovered() {
+                        painter.rect_filled(rect, 0, p.hover);
+                    }
+                    if self.in_range(row, col) && (changed || added || deleted) {
+                        painter.rect_filled(rect, 0, p.accent.gamma_multiply(0.14));
+                    }
+                    if changed {
+                        painter.rect_filled(
+                            Rect::from_min_size(rect.min, vec2(4., 4.)),
+                            0,
+                            if added { p.accent } else { p.warning },
+                        );
+                    }
+                    if self.selected == Some((row, col)) {
                         painter.rect_stroke(
                             rect.shrink(0.5),
                             0,
                             (1.0, p.accent),
                             StrokeKind::Inside,
                         );
-                    } else if cell.hovered() {
-                        painter.rect_filled(rect, 0, p.hover);
                     }
-                    if let Some(text) = value {
-                        draw_text(&painter, rect, text, FontId::proportional(14.0), p.text);
-                    } else {
-                        let badge = Rect::from_center_size(
-                            rect.left_center() + vec2(32.0, 0.0),
-                            vec2(43.0, 18.0),
-                        );
-                        painter.rect_filled(badge, 4, p.hover);
+                    if self.inline(ui, rect, clipped, source, col, p.text) {
+                        continue;
+                    }
+                    if self.changes.default_value(source, col) {
+                        draw_text(&painter, rect, "DEFAULT", FontId::monospace(11.), p.muted);
+                    } else if boolean && matches!(value, Some("t" | "f" | "true" | "false")) {
+                        let checked = matches!(value, Some("t" | "true"));
+                        let at = rect.left_center() + vec2(15., 0.);
                         painter.text(
-                            badge.center(),
+                            at,
                             Align2::CENTER_CENTER,
-                            "NULL",
-                            FontId::monospace(11.0),
-                            p.muted,
+                            char::from(if checked {
+                                Icon::SquareCheck
+                            } else {
+                                Icon::Square
+                            }),
+                            icon_font(15.),
+                            if checked { p.accent } else { p.muted },
                         );
+                        draw_text(
+                            &painter,
+                            rect.with_min_x(rect.left() + 19.),
+                            if checked { "true" } else { "false" },
+                            FontId::proportional(13.),
+                            p.text,
+                        );
+                    } else if let Some(text) = value {
+                        draw_text(&painter, rect, text, FontId::proportional(13.0), p.text);
+                    } else {
+                        let label =
+                            painter.layout_no_wrap("NULL".into(), FontId::monospace(11.0), p.muted);
+                        let origin = rect.center() - label.mesh_bounds.center().to_vec2();
+                        painter.galley(origin, label, p.muted);
+                    }
+                    if deleted {
+                        painter.hline(rect.x_range(), rect.center().y, (1., p.danger));
                     }
                 }
                 painter.hline(area.left()..=x.min(area.right()), y + ROW, (1.0, p.line));
@@ -189,32 +361,106 @@ impl DataGrid {
         self.detail(ui, set, p);
     }
 
-    fn header(&mut self, ui: &Ui, set: &ResultSet, col: usize, rect: Rect, clip: Rect, p: Palette) {
+    fn header(
+        &mut self,
+        ui: &Ui,
+        set: &ResultSet,
+        col: usize,
+        rect: Rect,
+        clip: Rect,
+        target: Option<&GridTarget>,
+    ) {
+        let p = Palette::new(ui.visuals().dark_mode);
+        let field = target.map(|t| &t.columns[col]);
+        let keys = set.column_keys.get(col);
+        let primary = keys.is_some_and(|k| k.primary);
+        let refs = keys.map_or(&[][..], |k| k.references.as_slice());
+        let link_width = if refs.is_empty() { 0. } else { 22. };
+        let data_type = field
+            .map(|f| f.data_type.as_str())
+            .or_else(|| set.column_types.get(col).map(String::as_str));
         let id = ui.make_persistent_id(("grid-column", col));
         let title = ui
             .interact(
-                rect.shrink2(vec2(4.0, 0.0)).intersect(clip),
+                rect.with_min_x(rect.left() + 4.)
+                    .with_max_x(rect.right() - 27. - link_width)
+                    .intersect(clip),
                 id,
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(if let Some(f) = field {
+                format!(
+                    "{}  ·  {}{}{}{}\nSelecionar coluna · Ctrl para alternar · Shift para estender",
+                    f.name,
+                    f.data_type,
+                    if primary {
+                        "  ·  Chave primária"
+                    } else if f.key {
+                        "  ·  Chave única"
+                    } else {
+                        ""
+                    },
+                    if !f.nullable { "  ·  NOT NULL" } else { "" },
+                    if f.generated { "  ·  Gerada" } else { "" }
+                )
+            } else {
+                format!(
+                    "{}  ·  {}\nSelecionar coluna · Ctrl para alternar · Shift para estender",
+                    set.columns[col],
+                    data_type.unwrap_or("Tipo indisponível")
+                )
+            });
+        self.gesture(
+            &title,
+            (0, col),
+            Axis::Column,
+            ui.make_persistent_id("grid-focus"),
+        );
+        title.context_menu(|ui| self.cell_menu(ui, set, target));
+        let sort = ui
+            .interact(
+                rect.with_min_x(rect.right() - 27.)
+                    .with_max_x(rect.right() - 4.)
+                    .intersect(clip),
+                id.with("sort"),
                 Sense::click(),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(format!(
-                "{}\nOrdenar as linhas carregadas",
-                set.columns[col]
-            ));
-        if title.clicked() {
+            .on_hover_text("Ordenar linhas carregadas");
+        if sort.clicked() {
             self.sort(set, col);
         }
         let painter = ui.painter_at(clip);
         let sorted = self.sorting.filter(|&(column, _)| column == col);
-        let color = if sorted.is_some() { p.accent } else { p.text };
-        if sorted.is_some() || title.hovered() {
+        let selected = self.selection.cols.binary_search(&col).is_ok();
+        if selected {
+            painter.rect_filled(rect, 0, p.tint);
+        }
+        let color = if selected || sorted.is_some() {
+            p.accent
+        } else if primary {
+            p.warning
+        } else if field.is_some_and(|f| f.generated) {
+            p.muted
+        } else {
+            p.text
+        };
+        if sorted.is_some() || title.hovered() || sort.hovered() {
             let arrow = match sorted {
                 Some((_, Direction::Ascending)) => Icon::ArrowUp,
                 Some((_, Direction::Descending)) => Icon::ArrowDown,
                 None => Icon::ArrowUpDown,
             };
-            painter.rect_filled(rect, 0, if sorted.is_some() { p.tint } else { p.hover });
+            painter.rect_filled(
+                rect,
+                0,
+                if selected || sorted.is_some() {
+                    p.tint
+                } else {
+                    p.hover
+                },
+            );
             painter.text(
                 rect.right_center() - vec2(16.0, 0.0),
                 Align2::CENTER_CENTER,
@@ -223,13 +469,81 @@ impl DataGrid {
                 color,
             );
         }
-        draw_text(
-            &painter,
-            rect.with_max_x(rect.right() - 18.0),
-            &set.columns[col],
-            theme::bold(14.0),
-            color,
-        );
+        if !refs.is_empty() {
+            let area = rect
+                .with_min_x(rect.right() - 27. - link_width)
+                .with_max_x(rect.right() - 27.);
+            let button = ui
+                .interact(area.intersect(clip), id.with("fk"), Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            let ink = if button.hovered() { p.text } else { p.accent };
+            painter.text(
+                area.center(),
+                Align2::CENTER_CENTER,
+                char::from(Icon::ExternalLink),
+                icon_font(14.),
+                ink,
+            );
+            if let [dest] = refs {
+                if button.clicked() {
+                    self.request = Some(GridRequest::OpenTable(dest.oid));
+                }
+                button.on_hover_text(format!(
+                    "Abrir tabela {}.{}  ·  FK → {}",
+                    dest.schema, dest.table, dest.column
+                ));
+            } else {
+                egui::Popup::menu(&button).show(|ui| {
+                    ui.strong("Abrir tabela referenciada");
+                    for dest in refs {
+                        if ui
+                            .button(format!(
+                                "{}.{}  ·  {}",
+                                dest.schema, dest.table, dest.column
+                            ))
+                            .clicked()
+                        {
+                            self.request = Some(GridRequest::OpenTable(dest.oid));
+                            ui.close();
+                        }
+                    }
+                });
+                button.on_hover_text("Escolher tabela referenciada");
+            }
+        }
+        let mut label = rect.with_max_x(rect.right() - 20. - link_width);
+        if let Some(ty) = data_type {
+            let glyph = type_icon(ty);
+            let ink = if selected || sorted.is_some() || primary {
+                color
+            } else {
+                p.muted
+            };
+            painter.text(
+                rect.left_center() + vec2(13., 0.),
+                Align2::CENTER_CENTER,
+                char::from(glyph),
+                icon_font(14.),
+                ink,
+            );
+            label.min.x += 18.;
+        }
+        for (visible, text, ink) in [
+            (primary, "PK", p.warning),
+            (!refs.is_empty(), "FK", p.accent),
+        ] {
+            if visible {
+                painter.text(
+                    label.left_center() + vec2(6., 0.),
+                    Align2::LEFT_CENTER,
+                    text,
+                    theme::bold(11.),
+                    ink,
+                );
+                label.min.x += 20.;
+            }
+        }
+        draw_text(&painter, label, &set.columns[col], theme::bold(13.0), color);
         let grip = Rect::from_center_size(rect.right_center(), vec2(8.0, HEADER));
         let resize = ui
             .interact(
@@ -241,7 +555,8 @@ impl DataGrid {
         if resize.double_clicked() {
             self.widths[col] = suggested_width(set, col);
         } else if resize.dragged() {
-            self.widths[col] = (self.widths[col] + resize.drag_delta().x).clamp(76.0, 1200.0);
+            self.widths[col] = (self.widths[col] + resize.drag_delta().x)
+                .clamp(76.0 + key_width(set, col), 1200.0);
         }
         let border = if resize.hovered() || resize.dragged() {
             (2.0, p.accent)
@@ -257,9 +572,28 @@ impl DataGrid {
             Some((c, Direction::Descending)) if c == col => None,
             _ => Some((col, Direction::Ascending)),
         };
+        self.reorder(set);
+    }
+
+    fn reorder(&mut self, set: &ResultSet) {
         self.selected = None;
-        self.order = (0..set.rows.len()).collect();
-        let Some((_, direction)) = self.sorting else {
+        self.selection = Selection::default();
+        let needle = self.search.trim().to_lowercase();
+        self.order = (0..set.rows.len())
+            .filter(|&row| {
+                self.exact
+                    .as_ref()
+                    .is_none_or(|(c, value)| set.rows[row][*c] == *value)
+                    && (needle.is_empty()
+                        || set.rows[row].iter().any(|v| {
+                            v.as_deref()
+                                .unwrap_or("NULL")
+                                .to_lowercase()
+                                .contains(&needle)
+                        }))
+            })
+            .collect();
+        let Some((col, direction)) = self.sorting else {
             return;
         };
         // Values arrive as text. Compare integers exactly, including BIGINT keys.
@@ -286,7 +620,10 @@ impl DataGrid {
         });
     }
 
-    fn keyboard(&mut self, ui: &Ui, id: egui::Id, set: &ResultSet) {
+    fn keyboard(&mut self, ui: &Ui, id: egui::Id, set: &ResultSet, target: Option<&GridTarget>) {
+        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::A)) {
+            self.select_all();
+        }
         let Some((row, col)) = self.selected else {
             return;
         };
@@ -310,24 +647,24 @@ impl DataGrid {
             )
         });
         if (r, c) != (row, col) {
-            self.selected = Some((r, c));
+            let extend = ui.input(|i| i.modifiers.shift);
+            self.pick(
+                (r, c),
+                if extend {
+                    self.selection.axis
+                } else {
+                    Axis::Cell
+                },
+                extend,
+                false,
+            );
             let start = ui.max_rect().min + vec2(self.widths[..c].iter().sum(), r as f32 * ROW);
             ui.scroll_to_rect(
                 Rect::from_min_size(start, vec2(GUTTER + self.widths[c], HEADER + ROW)),
                 None,
             );
         }
-        if ui.input(|i| i.events.contains(&Event::Copy)) {
-            ui.ctx().copy_text(
-                set.rows[self.order[r]][c]
-                    .as_deref()
-                    .unwrap_or("NULL")
-                    .to_owned(),
-            );
-        }
-        if ui.input(|i| i.modifiers.is_none() && i.key_pressed(Key::Enter)) {
-            self.detail_page = Some(0);
-        }
+        self.shortcuts(ui, set, target);
     }
 
     fn detail(&mut self, ui: &Ui, set: &ResultSet, p: Palette) {
@@ -337,18 +674,15 @@ impl DataGrid {
         let value = set.rows[self.order[row]][col].as_deref().unwrap_or("NULL");
         let pages = value.len().div_ceil(PAGE_BYTES).max(1);
         let bounds = ui.ctx().content_rect().size();
-        let modal = Modal::new(ui.make_persistent_id(("cell-detail", row, col)))
-            .frame(
-                Frame::new()
-                    .inner_margin(18)
-                    .corner_radius(9)
-                    .fill(p.surface)
-                    .stroke((1.0, p.line)),
-            )
-            .show(ui.ctx(), |ui| {
-                ui.set_width(620.0_f32.min(bounds.x - 60.0));
-                ui.add(Label::new(RichText::new(&set.columns[col]).strong().size(16.0)).truncate());
-                ui.add_space(10.0);
+        let modal = ui::dialog(
+            ui.ctx(),
+            ui.make_persistent_id(("cell-detail", row, col)),
+            660.,
+            |ui| {
+                ui.add(
+                    Label::new(RichText::new(&set.columns[col]).font(theme::bold(20.))).truncate(),
+                )
+                .on_hover_text(&set.columns[col]);
                 Frame::new()
                     .fill(p.subtle)
                     .stroke((1.0, p.line))
@@ -367,7 +701,7 @@ impl DataGrid {
                                 );
                             });
                     });
-                ui.add_space(10.0);
+                ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Copiar valor").clicked() {
                         ui.ctx().copy_text(value.to_owned());
@@ -391,7 +725,8 @@ impl DataGrid {
                         ui.close();
                     }
                 });
-            });
+            },
+        );
         if modal.should_close() {
             self.detail_page = None;
         }
@@ -408,17 +743,57 @@ fn page_text(value: &str, page: usize) -> &str {
 fn draw_text(painter: &Painter, rect: Rect, text: &str, font: FontId, color: Color32) {
     let preview = text[..text.floor_char_boundary(768)].replace(['\t', '\r', '\n'], " ");
     let mut job = LayoutJob::simple_singleline(preview, font, color);
-    job.wrap = TextWrapping::truncate_at_width(rect.width() - 20.0);
+    let padding = f32::from(CELL_PADDING);
+    job.wrap = TextWrapping::truncate_at_width(rect.width() - 2.0 * padding);
     let galley = painter.layout_job(job);
     painter.galley(
-        rect.left_center() + vec2(10.0, -galley.size().y / 2.0),
+        rect.left_center() + vec2(padding, -galley.size().y / 2.0),
         galley,
         color,
     );
 }
 
+fn type_icon(ty: &str) -> Icon {
+    if ty.ends_with("[]") {
+        return Icon::Brackets;
+    }
+    // format_type includes modifiers such as numeric(10,2) and timestamp(3).
+    match ty.split(['(', ' ']).next().unwrap_or_default() {
+        "uuid" => Icon::Fingerprint,
+        "text" | "varchar" | "character" | "char" | "bpchar" | "name" | "citext" => Icon::Type,
+        "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "oid" => Icon::Hash,
+        "numeric" | "decimal" | "real" | "double" | "float4" | "float8" | "money" => {
+            Icon::DecimalsArrowRight
+        }
+        "boolean" | "bool" => Icon::ToggleRight,
+        "date" => Icon::Calendar,
+        "timestamp" | "timestamptz" => Icon::CalendarClock,
+        "time" | "timetz" | "interval" => Icon::Clock,
+        "json" | "jsonb" | "jsonpath" => Icon::Braces,
+        "bytea" | "bit" | "varbit" => Icon::Binary,
+        "inet" | "cidr" | "macaddr" | "macaddr8" => Icon::Globe,
+        _ => Icon::Box,
+    }
+}
+
+fn key_width(set: &ResultSet, col: usize) -> f32 {
+    set.column_keys.get(col).map_or(0., |k| {
+        let pk = if k.primary { 20. } else { 0. };
+        if k.references.is_empty() {
+            pk
+        } else {
+            pk + 42.
+        }
+    })
+}
+
 fn suggested_width(set: &ResultSet, col: usize) -> f32 {
-    let heading = set.columns[col].chars().count() + 5;
+    let heading = set.columns[col].chars().count()
+        + if set.column_types.get(col).is_some() {
+            6
+        } else {
+            5
+        };
     let length = set
         .rows
         .iter()
@@ -427,7 +802,8 @@ fn suggested_width(set: &ResultSet, col: usize) -> f32 {
         .map(|s| s.chars().take(40).count())
         .max()
         .unwrap_or_default();
-    (24.0 + heading.max(length) as f32 * 7.4).clamp(106.0, 320.0)
+    (18.0 + (heading as f32 * 7.0 + key_width(set, col)).max(length as f32 * 7.0))
+        .clamp(86.0, 320.0)
 }
 
 #[cfg(test)]
@@ -436,9 +812,29 @@ mod tests {
     use egui::{Context, Modifiers, OutputCommand, PointerButton, RawInput};
 
     #[test]
+    fn header_icons_handle_catalog_and_wire_type_names() {
+        for (ty, icon) in [
+            ("uuid", Icon::Fingerprint),
+            ("character varying(255)", Icon::Type),
+            ("int8", Icon::Hash),
+            ("integer", Icon::Hash),
+            ("numeric(15,2)", Icon::DecimalsArrowRight),
+            ("bool", Icon::ToggleRight),
+            ("timestamp(3) with time zone", Icon::CalendarClock),
+            ("jsonb", Icon::Braces),
+            ("integer[]", Icon::Brackets),
+            ("custom", Icon::Box),
+        ] {
+            assert_eq!(char::from(type_icon(ty)), char::from(icon), "{ty}");
+        }
+    }
+
+    #[test]
     fn sorts_locally_and_restores_sql_order_including_nulls() {
         let mut grid = DataGrid::default();
         let set = ResultSet {
+            column_types: Vec::new(),
+            column_keys: Vec::new(),
             columns: vec!["id".into()],
             rows: [
                 Some("10"),
@@ -489,12 +885,49 @@ mod tests {
     }
 
     #[test]
+    fn pointer_drag_headers_and_corner() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut g = DataGrid::default();
+        let set = ResultSet {
+            column_types: Vec::new(),
+            column_keys: Vec::new(),
+            columns: vec!["a".into(), "b".into(), "c".into()],
+            rows: vec![vec![None; 3]; 4],
+        };
+        frame(&ctx, &mut g, &set, vec![]);
+        let gesture = |g: &mut DataGrid, a: egui::Pos2, b: egui::Pos2| {
+            for (pos, pressed) in [(a, Some(true)), (b, None), (b, Some(false))] {
+                let mut events = vec![Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    });
+                }
+                frame(&ctx, g, &set, events);
+            }
+        };
+        gesture(&mut g, pos2(65., 40.), pos2(155., 67.));
+        assert_eq!(g.selection.count, 4);
+        gesture(&mut g, pos2(20., 40.), pos2(20., 70.));
+        assert_eq!(g.selection.count, 6);
+        gesture(&mut g, pos2(65., 14.), pos2(160., 14.));
+        assert_eq!(g.selection.count, 8);
+        gesture(&mut g, pos2(20., 14.), pos2(20., 14.));
+        assert_eq!(g.selection.count, 12);
+    }
+    #[test]
     fn click_and_copy_use_original_value_and_arrow_navigation() {
         let ctx = Context::default();
         theme::install(&ctx);
         let mut grid = DataGrid::default();
         let multiline = "açúcar\nmel\tchá".repeat(100);
         let set = ResultSet {
+            column_types: Vec::new(),
+            column_keys: Vec::new(),
             columns: vec!["valor".into()],
             rows: vec![vec![Some(multiline.clone())], vec![None]],
         };
@@ -542,14 +975,17 @@ mod tests {
         theme::install(&ctx);
         let mut grid = DataGrid::default();
         let mut set = ResultSet {
+            column_types: Vec::new(),
+            column_keys: Vec::new(),
             columns: (0..24).map(|i| format!("col{i}")).collect(),
             rows: (0..1000)
                 .map(|r| vec![Some(format!("valor{r}")); 24])
                 .collect(),
         };
+        let viewport = vec2(400., 240.);
         let render = |grid: &mut DataGrid, set: &ResultSet| {
             let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 240.0))),
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), viewport)),
                 ..Default::default()
             };
             let frame = ctx.run_ui(input, |ui| grid.show(ui, set));
@@ -565,9 +1001,14 @@ mod tests {
             labels
         };
         let before = render(&mut grid, &set);
+        // Count visible cells, header and row numbers. Scrolling can leave a
+        // partially visible row and column at the leading edges as well.
+        let min_width = grid.widths.iter().copied().fold(f32::INFINITY, f32::min);
+        let cols = ((viewport.x - GUTTER) / min_width).ceil() as usize;
+        let rows = ((viewport.y - HEADER) / ROW).ceil() as usize;
         assert!(before.iter().any(|s| s == "col0"));
         assert!(before.iter().any(|s| s == "valor0"));
-        assert!(before.len() < 60);
+        assert!(before.len() <= (cols + 1) * (rows + 1), "{before:?}");
         frame(
             &ctx,
             &mut grid,
@@ -593,7 +1034,7 @@ mod tests {
             !after.iter().any(|s| s == "col0" || s == "valor0"),
             "{after:?}"
         );
-        assert!(after.len() < 60);
+        assert!(after.len() <= (cols + 2) * (rows + 2), "{after:?}");
         set.rows.clear();
         let empty = render(&mut grid, &set);
         assert!(empty.iter().any(|s| s == "col0"));

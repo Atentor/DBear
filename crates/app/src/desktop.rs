@@ -5,17 +5,21 @@ use egui::{
     Ui, ViewportCommand, vec2,
 };
 use theme::{Icon, bold};
-use ui::{Kind, action, bar, glyph, palette, text, tool};
+use ui::{Kind, action, bar, glyph, palette, tool};
+
+const HEADER_HEIGHT: f32 = 42.;
+const STATUS_HEIGHT: f32 = 24.;
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
-        if !self.exit
-            && ctx.input(|i| i.viewport().close_requested())
-            && self.tabs.iter().any(|t| t.dirty() || t.running())
-        {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            self.dialog = Some(Dialog::Exit);
+        if !self.exit && ctx.input(|i| i.viewport().close_requested()) {
+            if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            } else if self.tabs.iter().any(|t| t.dirty() || t.running()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.dialog = Some(Dialog::Exit);
+            }
         }
         if self.dialog.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
             return;
@@ -36,7 +40,7 @@ impl eframe::App for App {
         } else if pressed(shift, Key::S) {
             self.save_file(true);
         } else if pressed(ctrl, Key::S) {
-            self.save_file(false);
+            self.save_active();
         } else if pressed(ctrl, Key::W) {
             if let Some(id) = self.active {
                 self.close_tab(id, false);
@@ -49,10 +53,14 @@ impl eframe::App for App {
             self.cancel();
         } else if pressed(ctrl, Key::B) {
             self.sidebar = !self.sidebar;
-        } else if pressed(Modifiers::NONE, Key::F5)
-            && let Some(id) = self.selected
-        {
-            self.refresh(id);
+        } else if pressed(Modifiers::NONE, Key::F5) {
+            if self.tab().is_some_and(|tab| tab.object.is_some()) {
+                self.reload_object();
+            } else if let Some(id) = self.selected {
+                self.refresh(id);
+            } else {
+                self.choose(ChooseAction::Refresh);
+            }
         }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
@@ -61,12 +69,14 @@ impl eframe::App for App {
 }
 
 enum Nav {
+    Connect(Id),
     Login(Id),
     New(Id),
     Disconnect(Id),
+    ForgetPassword(Id),
     Forget(Id),
     Refresh(Id),
-    Preview(Id, explorer::Preview),
+    Object(Id, explorer::Action),
 }
 
 impl App {
@@ -74,35 +84,24 @@ impl App {
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         Panel::top("header")
-            .frame(Frame::NONE.fill(p.surface))
-            .exact_size(56.)
+            .frame(Frame::NONE.fill(p.bg))
+            .exact_size(HEADER_HEIGHT)
             .show_separator_line(true)
             .show(ui, |ui| {
-                bar(ui, 56., 16., p.surface, |ui| {
-                    let compact = ui.available_width() < 850.;
-                    let (r, _) = ui.allocate_exact_size(vec2(195., 38.), Sense::hover());
-                    ui::logo(ui, r.left_center() + vec2(16., 0.), 32.);
-                    let brand = text(
-                        ui,
-                        r.left_center() + vec2(42., -1.),
-                        "RestGO",
-                        bold(18.),
-                        p.text,
-                    );
-                    text(
-                        ui,
-                        brand.right_center() + vec2(4., 0.),
-                        "DBAdmin",
-                        bold(18.),
-                        p.accent,
-                    );
-                    ui::spacer(ui);
+                bar(ui, HEADER_HEIGHT, 11., p.bg, |ui| {
+                    let width = ui.available_width();
+                    let compact = width < 1050.;
                     if tool(ui, Icon::PanelLeft, "Alternar explorador  ·  Ctrl+B") {
                         self.sidebar = !self.sidebar;
                     }
-                    if action(ui, Icon::SquarePlus, "Nova consulta", Kind::Plain)
-                        .on_hover_text("Ctrl+N")
-                        .clicked()
+                    if action(
+                        ui,
+                        Icon::SquarePlus,
+                        if compact { "" } else { "Nova consulta" },
+                        Kind::Plain,
+                    )
+                    .on_hover_text("Nova consulta  ·  Ctrl+N")
+                    .clicked()
                     {
                         self.new_tab(None, String::new(), self.selected);
                     }
@@ -117,18 +116,34 @@ impl App {
                     {
                         self.open_file();
                     }
-                    if self.active.is_some()
-                        && action(
-                            ui,
-                            Icon::Save,
-                            if compact { "" } else { "Salvar" },
-                            Kind::Plain,
-                        )
-                        .on_hover_text("Ctrl+S  ·  Salvar como com Ctrl+Shift+S")
-                        .clicked()
-                    {
-                        self.save_file(false);
-                    }
+                    // Keep the strip anchored when switching between Home and an editor.
+                    ui.add_enabled_ui(
+                        self.tab().is_some_and(|tab| {
+                            tab.sql_tab()
+                                || tab.grid.dirty()
+                                || tab.design.as_ref().is_some_and(|f| f.shortcut_save())
+                        }),
+                        |ui| {
+                            if action(
+                                ui,
+                                Icon::Save,
+                                if compact { "" } else { "Salvar" },
+                                Kind::Plain,
+                            )
+                            .on_hover_text(if self.tab().is_some_and(|t| t.grid.dirty()) {
+                                "Revisar alterações da grade  ·  Ctrl+S"
+                            } else if self.tab().is_some_and(|t| t.design.is_some()) {
+                                "Salvar alterações do objeto  ·  Ctrl+S"
+                            } else {
+                                "Salvar  ·  Ctrl+S  ·  Salvar como com Ctrl+Shift+S"
+                            })
+                            .clicked()
+                            {
+                                self.save_active();
+                            }
+                        },
+                    );
+                    ui::spacer(ui);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tool(
                             ui,
@@ -143,42 +158,47 @@ impl App {
                             self.dialog = Some(Dialog::Shortcuts);
                         }
                         ui::spacer(ui);
-                        if action(ui, Icon::DatabasePlus, "Nova conexão", Kind::Outline)
-                            .on_hover_text("Ctrl+Shift+N")
-                            .clicked()
+                        if action(
+                            ui,
+                            Icon::DatabasePlus,
+                            if width < 900. { "" } else { "Nova conexão" },
+                            Kind::Outline,
+                        )
+                        .on_hover_text("Nova conexão  ·  Ctrl+Shift+N")
+                        .clicked()
                         {
                             self.login(None);
                         }
+                        ui.add_space(6.);
+                        self.tabstrip(ui);
                     });
                 });
             });
         Panel::bottom("status")
-            .exact_size(29.)
+            .exact_size(STATUS_HEIGHT)
             .frame(Frame::NONE.fill(p.subtle))
             .show_separator_line(true)
             .show(ui, |ui| self.status(ui));
         if let Some(msg) = self.notice.clone() {
+            let color = p.danger;
             Panel::top("notice")
-                .frame(
-                    Frame::NONE
-                        .fill(p.bg)
-                        .inner_margin(Margin::symmetric(12, 4)),
-                )
+                .frame(Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(9, 2)))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if tool(ui, Icon::X, "Fechar aviso") {
                             self.notice = None;
+                            self.confirmation = None;
                         }
-                        ui.add(egui::Label::new(RichText::new(&msg).color(p.danger)).truncate())
+                        ui.add(egui::Label::new(RichText::new(&msg).color(color)).truncate())
                             .on_hover_text(&msg);
                     });
                 });
         }
         if self.sidebar {
             Panel::left("explorer")
-                .default_size(272.)
+                .default_size(328.)
                 .resizable(true)
-                .size_range(210.0..=(ui.available_width() * 0.42).max(210.))
+                .size_range(196.0..=(ui.available_width() * 0.42).max(196.))
                 .frame(Frame::NONE.fill(p.subtle))
                 .show_separator_line(true)
                 .show(ui, |ui| self.navigator(ui));
@@ -186,20 +206,20 @@ impl App {
         CentralPanel::default()
             .frame(Frame::NONE.fill(p.surface))
             .show(ui, |ui| {
-                self.tabstrip(ui);
                 if self.active.is_some() {
                     self.workspace(ui);
                 } else {
                     self.home(ui);
                 }
             });
+        self.grid_request();
         self.dialogs(ui.ctx());
     }
 
     fn status(&self, ui: &mut Ui) {
         let p = palette(ui);
-        bar(ui, 29., 14., p.subtle, |ui| {
-            let label = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).color(p.muted).size(12.5));
+        bar(ui, STATUS_HEIGHT, 10., p.subtle, |ui| {
+            let label = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).color(p.muted).size(12.));
             let conn = self.connection(self.tab().map_or(self.selected, |t| t.connection));
             let (r, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
             let live = conn.and_then(|c| c.live.as_ref());
@@ -214,23 +234,72 @@ impl App {
                 let db = format!("{} @ {}", l.info.user, l.info.database);
                 label(ui, &short(&db, 34)).on_hover_text(db);
                 ui::spacer(ui);
-                if conn.unwrap().profile.tls == TlsMode::VerifyFull {
-                    ui.label(theme::icon(Icon::Lock, 13., p.accent));
-                    label(ui, "TLS");
-                } else {
-                    ui.label(RichText::new("Sem TLS").color(p.warning).size(12.));
+                match conn.unwrap().profile.tls {
+                    TlsMode::VerifyFull => {
+                        ui.label(theme::icon(Icon::Lock, 13., p.accent));
+                        label(ui, "TLS verificado")
+                            .on_hover_text("Certificado e host verificados.");
+                    }
+                    TlsMode::Require => {
+                        ui.label(theme::icon(Icon::Lock, 13., p.warning));
+                        ui.label(
+                            RichText::new("TLS sem verificação")
+                                .color(p.warning)
+                                .size(12.),
+                        )
+                        .on_hover_text(
+                            "Conexão criptografada sem verificação da identidade do servidor.",
+                        );
+                    }
+                    TlsMode::Disable => {
+                        ui.label(RichText::new("Sem TLS").color(p.warning).size(12.));
+                    }
                 }
+                ui::spacer(ui);
+                // A transient banner above the grid would move the next row
+                // under the pointer just as the user was about to click it.
+                if let Some((message, at)) = self.confirmation.as_ref()
+                    && let Some(remaining) =
+                        std::time::Duration::from_secs(5).checked_sub(at.elapsed())
+                    && self.notice.is_none()
+                {
+                    ui.ctx().request_repaint_after(remaining);
+                    ui.label(theme::icon(Icon::Check, 14., p.accent));
+                    ui.add(
+                        egui::Label::new(RichText::new(message).size(12.).color(p.accent))
+                            .truncate(),
+                    )
+                    .on_hover_text(message);
+                    return;
+                }
+                let time = milliseconds(l.info.connect_elapsed);
+                let time = if ui.available_width() > 325. {
+                    format!("Conexão {time}")
+                } else {
+                    time
+                };
+                label(ui, &time).on_hover_text(
+                    "Tempo para conectar ao PostgreSQL, sem o carregamento do catálogo.",
+                );
                 if ui.available_width() > 420. {
                     ui::spacer(ui);
                     label(ui, "Sessão compartilhada").on_hover_text(
                         "As abas desta conexão compartilham transações, SET e tabelas temporárias.",
                     );
                 }
+            } else if conn.is_some_and(|c| c.connecting.is_some()) {
+                label(ui, "Conectando…");
             } else {
                 label(ui, "Desconectado");
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if let Some(tab) = self.tab() {
+                if let Some(design) = self.tab().and_then(|tab| tab.design.as_ref()) {
+                    label(ui, design.title());
+                    ui.label(theme::icon(design.icon(), 14., p.muted));
+                } else if let Some(object) = self.tab().and_then(|tab| tab.object.as_ref()) {
+                    label(ui, object.page_label());
+                    ui.label(theme::icon(object.spec.icon, 14., p.muted));
+                } else if let Some(tab) = self.tab() {
                     label(ui, "SQL");
                     ui::spacer(ui);
                     label(ui, "UTF-8");
@@ -248,40 +317,46 @@ impl App {
     fn navigator(&mut self, ui: &mut Ui) {
         let p = palette(ui);
         let mut nav = None;
-        bar(ui, 46., 14., p.subtle, |ui| {
-            ui.label(RichText::new("Explorador").font(bold(16.)));
+        bar(ui, 34., 10., p.subtle, |ui| {
+            ui.label(RichText::new("Explorador").font(bold(14.)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.connections.is_empty() && tool(ui, Icon::Plus, "Nova conexão") {
                     self.login(None);
                 }
-                if self
-                    .connection(self.selected)
-                    .is_some_and(|c| c.live.is_some())
-                    && tool(ui, Icon::RefreshCw, "Atualizar catálogo  ·  F5")
+                if self.selected.is_some() && tool(ui, Icon::RefreshCw, "Atualizar catálogo  ·  F5")
                 {
                     nav = self.selected.map(Nav::Refresh);
                 }
             });
         });
         Frame::NONE
-            .inner_margin(Margin::symmetric(12, 1))
+            .inner_margin(Margin::symmetric(8, 1))
             .show(ui, |ui| {
                 Frame::NONE
-                    .inner_margin(Margin::symmetric(8, 4))
+                    .inner_margin(Margin::symmetric(6, 2))
                     .fill(p.surface)
                     .corner_radius(6)
                     .stroke((1., p.line))
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 7.;
-                            ui.label(theme::icon(Icon::Search, 15., p.muted));
-                            ui.add(
+                            ui.spacing_mut().item_spacing.x = 5.;
+                            ui.label(theme::icon(Icon::Search, 14., p.muted));
+                            let search = ui.add(
                                 egui::TextEdit::singleline(&mut self.filter)
+                                    .id(egui::Id::unique("explorer-search"))
                                     .frame(Frame::NONE)
                                     .desired_width((ui.available_width() - 18.).max(40.))
                                     .hint_text("Buscar objetos…"),
                             );
+                            if search.changed()
+                                && !self.filter.trim().is_empty()
+                                && let Some(c) = self.connection(self.selected)
+                                && c.profile.credential_id.is_some()
+                                && !c.open
+                            {
+                                nav = Some(Nav::Connect(c.id));
+                            }
                             if !self.filter.is_empty()
                                 && ui
                                     .add(
@@ -296,18 +371,18 @@ impl App {
                         });
                     });
             });
-        ui.add_space(10.);
+        ui.add_space(6.);
         ScrollArea::vertical()
             .id_salt("profiles")
             .auto_shrink([false, false])
-            .content_margin(Margin::symmetric(10, 0))
+            .content_margin(Margin::symmetric(6, 0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 0.;
                 if self.connections.is_empty() {
-                    ui.add_space(18.);
+                    ui.add_space(12.);
                     ui.vertical_centered(|ui| {
-                        ui.label(theme::icon(Icon::Database, 28., p.muted));
-                        ui.add_space(9.);
+                        ui.label(theme::icon(Icon::Database, 23., p.muted));
+                        ui.add_space(6.);
                         ui.label(
                             RichText::new("Nenhuma conexão")
                                 .font(bold(14.))
@@ -321,7 +396,7 @@ impl App {
                             .size(13.)
                             .color(p.muted),
                         );
-                        ui.add_space(12.);
+                        ui.add_space(9.);
                         if action(ui, Icon::Plus, "Adicionar conexão", Kind::Outline).clicked() {
                             self.login(None);
                         }
@@ -331,8 +406,9 @@ impl App {
                     let id = conn.id;
                     let selected = self.selected == Some(id);
                     let live = conn.live.is_some();
+                    let connecting = conn.connecting.is_some();
                     let (r, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 36.), Sense::click());
+                        ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
                     if selected || resp.hovered() {
                         ui.painter()
                             .rect_filled(r, 6, if selected { p.tint } else { p.hover });
@@ -340,7 +416,7 @@ impl App {
                     let pt = r.left_center();
                     glyph(
                         ui,
-                        pt + vec2(11., 0.),
+                        pt + vec2(9., 0.),
                         if conn.open {
                             Icon::ChevronDown
                         } else {
@@ -351,58 +427,101 @@ impl App {
                     );
                     glyph(
                         ui,
-                        pt + vec2(32., 0.),
+                        pt + vec2(26., 0.),
                         Icon::Database,
-                        17.,
+                        15.,
                         if live { p.accent } else { p.muted },
                     );
-                    let paint = ui.painter_at(r.shrink2(vec2(23., 0.)));
-                    paint.text(
-                        pt + vec2(48., -1.),
+                    let paint = ui.painter_at(r.shrink2(vec2(19., 0.)));
+                    let name_rect = paint.text(
+                        pt + vec2(39., -0.5),
                         egui::Align2::LEFT_CENTER,
                         &conn.profile.name,
-                        bold(14.),
+                        bold(13.),
                         if selected { p.accent } else { p.text },
                     );
-                    ui.painter().circle_filled(
-                        r.right_center() - vec2(10., 0.),
-                        3.5,
-                        if live {
-                            p.accent
-                        } else {
-                            p.muted.gamma_multiply(0.45)
-                        },
-                    );
+                    if r.right() - name_rect.right() > 90. {
+                        paint.text(
+                            name_rect.right_center() + vec2(8., 0.),
+                            egui::Align2::LEFT_CENTER,
+                            format!("{}:{}", conn.profile.host, conn.profile.port),
+                            egui::FontId::proportional(12.),
+                            p.muted,
+                        );
+                    }
+                    if connecting {
+                        egui::Spinner::new().size(13.).paint_at(
+                            ui,
+                            egui::Rect::from_center_size(
+                                r.right_center() - vec2(10., 0.),
+                                vec2(14., 14.),
+                            ),
+                        );
+                    } else {
+                        ui.painter().circle_filled(
+                            r.right_center() - vec2(10., 0.),
+                            3.5,
+                            if live {
+                                p.accent
+                            } else {
+                                p.muted.gamma_multiply(0.45)
+                            },
+                        );
+                    }
                     if resp.clicked() {
-                        if live {
+                        if live || connecting {
                             self.selected = Some(id);
-                            conn.open = !conn.open;
+                            if let Some(tab) =
+                                self.tabs.iter_mut().find(|t| Some(t.id) == self.active)
+                                && tab.connection.is_none()
+                            {
+                                tab.connection = Some(id);
+                            }
+                            if !resp.double_clicked() {
+                                conn.open = !conn.open;
+                            }
                         } else {
-                            nav = Some(Nav::Login(id));
+                            nav = Some(Nav::Connect(id));
                         }
                     }
                     resp.context_menu(|ui| {
                         ui.spacing_mut().item_spacing.y = 4.;
-                        if live {
-                            for (name, cmd) in [
-                                ("Nova consulta", Nav::New(id)),
-                                ("Atualizar catálogo", Nav::Refresh(id)),
-                                ("Desconectar", Nav::Disconnect(id)),
-                            ] {
-                                if ui.button(name).clicked() {
-                                    nav = Some(cmd);
-                                    ui.close();
-                                }
-                            }
-                        } else {
-                            if ui.button("Editar e conectar").clicked() {
-                                nav = Some(Nav::Login(id));
+                        if !live && !connecting && ui.button("Conectar").clicked() {
+                            nav = Some(Nav::Connect(id));
+                            ui.close();
+                        }
+                        for (name, cmd) in [
+                            ("Nova consulta", Nav::New(id)),
+                            ("Atualizar catálogo", Nav::Refresh(id)),
+                        ] {
+                            if ui.button(name).clicked() {
+                                nav = Some(cmd);
                                 ui.close();
                             }
-                            if ui.button("Remover perfil").clicked() {
-                                nav = Some(Nav::Forget(id));
-                                ui.close();
-                            }
+                        }
+                        if connecting {
+                            return;
+                        }
+                        if ui.button("Copiar informações da conexão").clicked() {
+                            nav = Some(Nav::Object(id, explorer::Action::CopyProfile));
+                            ui.close();
+                        }
+                        if live && ui.button("Desconectar").clicked() {
+                            nav = Some(Nav::Disconnect(id));
+                            ui.close();
+                        } else if !live && ui.button("Editar e conectar").clicked() {
+                            nav = Some(Nav::Login(id));
+                            ui.close();
+                        }
+                        if conn.profile.credential_id.is_some()
+                            && ui.button("Esquecer senha").clicked()
+                        {
+                            nav = Some(Nav::ForgetPassword(id));
+                            ui.close();
+                        }
+                        if !live && ui.button("Remover perfil").clicked() {
+                            nav = Some(Nav::Forget(id));
+                            ui.close();
                         }
                     });
                     resp.on_hover_text(format!(
@@ -416,7 +535,7 @@ impl App {
                     if conn.open
                         && let Some(live) = &mut conn.live
                     {
-                        bar(ui, 34., 5., p.subtle, |ui| {
+                        bar(ui, 28., 3., p.subtle, |ui| {
                             if action(ui, Icon::SquarePlus, "Consulta", Kind::Plain)
                                 .on_hover_text("Nova consulta")
                                 .clicked()
@@ -435,10 +554,14 @@ impl App {
                         });
                         ui.push_id(id, |ui| {
                             if !live.loading
-                                && let Some(preview) =
-                                    live.tree.show(ui, &live.catalog, &self.filter)
+                                && let Some(action) = live.tree.show(
+                                    ui,
+                                    &live.info.database,
+                                    &live.catalog,
+                                    &self.filter,
+                                )
                             {
-                                nav = Some(Nav::Preview(id, preview));
+                                nav = Some(Nav::Object(id, action));
                             }
                         });
                     }
@@ -447,13 +570,11 @@ impl App {
             });
         if let Some(nav) = nav {
             match nav {
+                Nav::Connect(id) => self.use_profile(id, ChooseAction::Connect),
                 Nav::Login(id) => self.login(Some(id)),
                 Nav::New(id) => self.new_tab(None, String::new(), Some(id)),
-                Nav::Refresh(id) => self.refresh(id),
-                Nav::Preview(id, preview) => {
-                    self.new_tab(Some(preview.title), preview.sql, Some(id));
-                    self.execute(true);
-                }
+                Nav::Refresh(id) => self.use_profile(id, ChooseAction::Refresh),
+                Nav::Object(id, action) => self.object_action(ui.ctx(), id, action),
                 Nav::Disconnect(id) => {
                     if self
                         .connection(Some(id))
@@ -467,7 +588,62 @@ impl App {
                         self.dialog = Some(Dialog::Disconnect(id));
                     }
                 }
-                Nav::Forget(id) => self.dialog = Some(Dialog::Forget(id)),
+                Nav::Forget(id) => {
+                    if self.tabs.iter().any(|t| {
+                        t.connection == Some(id)
+                            && (t.design.is_some() || t.grid.dirty() || t.running())
+                    }) {
+                        self.notice=Some("Conclua as operações e salve ou reverta as alterações antes de remover o perfil.".into());
+                    } else {
+                        self.dialog = Some(Dialog::Forget(id));
+                    }
+                }
+                Nav::ForgetPassword(id) => self.dialog = Some(Dialog::ForgetPassword(id)),
+            }
+        }
+    }
+
+    pub(crate) fn object_action(&mut self, ctx: &egui::Context, id: Id, action: explorer::Action) {
+        use explorer::Action;
+        self.selected = Some(id);
+        match action {
+            Action::Select => {}
+            Action::OpenDatabase(name) => self.open_database(id, &name),
+            Action::Design(spec) => self.start_design(id, *spec),
+            Action::Change(change) => self.start_change(id, change),
+            Action::Maintenance { title, sql, object } => self.start_tool(id, title, sql, object),
+            Action::Backup => self.open_backup(id, false),
+            Action::Restore => self.open_backup(id, true),
+            Action::Edit(object) => self.start_edit(id, object),
+            Action::Inspect { spec, page } => self.open_object(id, spec, page),
+            Action::OpenFile => self.open_file(),
+            Action::CopyProfile => {
+                if let Some(c) = self.connection(Some(id)) {
+                    let p = &c.profile;
+                    let tls = match p.tls {
+                        TlsMode::VerifyFull => "verify-full",
+                        TlsMode::Require => "require",
+                        TlsMode::Disable => "disable",
+                    };
+                    ctx.copy_text(format!(
+                        "{}\nHost = {}\nPorta = {}\nBanco = {}\nUsuário = {}\nTLS = {tls}",
+                        p.name, p.host, p.port, p.database, p.user
+                    ));
+                }
+            }
+            Action::Refresh => self.refresh(id),
+            Action::Copy(text) => ctx.copy_text(text),
+            Action::Filter(text) => {
+                self.filter = text;
+                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("explorer-search")));
+            }
+            Action::Editor { title, sql, ddl } => {
+                self.new_tab((!sql.is_empty()).then_some(title), sql, Some(id));
+                self.tab_mut().unwrap().refresh_after_success = ddl;
+            }
+            Action::Query { title, sql } => {
+                self.new_tab(Some(title), sql, Some(id));
+                self.execute(true);
             }
         }
     }
@@ -477,13 +653,57 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::Choose(action) => {
+                let action = *action;
+                let mut chosen = None;
+                let modal = ui::dialog(ctx, egui::Id::unique("choose-profile"), 480., |ui| {
+                    ui.label(RichText::new("Escolher conexão").font(bold(20.)));
+                    ScrollArea::vertical()
+                        .max_height(ui::dialog_body_height(ctx).min(380.))
+                        .show(ui, |ui| {
+                            for c in &self.connections {
+                                let p = &c.profile;
+                                let address =
+                                    format!("{}@{}:{} / {}", p.user, p.host, p.port, p.database);
+                                if ui
+                                    .add(
+                                        egui::Button::new("")
+                                            .left_text(format!("{}\n{address}", p.name))
+                                            .min_size(vec2(ui.available_width(), 46.))
+                                            .wrap(),
+                                    )
+                                    .clicked()
+                                {
+                                    chosen = Some(c.id);
+                                }
+                            }
+                        });
+                    ui.separator();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui::action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+                if let Some(id) = chosen {
+                    self.dialog = None;
+                    self.use_profile(id, action);
+                } else if modal.should_close() {
+                    self.dialog = None;
+                }
+                return;
+            }
+            Dialog::Backup(_) => {
+                self.show_backup(ctx);
+                return;
+            }
             Dialog::Login(_) => {
                 self.poll_login(ctx);
                 return;
             }
             Dialog::Discard(_) => (
-                "Fechar consulta?",
-                "O script tem alterações não salvas.",
+                "Fechar aba?",
+                "As alterações não salvas nesta aba serão perdidas.",
                 "Descartar",
             ),
             Dialog::Disconnect(_) => (
@@ -491,61 +711,64 @@ impl App {
                 "As transações abertas nesta conexão serão revertidas. Os scripts permanecerão abertos.",
                 "Desconectar",
             ),
+            Dialog::ForgetPassword(_) => (
+                "Esquecer senha?",
+                "A senha deste perfil será removida do Gerenciador de Credenciais do Windows. O perfil será mantido.",
+                "Esquecer senha",
+            ),
             Dialog::Forget(_) => (
                 "Remover perfil?",
-                "Esta ação remove somente o perfil local. As abas vinculadas ficarão sem conexão.",
+                "O perfil local e a senha salva serão removidos. As abas vinculadas ficarão sem conexão.",
                 "Remover",
             ),
             Dialog::Exit => (
-                "Sair do RestGO DBAdmin?",
-                "Há scripts alterados ou consultas em execução. Ao sair, as edições não salvas serão perdidas e as sessões serão encerradas.",
+                "Sair do DBear?",
+                "Há alterações pendentes ou operações em execução. Ao sair, as edições não salvas serão perdidas e as sessões serão encerradas.",
                 "Sair",
             ),
             Dialog::Shortcuts => ("Atalhos de teclado", "", "Fechar"),
         };
         let mut accept = false;
-        let modal = egui::Modal::new(egui::Id::unique("confirm"))
-            .frame(Frame::popup(&ctx.global_style()).inner_margin(22))
-            .show(ctx, |ui| {
-                ui.set_width(378.);
-                ui.spacing_mut().item_spacing = vec2(6., 10.);
-                ui.label(RichText::new(title).font(bold(20.)));
-                if message.is_empty() {
-                    for (name, keys) in SHORTCUTS {
-                        ui.horizontal(|ui| {
-                            ui.label(name);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(RichText::new(keys).color(palette(ui).accent));
+        let modal = ui::dialog(ctx, egui::Id::unique("confirm"), 460., |ui| {
+            ui.label(RichText::new(title).font(bold(20.)));
+            if message.is_empty() {
+                ScrollArea::vertical()
+                    .max_height(ui::dialog_body_height(ctx))
+                    .show(ui, |ui| {
+                        for (name, keys) in SHORTCUTS {
+                            ui.horizontal(|ui| {
+                                ui.label(name);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(RichText::new(keys).color(palette(ui).accent));
+                                });
                             });
-                        });
-                    }
-                } else {
-                    ui.label(message);
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if !message.is_empty() && ui.button("Cancelar").clicked() {
-                        ui.close();
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        accept = action(
-                            ui,
-                            if message.is_empty() {
-                                Icon::Check
-                            } else {
-                                Icon::AlertTriangle
-                            },
-                            confirm,
-                            if message.is_empty() {
-                                Kind::Primary
-                            } else {
-                                Kind::Danger
-                            },
-                        )
-                        .clicked();
+                        }
                     });
-                });
+            } else {
+                ui.label(message);
+            }
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                accept = action(
+                    ui,
+                    if message.is_empty() {
+                        Icon::Check
+                    } else {
+                        Icon::AlertTriangle
+                    },
+                    confirm,
+                    if message.is_empty() {
+                        Kind::Primary
+                    } else {
+                        Kind::Danger
+                    },
+                )
+                .clicked();
+                if !message.is_empty() && action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                    ui.close();
+                }
             });
+        });
         if accept {
             match self.dialog.take().unwrap() {
                 Dialog::Discard(id) => self.close_tab(id, true),
@@ -555,14 +778,35 @@ impl App {
                         c.open = false;
                     }
                 }
+                Dialog::ForgetPassword(id) => match self.forget_password(id) {
+                    Ok(()) => self.persist(),
+                    Err(error) => self.notice = Some(error),
+                },
                 Dialog::Forget(id) => {
+                    if let Err(error) = self.forget_password(id) {
+                        self.notice = Some(error);
+                        return;
+                    }
                     self.connections.retain(|c| c.id != id);
+                    self.tabs
+                        .retain(|t| t.connection != Some(id) || t.object.is_none());
+                    if self.tab().is_none() {
+                        self.active = None;
+                    }
                     if self.selected == Some(id) {
-                        self.selected = None;
+                        self.selected = match self.connections.as_slice() {
+                            [only] => Some(only.id),
+                            _ => None,
+                        };
                     }
                     for tab in &mut self.tabs {
                         if tab.connection == Some(id) {
                             tab.connection = None;
+                            // Old result rows must never be saved through the next profile.
+                            if let Output::Finished(result) = &mut tab.output {
+                                result.grid = Some(Err("Perfil removido. Execute a consulta de novo na conexão desejada.".into()));
+                                tab.grid = Default::default();
+                            }
                         }
                     }
                     self.history
@@ -589,5 +833,60 @@ pub fn short(s: &str, limit: usize) -> String {
         )
     } else {
         s.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, PointerButton, RawInput, Rect, Shape};
+
+    #[test]
+    fn active_tab_stays_in_the_header_after_resizing_and_switching() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        for index in 1..=16 {
+            app.new_tab(Some(format!("SQL {index}")), String::new(), None);
+        }
+        let frame = |app: &mut App, width, events| {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(width, 550.))),
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| app.shell(ui))
+        };
+        for width in [1920., 800., 1080., 1260.] {
+            frame(&mut app, width, vec![]).drop_without_applying_deltas();
+            let mut out = frame(&mut app, width, vec![]);
+            out.textures_delta.clear();
+            let position = |label: &str| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        Shape::Text(t) if t.galley.text() == label => {
+                            let rect = Rect::from_min_size(t.pos, t.galley.size());
+                            (s.clip_rect.contains_rect(rect) && rect.bottom() <= HEADER_HEIGHT)
+                                .then_some(rect.center())
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Tab {label} not visible in header at {width}"))
+            };
+            position("SQL 16");
+            let pos = position("SQL 15");
+            let mut events = vec![Event::PointerMoved(pos)];
+            for pressed in [true, false] {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            frame(&mut app, width, events).drop_without_applying_deltas();
+            assert_eq!(app.tab().unwrap().name, "SQL 15");
+            app.cycle_tabs(false);
+        }
     }
 }

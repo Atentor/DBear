@@ -1,6 +1,40 @@
 use egui::{Align2, Color32, FontId, Pos2, Rect, Response, Sense, Stroke, Ui, pos2, vec2};
 use theme::{Icon, Palette, bold, icon_font};
 
+pub const ACTION_HEIGHT: f32 = 26.;
+
+pub fn dialog<R>(
+    ctx: &egui::Context,
+    id: egui::Id,
+    preferred_width: f32,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> egui::containers::modal::ModalResponse<R> {
+    egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).fade_in(false))
+        .frame(
+            egui::Frame::popup(&ctx.global_style())
+                .inner_margin(egui::Margin::symmetric(24, 20))
+                .corner_radius(9),
+        )
+        .show(ctx, |ui| {
+            ui.set_width(preferred_width.min((ctx.content_rect().width() - 80.).max(1.)));
+            let style = ui.style_mut();
+            style.spacing.item_spacing = vec2(14., 10.);
+            style.spacing.interact_size.y = 32.;
+            style.spacing.scroll = egui::style::ScrollStyle::solid();
+            style.spacing.scroll.foreground_color = true;
+            for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
+                style.text_styles.insert(role, FontId::proportional(14.));
+            }
+            content(ui)
+        })
+}
+
+/// Space for a scrolling body between a single-row title and a fixed action row.
+pub fn dialog_body_height(ctx: &egui::Context) -> f32 {
+    (ctx.content_rect().height() - 176.).max(1.)
+}
+
 pub fn palette(ui: &Ui) -> Palette {
     Palette::new(ui.visuals().dark_mode)
 }
@@ -25,7 +59,7 @@ pub fn hline(ui: &Ui, rect: Rect) {
     rule(ui, rect.left_bottom(), rect.right_bottom());
 }
 pub fn spacer(ui: &mut Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(12., 24.), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(9., 20.), Sense::hover());
     rule(
         ui,
         rect.center_top() + vec2(0., 2.),
@@ -42,17 +76,18 @@ pub enum Kind {
 }
 pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
     let p = palette(ui);
-    let font = bold(14.);
+    let font = bold(13.);
     let width = if label.is_empty() {
-        32.
+        ACTION_HEIGHT
     } else {
         ui.painter()
             .layout_no_wrap(label.to_owned(), font.clone(), p.text)
             .size()
             .x
-            + if kind == Kind::Plain { 40. } else { 46. }
+            + if kind == Kind::Plain { 33. } else { 38. }
     };
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 32.), Sense::click());
+    let height = ACTION_HEIGHT.max(ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let hovered = response.hovered() || response.has_focus();
     let (bg, fg) = match kind {
         Kind::Primary => (
@@ -82,23 +117,23 @@ pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
         ),
     };
     let paint = ui.painter();
-    paint.rect_filled(rect, 6, bg);
+    paint.rect_filled(rect, 5, bg);
     if kind == Kind::Outline || response.has_focus() {
         let border = if response.has_focus() {
             p.accent
         } else {
             p.line
         };
-        paint.rect_stroke(rect, 6, Stroke::new(1., border), egui::StrokeKind::Inside);
+        paint.rect_stroke(rect, 5, Stroke::new(1., border), egui::StrokeKind::Inside);
     }
     let at = if label.is_empty() {
         rect.center()
     } else {
-        rect.left_center() + vec2(if kind == Kind::Plain { 16. } else { 19. }, 0.)
+        rect.left_center() + vec2(if kind == Kind::Plain { 13. } else { 16. }, 0.)
     };
-    glyph(ui, at, icon, 16., fg);
+    glyph(ui, at, icon, 15., fg);
     if !label.is_empty() {
-        text(ui, at + vec2(15., -0.5), label, font, fg);
+        text(ui, at + vec2(13., -0.5), label, font, fg);
     }
     response
 }
@@ -107,12 +142,6 @@ pub fn tool(ui: &mut Ui, icon: Icon, hint: &str) -> bool {
     action(ui, icon, "", Kind::Plain)
         .on_hover_text(hint)
         .clicked()
-}
-
-pub fn logo(ui: &Ui, at: Pos2, size: f32) {
-    let rect = Rect::from_center_size(at, vec2(size, size));
-    ui.painter().rect_filled(rect, 8, palette(ui).primary);
-    glyph(ui, at, Icon::Database, size * 0.64, Color32::WHITE);
 }
 
 /// Reserve one row without inheriting the default vertical spacing.
@@ -136,7 +165,7 @@ pub fn bar<R>(
 }
 
 pub fn section(ui: &mut Ui, label: &str) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
     text(
         ui,
         pos2(r.left(), r.center().y),

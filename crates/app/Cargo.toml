@@ -1,15 +1,21 @@
 [package]
-name = "restgo-dbadmin"
+name = "dbear"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "DBear"
+path = "src/main.rs"
 
 [dependencies]
 eframe.workspace = true
 egui.workspace = true
 theme.workspace = true
 database.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 ui.workspace = true
 settings.workspace = true
@@ -17,7 +23,14 @@ sql-editor.workspace = true
 explorer.workspace = true
 data-grid.workspace = true
 restgo-postgres.workspace = true
+sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
 rfd = "0.17"
+zeroize = "1"
+tempfile = "3"
 
 [dev-dependencies]
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+winresource = { version = "0.1.34", default-features = false }

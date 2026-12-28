@@ -1,0 +1,521 @@
+//! Only describe pages here. The active page is fetched over the tab's own session.
+use super::*;
+use crate::{group, relation};
+use database::Catalog;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Key {
+    Database,
+    Schema(String),
+    Object(Kind, u32),
+    Column(u32, String),
+    Item(Option<u32>, String, String),
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjectSpec {
+    key: Key,
+    pub title: String,
+    pub path: String,
+    pub icon: Icon,
+    pub summary: Option<String>,
+    pub sections: Vec<(&'static str, String)>,
+    pub data: Option<String>,
+    pub diagram: Option<u32>,
+    pub can_drop: bool,
+}
+
+impl ObjectSpec {
+    pub fn relation(catalog: &Catalog, oid: u32) -> Option<Box<Self>> {
+        catalog.schemas.iter().find_map(|schema| {
+            schema
+                .objects
+                .iter()
+                .find(|o| o.oid == oid && readable(o.kind))
+                .map(|obj| Box::new(Self::new(Target::Object(&schema.name, obj))))
+        })
+    }
+
+    pub fn same_object(&self, other: &Self) -> bool {
+        self.key == other.key
+    }
+
+    // The tree lists indexes both under their schema and under the indexed table.
+    pub(crate) fn resolve_index(&mut self, catalog: &Catalog) {
+        if let Key::Item(Some(parent), label, name) = &self.key
+            && label == "Índices"
+            && let Some(schema) = catalog.schemas.iter().find(|s| {
+                s.objects
+                    .iter()
+                    .any(|o| o.oid == *parent && readable(o.kind))
+            })
+            && let Some(index) = schema
+                .objects
+                .iter()
+                .find(|o| o.kind == Kind::Index && o.name == *name)
+        {
+            *self = Self::new(Target::Object(&schema.name, index));
+        }
+    }
+
+    pub fn target<'a>(&'a self, catalog: &'a Catalog) -> Option<Target<'a>> {
+        let (oid, kind) = match &self.key {
+            Key::Object(kind, oid) => (*oid, Some(*kind)),
+            Key::Column(oid, _) | Key::Item(Some(oid), _, _) => (*oid, None),
+            Key::Database => return Some(Target::Database(&self.title)),
+            Key::Schema(name) => {
+                return catalog
+                    .schemas
+                    .iter()
+                    .find(|s| s.name == *name)
+                    .map(|s| Target::Schema(&s.name));
+            }
+            Key::Item(None, label, name) => {
+                if label != "Informações do sistema" && !catalog.sections.get(label)?.contains(name)
+                {
+                    return None;
+                }
+                return Some(Target::Item(Group::new(label), name));
+            }
+        };
+        let (schema, obj) = catalog.schemas.iter().find_map(|schema| {
+            schema
+                .objects
+                .iter()
+                .find(|o| o.oid == oid && kind.map_or_else(|| readable(o.kind), |k| k == o.kind))
+                .map(|obj| (schema.name.as_str(), obj))
+        })?;
+        match &self.key {
+            Key::Column(_, name) => Some(Target::Column(
+                schema,
+                obj,
+                obj.columns.iter().find(|c| c.name == *name)?,
+            )),
+            Key::Item(_, label, name) => obj
+                .sections
+                .get(label)?
+                .contains(name)
+                .then_some(Target::Item(Group::table(label, schema, obj), name)),
+            _ => Some(Target::Object(schema, obj)),
+        }
+    }
+
+    // Rebuild qualified SQL after a rename or a schema move. Do not follow a
+    // replacement table which happens to have the same name but a different OID.
+    pub fn refresh(&mut self, catalog: &Catalog) -> bool {
+        let Some(target) = self.target(catalog) else {
+            return false;
+        };
+        *self = Self::new(target);
+        true
+    }
+
+    pub fn show_menu(&self, ui: &mut Ui, catalog: &Catalog) -> Option<Action> {
+        let target = self.target(catalog)?;
+        let mut action = None;
+        target.show_menu(ui, &mut action);
+        action.map(|action| target.route(action))
+    }
+
+    fn new(target: Target<'_>) -> Self {
+        let (key, title, path, icon) = match target {
+            Target::Database(name) => (
+                Key::Database,
+                name,
+                format!("Banco de dados  /  {name}"),
+                Icon::Database,
+            ),
+            Target::Schema(name) => (
+                Key::Schema(name.into()),
+                name,
+                format!("Esquemas  /  {name}"),
+                Icon::Layers,
+            ),
+            Target::Object(schema, obj) => {
+                let (label, icon) = group(obj.kind);
+                (
+                    Key::Object(obj.kind, obj.oid),
+                    obj.name.as_str(),
+                    format!("{schema}  /  {label}  /  {}", obj.name),
+                    icon,
+                )
+            }
+            Target::Column(schema, obj, col) => (
+                Key::Column(obj.oid, col.name.clone()),
+                col.name.as_str(),
+                format!("{schema}  /  {}  /  Colunas  /  {}", obj.name, col.name),
+                Icon::Columns2,
+            ),
+            Target::Item(g, name) => {
+                let parent = match (g.schema, g.parent) {
+                    (Some(schema), Some(obj)) => format!("{schema}  /  {}  /  ", obj.name),
+                    _ => String::new(),
+                };
+                let icon = match g.label {
+                    "Papéis" | "Sessões" => Icon::Users,
+                    "Bloqueios" | "Chaves estrangeiras" | "Restrições" => Icon::KeyRound,
+                    "Políticas" => Icon::Shield,
+                    "Índices" => Icon::ListOrdered,
+                    "Servidores estrangeiros" => Icon::Server,
+                    _ => Icon::Braces,
+                };
+                (
+                    Key::Item(g.parent.map(|o| o.oid), g.label.into(), name.into()),
+                    name,
+                    format!("{parent}{}  /  {name}", g.label),
+                    icon,
+                )
+            }
+            Target::Folder(_) => unreachable!("folders navigate to their parent's page"),
+        };
+        let mut spec = Self {
+            key,
+            title: title.to_owned(),
+            path,
+            icon,
+            summary: None,
+            sections: Vec::new(),
+            data: None,
+            diagram: None,
+            can_drop: false,
+        };
+        if let Target::Object(schema, obj) = target
+            && readable(obj.kind)
+        {
+            spec.summary = Some(relation::summary(obj));
+            spec.sections = relation::sections(obj);
+            spec.data = Some(select(schema, obj, "*"));
+            spec.diagram = Some(obj.oid);
+            spec.can_drop = true;
+            return spec;
+        }
+        // Reuse the read-only queries from the context menu. Never run a script,
+        // COUNT, user routine, or a data preview when opening properties.
+        for entry in build(target).0 {
+            if let Command::One(Action::Change(change)) = &entry.command {
+                spec.can_drop |= change.new_name.is_none();
+            }
+            let Command::One(Action::Query { sql, .. }) = entry.command else {
+                continue;
+            };
+            let label = match entry.title {
+                "Propriedades" => "Geral",
+                "Ver definição" if matches!(target, Target::Object(_, obj) if obj.kind == Kind::Aggregate) => {
+                    "Definição"
+                }
+                "Ver definição" => "DDL",
+                "Ver associações" => "Associações",
+                "Listar objetos" => "Objetos",
+                "Consultar valor" => "Valor atual",
+                "Valores distintos" => "Valores distintos",
+                _ => continue,
+            };
+            spec.sections.push((label, sql));
+        }
+        match target {
+            Target::Database(_) => {
+                spec.sections.extend([
+                    ("Esquemas", "SELECT schema_name AS esquema, schema_owner AS proprietario FROM information_schema.schemata ORDER BY 1;".into()),
+                    ("Tamanho das tabelas", SIZES.into()),
+                    ("Sessões", SESSIONS.into()),
+                    ("Bloqueios", LOCKS.into()),
+                ]);
+            }
+            Target::Schema(name) => {
+                let name = literal(name);
+                for (label, kinds) in [
+                    ("Tabelas", "'r','p','f'"),
+                    ("Views", "'v','m'"),
+                    ("Índices", "'i','I'"),
+                    ("Sequências", "'S'"),
+                ] {
+                    spec.sections.push((label, format!(r#"SELECT c.relname AS "Nome", pg_catalog.pg_get_userbyid(c.relowner) AS "Proprietário",
+        pg_catalog.obj_description(c.oid, 'pg_class') AS "Comentário", c.oid AS "OID"
+FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = {name} AND c.relkind IN ({kinds}) ORDER BY 1;"#)));
+                }
+                spec.sections.push(("Rotinas", format!(r#"SELECT p.proname AS "Nome", pg_catalog.pg_get_function_identity_arguments(p.oid) AS "Argumentos",
+       pg_catalog.pg_get_function_result(p.oid) AS "Retorno", l.lanname AS "Linguagem"
+FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
+JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE n.nspname = {name} ORDER BY 1,2;"#)));
+            }
+            Target::Object(_, obj) => {
+                let oid = obj.oid;
+                match obj.kind {
+                    Kind::Function | Kind::Procedure | Kind::Aggregate => {
+                        spec.sections.push((
+                            "Parâmetros",
+                            format!(
+                                r#"SELECT a.pos AS "Posição", p.proargnames[a.pos] AS "Nome",
+       pg_catalog.format_type(a.typ, NULL) AS "Tipo",
+       CASE p.proargmodes[a.pos] WHEN 'o' THEN 'OUT' WHEN 'b' THEN 'INOUT'
+          WHEN 'v' THEN 'VARIADIC' WHEN 't' THEN 'TABLE' ELSE 'IN' END AS "Modo"
+FROM pg_catalog.pg_proc p CROSS JOIN LATERAL
+     pg_catalog.unnest(coalesce(p.proallargtypes, p.proargtypes::oid[])) WITH ORDINALITY a(typ, pos)
+WHERE p.oid = {oid} ORDER BY a.pos;"#
+                            ),
+                        ));
+                    }
+                    Kind::Index => {
+                        spec.sections.push((
+                            "Colunas",
+                            format!(
+                                r#"SELECT i.indrelid::regclass AS "Tabela", k AS "Posição",
+       pg_catalog.pg_get_indexdef(i.indexrelid, k, true) AS "Expressão",
+       i.indisunique AS "Único", i.indisprimary AS "Primário", i.indisvalid AS "Válido"
+FROM pg_catalog.pg_index i CROSS JOIN LATERAL pg_catalog.generate_series(1, i.indnatts) k
+WHERE i.indexrelid = {oid} ORDER BY k;"#
+                            ),
+                        ));
+                    }
+                    Kind::DataType if obj.is_domain => {
+                        spec.sections.push(("Restrições", format!("SELECT conname AS nome, pg_catalog.pg_get_constraintdef(oid) AS expressao FROM pg_catalog.pg_constraint WHERE contypid = {oid} ORDER BY 1;")));
+                    }
+                    Kind::DataType => {
+                        spec.sections.push(("Valores",format!("SELECT enumlabel AS valor FROM pg_catalog.pg_enum WHERE enumtypid = {oid} ORDER BY enumsortorder;")));
+                        spec.sections.push(("Atributos",format!("SELECT attname AS nome, pg_catalog.format_type(atttypid, atttypmod) AS tipo FROM pg_catalog.pg_attribute WHERE attrelid = (SELECT typrelid FROM pg_catalog.pg_type WHERE oid = {oid}) AND attnum > 0 AND NOT attisdropped ORDER BY attnum;")));
+                    }
+                    _ => {}
+                }
+                let catalog = match obj.kind {
+                    Kind::DataType => "pg_type",
+                    Kind::Function | Kind::Procedure | Kind::Aggregate => "pg_proc",
+                    _ => "pg_class",
+                };
+                spec.sections.push(("Dependências",format!(r#"SELECT DISTINCT pg_catalog.pg_describe_object(refclassid, refobjid, refobjsubid) AS "Objeto"
+FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.{catalog}'::regclass AND objid = {oid} ORDER BY 1;"#)));
+            }
+            Target::Column(schema, obj, col) => {
+                spec.data = Some(select(schema, obj, &quote(&col.name)));
+                spec.sections.push(("Restrições", format!("SELECT c.conname AS nome, pg_catalog.pg_get_constraintdef(c.oid) AS definicao FROM pg_catalog.pg_constraint c JOIN pg_catalog.pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = ANY(c.conkey) WHERE c.conrelid = {} AND a.attname = {} ORDER BY 1;", obj.oid, literal(&col.name))));
+            }
+            Target::Item(g, name) if g.label == "Publicações" => {
+                spec.sections.push(("Tabelas", format!("SELECT schemaname AS esquema, tablename AS tabela FROM pg_catalog.pg_publication_tables WHERE pubname = {} ORDER BY 1,2;", literal(name))));
+            }
+            _ => {}
+        }
+        spec
+    }
+}
+
+fn select(schema: &str, obj: &DbObject, projection: &str) -> String {
+    let mut sql = format!("SELECT {projection}\nFROM {}", qualified(schema, &obj.name));
+    let keys: Vec<_> = obj
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| quote(&c.name))
+        .collect();
+    if !keys.is_empty() && projection == "*" {
+        sql.push_str(&format!("\nORDER BY {}", keys.join(", ")));
+    }
+    sql
+}
+
+impl Target<'_> {
+    pub(super) fn inspect(self, page: Option<&'static str>) -> Option<Action> {
+        if let Target::Folder(g) = self {
+            let parent = Target::Object(g.schema?, g.parent?);
+            let spec = Box::new(ObjectSpec::new(parent));
+            let label = spec.sections.iter().find(|(label, _)| *label == g.label)?.0;
+            return Some(Action::Inspect {
+                spec,
+                page: Some(label),
+            });
+        }
+        Some(Action::Inspect {
+            spec: Box::new(ObjectSpec::new(self)),
+            page,
+        })
+    }
+
+    pub(super) fn route(self, mut action: Action) -> Action {
+        if let Action::Change(Change { object, .. }) | Action::Maintenance { object, .. } =
+            &mut action
+            && let Some(Action::Inspect { spec, .. }) = self.inspect(None)
+        {
+            *object = Some(spec);
+        }
+        let Action::Query { title, .. } = &action else {
+            return action;
+        };
+        let label = match title.as_str() {
+            "Propriedades" | "Listar detalhes" => "Propriedades",
+            "Visualizar 200 linhas" | "Visualizar valores" => "Dados",
+            "Ver definição" if matches!(self, Target::Object(_, obj) if obj.kind == Kind::Aggregate) => {
+                "Definição"
+            }
+            "Ver definição" => "DDL",
+            "Ver colunas" => "Colunas",
+            "Ver associações" => "Associações",
+            "Listar objetos" => "Objetos",
+            "Consultar valor" => "Valor atual",
+            _ => return action,
+        };
+        self.inspect(Some(label)).unwrap_or(action)
+    }
+}
+
+impl ObjectSpec {
+    pub fn change(&self, catalog: &Catalog, rename: bool) -> Option<Action> {
+        let target = self.target(catalog)?;
+        let cmd = build(target)
+            .0
+            .into_iter()
+            .find_map(|entry| match entry.command {
+                Command::One(Action::Change(c)) if c.new_name.is_some() == rename => Some(c),
+                _ => None,
+            })?;
+        Some(target.route(Action::Change(cmd)))
+    }
+
+    pub fn renamed(&self, catalog: &Catalog, name: &str) -> Option<Box<Self>> {
+        let mut spec = self.clone();
+        match &mut spec.key {
+            Key::Schema(old) | Key::Column(_, old) | Key::Item(_, _, old) => *old = name.into(),
+            Key::Object(..) => {}
+            Key::Database => return None,
+        }
+        spec.refresh(catalog).then(|| Box::new(spec))
+    }
+
+    /// Reuse the same commands from the toolbar and the navigator.
+    pub fn selected_item(&self, catalog: &Catalog, page: &str, name: &str) -> Option<Box<Self>> {
+        let (schema, obj) = match self.target(catalog)? {
+            Target::Database(_) if page == "Esquemas" => {
+                return Self::created(catalog, "SCHEMA", "", name);
+            }
+            Target::Schema(schema) => {
+                let item = catalog
+                    .schemas
+                    .iter()
+                    .find(|s| s.name == schema)?
+                    .objects
+                    .iter()
+                    .find(|o| {
+                        o.name == name
+                            && match page {
+                                "Tabelas" => matches!(o.kind, Kind::Table | Kind::ForeignTable),
+                                "Views" => matches!(o.kind, Kind::View | Kind::MaterializedView),
+                                "Índices" => o.kind == Kind::Index,
+                                "Sequências" => o.kind == Kind::Sequence,
+                                "Objetos" => {
+                                    readable(o.kind)
+                                        || matches!(o.kind, Kind::Index | Kind::Sequence)
+                                }
+                                _ => false,
+                            }
+                    })?;
+                return Some(Box::new(Self::new(Target::Object(schema, item))));
+            }
+            Target::Object(schema, obj) if readable(obj.kind) => (schema, obj),
+            _ => return None,
+        };
+        let target = match page {
+            "Colunas" => Target::Column(schema, obj, obj.columns.iter().find(|c| c.name == name)?),
+            "Índices"
+            | "Restrições"
+            | "Chaves estrangeiras"
+            | "Triggers"
+            | "Políticas"
+            | "Regras"
+                if obj.sections.get(page)?.iter().any(|s| s == name) =>
+            {
+                Target::Item(Group::table(page, schema, obj), name)
+            }
+            _ => return None,
+        };
+        let mut spec = Self::new(target);
+        spec.resolve_index(catalog);
+        Some(Box::new(spec))
+    }
+
+    pub fn edit_table(&self, catalog: &Catalog) -> Option<Design> {
+        let Target::Object(schema, obj) = self.target(catalog)? else {
+            return None;
+        };
+        obj.table_options.as_ref()?;
+        Some(Design::new("EDIT TABLE", Some(schema), Some(obj)))
+    }
+
+    pub fn section_design(&self, catalog: &Catalog, page: &str) -> Option<Design> {
+        let kind = match page {
+            "Colunas" => "COLUMN",
+            "Restrições" => "CONSTRAINT",
+            "Chaves estrangeiras" => "FOREIGN KEY",
+            "Índices" => "INDEX",
+            "Políticas" => "POLICY",
+            "Regras" => "RULE",
+            "Triggers" => "TRIGGER",
+            "Tabelas" => "TABLE",
+            "Views" => "VIEW",
+            "Sequências" => "SEQUENCE",
+            "Rotinas" => "FUNCTION",
+            "Esquemas" => "SCHEMA",
+            _ => return None,
+        };
+        match self.target(catalog)? {
+            Target::Object(schema, obj) if allowed_children(obj.kind).contains(&kind) => {
+                Some(Design::new(kind, Some(schema), Some(obj)))
+            }
+            Target::Schema(schema) if SCHEMA_KINDS.contains(&kind) => {
+                Some(Design::new(kind, Some(schema), None))
+            }
+            Target::Database(_) if kind == "SCHEMA" => Some(Design::new(kind, None, None)),
+            _ => None,
+        }
+    }
+    pub fn edit_column(&self, catalog: &Catalog, selected: Option<&str>) -> Option<Design> {
+        let (schema, obj, col) = match self.target(catalog)? {
+            Target::Object(s, obj) => (
+                s,
+                obj,
+                obj.columns
+                    .iter()
+                    .find(|c| Some(c.name.as_str()) == selected)?,
+            ),
+            Target::Column(s, obj, col) => (s, obj, col),
+            _ => return None,
+        };
+        if !matches!(obj.kind, Kind::Table | Kind::ForeignTable) {
+            return None;
+        }
+        let mut spec = Design::new("EDIT COLUMN", Some(schema), Some(obj));
+        spec.column = Some(col.clone());
+        Some(spec)
+    }
+
+    pub fn created(catalog: &Catalog, kind: &str, schema: &str, name: &str) -> Option<Box<Self>> {
+        let global = match kind {
+            "ROLE" => Some("Papéis"),
+            "PUBLICATION" => Some("Publicações"),
+            "EVENT TRIGGER" => Some("Triggers de evento"),
+            "SUBSCRIPTION" => Some("Assinaturas"),
+            "EXTENSION" => Some("Extensões"),
+            _ => None,
+        };
+        if let Some(label) = global {
+            let item = catalog.sections.get(label)?.iter().find(|v| {
+                v.as_str() == name
+                    || (kind == "EXTENSION" && v.split_once(" · ").is_some_and(|(n, _)| n == name))
+            })?;
+            return Some(Box::new(Self::new(Target::Item(Group::new(label), item))));
+        }
+        if kind == "SCHEMA" {
+            return catalog
+                .schemas
+                .iter()
+                .find(|s| s.name == name)
+                .map(|s| Box::new(Self::new(Target::Schema(&s.name))));
+        }
+        let ns = catalog.schemas.iter().find(|s| s.name == schema)?;
+        let mut matches = ns.objects.iter().filter(|o| {
+            object_kind(o) == kind && o.routine_name.as_deref().unwrap_or(&o.name) == name
+        });
+        let obj = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(Box::new(Self::new(Target::Object(schema, obj))))
+    }
+}

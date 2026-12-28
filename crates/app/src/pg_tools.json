@@ -1,0 +1,377 @@
+{
+  "15": {
+    "version": "15.20-4",
+    "files": [
+      {
+        "name": "libcrypto-3-x64.dll",
+        "offset": 14763664,
+        "length": 1936009,
+        "sha256": "288f0f864bd86e4da3a1854848b2f417770b638628b93f4d807730e000524416",
+        "size": 5501560
+      },
+      {
+        "name": "libiconv-2.dll",
+        "offset": 17194261,
+        "length": 860538,
+        "sha256": "ac33e3b6d5f5cf6fed9ed9f1c4244b169c2b6b0278c7923540f56786e0066ba9",
+        "size": 1430176
+      },
+      {
+        "name": "libintl-9.dll",
+        "offset": 18054852,
+        "length": 189469,
+        "sha256": "22422ad0c9820bb68672f4a7ba282419d02ea6e288eab8cbf1f815b9e5454119",
+        "size": 457336
+      },
+      {
+        "name": "liblz4.dll",
+        "offset": 18244371,
+        "length": 72640,
+        "sha256": "0f724ecd9c16c64f1211c2df077467c45a721a57a2fa07ced03701246fe08014",
+        "size": 150648
+      },
+      {
+        "name": "libpq.dll",
+        "offset": 18494538,
+        "length": 160496,
+        "sha256": "e246ea47d67253218dd27d34d34eb7bb320979fe5f8dce6f4fe3af2734e53910",
+        "size": 331384
+      },
+      {
+        "name": "libssl-3-x64.dll",
+        "offset": 18655090,
+        "length": 500345,
+        "sha256": "f50552c6056aa01e307284f7691d7d635a71afe0edf937f3fb674877851aa9d1",
+        "size": 1306744
+      },
+      {
+        "name": "libzstd.dll",
+        "offset": 19872705,
+        "length": 299610,
+        "sha256": "3bd58e8de50f505bd125efa4426d90550ef79bae35ff7bb8cea12c32e397cea6",
+        "size": 678008
+      },
+      {
+        "name": "pg_dump.exe",
+        "offset": 20741183,
+        "length": 226358,
+        "sha256": "59ff6a42d4073bf6b2b3bec58570a70e5a712d0c17b3e03eece1bd7ffbd27844",
+        "size": 479352
+      },
+      {
+        "name": "pg_restore.exe",
+        "offset": 21580232,
+        "length": 131678,
+        "sha256": "ea109df5f567352b960f30c7528aaad8911c883d8922fbaae292799df044dda2",
+        "size": 258168
+      },
+      {
+        "name": "zlib1.dll",
+        "offset": 31913158,
+        "length": 61648,
+        "sha256": "f9b4910d882b2f9b10fdcbe05e9f65c7185eabecd471bcf7cf3ef3b7ab292a66",
+        "size": 103544
+      }
+    ]
+  },
+  "16": {
+    "version": "16.16-4",
+    "files": [
+      {
+        "name": "libcrypto-3-x64.dll",
+        "offset": 14774115,
+        "length": 1936004,
+        "sha256": "7fc27c499a8c049ebd3ebf0f2cd936584899055b3fb36992c28c8193124a82d3",
+        "size": 5501560
+      },
+      {
+        "name": "libiconv-2.dll",
+        "offset": 17204670,
+        "length": 860535,
+        "sha256": "ccf9884244784ceca6026c3014adf57b37e7dc40c489fa50b5872424e77e6109",
+        "size": 1430176
+      },
+      {
+        "name": "libintl-9.dll",
+        "offset": 18065258,
+        "length": 189473,
+        "sha256": "cc9a663411b6d20559fe8bc2798e82b03032090a1c1c9343067494bfb1202563",
+        "size": 457336
+      },
+      {
+        "name": "liblz4.dll",
+        "offset": 18254781,
+        "length": 72644,
+        "sha256": "c619b0b2004a299c30891007fd85988b8b76d7bfe95f6e34aeb0ba7c8d9228b8",
+        "size": 150648
+      },
+      {
+        "name": "libpq.dll",
+        "offset": 18505214,
+        "length": 162141,
+        "sha256": "777274bf975d9eb5d80dc3eb6a4f2fba5ecd3daa78fadd9c1399e29f2824ecd4",
+        "size": 335992
+      },
+      {
+        "name": "libssl-3-x64.dll",
+        "offset": 18667411,
+        "length": 500346,
+        "sha256": "616854da90f58f845b4d3fbe3008f549bd738180d76143e20754d8ec5a5da782",
+        "size": 1306744
+      },
+      {
+        "name": "libzstd.dll",
+        "offset": 19885029,
+        "length": 299610,
+        "sha256": "13cdf2e9bb1d07c3f4f9d62d1ab06c3384140dd98bec601d1ea1a34cd4323078",
+        "size": 678008
+      },
+      {
+        "name": "pg_dump.exe",
+        "offset": 20759418,
+        "length": 236818,
+        "sha256": "68a6a0f0e5853f0ef86bb8211214efaf52b5fc258adfda3329b8628a9b760bd9",
+        "size": 512120
+      },
+      {
+        "name": "pg_restore.exe",
+        "offset": 21623844,
+        "length": 141776,
+        "sha256": "bc34e96e753e97fe699e3fc1a49ba3881c6d6d77f647eee02074b6b8e25a83e8",
+        "size": 290424
+      },
+      {
+        "name": "zlib1.dll",
+        "offset": 32194653,
+        "length": 61648,
+        "sha256": "5987e92795ae8224d2e144844f3a0291ce036c273d73ccbbdee4a4f9eb4f7857",
+        "size": 103544
+      }
+    ]
+  },
+  "17": {
+    "version": "17.12-4",
+    "files": [
+      {
+        "name": "libcrypto-3-x64.dll",
+        "offset": 14754034,
+        "length": 1936007,
+        "sha256": "ec479d0f7787e7bf2b2b8a65eabeec780391ae9c2519d454e793fb8216478715",
+        "size": 5501560
+      },
+      {
+        "name": "libiconv-2.dll",
+        "offset": 17187023,
+        "length": 860535,
+        "sha256": "990e27391ce901ba655aa4475f5e28c0a7d562f55a9e7a149fa579e540573949",
+        "size": 1430176
+      },
+      {
+        "name": "libintl-9.dll",
+        "offset": 18047611,
+        "length": 189469,
+        "sha256": "c108e00dfdf9cde348bdab026730e23c37fb9f8f2910f9a7881a864aa171bae4",
+        "size": 457336
+      },
+      {
+        "name": "liblz4.dll",
+        "offset": 18237130,
+        "length": 72641,
+        "sha256": "0b3d44030a71f6fe17dbe5351198559fbb2263179297319fd963fa163847ddc6",
+        "size": 150648
+      },
+      {
+        "name": "libpq.dll",
+        "offset": 18362209,
+        "length": 175200,
+        "sha256": "a443a5e6fea650de4640de3afb0aa4d167304c9ea87de40cefc274aad4e9e39b",
+        "size": 361592
+      },
+      {
+        "name": "libssl-3-x64.dll",
+        "offset": 18537465,
+        "length": 500347,
+        "sha256": "55efa4a908594c115099d68562036421cc999b66a22c86ce6f5ae3ef294e7d0a",
+        "size": 1306744
+      },
+      {
+        "name": "libzstd.dll",
+        "offset": 19755073,
+        "length": 299603,
+        "sha256": "f821116e17da59c18fb084fdb043c08c85a8f0a79955c341907aa1e77e06487a",
+        "size": 678008
+      },
+      {
+        "name": "pg_dump.exe",
+        "offset": 20908717,
+        "length": 303495,
+        "sha256": "44af4a2db82ef381524990da57d9fd34e680c5f71e28a3836076aac8a5f8529a",
+        "size": 626808
+      },
+      {
+        "name": "pg_restore.exe",
+        "offset": 21643610,
+        "length": 197508,
+        "sha256": "b0fae58ca028bf4e291b7708e5ab8144f1fc2c75154e5eaf0b025c1dab8785e3",
+        "size": 383608
+      },
+      {
+        "name": "zlib1.dll",
+        "offset": 32878448,
+        "length": 61642,
+        "sha256": "8f85794daed8000b2e42f72e6ceb6c361aa21efdf6250878d4c54bdfab8cb839",
+        "size": 103544
+      }
+    ]
+  },
+  "18": {
+    "version": "18.7-4",
+    "files": [
+      {
+        "name": "libcrypto-3-x64.dll",
+        "offset": 16627937,
+        "length": 1936006,
+        "sha256": "fac1d62c42f14823b691117881b32cb2fe8dcd4fde6b26a53cd37a1dc61ef7c2",
+        "size": 5501560
+      },
+      {
+        "name": "libiconv-2.dll",
+        "offset": 19060988,
+        "length": 869775,
+        "sha256": "7db273aa4a8b721f6161cdf07b9fe53e447633dc33fdf90f07908a10fb84bad1",
+        "size": 1451888
+      },
+      {
+        "name": "libintl-9.dll",
+        "offset": 19930816,
+        "length": 189468,
+        "sha256": "9acbd68b8b12b69e06ec7149b72a235935c1f3e4db3ba05d61109ec2c35d358c",
+        "size": 457336
+      },
+      {
+        "name": "liblz4.dll",
+        "offset": 20120334,
+        "length": 72646,
+        "sha256": "a266308dc4fd1e192d969707ddad706d73e2f94f4e924df769b9d90e78414813",
+        "size": 150648
+      },
+      {
+        "name": "libpq.dll",
+        "offset": 20245793,
+        "length": 191233,
+        "sha256": "db25bd66698754b81651513f99c259d16f37b08b1b5f40c6db95fcdbfda7dbd9",
+        "size": 394872
+      },
+      {
+        "name": "libssl-3-x64.dll",
+        "offset": 20437082,
+        "length": 500344,
+        "sha256": "4e2ce1823b8f6667a3e601ffc94dd5ba12efe0e2b7744d7f29b368e3d5f2615b",
+        "size": 1306744
+      },
+      {
+        "name": "libzstd.dll",
+        "offset": 21654690,
+        "length": 299614,
+        "sha256": "e28fc80155d81ff050fc8d22c5f69d9e1b4608b6aeda525b7bf2505202f23788",
+        "size": 678008
+      },
+      {
+        "name": "pg_dump.exe",
+        "offset": 22816303,
+        "length": 312276,
+        "sha256": "ba7bb43c55ca8200edf44a0a886ba89b3b392366d86c515b5c1f1238be26d628",
+        "size": 646776
+      },
+      {
+        "name": "pg_restore.exe",
+        "offset": 23668821,
+        "length": 199721,
+        "sha256": "fb48ae22e904b645e471498207a419cff77f2049804e80ba8eeb008e8f22b79f",
+        "size": 392312
+      },
+      {
+        "name": "zlib1.dll",
+        "offset": 35153216,
+        "length": 61647,
+        "sha256": "70ddbd7f0ae2f4ee397edd00625ffa933ba089e5ac66f5492aaa00b8d19e6646",
+        "size": 103544
+      }
+    ]
+  },
+  "19": {
+    "version": "19.0-4",
+    "files": [
+      {
+        "name": "libcrypto-3-x64.dll",
+        "offset": 17021999,
+        "length": 1936007,
+        "sha256": "6d60a23f075055e72f4ad6f0bba498554a1a83e27d59d962d56fd57b0281e157",
+        "size": 5501560
+      },
+      {
+        "name": "libiconv-2.dll",
+        "offset": 19455072,
+        "length": 869776,
+        "sha256": "dff35fdf0bf9d93ecb9d8e5922a5d1e27cdb56bdbb86b9956ffe9190f1746814",
+        "size": 1451888
+      },
+      {
+        "name": "libintl-8.dll",
+        "offset": 20324901,
+        "length": 145165,
+        "sha256": "679b4e899448c0e9a3e029276a46110f8318b55a583b8d97175301ba06cca7c5",
+        "size": 401024
+      },
+      {
+        "name": "liblz4.dll",
+        "offset": 20470116,
+        "length": 72644,
+        "sha256": "55a511a4d5878deced84c4e445e2b42a1e2556b43c06a91d779c44cfb431a8e4",
+        "size": 150648
+      },
+      {
+        "name": "libpq.dll",
+        "offset": 20595402,
+        "length": 191968,
+        "sha256": "481c7190022591d8327200f8495b3dadb3354fdf076c4a94c404d7b97283fd59",
+        "size": 396408
+      },
+      {
+        "name": "libssl-3-x64.dll",
+        "offset": 20787426,
+        "length": 500348,
+        "sha256": "72351b56a29cb34cf4b5f45f67842866c115623f9634560d7c86fc13fba195a7",
+        "size": 1306744
+      },
+      {
+        "name": "libzstd.dll",
+        "offset": 22005038,
+        "length": 299607,
+        "sha256": "a29c801f7dc70a5b736fc1b50c7977d73c5bb4a62b2c34607b890787cda20a92",
+        "size": 678008
+      },
+      {
+        "name": "pg_dump.exe",
+        "offset": 23176041,
+        "length": 315780,
+        "sha256": "3b3899b3894c3d6fc0a21afbaf9f831298cd7d8238ccc829fa9176ae6602b373",
+        "size": 655480
+      },
+      {
+        "name": "pg_restore.exe",
+        "offset": 24034099,
+        "length": 200088,
+        "sha256": "6cf82651de8cc582f5f9238fb50035e988f85747504dc489c8ca535fa72a5a9e",
+        "size": 393336
+      },
+      {
+        "name": "zlib1.dll",
+        "offset": 35782847,
+        "length": 61645,
+        "sha256": "ff30298ce23e78df774de51dae29ce25aadb57968aec92e1c733553ace5d6e35",
+        "size": 103544
+      }
+    ]
+  }
+}

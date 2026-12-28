@@ -1,0 +1,917 @@
+//! Object inspectors share the profile's session, but never run the SQL editor
+//! or add their metadata queries to its history.
+use crate::{diagram, model::*};
+use database::{Catalog, QueryResult, ResultSet};
+use egui::{Align, FontId, Layout, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, vec2};
+use explorer::ObjectSpec;
+use theme::{Icon, bold};
+use ui::{Kind, action, bar, glyph, palette, tool};
+
+const BATCH: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Page {
+    Properties(usize),
+    Data(usize),
+    Diagram,
+}
+
+pub(crate) struct ObjectState {
+    pub spec: Box<ObjectSpec>,
+    page: Page,
+    detail: usize,
+    offset: usize,
+    more: bool,
+    summary: Option<ResultSet>,
+    diagram: diagram::Diagram,
+    missing: bool,
+}
+
+impl ObjectState {
+    pub(crate) fn data_page(&self) -> bool {
+        matches!(self.page, Page::Data(_))
+    }
+
+    fn new(spec: Box<ObjectSpec>) -> Self {
+        Self {
+            spec,
+            page: Page::Properties(0),
+            detail: 0,
+            offset: 0,
+            more: false,
+            summary: None,
+            diagram: Default::default(),
+            missing: false,
+        }
+    }
+
+    fn requested(&self, label: &str) -> Page {
+        match label {
+            "Dados" if self.spec.data.is_some() => Page::Data(0),
+            "Diagrama" if self.spec.diagram.is_some() => Page::Diagram,
+            _ => Page::Properties(
+                self.spec
+                    .sections
+                    .iter()
+                    .position(|(name, _)| *name == label)
+                    .unwrap_or(0),
+            ),
+        }
+    }
+
+    pub fn page_label(&self) -> &'static str {
+        match self.page {
+            Page::Properties(index) => self.spec.sections[index].0,
+            Page::Data(_) => "Dados",
+            Page::Diagram => "Diagrama",
+        }
+    }
+
+    fn query(&self) -> String {
+        match self.page {
+            Page::Properties(index) => {
+                let sql = &self.spec.sections[index].1;
+                match &self.spec.summary {
+                    Some(summary) => format!("{summary}\n{sql}"),
+                    None => sql.clone(),
+                }
+            }
+            Page::Data(offset) => format!(
+                "{}\nLIMIT {} OFFSET {offset};",
+                self.spec.data.as_ref().unwrap(),
+                BATCH + 1
+            ),
+            Page::Diagram => diagram::query(self.spec.diagram.unwrap()),
+        }
+    }
+
+    pub fn receive(&mut self, result: &mut QueryResult) -> Result<(), String> {
+        if let Page::Properties(_) = self.page
+            && self.spec.summary.is_some()
+        {
+            if result.sets.first().is_none_or(|set| set.rows.is_empty()) {
+                return Err("Objeto indisponível. Atualize o catálogo da conexão.".into());
+            }
+            self.summary = Some(result.sets.remove(0));
+        }
+        let Some(set) = result.sets.first_mut() else {
+            return Err("O PostgreSQL não retornou a seção solicitada.".into());
+        };
+        match self.page {
+            Page::Data(_) => {
+                self.more = set.rows.len() > BATCH;
+                set.rows.truncate(BATCH);
+            }
+            Page::Properties(_) if self.page_label() == "Geral" && set.rows.len() == 1 => {
+                // Key/value rows also expose long definitions through the grid's cell viewer.
+                let values = set.rows.pop().unwrap();
+                set.rows = set
+                    .columns
+                    .drain(..)
+                    .zip(values)
+                    .map(|(name, value)| vec![Some(name), value])
+                    .collect();
+                set.columns = vec!["Propriedade".into(), "Valor".into()];
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Tab {
+    pub(crate) fn properties(&self, spec: &ObjectSpec) -> Option<&ResultSet> {
+        let o = self.object.as_ref().filter(|o| o.spec.same_object(spec))?;
+        if let Some(summary) = &o.summary {
+            return Some(summary);
+        }
+        if o.page_label() == "Geral"
+            && let Output::Finished(result) = &self.output
+        {
+            return result.sets.first();
+        }
+        None
+    }
+
+    pub(crate) fn bind_object(&mut self, spec: Box<ObjectSpec>) {
+        self.name.clone_from(&spec.title);
+        self.object = Some(Box::new(ObjectState::new(spec)));
+        self.reload_properties();
+    }
+
+    pub(crate) fn reload_properties(&mut self) {
+        if let Some(o) = &self.object
+            && !o.missing
+            && !o.data_page()
+        {
+            self.output = Output::Waiting(o.query());
+        }
+    }
+
+    pub(crate) fn sync_object(&mut self, catalog: &Catalog) {
+        let Some(o) = &mut self.object else { return };
+        // Preserve the original projection while edits are pending. The worker
+        // checks the table and column identities again before applying any write.
+        if self.grid.dirty() || self.design.is_some() {
+            return;
+        }
+        let old = o.spec.path.clone();
+        o.missing = !o.spec.refresh(catalog);
+        if o.missing {
+            o.summary = None;
+            self.output = Output::Error(
+                "Objeto ausente no catálogo. Atualize a conexão ou confira suas permissões.".into(),
+            );
+            return;
+        }
+        self.name.clone_from(&o.spec.title);
+        if matches!(self.output, Output::Waiting(_)) {
+            self.output = Output::Waiting(o.query());
+        } else if old != o.spec.path {
+            o.summary = None;
+            self.output = Output::Idle;
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn open_object(
+        &mut self,
+        id: Id,
+        spec: Box<ObjectSpec>,
+        page: Option<&'static str>,
+    ) {
+        if let Some(tab) = self.tabs.iter().find(|tab| {
+            tab.connection == Some(id)
+                && tab
+                    .object
+                    .as_ref()
+                    .is_some_and(|o| o.spec.same_object(&spec))
+        }) {
+            let tab_id = tab.id;
+            let reload = tab.design.is_none()
+                && !tab.running()
+                && (page.is_some() || !matches!(tab.output, Output::Finished(_)));
+            self.activate(Some(tab_id));
+            if !reload {
+                return;
+            }
+        } else {
+            self.add_tab(
+                spec.title.clone(),
+                String::new(),
+                Some(id),
+                Some(Box::new(ObjectState::new(spec))),
+            );
+        }
+        let object = self.tab().unwrap().object.as_ref().unwrap();
+        self.load_page(page.map_or(object.page, |label| object.requested(label)));
+    }
+
+    fn load_page(&mut self, page: Page) {
+        let Some(tab) = self.tab().filter(|t| !t.running()) else {
+            return;
+        };
+        if tab.design.is_some() && !matches!(page, Page::Properties(_)) {
+            self.notice =
+                Some("Salve ou reverta as alterações antes de sair de Propriedades.".into());
+            return;
+        }
+        if tab.grid.dirty() {
+            self.notice = Some(
+                "Salve ou reverta as alterações da grade antes de trocar de seção ou página."
+                    .into(),
+            );
+            return;
+        }
+        let Some(id) = tab.connection else { return };
+        if !self.connect(id) {
+            return;
+        }
+        let tab = self.tab_mut().unwrap();
+        let o = tab.object.as_mut().unwrap();
+        if o.missing {
+            self.refresh(id);
+            return;
+        }
+        o.page = page;
+        match page {
+            Page::Properties(index) => o.detail = index,
+            Page::Data(offset) => o.offset = offset,
+            Page::Diagram => {}
+        }
+        // poll() dispatches this once, even when another tab is still running.
+        tab.output = Output::Waiting(o.query());
+        self.ctx.request_repaint();
+    }
+
+    pub(crate) fn reload_object(&mut self) {
+        if let Some(o) = self.tab().and_then(|t| t.object.as_ref()) {
+            self.load_page(o.page);
+        }
+    }
+
+    pub(crate) fn object_workspace(&mut self, ui: &mut Ui) {
+        let tab = self.tab().unwrap();
+        let id = tab.id;
+        let connection = tab.connection.unwrap();
+        let conn = self
+            .connections
+            .iter()
+            .find(|c| c.id == connection)
+            .unwrap();
+        let profile = &conn.profile;
+        let catalog = conn.live.as_ref().map(|l| &l.catalog);
+        let path = format!(
+            "{}  /  {}  /  {}",
+            profile.name,
+            profile.database,
+            tab.object.as_ref().unwrap().spec.path
+        );
+        let command = ui
+            .push_id(("object", id), |ui| {
+                ui.set_width(ui.available_width());
+                self.tabs
+                    .iter_mut()
+                    .find(|tab| tab.id == id)
+                    .unwrap()
+                    .show_object(ui, &path, catalog)
+            })
+            .inner;
+        match command {
+            Some(Task::Load(page)) => self.load_page(page),
+            Some(Task::Cancel) => self.cancel(),
+            Some(Task::Menu(explorer::Action::Refresh)) => self.reload_object(),
+            Some(Task::Menu(cmd)) => self.object_action(ui.ctx(), connection, cmd),
+            Some(Task::Relation(oid)) => self.open_relation(connection, oid),
+            Some(Task::Editor(sql, ddl)) => {
+                self.new_tab(None, sql, Some(connection));
+                self.tab_mut().unwrap().refresh_after_success = ddl;
+            }
+            None => {}
+        }
+    }
+}
+
+enum Task {
+    Load(Page),
+    Cancel,
+    Editor(String, bool),
+    Menu(explorer::Action),
+    Relation(u32),
+}
+
+impl Tab {
+    fn show_object(&mut self, ui: &mut Ui, path: &str, catalog: Option<&Catalog>) -> Option<Task> {
+        let p = palette(ui);
+        let busy = self.running();
+        let o = self.object.as_mut().unwrap();
+        let mut task = None;
+        bar(ui, 36., 6., p.bg, |ui| {
+            let narrow = ui.available_width() < 395.;
+            for (page, icon, title) in [
+                (Page::Properties(o.detail), Icon::ListTree, "Propriedades"),
+                (Page::Data(o.offset), Icon::Table2, "Dados"),
+                (Page::Diagram, Icon::Network, "Diagrama"),
+            ] {
+                if matches!(page, Page::Data(_)) && o.spec.data.is_none()
+                    || page == Page::Diagram && o.spec.diagram.is_none()
+                {
+                    continue;
+                }
+                let selected = page == o.page;
+                if action(
+                    ui,
+                    icon,
+                    if narrow && !selected { "" } else { title },
+                    if selected {
+                        Kind::Selected
+                    } else {
+                        Kind::Plain
+                    },
+                )
+                .on_hover_text(title)
+                .clicked()
+                    && !selected
+                    && !busy
+                {
+                    task = Some(Task::Load(page));
+                }
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if self.saving == Some(Saving::Sent) {
+                    ui.spinner();
+                } else if busy {
+                    if tool(ui, Icon::Square, "Cancelar  ·  Ctrl+.") {
+                        task = Some(Task::Cancel);
+                    }
+                } else if tool(ui, Icon::RefreshCw, "Atualizar seção  ·  F5") {
+                    task = Some(Task::Load(o.page));
+                }
+                if tool(
+                    ui,
+                    Icon::SquareTerminal,
+                    "Abrir consulta desta seção no editor SQL",
+                ) {
+                    let sql = match o.page {
+                        Page::Data(offset) => format!(
+                            "{}\nLIMIT {BATCH} OFFSET {offset};",
+                            o.spec.data.as_ref().unwrap()
+                        ),
+                        Page::Properties(index) => o.spec.sections[index].1.clone(),
+                        Page::Diagram => o.query(),
+                    };
+                    task = Some(Task::Editor(sql, false));
+                }
+                if let Some(catalog) = catalog
+                    && !o.missing
+                {
+                    ui.menu_button(theme::icon(Icon::Ellipsis, 16., p.muted), |ui| {
+                        if let Some(cmd) = o.spec.show_menu(ui, catalog) {
+                            task = Some(Task::Menu(cmd));
+                        }
+                    })
+                    .response
+                    .on_hover_text("Ações do objeto");
+                    if !busy
+                        && self.design.is_none()
+                        && !self.grid.dirty()
+                        && let Some(cmd) = edit_tools(ui, &o.spec, catalog)
+                    {
+                        task = Some(Task::Menu(cmd));
+                    }
+                }
+                if ui.available_width() > 120. {
+                    ui::spacer(ui);
+                    ui.add(
+                        egui::Label::new(RichText::new(path).size(12.).color(p.muted)).truncate(),
+                    )
+                    .on_hover_text(path);
+                }
+            });
+        });
+        if matches!(o.page, Page::Properties(_)) && o.spec.summary.is_some() {
+            summary(ui, o.summary.as_ref());
+        }
+        let mut area = ui.available_rect_before_wrap();
+        ui.allocate_space(area.size());
+        if matches!(o.page, Page::Properties(_)) && o.spec.sections.len() > 1 {
+            let width = if area.width() > 570. { 172. } else { 40. };
+            let sidebar = area.with_max_x(area.left() + width);
+            let mut child = ui.new_child(UiBuilder::new().max_rect(sidebar));
+            child.set_clip_rect(sidebar.intersect(ui.clip_rect()));
+            if let Some(index) =
+                section_nav(&mut child, o.spec.sections.iter().map(|s| s.0), o.detail)
+                && !busy
+            {
+                task = Some(Task::Load(Page::Properties(index)));
+            }
+            area.min.x += width;
+        }
+        let mut body = ui.new_child(UiBuilder::new().max_rect(area));
+        body.set_clip_rect(area.intersect(ui.clip_rect()));
+        let ui = &mut body;
+        match &mut self.output {
+            Output::Waiting(_) | Output::Running(_) => {
+                bar(ui, 38., 12., p.surface, |ui| {
+                    ui.spinner();
+                    ui.colored_label(
+                        p.muted,
+                        if matches!(self.output, Output::Waiting(_)) {
+                            "Aguardando a conexão…"
+                        } else {
+                            "Carregando…"
+                        },
+                    );
+                });
+            }
+            Output::Idle | Output::Error(_) => {
+                egui::Frame::NONE.inner_margin(14.).show(ui, |ui| {
+                    if let Output::Error(err) = &self.output {
+                        ui.colored_label(p.danger, err);
+                    }
+                    ui.add_space(8.);
+                    if action(ui, Icon::RefreshCw, "Atualizar", Kind::Outline).clicked() {
+                        task = Some(Task::Load(o.page));
+                    }
+                });
+            }
+            Output::Finished(result) => {
+                let set = &mut result.sets[0];
+                if result.truncated {
+                    ui.colored_label(
+                        p.warning,
+                        "Resultado parcial. O limite de linhas ou de memória foi atingido.",
+                    );
+                }
+                if o.page == Page::Diagram {
+                    if let Some(oid) = o.diagram.show(ui, set) {
+                        task = Some(Task::Relation(oid));
+                    }
+                } else {
+                    let ddl = (o.page_label() == "DDL")
+                        .then(|| set.rows.first()?.first()?.as_deref())
+                        .flatten();
+                    bar(ui, 32., 9., p.subtle, |ui| {
+                        let n = set.rows.len();
+                        if let Page::Data(offset) = o.page {
+                            let prev = ui
+                                .add_enabled_ui(offset > 0, |ui| {
+                                    tool(ui, Icon::ChevronLeft, "Página anterior")
+                                })
+                                .inner;
+                            if prev {
+                                task = Some(Task::Load(Page::Data(offset.saturating_sub(BATCH))));
+                            }
+                            ui.label(if n == 0 {
+                                "0 linhas".into()
+                            } else {
+                                format!("{} – {}", offset + 1, offset + n)
+                            });
+                            let next = ui
+                                .add_enabled_ui(o.more, |ui| {
+                                    tool(ui, Icon::ChevronRight, "Próxima página")
+                                })
+                                .inner;
+                            if next {
+                                task = Some(Task::Load(Page::Data(offset + BATCH)));
+                            }
+                            if ui.available_width() > 230. {
+                                ui::spacer(ui);
+                                ui.colored_label(p.muted, "200 por página");
+                            }
+                        } else {
+                            ui.label(RichText::new(o.page_label()).font(bold(13.)));
+                            if ddl.is_none() {
+                                ui.colored_label(
+                                    p.muted,
+                                    if n == 1 {
+                                        "1 item".into()
+                                    } else {
+                                        format!("{n} itens")
+                                    },
+                                );
+                            }
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if let Some(catalog) = catalog
+                                && !o.missing
+                                && !o.data_page()
+                                && self.design.is_none()
+                            {
+                                if let Some(design) = o.spec.section_design(catalog, o.page_label())
+                                {
+                                    let label = format!("Criar {}", design.title.to_lowercase());
+                                    if action(
+                                        ui,
+                                        Icon::Plus,
+                                        if ui.available_width() > 170. {
+                                            &label
+                                        } else {
+                                            ""
+                                        },
+                                        Kind::Outline,
+                                    )
+                                    .on_hover_text(&label)
+                                    .clicked()
+                                    {
+                                        task = Some(Task::Menu(explorer::Action::Design(
+                                            Box::new(design),
+                                        )));
+                                    }
+                                }
+                                let item = self
+                                    .grid
+                                    .selected_row()
+                                    .and_then(|idx| set.rows.get(idx))
+                                    .and_then(|row| row.first())
+                                    .and_then(Option::as_deref);
+                                if let Some(name) = item
+                                    && ui.available_width() > 55.
+                                    && o.spec.diagram.is_some()
+                                    && matches!(
+                                        o.page_label(),
+                                        "Colunas"
+                                            | "Índices"
+                                            | "Restrições"
+                                            | "Chaves estrangeiras"
+                                            | "Triggers"
+                                            | "Políticas"
+                                            | "Regras"
+                                    )
+                                {
+                                    ui.menu_button(
+                                        theme::icon(Icon::Ellipsis, 16., p.muted),
+                                        |ui| {
+                                            if let Some(spec) =
+                                                o.spec.selected_item(catalog, o.page_label(), name)
+                                            {
+                                                ui.strong(name);
+                                                if let Some(action) = spec.show_menu(ui, catalog) {
+                                                    task = Some(Task::Menu(action));
+                                                }
+                                            } else {
+                                                ui.label(
+                                                    "Atualize o catálogo para acessar as ações.",
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .response
+                                    .on_hover_text(format!("Ações de {name}"));
+                                }
+                                if let Some(name) = item
+                                    && let Some(spec) =
+                                        o.spec.selected_item(catalog, o.page_label(), name)
+                                    && let Some(cmd) = edit_tools(ui, &spec, catalog)
+                                {
+                                    task = Some(Task::Menu(cmd));
+                                }
+                            }
+                            if let Some(sql) = ddl {
+                                if action(ui, Icon::FileCode, "Abrir SQL", Kind::Plain).clicked() {
+                                    task = Some(Task::Editor(sql.to_owned(), true));
+                                }
+                                if tool(ui, Icon::Copy, "Copiar DDL") {
+                                    ui.ctx().copy_text(sql.to_owned());
+                                }
+                            }
+                            if ui.available_width() > 90. {
+                                ui.label(
+                                    RichText::new(milliseconds(result.elapsed))
+                                        .size(12.)
+                                        .color(p.muted),
+                                );
+                            }
+                        });
+                    });
+                    if let Some(sql) = ddl {
+                        ui.push_id(o.page, |ui| {
+                            ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
+                                egui::Frame::NONE.inner_margin(12.).show(ui, |ui| {
+                                    ui.add(
+                                        egui::Label::new(RichText::new(sql).monospace())
+                                            .extend()
+                                            .selectable(true),
+                                    );
+                                });
+                            });
+                        });
+                    } else {
+                        ui.push_id(o.page, |ui| {
+                            if o.data_page() {
+                                self.grid.interactive(
+                                    ui,
+                                    set,
+                                    result.grid.as_ref(),
+                                    self.saving.is_some(),
+                                    path,
+                                );
+                            } else if let Some(catalog) = catalog
+                                && !o.missing
+                                && self.design.is_none()
+                            {
+                                self.grid.show_rows(ui, set, |row, key| {
+                                    let Some(spec) = set
+                                        .rows
+                                        .get(row)
+                                        .and_then(|r| r.first())
+                                        .and_then(Option::as_deref)
+                                        .and_then(|name| {
+                                            o.spec.selected_item(catalog, o.page_label(), name)
+                                        })
+                                    else {
+                                        return false;
+                                    };
+                                    let cmd = match key {
+                                        egui::Key::F2 => spec.change(catalog, true),
+                                        egui::Key::Delete => spec.change(catalog, false),
+                                        _ if o.spec.diagram.is_some()
+                                            && crate::designer::editor::editable(
+                                                &spec, catalog,
+                                            ) =>
+                                        {
+                                            Some(explorer::Action::Edit(spec))
+                                        }
+                                        _ => Some(explorer::Action::Inspect { spec, page: None }),
+                                    };
+                                    if let Some(cmd) = cmd {
+                                        task = Some(Task::Menu(cmd));
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                });
+                            } else {
+                                self.grid.show(ui, set);
+                            }
+                        });
+                    }
+                }
+            }
+        }
+
+        task
+    }
+}
+
+fn summary(ui: &mut Ui, set: Option<&ResultSet>) {
+    let p = palette(ui);
+    let cols = if ui.available_width() < 430. { 2 } else { 4 };
+    let height = 10. + 41. * (8 / cols) as f32;
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
+    ui::hline(ui, rect);
+    let Some(set) = set else {
+        return;
+    };
+    let width = (rect.width() - 12.) / cols as f32;
+    for (i, (label, value)) in set.columns.iter().zip(&set.rows[0]).enumerate() {
+        let at = rect.min
+            + vec2(
+                12. + width * (i % cols) as f32,
+                6. + 41. * (i / cols) as f32,
+            );
+        let field = Rect::from_min_size(at, vec2(width - 15., 40.));
+        let value = value.as_deref().filter(|v| !v.is_empty()).unwrap_or("—");
+        let resp = ui.interact(field, ui.make_persistent_id(("summary", i)), Sense::click());
+        let painter = ui.painter().with_clip_rect(field);
+        painter.text(
+            at,
+            egui::Align2::LEFT_TOP,
+            label,
+            FontId::proportional(12.),
+            p.muted,
+        );
+        let color = if resp.hovered() { p.accent } else { p.text };
+        let mut job = egui::text::LayoutJob::simple_singleline(value.into(), bold(13.), color);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(field.width());
+        let galley = painter.layout_job(job);
+        painter.galley(at + vec2(0., 16.), galley, color);
+        if resp
+            .on_hover_text(format!("{label}  ·  {value}\nClique para copiar"))
+            .clicked()
+        {
+            ui.ctx().copy_text(value.to_owned());
+        }
+    }
+}
+
+fn edit_tools(ui: &mut Ui, spec: &ObjectSpec, catalog: &Catalog) -> Option<explorer::Action> {
+    if spec.can_drop
+        && tool(ui, Icon::Trash2, &format!("Excluir {}", spec.title))
+        && let Some(drop) = spec.change(catalog, false)
+    {
+        return Some(drop);
+    }
+    if crate::designer::editor::editable(spec, catalog)
+        && tool(ui, Icon::Pencil, &format!("Editar {}", spec.title))
+    {
+        return Some(explorer::Action::Edit(Box::new(spec.clone())));
+    }
+    None
+}
+
+pub(crate) fn section_nav<'a>(
+    ui: &mut Ui,
+    labels: impl Iterator<Item = &'a str>,
+    active_index: usize,
+) -> Option<usize> {
+    let p = palette(ui);
+    let rect = ui.available_rect_before_wrap();
+    ui.painter().rect_filled(rect, 0, p.subtle);
+    ui::rule(ui, rect.right_top(), rect.right_bottom());
+    let mut selected = None;
+    ScrollArea::vertical()
+        .auto_shrink([false; 2])
+        .show(ui, |ui| {
+            ui.add_space(5.);
+            for (index, label) in labels.enumerate() {
+                let (r, resp) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 27.), Sense::click());
+                let active = index == active_index;
+                let icon = match label {
+                    "Colunas" | "Atributos" => Icon::Columns2,
+                    "Restrições" => Icon::Shield,
+                    "Chaves estrangeiras" => Icon::KeyRound,
+                    "Índices" => Icon::ListOrdered,
+                    "Dependências" => Icon::Network,
+                    "Referências" => Icon::Link2,
+                    "Partições" => Icon::Layers,
+                    "Triggers" => Icon::Zap,
+                    "Regras" => Icon::List,
+                    "Políticas" | "Permissões" => Icon::Lock,
+                    "Estatísticas" => Icon::ChartColumn,
+                    "DDL" => Icon::FileCode,
+                    "Parâmetros" => Icon::Braces,
+                    "Tabelas" | "Objetos" => Icon::Table2,
+                    "Geral" => Icon::Info,
+                    _ => Icon::Folder,
+                };
+                if active || resp.hovered() {
+                    ui.painter().rect_filled(
+                        r.shrink2(vec2(5., 1.)),
+                        4,
+                        if active { p.tint } else { p.hover },
+                    );
+                }
+                glyph(
+                    ui,
+                    r.left_center() + vec2(20., 0.),
+                    icon,
+                    14.,
+                    if active { p.accent } else { p.muted },
+                );
+                if r.width() > 60. {
+                    ui::text(
+                        ui,
+                        r.left_center() + vec2(34., 0.),
+                        label,
+                        if active {
+                            bold(13.)
+                        } else {
+                            FontId::proportional(13.)
+                        },
+                        if active { p.accent } else { p.text },
+                    );
+                }
+                if resp.on_hover_text(label).clicked() && !active {
+                    selected = Some(index);
+                }
+            }
+        });
+    selected
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database::{DbObject, ObjectKind, Profile, Schema};
+
+    fn tables() -> Catalog {
+        let mut catalog = Catalog::default();
+        for (oid, schema) in [(10, "vendas"), (11, "financeiro")] {
+            let table = DbObject {
+                oid,
+                name: "itens".into(),
+                kind: ObjectKind::Table,
+                columns: vec![],
+                table_options: None,
+                sections: Default::default(),
+                size: None,
+                routine_name: None,
+                return_type: None,
+                routine_args: None,
+                is_domain: false,
+                ordered_set: false,
+            };
+            catalog.schemas.push(Schema {
+                name: schema.into(),
+                objects: vec![table],
+            });
+        }
+        catalog
+    }
+
+    #[test]
+    fn row_commands_use_the_selected_object_and_not_its_parent() {
+        let mut catalog = tables();
+        catalog.schemas[0].objects[0]
+            .columns
+            .push(database::Column {
+                name: "valor bruto".into(),
+                data_type: "numeric".into(),
+                details: Default::default(),
+                nullable: true,
+                primary_key: false,
+            });
+        let spec = ObjectSpec::relation(&catalog, 10).unwrap();
+        let column = spec
+            .selected_item(&catalog, "Colunas", "valor bruto")
+            .unwrap();
+        let Some(explorer::Action::Change(change)) = column.change(&catalog, false) else {
+            panic!()
+        };
+        assert!(column.can_drop && change.object.as_ref().unwrap().same_object(&column));
+        assert_eq!(
+            change.sql().unwrap(),
+            r#"ALTER TABLE "vendas"."itens" DROP COLUMN "valor bruto";"#
+        );
+        assert!(spec.selected_item(&catalog, "Colunas", "ausente").is_none());
+        assert!(
+            spec.selected_item(&catalog, "Dependências", "valor bruto")
+                .is_none()
+        );
+        catalog.schemas[0].objects[0].oid = 27;
+        assert!(column.change(&catalog, false).is_none());
+    }
+
+    #[test]
+    fn tabs_follow_profile_and_oid_even_with_the_same_title() {
+        let catalog = tables();
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(settings::Settings {
+                dark: true,
+                profiles: vec![Profile::default(), Profile::default()],
+                ..Default::default()
+            }),
+        );
+        let spec = |oid| ObjectSpec::relation(&catalog, oid).unwrap();
+        app.new_tab(Some("itens".into()), "SELECT 1;".into(), Some(0));
+        app.open_object(0, spec(10), None);
+        let original = app.active;
+        app.open_object(1, spec(10), None);
+        app.open_object(0, spec(11), None);
+        assert_eq!(app.tabs.len(), 4);
+        app.open_object(0, spec(10), None);
+        assert_eq!(app.active, original);
+        assert_eq!(app.tabs.len(), 4);
+        assert_eq!(app.tabs[0].editor.text, "SELECT 1;");
+        assert!(app.tabs[0].object.is_none());
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
+    fn catalog_refresh_rebinds_pending_data_after_rename_and_rejects_replacements() {
+        let mut catalog = tables();
+        let spec = ObjectSpec::relation(&catalog, 10).unwrap();
+        let mut app = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
+        let mut state = ObjectState::new(spec);
+        state.page = Page::Data(200);
+        app.add_tab(
+            "itens".into(),
+            String::new(),
+            Some(0),
+            Some(Box::new(state)),
+        );
+        let tab = app.tab_mut().unwrap();
+        tab.output = Output::Waiting(String::new());
+        catalog.schemas[0].objects[0].name = "novo".into();
+        tab.sync_object(&catalog);
+        assert_eq!(tab.name, "novo");
+        assert!(
+            matches!(&tab.output,Output::Waiting(sql) if sql.contains(r#""vendas"."novo""#) && sql.contains("OFFSET 200"))
+        );
+        catalog.schemas[0].objects[0].oid = 999;
+        tab.sync_object(&catalog);
+        assert!(matches!(tab.output, Output::Error(_)));
+    }
+
+    #[test]
+    fn data_pagination_uses_one_extra_row_without_displaying_it() {
+        let mut state = ObjectState::new(ObjectSpec::relation(&tables(), 10).unwrap());
+        state.page = Page::Data(0);
+        for n in [201, 200, 0] {
+            let mut result = QueryResult::default();
+            result.sets.push(ResultSet {
+                column_types: Vec::new(),
+                column_keys: Vec::new(),
+                columns: vec!["id".into()],
+                rows: vec![vec![None]; n],
+            });
+            state.receive(&mut result).unwrap();
+            assert_eq!(state.more, n > 200);
+            assert_eq!(result.sets[0].rows.len(), n.min(200));
+        }
+    }
+}
