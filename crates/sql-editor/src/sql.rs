@@ -210,10 +210,14 @@ impl Statement {
 /// Check the exact PostgreSQL selection or script to be sent. A WHERE inside
 /// a subquery does not restrict the surrounding UPDATE or DELETE.
 pub fn has_unfiltered_write(sql: &str) -> bool {
+    unfiltered(Engine::PostgreSql, sql)
+}
+
+fn unfiltered(engine: Engine, sql: &str) -> bool {
     let mut statement = Statement::Start;
     let mut parents = Vec::new();
     let mut previous = "";
-    for (kind, token) in postgres_tokens(sql) {
+    for (kind, token) in tokens(engine, sql) {
         if matches!(kind, Kind::Space | Kind::Comment) {
             continue;
         }
@@ -253,6 +257,57 @@ pub fn has_unfiltered_write(sql: &str) -> bool {
     }
     statement == Statement::Write || parents.contains(&Statement::Write)
 }
+
+/// Review only the exact statement, selection or script that will be dispatched.
+pub fn execution_warning(engine: Engine, sql: &str) -> Option<&'static str> {
+    if engine == Engine::Oracle {
+        for statement in database::oracle_statements(sql) {
+            let verb = oracle_sql::tokens(statement)
+                .find(|(k, _)| !matches!(k, Kind::Space | Kind::Comment))?
+                .1;
+            if [
+                "create",
+                "alter",
+                "drop",
+                "truncate",
+                "rename",
+                "grant",
+                "revoke",
+                "comment",
+                "audit",
+                "noaudit",
+                "purge",
+                "flashback",
+                "analyze",
+            ]
+            .iter()
+            .any(|key| verb.eq_ignore_ascii_case(key))
+            {
+                return Some(
+                    "O DDL Oracle pode confirmar alterações pendentes de todas as abas desta conexão, mesmo se falhar. Revise a transação antes de executar.",
+                );
+            }
+            if unfiltered(engine, statement) {
+                return Some(UNFILTERED);
+            }
+        }
+    } else {
+        if has_unfiltered_write(sql) {
+            return Some(UNFILTERED);
+        }
+        if postgres_tokens(sql).any(|(kind, text)| {
+            kind == Kind::Word
+                && (text.eq_ignore_ascii_case("drop") || text.eq_ignore_ascii_case("truncate"))
+        }) {
+            return Some(
+                "DROP ou TRUNCATE pode excluir objetos ou todos os dados da tabela. Confira o destino e o SQL.",
+            );
+        }
+    }
+    None
+}
+
+const UNFILTERED: &str = "O SQL contém um UPDATE ou DELETE sem WHERE. Isso pode alterar ou excluir todas as linhas da tabela.";
 
 /// Untrimmed byte range of the cursor's command, shared by execution and completion.
 pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Range<usize> {
@@ -375,6 +430,29 @@ mod tests {
             assert_eq!(at(sql, at_text), expected);
         }
         assert_eq!(statement("select 1;\n\n", 11), "");
+    }
+
+    #[test]
+    fn editor_reviews_semantic_tokens_in_each_dialect() {
+        let pg = Engine::PostgreSql;
+        let ora = Engine::Oracle;
+        assert!(execution_warning(pg, "SELECT 'DROP'; -- truncate").is_none());
+        assert!(execution_warning(pg, "SELECT 1; DROP TABLE t").is_some());
+        assert!(execution_warning(pg, "TRUNCATE t").is_some());
+        assert!(execution_warning(ora, "SELECT q'[drop table t;]' FROM dual").is_none());
+        assert!(
+            execution_warning(
+                ora,
+                "BEGIN NULL; END;\n/\n/* risk */ ALTER TABLE t DROP COLUMN v"
+            )
+            .unwrap()
+            .contains("Oracle")
+        );
+        assert!(
+            execution_warning(ora, "UPDATE t SET price = 1")
+                .unwrap()
+                .contains("WHERE")
+        );
     }
 
     #[test]

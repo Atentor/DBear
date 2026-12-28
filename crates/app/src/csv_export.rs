@@ -1,0 +1,545 @@
+//! Bounded CSV export. Keep disk I/O off the UI thread. Hand the existing grid
+//! to the writer while the progress dialog is open and fetch one page at a time.
+//! A SQL editor statement is never executed again to complete an export.
+use super::*;
+use data_grid::CsvScope;
+use std::{
+    io::{self, BufWriter, Write},
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+};
+use theme::{Icon, bold};
+use ui::{Kind, action};
+
+#[derive(Default)]
+struct Progress {
+    rows: AtomicUsize,
+    cancelled: AtomicBool,
+}
+
+impl Progress {
+    fn check(&self) -> io::Result<()> {
+        if self.cancelled.load(Ordering::Relaxed) {
+            Err(io::Error::other(
+                "Exportação cancelada. O destino foi preservado.",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct Source {
+    grid: DataGrid,
+    result: QueryResult,
+    set: usize,
+}
+
+type Page = Result<QueryResult, String>;
+
+struct Writer {
+    scope: CsvScope,
+    table_sql: Option<String>,
+    progress: Arc<Progress>,
+    request: mpsc::Sender<Command>,
+    response: mpsc::Receiver<Page>,
+}
+
+impl Writer {
+    fn fetch(&self, command: Command) -> io::Result<QueryResult> {
+        self.progress.check()?;
+        self.request
+            .send(command)
+            .map_err(|_| io::Error::other("Sessão encerrada."))?;
+        let result = self
+            .response
+            .recv()
+            .map_err(|_| io::Error::other("Sessão encerrada."))?;
+        self.progress.check()?;
+        let result = result.map_err(io::Error::other)?;
+        if result.truncated || result.sets.len() != 1 {
+            return Err(io::Error::other(format!(
+                "O servidor retornou um lote parcial. Restrinja a consulta. {}",
+                result.notices
+            )));
+        }
+        Ok(result)
+    }
+
+    fn save(&mut self, source: &mut Source, path: &Path) -> io::Result<()> {
+        self.progress.check()?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
+        let mut out = BufWriter::with_capacity(128 * 1024, &mut file);
+        let progress = || {
+            self.progress.rows.fetch_add(1, Ordering::Relaxed);
+            self.progress.check()
+        };
+        let mut header = true;
+        let set = &source.result.sets[source.set];
+        let mut command = if let Some(sql) = self.table_sql.take() {
+            Some(Command::GridQuery(sql))
+        } else {
+            source
+                .grid
+                .write_csv(set, self.scope, header, &mut out, progress)?;
+            header = false;
+            if self.scope == CsvScope::All {
+                let cursor = source.result.cursor.take().ok_or_else(|| {
+                    io::Error::other("Cursor encerrado. Execute a consulta novamente.")
+                })?;
+                source.result.truncated = true;
+                source.result.notices.push_str("\nO restante do cursor foi destinado à exportação. Execute a consulta novamente para voltar a paginar.");
+                Some(Command::FetchRows(cursor))
+            } else {
+                None
+            }
+        };
+        while let Some(next) = command {
+            let page = self.fetch(next)?;
+            let rows = &page.sets[0];
+            if rows.columns != set.columns {
+                return Err(io::Error::other(
+                    "A estrutura das colunas mudou. Atualize a grade.",
+                ));
+            }
+            source
+                .grid
+                .write_csv(rows, CsvScope::All, header, &mut out, progress)?;
+            header = false;
+            command = page.cursor.map(Command::FetchRows);
+        }
+        out.flush()?;
+        drop(out);
+        file.as_file().sync_all()?;
+        self.progress.check()?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
+struct Job {
+    progress: Arc<Progress>,
+    request: mpsc::Receiver<Command>,
+    response: mpsc::Sender<Page>,
+    finished: mpsc::Receiver<(Source, io::Result<()>)>,
+    fetching: bool,
+}
+
+pub struct Export {
+    tab: Id,
+    scope: CsvScope,
+    job: Option<Job>,
+}
+
+impl Export {
+    pub fn running(&self) -> bool {
+        self.job.is_some()
+    }
+
+    fn start(&mut self, tab: &mut Tab, path: PathBuf) -> Result<(), String> {
+        if tab.id != self.tab || tab.running() || !matches!(tab.output, Output::Finished(_)) {
+            return Err("Aguarde a consulta terminar e tente novamente.".into());
+        }
+        let (request, incoming) = mpsc::channel();
+        let (response, pages) = mpsc::channel();
+        let (input, source) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        let mut writer = Writer {
+            scope: self.scope,
+            table_sql: tab
+                .object
+                .as_ref()
+                .filter(|o| self.scope == CsvScope::All && o.data_page())
+                .map(|o| o.spec.data_sql(None)),
+            progress: progress.clone(),
+            request,
+            response: pages,
+        };
+        // Start the worker before transferring any pending user edits.
+        std::thread::Builder::new()
+            .name("dbear-csv".into())
+            .spawn(move || {
+                if let Ok(mut state) = source.recv() {
+                    let result = writer.save(&mut state, &path);
+                    let _ = done.send((state, result));
+                }
+            })
+            .map_err(|e| format!("Falha ao iniciar a exportação. {e}"))?;
+
+        let Output::Finished(result) =
+            std::mem::replace(&mut tab.output, Output::Running(Instant::now()))
+        else {
+            unreachable!()
+        };
+        let state = Source {
+            result,
+            grid: std::mem::take(&mut tab.grid),
+            set: tab.set,
+        };
+        if let Err(e) = input.send(state) {
+            tab.output = Output::Finished(e.0.result);
+            tab.grid = e.0.grid;
+            return Err("Falha ao iniciar a exportação.".into());
+        }
+        self.job = Some(Job {
+            progress,
+            request: incoming,
+            response,
+            finished,
+            fetching: false,
+        });
+        Ok(())
+    }
+
+    pub(super) fn receive(&mut self, live: &mut Live, event: &mut Event) -> bool {
+        let Some(job) = &mut self.job else {
+            return false;
+        };
+        if !job.fetching || live.running != Some(self.tab) {
+            return false;
+        }
+        let page = match event {
+            Event::Finished(result) => Ok(std::mem::take(result)),
+            Event::Error(error) | Event::Disconnected(error) => Err(error.clone()),
+            _ => return false,
+        };
+        if !page.as_ref().is_ok_and(|page| page.cursor.is_some()) {
+            live.activity.inspect_after_refresh = true;
+        }
+        live.running = None;
+        job.fetching = false;
+        let _ = job.response.send(page);
+        !matches!(event, Event::Disconnected(_))
+    }
+
+    fn step(&mut self, tab: &mut Tab, mut live: Option<&mut Live>, cancel: bool) -> bool {
+        let job = self.job.as_mut().unwrap();
+        if cancel
+            && !job.progress.cancelled.swap(true, Ordering::Relaxed)
+            && job.fetching
+            && let Some(live) = &live
+            && live.running == Some(self.tab)
+            // Cancelling a SQL statement could abort a user's transaction.
+            // In that case drain this page and discard it before closing the cursor.
+            && live.activity.transaction == Transaction::Idle
+        {
+            live.session.cancel();
+        }
+        if let Ok(command) = job.request.try_recv() {
+            let request = (|| {
+                job.progress.check().map_err(|e| e.to_string())?;
+                let live = live.as_mut().ok_or("A conexão foi encerrada.")?;
+                if live.busy() {
+                    return Err("A sessão está ocupada. Exportação interrompida.".to_owned());
+                }
+                live.session.send(command)?;
+                live.running = Some(self.tab);
+                job.fetching = true;
+                Ok(())
+            })();
+            if let Err(error) = request {
+                let _ = job.response.send(Err(error));
+            }
+        }
+        match job.finished.try_recv() {
+            Ok((state, result)) => {
+                tab.output = Output::Finished(state.result);
+                tab.grid = state.grid;
+                match result {
+                    Ok(()) => tab.grid.exported(job.progress.rows.load(Ordering::Relaxed)),
+                    Err(err) => tab.grid.failed(format!("CSV não salvo. {err}"), false),
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                tab.output = Output::Error("Falha interna ao exportar CSV.".into());
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+}
+
+impl App {
+    pub(super) fn begin_export(&mut self, scope: CsvScope) {
+        let Some(tab) = self.tab() else { return };
+        if tab.running() {
+            self.notice = Some("Aguarde a leitura terminar antes de exportar a grade.".into());
+        } else {
+            self.dialog = Some(Dialog::Export(Box::new(Export {
+                tab: tab.id,
+                scope,
+                job: None,
+            })));
+        }
+    }
+
+    pub(crate) fn export_dialog(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::Export(mut export)) = self.dialog.take() else {
+            return;
+        };
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == export.tab) else {
+            return;
+        };
+        let live = self
+            .connections
+            .iter_mut()
+            .find(|c| Some(c.id) == tab.connection)
+            .and_then(|c| c.live.as_mut());
+        let id = egui::Id::unique("csv-export");
+        if let Some(job) = &export.job {
+            let mut cancel = false;
+            let modal = ui::dialog(ctx, id, 410., |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(format!(
+                        "Exportando CSV · {} linhas",
+                        job.progress.rows.load(Ordering::Relaxed)
+                    ));
+                    if job.progress.cancelled.load(Ordering::Relaxed) {
+                        ui.label("Cancelando…");
+                    } else {
+                        cancel = action(ui, Icon::X, "Cancelar", Kind::Plain).clicked();
+                    }
+                });
+            });
+            if export.step(tab, live, cancel || modal.should_close()) {
+                ctx.request_repaint();
+                return;
+            }
+            ctx.request_repaint_after_secs(0.03);
+        } else {
+            let Output::Finished(result) = &tab.output else {
+                return;
+            };
+            let table = tab.object.as_ref().is_some_and(|o| o.data_page());
+            let all = live.as_ref().is_some_and(|l| !l.busy())
+                && (table
+                    || result.cursor.as_ref().is_some_and(|c| !c.lease.is_closed())
+                        && !result.truncated)
+                && !tab.grid.dirty();
+            let mut save = false;
+            let modal = ui::dialog(ctx, id, 460., |ui| {
+                ui.label(egui::RichText::new("Exportar CSV").font(bold(19.)));
+                if export.scope == CsvScope::Selection {
+                    ui.label(format!(
+                        "Seleção da grade · {} linhas",
+                        tab.grid.csv_count(CsvScope::Selection)
+                    ));
+                } else {
+                    ui.radio_value(
+                        &mut export.scope,
+                        CsvScope::Visible,
+                        format!(
+                            "Linhas visíveis no filtro atual ({})",
+                            tab.grid.csv_count(CsvScope::Visible)
+                        ),
+                    );
+                    if all {
+                        let label = if table {
+                            "Toda a tabela ou visão, desde o início"
+                        } else {
+                            "Toda a consulta, incluindo os próximos lotes"
+                        };
+                        ui.radio_value(&mut export.scope, CsvScope::All, label);
+                    } else {
+                        export.scope = CsvScope::Visible;
+                    }
+                    if export.scope == CsvScope::All {
+                        ui.label(if table {
+                            "Um novo SELECT lerá o objeto na sessão atual, sem aplicar filtro ou ordem locais. Isso encerra outros cursores de leitura da sessão."
+                        } else {
+                            "O arquivo seguirá a ordem do servidor, sem filtro local. O cursor será consumido e a grade manterá as linhas já carregadas."
+                        });
+                    } else {
+                        ui.label("Somente as linhas carregadas, na ordem exibida. A rolagem da grade não altera o escopo.");
+                    }
+                }
+                if tab.grid.dirty() {
+                    ui.label(
+                        "A grade contém alterações pendentes. O CSV usará os valores exibidos.",
+                    );
+                }
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    save = action(ui, Icon::Download, "Escolher arquivo", Kind::Primary).clicked();
+                    if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                        ui.close();
+                    }
+                });
+            });
+            if modal.should_close() {
+                return;
+            }
+            if save
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("CSV", &["csv"])
+                    .set_file_name("resultado.csv")
+                    .save_file()
+            {
+                if let Err(err) = export.start(tab, path) {
+                    self.notice = Some(err);
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        }
+        self.dialog = Some(Dialog::Export(export));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database::{ReadBudget, TlsMode};
+    use std::{env, fs, io::BufRead};
+
+    fn result(tab: &Tab) -> &QueryResult {
+        match &tab.output {
+            Output::Finished(result) => result,
+            Output::Error(err) => panic!("{err}"),
+            _ => panic!("expected a result"),
+        }
+    }
+
+    fn wait(app: &mut App) {
+        let started = Instant::now();
+        loop {
+            app.poll();
+            assert!(app.notice.is_none(), "{:?}", app.notice);
+            if app.connections[0].live.as_ref().is_some_and(|l| !l.busy())
+                && app.tabs.iter().all(|t| !t.running())
+            {
+                break;
+            }
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn export(app: &mut App, path: &Path, cancel: bool) -> usize {
+        let mut export = Export {
+            tab: app.tab().unwrap().id,
+            scope: CsvScope::All,
+            job: None,
+        };
+        export
+            .start(app.tab_mut().unwrap(), path.to_owned())
+            .unwrap();
+        let started = Instant::now();
+        loop {
+            let job = export.job.as_ref().unwrap();
+            let n = job.progress.rows.load(Ordering::Relaxed);
+            let tab = app.tabs.iter_mut().find(|t| t.id == export.tab).unwrap();
+            if export.step(tab, app.connections[0].live.as_mut(), cancel && n >= 1000) {
+                return export.job.unwrap().progress.rows.load(Ordering::Relaxed);
+            }
+            app.dialog = Some(Dialog::Export(Box::new(export)));
+            app.poll();
+            assert!(app.notice.is_none(), "{:?}", app.notice);
+            assert!(!app.request_exit());
+            let Some(Dialog::Export(state)) = app.dialog.take() else {
+                panic!("missing progress")
+            };
+            export = *state;
+            assert!(started.elapsed() < Duration::from_secs(60));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    #[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
+    fn postgres_editor_csv_and_bounded_grid() {
+        let var = |k| env::var(k).unwrap();
+        let profile = Profile {
+            host: var("PGHOST"),
+            port: var("PGPORT").parse().unwrap(),
+            database: var("PGDATABASE"),
+            user: var("PGUSER"),
+            tls: TlsMode::Disable,
+            ..Default::default()
+        };
+        assert_eq!(profile.host, "127.0.0.1");
+        assert_eq!(var("PGSSLMODE"), "disable");
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(Settings {
+                profiles: vec![profile.clone()],
+                ..Default::default()
+            }),
+        );
+        app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
+        wait(&mut app);
+        let name = format!("dbear_volume_{}", std::process::id());
+        let sql = format!("SELECT * FROM public.{name} ORDER BY id");
+        app.new_tab(None,format!("BEGIN; CREATE TABLE public.{name} AS SELECT n AS id, repeat('x',512) AS note, n::numeric(10,2) AS amount FROM generate_series(1,100000) n"),Some(0));
+        app.tab_mut().unwrap().refresh_after_success = true;
+        app.execute(true);
+        wait(&mut app);
+        result(app.tab().unwrap());
+        let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
+        let oid = catalog
+            .schemas
+            .iter()
+            .find(|s| s.name == "public")
+            .unwrap()
+            .objects
+            .iter()
+            .find(|t| t.name == name)
+            .unwrap()
+            .oid;
+        let spec = explorer::ObjectSpec::relation(catalog, oid).unwrap();
+        app.open_object(0, spec, Some("Dados"));
+        wait(&mut app);
+        assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 200);
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("rows.csv");
+        fs::write(&csv, "prior file").unwrap();
+        let n = export(&mut app, &csv, true);
+        assert!((1000..100000).contains(&n));
+        assert_eq!(fs::read_to_string(&csv).unwrap(), "prior file");
+        assert_eq!(export(&mut app, &csv, false), 100000);
+        assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 200);
+        let lines = || {
+            io::BufReader::new(fs::File::open(&csv).unwrap())
+                .lines()
+                .map_while(Result::ok)
+                .count()
+        };
+        assert_eq!(lines(), 100001);
+        app.new_tab(None, sql, Some(0));
+        app.execute(false);
+        wait(&mut app);
+        assert_eq!(
+            result(app.tab().unwrap()).sets[0].column_types[2],
+            "numeric"
+        );
+        assert_eq!(export(&mut app, &csv, false), 100000);
+        assert_eq!(lines(), 100001);
+        assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 1000);
+        app.execute(false);
+        wait(&mut app);
+        app.tab_mut().unwrap().fetch = Some(Fetch::All);
+        wait(&mut app);
+        let loaded = result(app.tab().unwrap());
+        assert!(loaded.cursor.is_none());
+        assert!(loaded.budget.bytes() <= ReadBudget::query_limit());
+        assert_eq!(loaded.truncated, loaded.sets[0].rows.len() < 100000);
+        if ReadBudget::query_limit() < 51_200_000 {
+            assert!(loaded.truncated && loaded.notices.contains("memória"));
+        }
+        println!(
+            "{} rows retained, {} bytes of {} bytes. Complete CSV {} bytes",
+            loaded.sets[0].rows.len(),
+            loaded.budget.bytes(),
+            ReadBudget::query_limit(),
+            fs::metadata(&csv).unwrap().len()
+        );
+    }
+}

@@ -3,6 +3,7 @@
 [CmdletBinding()]
 param(
     [switch]$Desktop,
+    [switch]$ReleaseChecks,
     [switch]$Tcps,
     [switch]$Xe,
     [string]$LegacyClient,
@@ -95,6 +96,12 @@ exit
         Invoke-DbearCargo test --locked -p dbear-oracle --lib --test admin --test native '--' --include-ignored --test-threads=1
     }
     Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --include-ignored 'designer::oracle::' 'model::provider_tests::' --test-threads=1
+    if ($ReleaseChecks) {
+        # Reuse the loopback-only test cluster. These tests are opt-in locally.
+        Invoke-DbearCargo test --locked -p restgo-postgres --test native --test grid '--' --ignored --test-threads=1
+        Invoke-DbearCargo test --locked -p explorer '--' --ignored --test-threads=1
+        Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --ignored 'designer::' 'model::csv_export::' --skip 'designer::oracle::' --test-threads=1
+    }
     if ($Desktop) {
         $env:DBEAR_TEST_ORACLE = '1'
         Remove-Item Env:DBADMIN_SMALL -ErrorAction SilentlyContinue

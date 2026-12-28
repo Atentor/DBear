@@ -6,7 +6,7 @@ use ui::{Kind, action, bar};
 pub enum GridRequest {
     Save,
     OpenTable(u32),
-    Export(String),
+    Export(CsvScope),
 }
 
 pub(super) enum Intent {

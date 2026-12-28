@@ -1,18 +1,6 @@
 use database::ResultSet;
 use std::ops::RangeInclusive;
 
-pub(super) fn csv(set: &ResultSet, order: &[usize]) -> String {
-    let mut text = String::new();
-    write_row(&mut text, set.columns.iter().map(|s| Some(s.as_str())), ',');
-    // Terminate every CSV record so a final single-column NULL is a real row.
-    text.push_str("\r\n");
-    for &row in order {
-        write_row(&mut text, set.rows[row].iter().map(Option::as_deref), ',');
-        text.push_str("\r\n");
-    }
-    text
-}
-
 pub(super) fn tsv(
     set: &ResultSet,
     order: &[usize],
@@ -137,6 +125,17 @@ pub(super) fn parse(text: &str) -> Result<Vec<Vec<String>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn csv(set: &ResultSet, order: &[usize]) -> String {
+        let grid = crate::DataGrid {
+            order: order.to_vec(),
+            ..Default::default()
+        };
+        let mut bytes = Vec::new();
+        grid.write_csv(set, crate::CsvScope::Visible, true, &mut bytes, || Ok(()))
+            .unwrap();
+        String::from_utf8(bytes).unwrap()
+    }
 
     fn sample() -> ResultSet {
         ResultSet {

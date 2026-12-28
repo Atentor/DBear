@@ -97,10 +97,12 @@ struct Results {
 
 impl Results {
     fn reserve(&mut self, bytes: usize) -> bool {
-        if self.mode == Mode::Batch {
-            return true;
-        }
-        if bytes > MAX_BYTES - self.bytes {
+        let limit = if self.mode == Mode::Batch {
+            database::ReadBudget::query_limit()
+        } else {
+            MAX_BYTES
+        };
+        if bytes > limit.saturating_sub(self.bytes) {
             self.result.truncated = true;
             return false;
         }
@@ -131,7 +133,9 @@ impl Results {
             self.result.truncated = true;
             return Ok(());
         }
-        if !self.reserve(cells.len() * size_of::<Option<String>>()) {
+        if !self
+            .reserve(size_of::<Vec<Option<String>>>() + cells.len() * size_of::<Option<String>>())
+        {
             return Ok(());
         }
         let mut values = Vec::with_capacity(cells.len());
@@ -174,7 +178,12 @@ pub(super) async fn run(client: &Client, sql: &str, mode: Mode) -> Result<QueryR
             _ => {}
         }
     }
-    if results.result.truncated && results.mode == Mode::Script {
+    if results.result.truncated && results.mode == Mode::Batch {
+        results
+            .result
+            .notices
+            .push_str(database::ReadBudget::NOTICE);
+    } else if results.result.truncated && results.mode == Mode::Script {
         results.result.notices.push_str("Resultado parcial. Comandos sem cursor guardam até 100 resultados e aproximadamente 16 MiB por execução. Execute o SELECT separadamente para usar a rolagem sob demanda.\n");
     }
     results.result.elapsed = start.elapsed();

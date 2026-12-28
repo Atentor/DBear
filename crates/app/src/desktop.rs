@@ -111,12 +111,88 @@ enum Nav {
 impl App {
     pub(crate) fn request_exit(&mut self) -> bool {
         if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running())
+            || matches!(&self.dialog, Some(Dialog::Export(export)) if export.running())
             || matches!(&self.dialog, Some(Dialog::DataPump(form)) if form.running())
             || matches!(
                 self.dialog,
-                Some(Dialog::CheckingExit(_) | Dialog::ExitTransaction(_))
+                Some(
+                    Dialog::CheckingExit(_)
+                        | Dialog::ExitTransaction(_)
+                        | Dialog::ResolveTransaction(_)
+                )
             )
         {
+            return false;
+        }
+        // Ask each actual session, including profiles with no editor tabs left.
+        // A parser cannot infer the transaction state of arbitrary SQL scripts.
+        let mut checking = false;
+        for live in self.connections.iter_mut().filter_map(|c| c.live.as_mut()) {
+            // An operation in one session must not hide a pending transaction
+            // on another. Never enqueue an overlapping command on a busy worker.
+            if live.busy() && live.activity.pending.is_none() {
+                continue;
+            }
+            if live.activity.pending.is_none()
+                && live.transaction_request(TxRequest::Inspect).is_err()
+            {
+                live.activity.transaction = Transaction::Unknown;
+            }
+            checking = true;
+        }
+        if checking {
+            self.dialog = Some(Dialog::CheckingExit(std::time::Instant::now()));
+            return false;
+        }
+        self.review_before_exit()
+    }
+
+    pub(crate) fn finish_exit_check(&mut self) -> bool {
+        let Some(Dialog::CheckingExit(start)) = &self.dialog else {
+            return false;
+        };
+        if self.connections.iter().any(|c| {
+            c.live
+                .as_ref()
+                .is_some_and(|l| l.activity.pending.is_some())
+        }) {
+            let timeout = std::time::Duration::from_secs(4);
+            if start.elapsed() >= timeout {
+                self.dialog = Some(Dialog::ExitTransaction(
+                    "Uma sessão não respondeu. O resultado de operações enviadas é incerto. Verifique o banco antes de repetir qualquer operação. Ao sair, alterações pendentes poderão ser perdidas.".into(),
+                ));
+            } else {
+                self.ctx
+                    .request_repaint_after(timeout.saturating_sub(start.elapsed()));
+            }
+            return false;
+        }
+        self.dialog = None;
+        self.review_before_exit()
+    }
+
+    fn review_before_exit(&mut self) -> bool {
+        for c in &self.connections {
+            let Some(live) = &c.live else { continue };
+            if !live.busy()
+                && matches!(
+                    live.activity.transaction,
+                    Transaction::Open | Transaction::Aborted
+                )
+            {
+                self.dialog = Some(Dialog::ResolveTransaction(c.id));
+                return false;
+            }
+        }
+        if let Some(c) = self.connections.iter().find(|c| {
+            c.live
+                .as_ref()
+                .is_some_and(|l| l.activity.transaction == Transaction::Unknown)
+        }) {
+            self.dialog = Some(Dialog::ExitTransaction(format!(
+                "Não foi possível verificar todas as transações, incluindo a de {}. Alterações pendentes poderão ser perdidas.",
+                c.profile.name
+            )));
             return false;
         }
         if self
@@ -131,52 +207,27 @@ impl App {
             self.dialog = Some(Dialog::Exit);
             return false;
         }
-        // Ask each actual session, including profiles with no editor tabs left.
-        // A parser cannot infer the transaction state of arbitrary SQL scripts.
-        let mut checking = false;
-        for live in self.connections.iter_mut().filter_map(|c| c.live.as_mut()) {
-            if live
-                .session
-                .send(database::Command::CheckTransaction)
-                .is_err()
-            {
-                self.dialog = Some(Dialog::ExitTransaction(
-                    "Não foi possível verificar todas as sessões. Ao sair, alterações não confirmadas poderão ser perdidas.".into(),
-                ));
-                return false;
-            }
-            live.checking_exit = true;
-            checking = true;
-        }
-        if checking {
-            self.dialog = Some(Dialog::CheckingExit(std::time::Instant::now()));
-            return false;
-        }
         self.save_before_exit()
     }
 
-    pub(crate) fn finish_exit_check(&mut self) -> bool {
-        let Some(Dialog::CheckingExit(start)) = &self.dialog else {
-            return false;
-        };
-        if self
-            .connections
-            .iter()
-            .any(|c| c.live.as_ref().is_some_and(|l| l.checking_exit))
-        {
-            let timeout = std::time::Duration::from_secs(4);
-            if start.elapsed() >= timeout {
-                self.dialog = Some(Dialog::ExitTransaction(
-                    "Uma sessão não respondeu. Ao sair, alterações não confirmadas poderão ser perdidas.".into(),
-                ));
-            } else {
-                self.ctx
-                    .request_repaint_after(timeout.saturating_sub(start.elapsed()));
-            }
-            return false;
+    pub(crate) fn resolve_transaction(&mut self, id: Id, request: TxRequest) {
+        if !matches!(self.dialog, Some(Dialog::ResolveTransaction(target)) if target == id) {
+            return;
         }
         self.dialog = None;
-        self.save_before_exit()
+        let Some(live) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.id == id)
+            .and_then(|c| c.live.as_mut())
+        else {
+            self.notice = Some("A sessão foi encerrada. Verifique o banco.".into());
+            return;
+        };
+        match live.transaction_request(request) {
+            Ok(()) => self.dialog = Some(Dialog::CheckingExit(std::time::Instant::now())),
+            Err(error) => self.notice = Some(error),
+        }
     }
 
     fn save_before_exit(&mut self) -> bool {
@@ -295,6 +346,11 @@ impl App {
         bar(ui, STATUS_HEIGHT, 10., p.subtle, |ui| {
             let label = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).color(p.muted).size(12.));
             let conn = self.connection(self.tab().map_or(self.selected, |t| t.connection));
+            let production = conn.is_some_and(|c| c.profile.production);
+            if production {
+                ui.label(RichText::new("PRODUÇÃO").size(12.).color(p.danger).strong());
+                ui::spacer(ui);
+            }
             let (r, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
             let live = conn.and_then(|c| c.live.as_ref());
             ui.painter().circle_filled(
@@ -303,9 +359,24 @@ impl App {
                 if live.is_some() { p.accent } else { p.muted },
             );
             if let (Some(c), Some(l)) = (conn, live) {
+                let state = &l.activity;
+                let color = match state.transaction {
+                    Transaction::Idle => p.muted,
+                    Transaction::Open => p.warning,
+                    Transaction::Aborted | Transaction::Unknown => p.danger,
+                };
+                ui.label(RichText::new(state.label()).size(12.).color(color)).on_hover_text(
+                    format!("Sessão {} de {} · As abas SQL deste perfil compartilham a mesma transação.", state.number, c.profile.name)
+                );
+                ui::spacer(ui);
+                let compact = ui.available_width() < 680.;
                 label(
                     ui,
-                    &format!("{} {}", profile_driver(&c.profile), l.info.version),
+                    &if compact {
+                        profile_driver(&c.profile).to_string()
+                    } else {
+                        format!("{} {}", profile_driver(&c.profile), l.info.version)
+                    },
                 );
                 ui::spacer(ui);
                 let db = if c.profile.engine == database::Engine::Oracle && c.profile.oracle_sid {
@@ -313,7 +384,7 @@ impl App {
                 } else {
                     format!("{} @ {}", l.info.user, l.info.database)
                 };
-                label(ui, &short(&db, 34)).on_hover_text(db);
+                label(ui, &short(&db, if compact { 20 } else { 34 })).on_hover_text(db);
                 ui::spacer(ui);
                 match c.profile.tls {
                     TlsMode::VerifyFull => {
@@ -351,6 +422,9 @@ impl App {
                             .truncate(),
                     )
                     .on_hover_text(message);
+                    return;
+                }
+                if ui.available_width() < 100. {
                     return;
                 }
                 let time = milliseconds(l.info.connect_elapsed);
@@ -531,12 +605,30 @@ impl App {
                         if live { p.accent } else { p.muted },
                     );
                     let paint = ui.painter_at(r.shrink2(vec2(19., 0.)));
+                    let tx = conn.live.as_ref().map(|l| l.activity.transaction);
+                    let prefix = if conn.profile.production {
+                        "PRODUÇÃO · "
+                    } else {
+                        ""
+                    };
+                    let state = match tx {
+                        Some(Transaction::Open) => "TX aberta · ",
+                        Some(Transaction::Aborted) => "TX abortada · ",
+                        Some(Transaction::Unknown) => "TX incerta · ",
+                        _ => "",
+                    };
                     let name_rect = paint.text(
                         pt + vec2(39., -0.5),
                         egui::Align2::LEFT_CENTER,
-                        &conn.profile.name,
+                        format!("{prefix}{state}{}", conn.profile.name),
                         bold(13.),
-                        if selected { p.accent } else { p.text },
+                        if conn.profile.production {
+                            p.danger
+                        } else if selected {
+                            p.accent
+                        } else {
+                            p.text
+                        },
                     );
                     if r.right() - name_rect.right() > 90. {
                         paint.text(
@@ -767,12 +859,91 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::Export(_) => {
+                self.export_dialog(ctx);
+                return;
+            }
+            Dialog::ResolveTransaction(id) => {
+                let id = *id;
+                let Some(c) = self.connection(Some(id)).filter(|c| c.live.is_some()) else {
+                    self.dialog = None;
+                    return;
+                };
+                let state = &c.live.as_ref().unwrap().activity;
+                let profile = &c.profile;
+                let mut choice = None;
+                let modal = ui::dialog(
+                    ctx,
+                    egui::Id::unique(("transaction-exit", id)),
+                    510.,
+                    |ui| {
+                        ui.label(RichText::new(state.label()).font(bold(20.)));
+                        if profile.production {
+                            ui.colored_label(palette(ui).danger, "PRODUÇÃO");
+                        }
+                        ui.label(
+                            RichText::new(format!("{} · Sessão {}", profile.name, state.number))
+                                .strong(),
+                        );
+                        ui.label(format!(
+                            "{}@{}:{} / {}",
+                            profile.user, profile.host, profile.port, profile.database
+                        ));
+                        ui.label("A decisão vale para todas as abas desta conexão, inclusive as que já foram fechadas.");
+                        if state.transaction == Transaction::Aborted {
+                            ui.label("A transação falhou. Volte ao editor para recuperar um ponto de salvamento ou reverta a transação inteira.");
+                        }
+                        ScrollArea::vertical().max_height(100.).show(ui, |ui| {
+                            for tab in self.tabs.iter().filter(|t| state.tabs.contains(&t.id)) {
+                                ui.label(format!("• {}", tab.name));
+                            }
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if action(ui, Icon::X, "Voltar", Kind::Plain).clicked() {
+                                ui.close();
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if state.transaction == Transaction::Open
+                                    && action(ui, Icon::Check, "Confirmar (COMMIT)", Kind::Primary)
+                                        .clicked()
+                                {
+                                    choice = Some(TxRequest::Commit);
+                                }
+                                if action(ui, Icon::AlertTriangle, "Reverter", Kind::Danger)
+                                    .clicked()
+                                {
+                                    choice = Some(TxRequest::Rollback);
+                                }
+                            });
+                        });
+                    },
+                );
+                if let Some(request) = choice {
+                    self.resolve_transaction(id, request);
+                } else if modal.should_close() {
+                    self.dialog = None;
+                }
+                return;
+            }
             Dialog::CheckingExit(_) => {
+                let resolving = self.connections.iter().any(|c| {
+                    c.live.as_ref().is_some_and(|l| {
+                        matches!(
+                            l.activity.pending,
+                            Some(TxRequest::Commit | TxRequest::Rollback)
+                        )
+                    })
+                });
                 let modal = ui::dialog(ctx, egui::Id::unique("checking-exit"), 360., |ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Verificando transações abertas…");
-                        if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                        ui.label(if resolving {
+                            "Aguardando o banco…"
+                        } else {
+                            "Verificando transações abertas…"
+                        });
+                        if action(ui, Icon::X, "Cancelar saída", Kind::Plain).clicked() {
                             ui.close();
                         }
                     });
@@ -783,7 +954,11 @@ impl App {
                 return;
             }
             Dialog::ConfirmWrite {
-                connection, sql, ..
+                connection,
+                sql,
+                warning,
+                script,
+                ..
             } => {
                 let Some(c) = self.connection(Some(*connection)) else {
                     self.dialog = None;
@@ -792,8 +967,16 @@ impl App {
                 let p = &c.profile;
                 let mut run = false;
                 let modal = ui::dialog(ctx, egui::Id::unique("confirm-write"), 560., |ui| {
-                    ui.label(RichText::new("Executar sem WHERE?").font(bold(20.)));
-                    ui.label("O SQL contém um UPDATE ou DELETE sem filtro. Isso pode alterar ou excluir todas as linhas da tabela.");
+                    let scope = if *script {
+                        "Executar a aba inteira?"
+                    } else {
+                        "Executar este SQL?"
+                    };
+                    ui.label(RichText::new(scope).font(bold(20.)));
+                    if p.production {
+                        ui.colored_label(palette(ui).danger, "PRODUÇÃO");
+                    }
+                    ui.label(*warning);
                     ScrollArea::vertical()
                         .max_height((ui::dialog_body_height(ctx) - 70.).clamp(64., 320.))
                         .show(ui, |ui| {
@@ -808,7 +991,7 @@ impl App {
                         });
                     ui.separator();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        run = action(ui, Icon::AlertTriangle, "Executar sem WHERE", Kind::Danger)
+                        run = action(ui, Icon::AlertTriangle, "Confirmar execução", Kind::Danger)
                             .clicked();
                         if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
                             ui.close();
@@ -821,6 +1004,7 @@ impl App {
                         connection,
                         sql,
                         script,
+                        ..
                     }) = self.dialog.take()
                     {
                         self.execute_checked(script, Some((tab, connection, &sql)));
@@ -1006,8 +1190,7 @@ impl App {
                             }
                         }
                     }
-                    self.history
-                        .retain(|(connection, _)| *connection != Some(id));
+                    self.history.retain(|entry| entry.connection != Some(id));
                     self.persist();
                 }
                 Dialog::Exit | Dialog::ExitTransaction(_) => {
@@ -1069,6 +1252,7 @@ mod tests {
         assert!(!app.exit && app.tab().unwrap().dirty());
         std::fs::remove_dir(&path).unwrap();
         assert!(app.request_exit());
+        drop(app);
         let mut again = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
         again.resume_workspace(recovery::Workspace::open(file));
         assert_eq!(again.tab().unwrap().editor.text, "SELECT 2;");
@@ -1115,6 +1299,70 @@ mod tests {
         frame(&mut app, vec![key(Key::F)]);
         assert!(!app.tab().unwrap().editor.has_focus(&ctx));
         assert!(ctx.memory(|m| m.focused().is_some()));
+    }
+
+    #[test]
+    fn production_marker_and_transaction_controls_fit_the_small_window() {
+        let ctx = egui::Context::default();
+        let profile = database::Profile {
+            name: "Servidor principal".into(),
+            production: true,
+            ..Default::default()
+        };
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![profile],
+                ..Default::default()
+            }),
+        );
+        app.connections[0].connecting =
+            Some(crate::provider::Session::with_catalog(Default::default()));
+        app.poll();
+        app.new_tab(None, "SELECT 1".into(), Some(0));
+        app.sidebar = false;
+        let screen = Rect::from_min_size(Default::default(), vec2(800., 550.));
+        let frame = |app: &mut App| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            )
+        };
+        for state in [Transaction::Open, Transaction::Aborted] {
+            app.connections[0]
+                .live
+                .as_mut()
+                .unwrap()
+                .activity
+                .transaction = state;
+            app.dialog = Some(Dialog::ResolveTransaction(0));
+            frame(&mut app).drop_without_applying_deltas();
+            let output = frame(&mut app);
+            let visible = |label: &str, bottom: bool| {
+                output.shapes.iter().any(|shape| {
+                    if let Shape::Text(t) = &shape.shape
+                        && t.galley.text() == label
+                        && (!bottom || t.pos.y > 520.)
+                    {
+                        let rect = Rect::from_min_size(t.pos, t.galley.size());
+                        return screen.contains_rect(rect)
+                            && shape.clip_rect.expand(1.).contains_rect(rect);
+                    }
+                    false
+                })
+            };
+            assert!(visible("PRODUÇÃO", true));
+            assert!(visible("Reverter", false));
+            assert!(visible("Voltar", false));
+            assert_eq!(
+                visible("Confirmar (COMMIT)", false),
+                state == Transaction::Open
+            );
+            output.drop_without_applying_deltas();
+        }
     }
 
     #[test]

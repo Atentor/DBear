@@ -114,6 +114,9 @@ pub(super) fn serve(
     // OCI_ATTR_CALL_TIMEOUT appeared in Oracle Client 18. Older clients use
     // OCIBreak via the same cancellation path, without an unsupported attribute.
     let call_timeout = Version::client()?.major() >= 18;
+    if call_timeout {
+        conn.set_call_timeout(Some(super::interrupt::timeout()))?;
+    }
     emit(Event::Connected(ServerInfo {
         version: version.to_string(),
         database: profile.database.clone(),
@@ -140,11 +143,9 @@ pub(super) fn serve(
         if op.interruptible {
             op.set_oci(&conn);
         }
-        let timed =
-            call_timeout && !matches!(command, Command::GridQuery(_) | Command::FetchRows(_));
-        if timed {
-            conn.set_call_timeout(Some(Duration::from_secs(60)))?;
-        }
+        let watchdog = (!call_timeout && op.interruptible)
+            .then(|| op.watch_legacy())
+            .transpose()?;
         let outcome = op.check().and_then(|_| {
             if !matches!(command, Command::FetchRows(_) | Command::CheckTransaction) {
                 cursor.take();
@@ -175,11 +176,7 @@ pub(super) fn serve(
         // Wait out a concurrent OCIBreak before publishing a terminal event.
         // An old request can never interrupt a new command.
         *op.finished.lock().unwrap() = true;
-        let reset = if timed {
-            conn.set_call_timeout(None)
-        } else {
-            Ok(())
-        };
+        drop(watchdog);
         match outcome {
             Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {
                 result.notices.push_str("O Oracle concluiu o comando sem confirmar o cancelamento. Confira o resultado antes de repetir.\n");
@@ -201,7 +198,6 @@ pub(super) fn serve(
             }
             Err(err) => emit(Event::Error(err.to_string())),
         }
-        reset?;
     }
     Ok(())
 }

@@ -351,15 +351,17 @@ impl Designer {
         }
         let (schema, object) = match &self.form {
             Form::Properties(_) => (self.schema.as_str(), self.parent(catalog)?),
+            Form::Table(_) if matches!(self.spec.kind, "COLUMN" | "EDIT COLUMN") => {
+                (self.schema.as_str(), self.parent(catalog)?)
+            }
             // Keep VACUUM and other maintenance commands outside this transaction.
             Form::Maintenance(sql) if !sql.starts_with("TRUNCATE TABLE ") => return None,
             Form::Change(_) | Form::Maintenance(_) => {
-                let explorer::Target::Object(schema, object) =
-                    self.source.as_ref()?.target(catalog)?
-                else {
-                    return None;
-                };
-                (schema, object)
+                match self.source.as_ref()?.target(catalog)? {
+                    explorer::Target::Object(schema, object)
+                    | explorer::Target::Column(schema, object, _) => (schema, object),
+                    _ => return None,
+                }
             }
             _ => return None,
         };
@@ -373,6 +375,11 @@ impl Designer {
                 schema: schema.to_owned(),
                 table: object.name.clone(),
                 oid: object.oid,
+                column: self
+                    .spec
+                    .column
+                    .as_ref()
+                    .map(|c| (c.name.clone(), c.details.attnum)),
             },
             None => Command::ApplyDdl(sql),
         };

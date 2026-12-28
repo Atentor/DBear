@@ -9,8 +9,15 @@ As versões estáveis consultam o GitHub ao abrir e a cada quatro horas.
 Mantenha o nome DBear.exe e extraia o pacote em uma pasta onde você possa
 gravar arquivos. Clique na versão na barra inferior para verificar agora.
 O download e a instalação ocorrem em segundo plano, sem fechar suas abas.
+O DBear verifica a assinatura digital e o certificado do editor antes da troca.
 A nova versão entra em uso quando você reabrir o DBear. A cópia anterior
 fica na mesma pasta com o nome DBear.exe.bak.
+
+Para reverter uma atualização, feche o DBear e execute no PowerShell, na pasta
+do programa, o comando .\DBear.exe --rollback. Confirme a restauração de uma
+versão anterior assinada. As atualizações ficarão pausadas nessa pasta.
+Quando for seguro reativá-las, remova o arquivo DBear.exe.updates-paused
+e abra o programa novamente.
 
 Primeira conexão
 
@@ -23,12 +30,15 @@ Primeira conexão
 4. Clique em Testar e depois em Conectar. Salvar senha é opcional e usa o
    Gerenciador de Credenciais do Windows. Os perfis ficam na conta local do
    Windows e não acompanham o executável.
+5. Marque Produção para destacar o perfil e confirmar o SQL antes de enviá-lo.
 
 Continuar de onde parou
 
 O DBear salva a área de trabalho automaticamente e ao sair. Ao reabrir,
 retoma a aba ativa, os rascunhos SQL, a seleção de texto e o Explorador.
-Os scripts ficam em workspace.dat, protegido pela conta do Windows.
+Os scripts ficam em workspace.dat, protegido pela conta do Windows. Janelas
+adicionais usam arquivos numerados. O DBear reúne as abas das instâncias
+encerradas ao reabrir a área principal.
 Use Ctrl + S para gravar o arquivo SQL ou Ctrl + Shift + S para salvar uma cópia.
 
 O DBear abre as abas sem se conectar aos bancos nem repetir comandos.
@@ -63,6 +73,16 @@ todas as linhas, revise a aba inteira e use Ctrl + Shift + Enter.
 As abas da mesma conexão compartilham a transação. No Oracle, execute COMMIT
 ou ROLLBACK antes de usar DDL. Mesmo um DDL que falhe pode confirmar alterações
 anteriores. Confira o SQL gerado e o destino antes de salvar uma alteração.
+Na saída, escolha Confirmar, Reverter ou Voltar para cada transação aberta.
+Se o resultado for incerto, confira os dados no servidor antes de repetir.
+
+Grades e CSV
+
+O limite padrão é de 32 MiB por consulta e 256 MiB para as grades abertas.
+Para exportar mais linhas, escolha a leitura integral no diálogo de CSV
+quando disponível. O DBear lê em lotes e mostra o progresso. Cancelar mantém
+o arquivo de destino anterior. Ctrl + . solicita a interrupção da consulta
+ou da gravação antes da confirmação do lote.
 
 Backup
 

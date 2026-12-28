@@ -1,19 +1,29 @@
 # Build and verify the portable Windows package locally. Nothing is uploaded.
 [CmdletBinding()]
-param()
+param([string]$SignedBinary)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
-    if (-not (rustc -vV | Select-String '^host: x86_64-pc-windows-msvc$')) {
-        throw 'Use the Windows x64 MSVC toolchain.'
+    if ($SignedBinary) {
+        $binary = (Resolve-Path -LiteralPath $SignedBinary).Path
+        $signature = Get-AuthenticodeSignature -LiteralPath $binary
+        if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+            -not $signature.TimeStamperCertificate -or
+            $signature.SignerCertificate.GetCertHashString('SHA256') -ne ($env:DBEAR_PUBLISHER_SHA256 -split ',')[0]) {
+            throw 'The package requires a timestamped Authenticode signature from the expected publisher.'
+        }
+    } else {
+        if (-not (rustc -vV | Select-String '^host: x86_64-pc-windows-msvc$')) {
+            throw 'Use the Windows x64 MSVC toolchain.'
+        }
+        # Read Cargo's output path, including custom target directories.
+        $build = cargo build --locked --release --bin DBear --message-format=json-render-diagnostics
+        if ($LASTEXITCODE -ne 0) { throw 'DBear build failed.' }
+        $binary = $build | ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'DBear' -and $_.executable } |
+            Select-Object -ExpandProperty executable
     }
-    # Read Cargo's output path, including custom target directories.
-    $build = cargo build --locked --release --bin DBear --message-format=json-render-diagnostics
-    if ($LASTEXITCODE -ne 0) { throw 'DBear build failed.' }
-    $binary = $build | ForEach-Object { $_ | ConvertFrom-Json } |
-        Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.name -eq 'DBear' -and $_.executable } |
-        Select-Object -ExpandProperty executable
     if (-not $binary -or [IO.Path]::GetFileName($binary) -cne 'DBear.exe') {
         throw 'Missing Windows executable.'
     }

@@ -14,6 +14,11 @@ mod sessions;
 mod workspace;
 
 fn main() -> eframe::Result {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--rollback")) {
+        model::update::rollback();
+        return Ok(());
+    }
     let workspace = settings::WorkspaceFile::local().and_then(model::recovery::Workspace::open);
     let layout = workspace.as_ref().map(|w| w.layout()).unwrap_or_default();
     let options = eframe::NativeOptions {

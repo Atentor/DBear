@@ -110,4 +110,8 @@ impl Session {
     pub fn cancel(&self) {
         self.worker.cancel()
     }
+
+    pub fn operation_status(&self) -> Option<database::OperationStatus> {
+        self.worker.operation_status()
+    }
 }

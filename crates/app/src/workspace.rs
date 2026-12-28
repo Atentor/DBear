@@ -14,11 +14,39 @@ pub(crate) fn show_all_button(ui: &mut Ui) -> bool {
     } else {
         ""
     };
-    action(ui, Icon::ChevronsDown, label, Kind::Plain)
-        .on_hover_text(
-            "Exibir todos os registros na grade. Resultados grandes podem consumir muita memória.",
-        )
+    let id = ui.make_persistent_id("confirm-read-all");
+    if action(ui, Icon::ChevronsDown, label, Kind::Plain)
+        .on_hover_text("Carregar em lotes, respeitando os limites de memória das grades.")
         .clicked()
+    {
+        ui.data_mut(|data| data.insert_temp(id, true));
+    }
+    if !ui.data(|data| data.get_temp::<bool>(id).unwrap_or_default()) {
+        return false;
+    }
+    let mut read = false;
+    let modal = ui::dialog(ui.ctx(), id, 430., |ui| {
+        ui.label(RichText::new("Carregar todas as linhas?").font(bold(19.)));
+        ui.label(format!(
+            "Resultados grandes podem demorar. A leitura para ao atingir {} MiB nesta consulta ou {} MiB no conjunto das grades.",
+            database::ReadBudget::query_limit() >> 20,
+            database::ReadBudget::total_limit() >> 20,
+        ));
+        ui.label(
+            "Para gerar um arquivo, use Exportar CSV. Você pode interromper a leitura com Ctrl+.",
+        );
+        ui.separator();
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            read = action(ui, Icon::ChevronsDown, "Carregar", Kind::Primary).clicked();
+            if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                ui.close();
+            }
+        });
+    });
+    if modal.should_close() || read {
+        ui.data_mut(|data| data.remove::<bool>(id));
+    }
+    read
 }
 
 // Equal slots prevent fragments of adjacent tabs when scrolling to the active query.
@@ -220,6 +248,30 @@ impl App {
             self.sessions_workspace(ui);
             return;
         }
+        // A cancellation request is not a terminal result. Keep displaying
+        // the worker's phase until the server confirms the actual outcome.
+        if let Some(tab) = self.tab()
+            && let Some(live) = self
+                .connection(tab.connection)
+                .and_then(|c| c.live.as_ref())
+            && (live.running == Some(tab.id) || live.designing == Some(tab.id))
+            && let Some(status) = live.session.operation_status()
+        {
+            let can_stop = tab.saving == Some(Saving::Sent) && status.can_cancel;
+            bar(ui, 32., 7., palette(ui).subtle, |ui| {
+                if can_stop
+                    && action(ui, Icon::Square, "Cancelar", Kind::Danger)
+                        .on_hover_text("Ctrl+.")
+                        .clicked()
+                {
+                    self.cancel();
+                }
+                ui.add(egui::Label::new(&status.message).truncate())
+                    .on_hover_text(&status.message);
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+        }
         if self.tab().is_some_and(|tab| tab.design.is_some()) {
             self.design_workspace(ui);
             return;
@@ -333,7 +385,17 @@ impl App {
             } else if can_run {
                 ui.add_enabled_ui(!busy, |ui| {
                     if action(ui, Icon::Play, "Executar", Kind::Primary)
-                        .on_hover_text("Executar comando ou seleção  ·  Ctrl+Enter")
+                        .on_hover_ui(|ui| {
+                            ui.set_max_width(430.);
+                            ui.label("Executar comando ou seleção  ·  Ctrl+Enter");
+                            if let Some(tab) = self.tab() {
+                                let sql = tab.editor.current_sql();
+                                if !sql.is_empty() {
+                                    ui.separator();
+                                    ui.monospace(short(&sql, 420));
+                                }
+                            }
+                        })
                         .clicked()
                     {
                         run = Some(false);
@@ -371,7 +433,9 @@ impl App {
                     ui.label(RichText::new("Histórico desta conexão").font(bold(14.)));
                     let mut count = 0;
                     ScrollArea::vertical().max_height(320.).show(ui, |ui| {
-                        for (_, sql) in self.history.iter().filter(|(c, _)| *c == conn) {
+                        for entry in self.history.iter().filter(|item| item.connection == conn) {
+                            let sql = &entry.sql;
+                            ui.label(RichText::new(entry.caption()).color(p.muted).size(11.));
                             count += 1;
                             let line =
                                 short(&sql.split_whitespace().collect::<Vec<_>>().join(" "), 48);
@@ -671,6 +735,7 @@ impl Tab {
                         )
                     });
                     if (show_all || self.grid.near_end())
+                        && (show_all || ui.ctx().memory(|m| m.top_modal_layer().is_none()))
                         && result.cursor.is_some()
                         && self.fetch.is_none()
                         && self.saving.is_none()

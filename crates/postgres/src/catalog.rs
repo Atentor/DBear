@@ -130,6 +130,7 @@ pub(super) async fn load(client: &Client, show_all_databases: bool) -> Result<Ca
                 nullable: row.try_get(5)?,
                 primary_key: row.try_get(6)?,
                 details: ColumnDetails {
+                    attnum: row.try_get("pos")?,
                     type_schema: row.try_get("type_schema")?,
                     type_name: row.try_get("type_name")?,
                     is_array: row.try_get("is_array")?,

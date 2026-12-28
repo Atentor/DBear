@@ -1,8 +1,11 @@
 //! Contracts shared by the desktop and the database providers.
 mod engine;
+mod read_budget;
+pub use read_budget::ReadBudget;
 pub mod oracle_sql;
 pub use engine::{
-    Capabilities, DatabaseProvider, DatabaseSession, Engine, QuickQuery, SessionPurpose, Wake,
+    Capabilities, DatabaseProvider, DatabaseSession, Engine, OperationStatus, QuickQuery,
+    SessionPurpose, Wake,
 };
 pub use oracle_sql::oracle_statements;
 use serde::{Deserialize, Serialize};
@@ -40,6 +43,9 @@ pub struct Profile {
     pub database: String,
     #[serde(default)]
     pub show_all_databases: bool,
+    /// Mark an environment explicitly. Never infer it from the profile name.
+    #[serde(default)]
+    pub production: bool,
     pub user: String,
     pub tls: TlsMode,
     #[serde(default)]
@@ -61,6 +67,7 @@ impl Default for Profile {
             port: 5432,
             database: String::new(),
             show_all_databases: false,
+            production: false,
             user: String::new(),
             tls: TlsMode::default(),
             ca_file: String::new(),
@@ -169,6 +176,8 @@ pub struct Column {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnDetails {
+    /// PostgreSQL physical column, including any gaps left by DROP COLUMN.
+    pub attnum: i32,
     /// Raw catalog identity, independent of search_path and format_type aliases.
     /// An array refers to its element. A domain retains its own identity.
     pub type_schema: String,
@@ -191,6 +200,8 @@ pub struct GridCursor {
 
 #[derive(Debug, Default)]
 pub struct QueryResult {
+    /// Memory retained in loaded grids. Released when the result is replaced or closed.
+    pub budget: ReadBudget,
     pub notices: String,
     pub sets: Vec<ResultSet>,
     pub cursor: Option<GridCursor>,
@@ -375,6 +386,7 @@ pub enum Command {
         schema: String,
         table: String,
         oid: u32,
+        column: Option<(String, i32)>,
     },
     GridQuery(String),
     /// PostgreSQL: execute the whole editor script once, without an implicit cursor.
@@ -389,6 +401,7 @@ pub enum Command {
 pub enum Event {
     Connected(ServerInfo),
     TransactionOpen(bool),
+    TransactionAborted,
     Databases(Vec<String>),
     Sessions(Vec<SessionActivity>),
     SessionControlled,

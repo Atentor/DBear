@@ -9,6 +9,7 @@ pub(super) async fn apply(
     schema: &str,
     table: &str,
     oid: u32,
+    column: Option<(String, i32)>,
 ) -> Event {
     let write = async {
         let name = format!("{}.{}", quote(schema), quote(table));
@@ -32,11 +33,27 @@ pub(super) async fn apply(
                 "A tabela {name} mudou. Atualize o Explorador e reabra a edição."
             ));
         }
+        if let Some((column, pos)) = column {
+            let exists = client
+                .query_typed_opt(
+                    "SELECT 1 FROM pg_catalog.pg_attribute WHERE attrelid=$1 AND attname=$2
+                 AND attnum=$3 AND NOT attisdropped AND attnum>0",
+                    &[(&oid, Type::OID), (&column, Type::TEXT), (&pos, Type::INT4)],
+                )
+                .await
+                .map_err(describe)?;
+            if exists.is_none() {
+                return Err(format!(
+                    "A coluna {} mudou. Atualize o Explorador e reabra a edição.",
+                    quote(&column)
+                ));
+            }
+        }
         query::run(client, sql, query::Mode::Limited)
             .await
             .map_err(describe)
     };
-    match grid_save::transact(client, write).await {
+    match grid_save::transact(client, |_| write).await {
         Ok((result, _)) => Event::Finished(result),
         Err(SaveError::Rejected(message)) => Event::Error(message),
         Err(SaveError::Uncertain(message)) => Event::Disconnected(message),

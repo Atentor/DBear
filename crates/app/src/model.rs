@@ -12,11 +12,18 @@ use std::{
 use ui::{ConnectAction, ConnectionForm};
 use zeroize::Zeroizing;
 
+#[path = "activity.rs"]
+mod activity;
+#[path = "csv_export.rs"]
+mod csv_export;
 #[path = "recovery.rs"]
 pub(crate) mod recovery;
+pub use activity::{Activity, HistoryEntry, Transaction, TxRequest};
+#[path = "script_file.rs"]
+mod script_file;
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[path = "update/mod.rs"]
-mod update;
+pub(crate) mod update;
 
 pub type Id = u64;
 
@@ -57,7 +64,7 @@ pub struct Live {
     pub info: ServerInfo,
     pub catalog: Catalog,
     pub loading: bool,
-    pub checking_exit: bool,
+    pub activity: Activity,
     pub designing: Option<Id>,
     pub running: Option<Id>,
 }
@@ -74,14 +81,17 @@ impl Live {
             session,
             info,
             loading: false,
-            checking_exit: false,
+            activity: Activity::default(),
             designing: None,
             running: None,
         }
     }
 
     pub fn busy(&self) -> bool {
-        self.running.is_some() || self.loading || self.checking_exit || self.designing.is_some()
+        self.running.is_some()
+            || self.loading
+            || self.activity.pending.is_some()
+            || self.designing.is_some()
     }
 
     pub fn refresh(&mut self) -> Result<(), String> {
@@ -181,7 +191,9 @@ impl Tab {
                 .failed("O lote recebido não corresponde à consulta.".into(), false);
             return;
         }
-        self.grid.append(set, batch.sets.remove(0).rows);
+        result.retain_more(&mut batch);
+        self.grid
+            .append(&mut result.sets[0], batch.sets.remove(0).rows);
         result.elapsed += batch.elapsed;
         result.affected += batch.affected;
         result.truncated |= batch.truncated;
@@ -238,6 +250,7 @@ pub enum ChooseAction {
 }
 
 pub enum Dialog {
+    Export(Box<csv_export::Export>),
     Backup(Box<crate::backup::BackupDialog>),
     DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
@@ -252,9 +265,11 @@ pub enum Dialog {
         connection: Id,
         sql: String,
         script: bool,
+        warning: &'static str,
     },
     CheckingExit(Instant),
     ExitTransaction(String),
+    ResolveTransaction(Id),
     Exit,
     ExitWithoutSaving(String),
 }
@@ -279,7 +294,7 @@ pub struct App {
     recovery: Option<recovery::Workspace>,
     pub reveal_tab: bool,
     pub exit: bool,
-    pub history: Vec<(Option<Id>, String)>,
+    pub history: Vec<HistoryEntry>,
     next_id: Id,
     next_sql: usize,
     pending_relation: Option<(Id, u32)>,
@@ -570,7 +585,10 @@ impl App {
             self.notice = Some("Este arquivo já está aberto em outra aba.".into());
             return;
         }
-        if let Err(e) = std::fs::write(&path, &tab.editor.text) {
+        let original = (!as_new && tab.path.is_some()).then_some(tab.original.as_str());
+        if let Err(e) = script_file::save(&path, original, |out| {
+            out.write_all(tab.editor.text.as_bytes())
+        }) {
             self.notice = Some(format!("Não foi possível salvar o script. {e}"));
             return;
         }
@@ -824,7 +842,7 @@ impl App {
                     };
                     if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
                         if !same_target(&c.profile, &entry.profile) {
-                            self.history.retain(|(target, _)| *target != Some(id));
+                            self.history.retain(|entry| entry.connection != Some(id));
                         } else {
                             entry.tree.restore_expansion(c.tree.expansion().clone());
                         }
@@ -988,8 +1006,12 @@ impl App {
                 self.notice = Some("O SQL ou o destino mudou. Revise e execute novamente.".into());
                 return;
             }
-        } else if engine == database::Engine::PostgreSql && sql_editor::has_unfiltered_write(&sql) {
+        } else if let Some(warning) = sql_editor::execution_warning(engine, &sql).or_else(|| {
+            self.connection(Some(id)).filter(|c| c.profile.production)
+                .map(|_| "Ambiente de produção. Confira o destino e o trecho de SQL que será executado.")
+        }) {
             self.dialog = Some(Dialog::ConfirmWrite {
+                warning,
                 tab: tab_id,
                 connection: id,
                 sql,
@@ -1011,7 +1033,7 @@ impl App {
         if self
             .connection(Some(id))
             .and_then(|c| c.live.as_ref())
-            .is_none_or(|l| l.loading || l.checking_exit)
+            .is_none_or(|l| l.loading || l.activity.pending.is_some())
         {
             let tab = self.tab_mut().unwrap();
             tab.output = Output::Waiting { sql, script: all };
@@ -1039,6 +1061,7 @@ impl App {
                 Command::GridScript(sql.clone())
             }
             None => Command::GridQuery(sql.clone()),
+            Some(o) if o.all_rows() => Command::GridQuery(sql.clone()),
             Some(o) if o.data_page() => Command::TableData(sql.clone()),
             Some(_) => Command::Execute(sql.clone()),
         };
@@ -1048,7 +1071,8 @@ impl App {
         }
         live.running = Some(tab_id);
         if tab.sql_tab() && sql.len() <= 256 * 1024 {
-            self.history.insert(0, (conn, sql));
+            self.history
+                .insert(0, HistoryEntry::new(conn, live.activity.number, sql));
             self.history.truncate(40);
         }
         tab.output = Output::Running(Instant::now());
@@ -1062,7 +1086,17 @@ impl App {
         if let Some(tab) = self.tab_mut()
             && tab.fetch.is_some()
         {
-            if matches!(&tab.output, Output::Finished(result) if result.cursor.is_some()) {
+            if let Output::Finished(result) = &mut tab.output
+                && result.cursor.is_some()
+            {
+                if tab.object.as_ref().is_some_and(|o| o.all_rows()) {
+                    result.cursor = None;
+                    result.truncated = true;
+                    tab.grid.failed(
+                        "Leitura interrompida. A grade contém as linhas já recebidas.".into(),
+                        false,
+                    );
+                }
                 tab.fetch = None;
                 return;
             }
@@ -1077,13 +1111,9 @@ impl App {
             return;
         }
         if let Some(tab) = self.tab_mut()
-            && let Some(saving) = tab.saving
+            && tab.saving == Some(Saving::Waiting)
         {
-            if saving == Saving::Waiting {
-                tab.saving = None;
-            } else {
-                self.notice = Some("Aguarde a confirmação da gravação em andamento.".into());
-            }
+            tab.saving = None;
             return;
         }
         if let Some(tab) = self.tab_mut()
@@ -1152,16 +1182,7 @@ impl App {
                 self.notice = None;
                 self.ctx.request_repaint();
             }
-            Some(GridRequest::Export(csv)) => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("CSV", &["csv"])
-                    .set_file_name("resultado.csv")
-                    .save_file()
-                    && let Err(e) = std::fs::write(path, csv)
-                {
-                    self.notice = Some(format!("Falha ao exportar CSV. {e}"));
-                }
-            }
+            Some(GridRequest::Export(scope)) => self.begin_export(scope),
             None => {}
         }
     }
@@ -1248,24 +1269,38 @@ impl App {
             }
             let Some(live) = &mut conn.live else { continue };
             while let Some(mut event) = live.session.try_recv() {
-                if matches!(self.dialog, Some(Dialog::CheckingExit(_))) && live.checking_exit {
-                    let profile = &conn.profile.name;
-                    match &event {
-                        Event::TransactionOpen(false) => {}
-                        Event::TransactionOpen(true) => {
+                if let Some(Dialog::Export(export)) = &mut self.dialog
+                    && export.receive(live, &mut event)
+                {
+                    continue;
+                }
+                if let Some(request) = live.activity.pending.take() {
+                    if let Err(error) = live.transaction_response(request, &event) {
+                        if request != TxRequest::Inspect {
+                            self.dialog = None;
+                            self.notice = Some(format!(
+                                "{} · Confira o resultado no servidor antes de repetir a operação. {error}",
+                                conn.profile.name
+                            ));
+                        } else if matches!(self.dialog, Some(Dialog::CheckingExit(_)))
+                            && matches!(event, Event::Disconnected(_))
+                        {
                             self.dialog = Some(Dialog::ExitTransaction(format!(
-                                "Há uma transação aberta em {profile}. Sair reverte todas as alterações não confirmadas. Para mantê-las, cancele e execute COMMIT na sessão correspondente."
-                            )));
-                        }
-                        _ => {
-                            self.dialog = Some(Dialog::ExitTransaction(format!(
-                                "Não foi possível verificar a transação de {profile}. Ao sair, as alterações não confirmadas poderão ser perdidas."
+                                "Não foi possível verificar a sessão {}. Sair pode descartar alterações pendentes. {error}",
+                                conn.profile.name
                             )));
                         }
                     }
+                    if !matches!(event, Event::Disconnected(_)) {
+                        continue;
+                    }
                 }
-                live.checking_exit = false;
                 live.loading = false;
+                // A failed statement in a shared PostgreSQL transaction can
+                // leave it aborted even if it came from an inspector or DDL.
+                if matches!(event, Event::Error(_)) {
+                    live.activity.inspect_after_refresh = true;
+                }
                 if let Some(id) = live.designing
                     && let Some(tab) = self
                         .tabs
@@ -1288,6 +1323,21 @@ impl App {
                     .running
                     .take()
                     .and_then(|id| self.tabs.iter_mut().find(|t| t.id == id));
+                if let Some(t) = &tab
+                    && (t.sql_tab() || t.saving.is_some() || matches!(event, Event::Error(_)))
+                    && !matches!(event, Event::Disconnected(_))
+                {
+                    if !live.activity.tabs.contains(&t.id) {
+                        live.activity.tabs.push(t.id);
+                    }
+                    live.activity.inspect_after_refresh = true;
+                }
+                if tab
+                    .as_ref()
+                    .is_some_and(|t| t.sql_tab() && matches!(t.output, Output::Running(_)))
+                {
+                    HistoryEntry::finish(&mut self.history, live.activity.number, &event);
+                }
                 match event {
                     Event::Catalog(cat) => {
                         for tab in self
@@ -1310,6 +1360,15 @@ impl App {
                             if tab.object.as_ref().is_some_and(|o| o.fetching) {
                                 tab.finish_more(Ok(result));
                                 continue;
+                            }
+                            if tab.sql_tab() || tab.object.as_ref().is_some_and(|o| o.data_page()) {
+                                result.retain_grid();
+                            }
+                            if result.cursor.is_some()
+                                && tab.object.as_ref().is_some_and(|o| o.all_rows())
+                            {
+                                tab.fetch = Some(Fetch::All);
+                                self.ctx.request_repaint();
                             }
                             tab.output = if let Some(object) = &mut tab.object
                                 && let Err(err) = object.receive(&mut result)
@@ -1375,10 +1434,22 @@ impl App {
                         conn.disconnect(&mut self.tabs);
                         break;
                     }
-                    Event::Connected(_) | Event::Databases(_) | Event::TransactionOpen(_) => {}
+                    Event::Connected(_)
+                    | Event::Databases(_)
+                    | Event::TransactionOpen(_)
+                    | Event::TransactionAborted => {}
                     Event::Sessions(_) | Event::SessionControlled | Event::SessionPlan(_) => {
                         unreachable!("monitor response on the editor connection")
                     }
+                }
+            }
+            if let Some(live) = &mut conn.live
+                && !live.busy()
+                && live.activity.inspect_after_refresh
+            {
+                live.activity.inspect_after_refresh = false;
+                if live.transaction_request(TxRequest::Inspect).is_err() {
+                    live.activity.transaction = Transaction::Unknown;
                 }
             }
         }
@@ -1578,6 +1649,24 @@ mod tests {
     }
 
     #[test]
+    fn production_and_manual_oracle_ddl_require_explicit_approval_before_login() {
+        let mut app = offline();
+        app.connections[0].profile.production = true;
+        app.connections[1].profile.engine = database::Engine::Oracle;
+        app.new_tab(None, "SELECT 1".into(), Some(0));
+        app.execute(false);
+        assert!(
+            matches!(app.dialog.take(),Some(Dialog::ConfirmWrite { connection:0,warning,.. }) if warning.contains("produção"))
+        );
+        app.new_tab(None, "ALTER TABLE test ADD value NUMBER".into(), Some(1));
+        app.execute(true);
+        assert!(
+            matches!(app.dialog.take(),Some(Dialog::ConfirmWrite { connection:1,warning,.. }) if warning.contains("Oracle"))
+        );
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
     fn unfiltered_selection_requires_new_approval_after_edits_or_profile_changes() {
         let mut app = offline();
         app.new_tab(None, "DELETE FROM t WHERE id = 5".into(), Some(0));
@@ -1588,6 +1677,7 @@ mod tests {
             connection,
             sql,
             script,
+            ..
         }) = app.dialog.take()
         else {
             panic!("expected confirmation for partial selection");

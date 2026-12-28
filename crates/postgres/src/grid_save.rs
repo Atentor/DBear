@@ -1,9 +1,10 @@
 //! A grid save always runs on the connection that produced the result.
 use super::{describe, grid_source};
 use bytes::BytesMut;
-use database::{GridBatch, GridChange, GridSaved, GridTarget};
+use database::{GridBatch, GridChange, GridSaved, GridTarget, OperationStatus};
 use std::collections::HashSet;
 use std::fmt;
+use std::sync::Mutex;
 use tokio_postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
 use tokio_postgres::{Client, Statement};
 
@@ -11,6 +12,69 @@ const STALE: &str = "A estrutura ou a chave da tabela mudou. Recarregue os dados
 const CONFLICT: &str = "Conflito ao salvar. A linha foi alterada, excluída ou não está acessível. Recarregue os dados.";
 const RELEASE: &str = "RELEASE SAVEPOINT restgo_grid_save";
 const UNDO: &str = "ROLLBACK TO SAVEPOINT restgo_grid_save; RELEASE SAVEPOINT restgo_grid_save";
+const CANCELED: &str = "Cancelamento solicitado para o lote.";
+
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Phase {
+    #[default]
+    Preparing,
+    Applying,
+    Canceled,
+    Undoing,
+    Confirming,
+}
+
+/// The UI can request cancellation up to the instant the worker claims the
+/// commit. A late request can neither interrupt COMMIT nor undo a savepoint.
+#[derive(Default)]
+pub(super) struct Control(Mutex<Phase>);
+
+impl Control {
+    pub fn status(&self) -> OperationStatus {
+        let phase = *self.0.lock().unwrap();
+        let message = match phase {
+            Phase::Preparing => "Preparando a gravação…",
+            Phase::Applying => "Aplicando alterações e aguardando os bloqueios necessários…",
+            Phase::Canceled => "Cancelamento solicitado. Aguarde a reversão do lote…",
+            Phase::Undoing => "Aguardando a confirmação da reversão…",
+            Phase::Confirming => "Confirmando o lote. Aguarde o resultado do servidor…",
+        };
+        OperationStatus {
+            message: message.into(),
+            can_cancel: matches!(phase, Phase::Preparing | Phase::Applying),
+        }
+    }
+
+    /// Send a backend interrupt only inside the protected write, never while
+    /// probing a user's transaction or creating its savepoint.
+    pub fn cancel(&self) -> bool {
+        let mut phase = self.0.lock().unwrap();
+        let interrupt = *phase == Phase::Applying;
+        if interrupt || *phase == Phase::Preparing {
+            *phase = Phase::Canceled;
+        }
+        interrupt
+    }
+
+    pub fn canceled(&self) -> bool {
+        *self.0.lock().unwrap() == Phase::Canceled
+    }
+
+    fn finish<T>(&self, result: Result<T, String>) -> Result<T, String> {
+        let mut phase = self.0.lock().unwrap();
+        let result = if *phase == Phase::Canceled {
+            Err(CANCELED.to_owned())
+        } else {
+            result
+        };
+        *phase = if result.is_ok() {
+            Phase::Confirming
+        } else {
+            Phase::Undoing
+        };
+        result
+    }
+}
 
 pub(super) enum SaveError {
     Rejected(String),
@@ -45,11 +109,30 @@ async fn transaction_open(client: &Client) -> Result<bool, String> {
     }
 }
 
-pub(super) async fn apply(client: &Client, batch: GridBatch) -> Result<GridSaved, SaveError> {
+pub(super) async fn apply(
+    client: &Client,
+    batch: GridBatch,
+    control: &Control,
+) -> Result<GridSaved, SaveError> {
     if batch.changes.is_empty() {
         return Err(SaveError::Rejected("Não há alterações para salvar.".into()));
     }
-    let (rows, in_transaction) = transact(client, save(client, &batch)).await?;
+    if control.canceled() {
+        return Err(SaveError::Rejected(
+            "Gravação cancelada antes do envio.".into(),
+        ));
+    }
+    let write = |in_transaction| async move {
+        {
+            let mut phase = control.0.lock().unwrap();
+            if *phase == Phase::Canceled {
+                return Err(CANCELED.to_owned());
+            }
+            *phase = Phase::Applying;
+        }
+        control.finish(bounded_save(client, &batch, control, in_transaction).await)
+    };
+    let (rows, in_transaction) = transact(client, write).await?;
     Ok(GridSaved {
         rows,
         in_transaction,
@@ -58,9 +141,9 @@ pub(super) async fn apply(client: &Client, batch: GridBatch) -> Result<GridSaved
 
 /// Keep the identity check and the write under the same lock, without
 /// committing or rolling back any changes made by the user before the save.
-pub(super) async fn transact<T>(
+pub(super) async fn transact<T, F: Future<Output = Result<T, String>>>(
     client: &Client,
-    write: impl Future<Output = Result<T, String>>,
+    write: impl FnOnce(bool) -> F,
 ) -> Result<(T, bool), SaveError> {
     // PostgreSQL stacks savepoints with identical names. Releasing our own
     // exposes a pre-existing one without altering the user's transaction.
@@ -73,7 +156,7 @@ pub(super) async fn transact<T>(
     client.batch_execute(start).await.map_err(describe)?;
     let finish = if in_transaction { RELEASE } else { "COMMIT" };
     let undo = if in_transaction { UNDO } else { "ROLLBACK" };
-    let problem = match write.await {
+    let problem = match write(in_transaction).await {
         Ok(result) => match client.batch_execute(finish).await {
             Ok(()) => return Ok((result, in_transaction)),
             Err(e)
@@ -95,7 +178,7 @@ pub(super) async fn transact<T>(
         Err(error) => error,
     };
     match client.batch_execute(undo).await {
-        Ok(()) => Err(SaveError::Rejected(problem)),
+        Ok(()) => Err(SaveError::Rejected(format!("{problem} Lote revertido."))),
         Err(e) => Err(SaveError::Uncertain(format!(
             "{problem} Não foi possível confirmar a reversão do lote. Verifique a transação antes de continuar. {}",
             describe(e)
@@ -105,7 +188,57 @@ pub(super) async fn transact<T>(
 
 type SavedRow = Option<Vec<Option<String>>>;
 
-async fn save(client: &Client, batch: &GridBatch) -> Result<Vec<SavedRow>, String> {
+fn lock_timeout_ms() -> i32 {
+    std::env::var("DBEAR_GRID_LOCK_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|v| (1..=3_600_000).contains(v))
+        .unwrap_or(10_000)
+}
+
+async fn bounded_save(
+    client: &Client,
+    batch: &GridBatch,
+    control: &Control,
+    in_transaction: bool,
+) -> Result<Vec<SavedRow>, String> {
+    let limit = lock_timeout_ms();
+    // pg_settings reports lock_timeout in milliseconds, independent of
+    // whether SHOW would have displayed it in ms, seconds or minutes.
+    let prior: i32 = client
+        .query_typed_one(
+            "SELECT setting::pg_catalog.int4 FROM pg_catalog.pg_settings WHERE name = 'lock_timeout'",
+            &[],
+        )
+        .await
+        .map_err(describe)?
+        .get(0);
+    let adjust = prior == 0 || prior > limit;
+    if adjust {
+        client
+            .batch_execute(&format!("SET LOCAL lock_timeout = {limit}"))
+            .await
+            .map_err(describe)?;
+    }
+    let rows = save(client, batch, control).await?;
+    // RELEASE retains SET LOCAL. Restore a user's setting on success as well
+    // as on error (ROLLBACK TO takes care of the latter).
+    // An automatic transaction keeps the limit through deferred constraints
+    // checked by COMMIT. SET LOCAL then expires with the transaction.
+    if adjust && in_transaction {
+        client
+            .batch_execute(&format!("SET LOCAL lock_timeout = {prior}"))
+            .await
+            .map_err(describe)?;
+    }
+    Ok(rows)
+}
+
+async fn save(
+    client: &Client,
+    batch: &GridBatch,
+    control: &Control,
+) -> Result<Vec<SavedRow>, String> {
     let target = &batch.target;
     if !target.columns.iter().any(|col| col.key) {
         return Err("A grade precisa de uma chave única para salvar alterações.".into());
@@ -135,6 +268,9 @@ async fn save(client: &Client, batch: &GridBatch) -> Result<Vec<SavedRow>, Strin
     let mut rows = Vec::with_capacity(batch.changes.len());
     let mut previous: Option<(String, Statement)> = None;
     for (index, change) in batch.changes.iter().enumerate() {
+        if control.canceled() {
+            return Err(CANCELED.to_owned());
+        }
         let (sql, params) = build(target, &relation, partitioned, change)?;
         let stmt = match &previous {
             Some((last, stmt)) if last == &sql => stmt,
@@ -307,6 +443,22 @@ impl ToSql for Param<'_> {
 mod tests {
     use super::*;
     use database::GridColumn;
+
+    #[test]
+    fn cancellation_can_win_before_commit_but_never_interrupts_it() {
+        let queued = Control::default();
+        assert!(!queued.cancel());
+        assert!(queued.canceled());
+        let running = Control(Mutex::new(Phase::Applying));
+        assert!(running.cancel());
+        assert!(running.finish(Ok(())).is_err());
+        assert!(!running.cancel());
+        let completed = Control(Mutex::new(Phase::Applying));
+        assert!(completed.finish(Ok(())).is_ok());
+        assert!(!completed.status().can_cancel);
+        assert!(!completed.cancel());
+        assert!(!completed.canceled());
+    }
 
     fn target() -> GridTarget {
         GridTarget {

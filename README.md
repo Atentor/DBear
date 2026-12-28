@@ -16,9 +16,11 @@ IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultanea
 
 O DBear verifica as versões estáveis do GitHub ao abrir e a cada quatro horas. Clique na versão exibida na barra inferior para verificar novamente. Se a consulta ou a instalação falhar, passe o mouse sobre **Verificar atualização** para ver o motivo. O DBear tenta de novo após 30 minutos.
 
-O download ocorre em segundo plano. O DBear confere o tamanho e o SHA-256 do ZIP com os dados do GitHub e o arquivo `.sha256`, depois verifica o nome e a versão do produto no executável. Só o `DBear.exe` é substituído. A cópia anterior fica em `DBear.exe.bak`. Suas consultas e conexões continuam abertas. **A versão nova entra em uso na próxima abertura.**
+O download ocorre em segundo plano. O DBear confere o tamanho e o SHA-256 do ZIP com os dados do GitHub e o arquivo `.sha256`. Antes da troca, verifica o nome e a versão do produto, a assinatura Authenticode e o certificado do editor autorizado. Se o Windows não confirmar a confiança no executável, a atualização é recusada. Só o `DBear.exe` é substituído. A cópia anterior fica em `DBear.exe.bak`. Suas consultas e conexões continuam abertas. **A versão nova entra em uso na próxima abertura.**
 
-Mantenha o nome `DBear.exe` e a permissão de gravação na pasta. Se você usa uma cópia anterior ao atualizador, instale a primeira versão estável com esse recurso manualmente. Compilações locais sem tag e pré-releases ficam fora da atualização automática.
+Mantenha o nome `DBear.exe` e a permissão de gravação na pasta. Ao sair de uma versão sem verificação de autoria, [valide a primeira instalação assinada](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abri-la. Builds locais sem certificado configurado ficam fora da atualização automática. O atualizador ignora publicações marcadas como pré-release.
+
+Para voltar a uma versão anterior assinada, feche o DBear e execute `.\DBear.exe --rollback` no PowerShell, na pasta do programa. A restauração exige uma cópia válida em `DBear.exe.bak` e pausa as atualizações. [Confira como reativá-las](docs/distribuicao-windows.md#reversão).
 
 ### Compilar localmente
 
@@ -41,16 +43,16 @@ A compilação gera os ícones do Windows e as imagens da interface a partir de 
 
 ### Publicar uma versão para Windows x64
 
-Crie a tag no commit que contém o [workflow de release](.github/workflows/release-windows.yml) e o código da versão. Por exemplo, para publicar `v0.1.0`, execute os comandos abaixo.
+Antes de enviar uma tag, [configure a assinatura e o piloto](docs/distribuicao-windows.md). Crie a tag no commit que contém o [workflow de release](.github/workflows/release-windows.yml) e o código da versão. Por exemplo, para iniciar o piloto de `v0.1.0`, execute os comandos abaixo.
 
 ```powershell
 git tag v0.1.0
 git push origin v0.1.0
 ```
 
-O GitHub Actions compila o DBear, verifica o pacote e publica `DBear-portable.zip` e `DBear-portable.zip.sha256` em [Releases](https://github.com/Atentor/DBear/releases). Use uma versão crescente no formato `vX.Y.Z` ou `X.Y.Z`, com cada número entre 0 e 65535. A tag define a versão do executável, sem precisar editar o `Cargo.toml`. Use uma única tag por versão.
+O GitHub Actions exige os testes do Windows e as integrações com PostgreSQL e Oracle antes de assinar o executável. O pacote verificado e o arquivo `DBear-portable.zip.sha256` entram em [Releases](https://github.com/Atentor/DBear/releases) como **pré-release**. Use uma versão crescente no formato `vX.Y.Z` ou `X.Y.Z`, com cada número entre 0 e 65535. A tag define a versão do executável, sem precisar editar o `Cargo.toml`. Use uma única tag por versão.
 
-Por exemplo, após publicar `v0.1.0`, envie `v0.1.1` para distribuir uma correção automaticamente. As outras tags, como `v0.2.0-rc.1`, geram pré-releases. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
+Após o piloto, promova a mesma publicação para estável. Essa ação libera o pacote para atualização automática. Mantenha tags como `v0.2.0-rc.1` em pré-release. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
 
 ## Continuar de onde parou
 
@@ -60,9 +62,17 @@ O DBear verifica a cada cinco segundos se a área de trabalho mudou e salva nova
 - **Objetos e Sessões** voltam desconectados. Use **Reconectar** ou **F5** para consultar o servidor. As abas de objetos conferem a identidade no catálogo e recuperam a seção selecionada. Depois de **Exibir todos**, a aba **Dados** volta a carregar em lotes. O gerenciador de sessões lembra a ordenação e o filtro de conexões ociosas.
 - **Perfis** precisam estar salvos e manter o mesmo destino. Se faltar o perfil ou o destino mudar, os scripts voltam sem conexão. As abas de objetos e de monitoramento vinculadas a esse perfil ficam de fora.
 
-O DBear não repete comandos ao iniciar. Resultados, histórico, transações, operações em andamento e edições pendentes da grade ou do designer ficam fora da restauração. Salve essas edições antes de sair. Ao fechar a janela, o DBear verifica as sessões disponíveis e pede confirmação se houver uma transação aberta ou se não puder verificar o estado. Para preservar alterações pendentes, cancele a saída e revise a transação antes de executar `COMMIT`.
+O DBear não repete comandos ao iniciar. Resultados, histórico, transações, operações em andamento e edições pendentes da grade ou do designer ficam fora da restauração. Salve essas edições antes de sair. Para arquivos SQL, a IDE grava uma cópia temporária na mesma pasta, verifica se houve edição externa e só então substitui o original. **Salvar como** permite escolher outro destino.
 
-No Windows, o arquivo `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\config\workspace.dat` é protegido com a DPAPI da conta do usuário. Ele inclui o texto dos scripts abertos, inclusive valores sensíveis digitados no SQL. As senhas de conexão continuam no Gerenciador de Credenciais quando você marca **Salvar senha**. Para começar com uma área vazia, feche o DBear e mova apenas `workspace.dat` para outra pasta. Os perfis e o tema permanecem em `settings.json`.
+No Windows, o arquivo `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\config\workspace.dat` é protegido com a DPAPI da conta do usuário. Ele inclui o texto dos scripts abertos, inclusive valores sensíveis digitados no SQL. As senhas de conexão continuam no Gerenciador de Credenciais quando você marca **Salvar senha**.
+
+Se abrir mais de uma instância, cada uma reserva um arquivo separado, como `workspace.1.dat`. Na próxima abertura da instância principal, o DBear reúne as abas das janelas encerradas, inclusive após falhas. Alterações posteriores ao último salvamento podem se perder. Para começar com uma área vazia, feche todas as instâncias e mova os arquivos `workspace*.dat` para outra pasta. Os perfis e o tema permanecem em `settings.json`.
+
+### Produção e transações
+
+Marque **Produção** no formulário de conexão para destacar o perfil no Explorador e na barra inferior. A opção pede confirmação do destino e do SQL do editor antes de cada envio, inclusive consultas. Os perfis antigos continuam com a opção desmarcada. Defina as permissões no próprio banco de dados.
+
+As abas de um perfil compartilham a transação. A barra inferior mostra o último estado consultado no servidor. Ao fechar a janela com as sessões disponíveis, confira as abas envolvidas em cada transação. **Confirmar (COMMIT)** grava as mudanças, **Reverter** desfaz a transação inteira e **Voltar** mantém a sessão aberta. Uma transação abortada no PostgreSQL só oferece reversão ou retorno ao editor. Se o estado permanecer incerto, confira o banco antes de repetir comandos. Cancelar a saída não desfaz uma decisão já enviada.
 
 ## Conectar ao Oracle
 
@@ -90,12 +100,12 @@ ORDER BY table_name;
 
 O editor não é um cliente SQL*Plus. Remova diretivas como `SET SERVEROUTPUT`, `SPOOL` e `@` antes de executar. A barra não repete o comando anterior. O script para no primeiro erro. Comandos anteriores podem ter sido aplicados.
 
-As abas do mesmo perfil compartilham a sessão. Depois de editar pelo SQL, execute `COMMIT` ou `ROLLBACK` conforme o resultado desejado. **O DDL manual pode confirmar alterações anteriores**, inclusive se a execução do DDL falhar. O designer recusa aplicar DDL com uma transação aberta. Confira o SQL gerado antes de salvar cada alteração. [Semântica de COMMIT no Oracle](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/COMMIT.html).
+Depois de editar pelo SQL, execute `COMMIT` ou `ROLLBACK` conforme o resultado desejado. **O DDL manual pode confirmar alterações anteriores**, inclusive se a execução do DDL falhar. O editor mostra um aviso quando identifica DDL Oracle e o designer recusa aplicar DDL com uma transação aberta. Confira o SQL gerado antes de salvar cada alteração. [Semântica de COMMIT no Oracle](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/COMMIT.html).
 
 ### Editar dados e objetos no Oracle
 
 - A grade permite editar uma projeção direta de tabela com chave primária completa ou uma coluna única obrigatória. Consultas com junções, agregações e expressões podem ser abertas para leitura. Para testar, abra **Dados** de uma tabela com chave. Altere uma célula, pressione **Ctrl + S** e confira o lote. O DBear relê a linha sob bloqueio e rejeita conflitos. Uma transação preexistente fica sob controle do usuário. Na ausência dela, o DBear confirma o lote concluído.
-- A consulta individual do editor busca até 1.000 linhas por lote, com limite de 64 MiB de resultados por consulta. Um cursor ocioso expira em dois minutos. Um script com vários comandos guarda até 100 conjuntos de resultados, 1.000 linhas por consulta e 16 MiB no total. Um LOB de mais de 8 MiB na representação exibida exige uma projeção menor. Use `DBMS_LOB.SUBSTR` para ler um trecho.
+- A consulta individual do editor busca até 1.000 linhas por lote. O provedor Oracle tem teto de 64 MiB por consulta e a grade tem um limite adicional de 32 MiB por padrão. Um cursor ocioso expira em dois minutos. Um script com vários comandos guarda até 100 conjuntos de resultados, 1.000 linhas por consulta e 16 MiB no total. Um LOB de mais de 8 MiB na representação exibida exige uma projeção menor. Use `DBMS_LOB.SUBSTR` para ler um trecho.
 - O menu do objeto oferece as ações aplicáveis. Há formulários para tabelas, colunas, chaves, índices, sequências, views, funções, procedures, packages, tipos, sinônimos e triggers. O designer preserva maiúsculas e minúsculas dos nomes entre aspas. Para trabalhar com nomes sem aspas em SQL Oracle, prefira criá-los em maiúsculas.
 - O monitor usa uma conexão separada e consulta `V$SESSION` e `V$SQL` da instância. O plano usa o cursor existente por `DBMS_XPLAN.DISPLAY_CURSOR`. Essas consultas dependem dos privilégios da conta. Consultas comuns e o catálogo podem ser usados sem permissão para monitorar o servidor. No modo nativo, cancelar uma execução já iniciada pode exigir `ALTER SYSTEM` e uma conexão auxiliar na mesma instância. Sem esse acesso, o cancelamento pode aguardar o fim do comando ou do lote atual.
 
@@ -165,7 +175,7 @@ Clique com o botão direito no objeto. As ações são vinculadas ao perfil dess
 
 **Renomear** e **Excluir** exibem o destino e o SQL na própria aba. Confira o destino e clique em **Excluir** para confirmar. Ctrl + S não confirma exclusões. **Abrir SQL** permite revisar ou editar o comando sem executá-lo. A árvore é atualizada após o sucesso das alterações geradas pelo menu. As permissões do PostgreSQL continuam valendo. Para renomear ou excluir o banco em uso, a IDE gera o SQL. Selecione outro banco do mesmo servidor na aba, desconecte o banco de destino e só então execute.
 
-Antes de excluir, renomear, esvaziar ou salvar propriedades de uma tabela PostgreSQL, o designer bloqueia a tabela e confere sua identidade no servidor. Se outra sessão substituiu a tabela, atualize o Explorador e reabra a edição. Essa conferência não se aplica ao SQL executado manualmente no editor.
+Antes de excluir, renomear, esvaziar ou salvar propriedades de uma tabela PostgreSQL, o designer bloqueia a tabela e confere sua identidade no servidor. Ao alterar uma coluna existente da tabela, ele também compara seu nome e número físico. Se outra sessão substituiu a tabela ou a coluna, atualize o Explorador e reabra a edição. Essa conferência não se aplica ao SQL executado manualmente no editor.
 
 ### Gerenciador de sessões
 
@@ -327,7 +337,7 @@ Ao aceitar uma tabela em `FROM`, após uma vírgula na lista de tabelas ou em `J
 
 Sem seleção, **Ctrl + Enter** executa o comando sob o cursor. Um ponto e vírgula ou uma linha em branco separa comandos. Uma quebra de linha simples mantém o comando unido. Linhas em branco dentro de parênteses, textos entre aspas, comentários de bloco e corpos de funções delimitados por `$$` ou `BEGIN ATOMIC` são preservadas. O editor pressupõe `standard_conforming_strings = on`.
 
-Em `UPDATE` e `DELETE`, uma linha em branco antes do `WHERE`, `AND` ou `OR` mantém a condição junto do comando. Com uma seleção, **Ctrl + Enter** envia apenas o trecho selecionado. Se o DBear identificar um `UPDATE` ou `DELETE` sem `WHERE` no trecho ou script, confira o destino e o SQL antes de confirmar. A verificação não avalia SQL dinâmico nem condições como `WHERE TRUE`.
+Em `UPDATE` e `DELETE`, uma linha em branco antes do `WHERE`, `AND` ou `OR` mantém a condição junto do comando. Com uma seleção, **Ctrl + Enter** envia apenas o trecho selecionado. O DBear pede confirmação se identificar um `UPDATE` ou `DELETE` sem `WHERE`, `DROP` ou `TRUNCATE`. Confira o trecho e o destino antes de confirmar. A verificação não avalia SQL dinâmico nem condições como `WHERE TRUE`.
 
 **Ctrl + Shift + Enter** executa todo o script da aba sem paginação, mesmo com um único `SELECT`. Para chamar uma função que grava dados para cada linha, revise a aba inteira e use essa opção. Na consulta paginada, o DBear abre uma transação automática de leitura e a reverte ao encerrar o cursor. Se você já abriu uma transação, a leitura por lotes pode avaliar apenas parte das chamadas e você continua responsável pelo `COMMIT` ou `ROLLBACK`.
 
@@ -337,7 +347,7 @@ Se você pedir uma execução enquanto o perfil está desconectado e a senha est
 
 ## Editar dados na grade
 
-Com **Ctrl + Enter**, um `SELECT` compatível abre um cursor no PostgreSQL e traz até 1.000 linhas. Ao rolar até o fim da grade, o DBear pede o próximo lote. **Exibir todos** busca os lotes restantes em sequência, respeitando o `LIMIT` da consulta. A busca, a ordenação local, a cópia e a exportação usam as linhas carregadas.
+Com **Ctrl + Enter**, um `SELECT` compatível abre um cursor no PostgreSQL e traz até 1.000 linhas. Ao rolar até o fim da grade, o DBear pede o próximo lote. **Exibir todos** busca os lotes restantes em sequência, respeitando o `LIMIT` e a memória disponível para a grade. A busca, a ordenação local e a cópia usam as linhas carregadas. A ordenação de decimais reconhecidos pelo tipo do banco preserva a precisão.
 
 Cada sessão compartilhada mantém um cursor de leitura do editor por vez. A leitura termina ao chegar ao fim, fechar a aba, iniciar outra operação na mesma sessão ou ficar dois minutos sem buscar um lote. As linhas já recebidas continuam disponíveis enquanto o resultado estiver aberto. Para continuar após o encerramento do cursor, execute a consulta novamente. Se a sessão já estava em uma transação, o DBear fecha apenas o cursor e deixa o controle da transação com o usuário.
 
@@ -370,7 +380,7 @@ LIMIT 200;
 | Preencher a seleção | F2 abre uma janela para aplicar o mesmo valor. Ctrl + V cola um valor ou um bloco de tamanho compatível |
 | Exportar só a seleção | Clique com o botão direito e escolha **Exportar seleção em CSV** |
 | Copiar ou colar um bloco de planilha | Ctrl + C ou Ctrl + V. A colagem precisa caber nas células editáveis carregadas |
-| Buscar, filtrar e exportar | Ctrl + F, menu da célula e botão de download em CSV. O filtro, a ordenação e a exportação usam as linhas carregadas |
+| Buscar, filtrar e exportar | Ctrl + F, menu da célula e botão de download em CSV. Escolha as linhas visíveis ou a leitura integral quando disponível |
 
 Em uma seleção descontínua, a cópia e a exportação mantêm as linhas e colunas selecionadas em ordem e deixam em branco as interseções fora da seleção. A colagem preserva essas células. Para duplicar ou excluir vários registros, selecione os números das linhas e use o menu do botão direito.
 
@@ -382,12 +392,25 @@ O PostgreSQL aplica as permissões e restrições da sessão. A gravação usa p
 
 Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruções, views ou origem ambígua permanecem em **Somente leitura**. Passe o mouse sobre o cadeado para ver o motivo.
 
+### Cancelamento e prazos
+
+Use **Ctrl + .** para solicitar o cancelamento. Durante a gravação da grade PostgreSQL, o DBear pode interromper a espera por bloqueios e reverter o lote. No Oracle, a grade confere o pedido entre alterações. A confirmação e a reversão do lote ficam protegidas contra interrupções. Se o resultado for incerto, confira os dados no banco e recarregue a grade antes de tentar novamente.
+
+Estas variáveis opcionais são lidas pelo processo do DBear. Valores inválidos usam o padrão.
+
+| Variável | Padrão | Alcance |
+|---|---|---|
+| `DBEAR_GRID_LOCK_TIMEOUT_MS` | 10.000 ms | De 1 a 3.600.000 ms por bloqueio na gravação da grade PostgreSQL. Preserva prazos menores da sessão e restaura o valor anterior |
+| `DBEAR_ORACLE_CALL_TIMEOUT_SECS` | 60 s | De 1 a 86.400 s por chamada no Oracle nativo e OCI 18 ou superior. No OCI anterior, solicita interrupção de operações compatíveis após o prazo |
+
+Se o Oracle recusar a interrupção, a interface informa a falha e aguarda o resultado. O provedor pode encerrar a sessão se não conseguir recuperá-la após o prazo.
+
 ## Limites desta etapa
 
-- O DBear não grava os resultados SQL em arquivos temporários locais. **Exibir todos** mantém as linhas na memória e pode consumir muita RAM. Consultas com ordenação ou agregação podem exigir processamento no servidor antes de o primeiro lote ficar pronto.
+- A grade retém por padrão até 32 MiB por consulta e 256 MiB no conjunto de resultados abertos. Ajuste `DBEAR_QUERY_LIMIT_MIB` e `DBEAR_RESULTS_LIMIT_MIB` em MiB inteiros positivos. A contagem cobre as linhas e células retidas. A memória total do processo inclui outras estruturas e buffers. Para conjuntos grandes, use a [exportação CSV em lotes](docs/grades.md). O destino é substituído somente após o término da gravação.
 - **Executar script**, escritas com `RETURNING`, consultas com bloqueio como `FOR UPDATE` e comandos que o editor não reconhece como uma consulta de leitura única usam uma execução sem cursor. O DBear recebe a resposta completa e guarda até 100 resultados e cerca de 16 MiB nesses casos. Um aviso identifica resultados parciais.
 - Para inspecionar o valor completo de uma célula sem editá-la, escolha **Ver conteúdo** no menu do botão direito.
-- O histórico guarda na memória até 40 envios de até 256 KiB cada, incluindo comandos que falharam. O histórico e os resultados não são gravados no perfil. Scripts salvos pelo usuário contêm o texto digitado.
+- O histórico guarda na memória até 40 envios de até 256 KiB cada, com sessão local, duração, estado e linhas retornadas ou afetadas. Consultas paginadas mostram o primeiro lote. O histórico e os resultados não são gravados no perfil. Scripts salvos pelo usuário contêm o texto digitado.
 - O editor envia SQL diretamente ao servidor. Metacomandos do `psql` e os fluxos interativos `COPY FROM STDIN` e `COPY TO STDOUT` não são suportados. Estes dois fluxos encerram a sessão se enviados.
 
 ## Organização do workspace
@@ -405,6 +428,8 @@ Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruçõ
 | `settings` | Persistência local de perfis, tema e área de trabalho |
 
 ## Verificação
+
+Siga o [roteiro de homologação](docs/homologacao.md) para repetir os cenários de integridade, concorrência, recuperação e volume antes de promover uma versão.
 
 ```powershell
 cargo fmt --all -- --check

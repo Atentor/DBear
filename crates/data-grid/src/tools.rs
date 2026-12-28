@@ -157,9 +157,9 @@ impl DataGrid {
                 if tool(
                     ui,
                     Icon::Download,
-                    "Exportar para CSV na ordem e no filtro atuais",
+                    "Exportar CSV. Escolha as linhas carregadas ou leia em lotes.",
                 ) {
-                    self.request = Some(GridRequest::Export(clipboard::csv(set, &self.order)));
+                    self.request = Some(GridRequest::Export(CsvScope::Visible));
                 }
                 if ui.available_width() > 145.
                     && tool(ui, Icon::Copy, "Copiar grade com cabeçalhos")
@@ -269,7 +269,7 @@ impl DataGrid {
             self.copy_selection(ui, set, true);
         }
         if item(ui, Icon::Download, "Exportar seleção em CSV", "") {
-            self.request = Some(GridRequest::Export(self.selection_text(set, true, ',')));
+            self.request = Some(GridRequest::Export(CsvScope::Selection));
         }
         if item(ui, Icon::Rows3, "Copiar linhas", "") {
             let rows: Vec<_> = self.selection.rows.iter().map(|&i| self.order[i]).collect();

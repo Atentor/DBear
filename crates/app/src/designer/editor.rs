@@ -111,7 +111,7 @@ impl App {
             ("DROP", Icon::Trash2)
         };
         let source = change.object.take();
-        let draft = Designer::operation(
+        let mut draft = Designer::operation(
             kind,
             change.label,
             icon,
@@ -119,6 +119,12 @@ impl App {
             source,
             self.design_id(),
         );
+        if let Some(live) = self.connection(Some(id)).and_then(|c| c.live.as_ref())
+            && let Some(Target::Column(_, _, col)) =
+                draft.source.as_ref().and_then(|s| s.target(&live.catalog))
+        {
+            draft.spec.column = Some(col.clone());
+        }
         self.attach_design(id, draft);
     }
 

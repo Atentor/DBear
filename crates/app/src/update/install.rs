@@ -1,9 +1,10 @@
 //! Windows can rename a mapped image while it is running. The current session
 //! keeps its old image, and the next launch opens the replacement.
+use super::trust::Verified;
 use semver::Version;
 use std::{
     fs::{self, File},
-    io,
+    io::{self, Read},
     os::windows::{ffi::OsStrExt, fs::MetadataExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::Path,
     ptr::{null, null_mut},
@@ -21,18 +22,17 @@ use windows_sys::{
     w,
 };
 
-pub(super) fn replace(
-    target: &Path,
-    staged: &Path,
-    current: &Version,
-    next: &Version,
-) -> Result<(), String> {
+const PAUSE: &str = "DBear.exe.updates-paused";
+
+pub(super) fn paused(target: &Path) -> bool {
+    !matches!(fs::symlink_metadata(target.with_file_name(PAUSE)), Err(e) if e.kind() == io::ErrorKind::NotFound)
+}
+
+fn reserve(target: &Path, current: &Version) -> Result<File, String> {
     let dir = target.parent().ok_or("Diretório do DBear indisponível.")?;
     if !target
         .file_name()
         .is_some_and(|n| n.eq_ignore_ascii_case("DBear.exe"))
-        || staged.parent() != Some(dir)
-        || next <= current
         || !fs::symlink_metadata(dir)
             .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
     {
@@ -40,26 +40,88 @@ pub(super) fn replace(
     }
     // One writer per portable installation. Windows releases the lock and
     // removes its file even if the process exits unexpectedly.
-    let _lock = File::options()
+    let lock = File::options()
         .write(true)
         .create_new(true)
         .share_mode(0)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
         .open(dir.join("DBear.exe.update.lock"))
         .map_err(|e| format!("Não foi possível reservar a pasta para atualizar o DBear. {e}"))?;
-    let backup = dir.join("DBear.exe.bak");
     if version(target).as_ref() != Some(current) {
         return Err("O DBear instalado foi alterado durante a atualização.".into());
     }
-    if version(staged).as_ref() != Some(next) {
+    if paused(target) {
+        return Err("Atualizações pausadas após a restauração da versão anterior.".into());
+    }
+    Ok(lock)
+}
+
+pub(super) fn replace(
+    target: &Path,
+    staged: Verified,
+    current: &Version,
+    next: &Version,
+) -> Result<(), String> {
+    let _lock = reserve(target, current)?;
+    if staged.path().parent() != target.parent()
+        || next <= current
+        || version(staged.path()).as_ref() != Some(next)
+    {
         return Err("O executável do pacote não corresponde à versão publicada.".into());
     }
+    let backup = target.with_file_name("DBear.exe.bak");
     match fs::symlink_metadata(&backup) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Ok(_) if version(&backup).is_some() => {}
         _ => return Err("O arquivo DBear.exe.bak não é um backup válido do DBear.".into()),
     }
-    swap(target, staged, &backup).map_err(|e| format!("Não foi possível atualizar o DBear. {e}"))
+    swap(target, &staged.release(), &backup)
+        .map_err(|e| format!("Não foi possível atualizar o DBear. {e}"))
+}
+
+#[allow(
+    dead_code,
+    reason = "The desktop smoke example omits the CLI entry point"
+)]
+pub(super) fn rollback(
+    target: &Path,
+    current: &Version,
+    verify: impl FnOnce(&Path) -> Result<Verified, String>,
+) -> Result<Version, String> {
+    let _lock = reserve(target, current)?;
+    let backup = target.with_file_name("DBear.exe.bak");
+    let previous = version(&backup)
+        .filter(|v| v < current)
+        .ok_or("Não foi encontrada uma cópia anterior válida em DBear.exe.bak.")?;
+    // Stage a separate EXE so the same checks and backup semantics apply
+    // in both directions. Never execute a backup directly.
+    let failure = |e| format!("Não foi possível restaurar o DBear. {e}");
+    let mut staged = tempfile::Builder::new()
+        .prefix(".DBear-restore-")
+        .suffix(".exe")
+        .make_in(target.parent().unwrap(), |path| File::create_new(path))
+        .map_err(failure)?;
+    let mut source = File::open(&backup)
+        .map_err(failure)?
+        .take(super::download::MAX_EXE + 1);
+    if io::copy(&mut source, &mut staged).map_err(failure)? > super::download::MAX_EXE {
+        return Err("Cópia anterior maior que o limite de segurança.".into());
+    }
+    drop(source);
+    staged.as_file().sync_all().map_err(failure)?;
+    let path = staged.into_temp_path();
+    let verified = verify(&path)?;
+    if version(verified.path()).as_ref() != Some(&previous) {
+        return Err("A cópia anterior foi alterada durante a restauração.".into());
+    }
+    // Old and new instances both check this marker under the writer lock.
+    let marker = target.with_file_name(PAUSE);
+    File::create_new(&marker).map_err(failure)?;
+    if let Err(err) = swap(target, &verified.release(), &backup) {
+        let _ = fs::remove_file(marker);
+        return Err(failure(err));
+    }
+    Ok(previous)
 }
 
 fn wide(path: &Path) -> Vec<u16> {

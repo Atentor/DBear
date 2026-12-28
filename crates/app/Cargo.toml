@@ -33,7 +33,10 @@ tempfile = "3"
 semver = "1"
 sha2 = "0.11"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Storage_FileSystem", "Win32_Security_WinTrust",
+    "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip",
+] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]

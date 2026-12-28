@@ -137,7 +137,36 @@ fn table_drop_rechecks_oid_and_preserves_the_user_transaction() {
         wait(&mut app);
         let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
         let spec = explorer::ObjectSpec::created(catalog, "TABLE", "public", &name).unwrap();
+        let col = spec.selected_item(catalog, "Colunas", "id").unwrap();
+        let drop_column = col.change(catalog, false).unwrap();
         let action = spec.change(catalog, false).unwrap();
+        let explorer::Action::Change(mut rename) = spec.change(catalog, true).unwrap() else {
+            panic!("expected table rename");
+        };
+        rename.new_name = Some(format!("dbear_renamed_{}", std::process::id()));
+        app.object_action(&ctx, 0, drop_column);
+        wait(&mut app);
+        other(&format!(
+            "ALTER TABLE {table} RENAME COLUMN id TO prior_id; ALTER TABLE {table} ADD COLUMN id integer DEFAULT 1"
+        ));
+        app.save_design(true);
+        wait(&mut app);
+        assert!(
+            app.tab()
+                .unwrap()
+                .design
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("coluna")
+        );
+        assert_eq!(
+            other(&format!("SELECT prior_id, id FROM {table}")).sets[0].rows[0].len(),
+            2
+        );
+        app.close_tab(app.active.unwrap(), true);
         app.object_action(&ctx, 0, action);
         wait(&mut app);
         let draft_id = app.active;
@@ -152,6 +181,22 @@ fn table_drop_rechecks_oid_and_preserves_the_user_transaction() {
         wait(&mut app);
         let draft = app.tab().unwrap().design.as_ref().unwrap();
         assert!(draft.error.as_ref().unwrap().contains("mudou"));
+        for change in [
+            explorer::Action::Change(rename),
+            explorer::Action::Maintenance {
+                title: "Esvaziar",
+                sql: format!("TRUNCATE TABLE {table};"),
+                object: Some(spec.clone()),
+            },
+        ] {
+            app.close_tab(app.active.unwrap(), true);
+            app.object_action(&ctx, 0, change);
+            wait(&mut app);
+            app.save_design(true);
+            wait(&mut app);
+            let draft = app.tab().unwrap().design.as_ref().unwrap();
+            assert!(draft.error.as_ref().unwrap().contains("mudou"));
+        }
         assert_eq!(query(&mut app, "SELECT pg_catalog.txid_current()"), txid);
         let rows = other(&format!(
             "SELECT id FROM public.{old} UNION ALL SELECT id FROM {table} ORDER BY id"

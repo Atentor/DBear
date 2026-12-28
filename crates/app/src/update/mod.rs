@@ -3,6 +3,7 @@
 mod download;
 mod feed;
 mod install;
+mod trust;
 
 use egui::{Context, Label, RichText, Sense, Ui};
 use semver::Version;
@@ -16,6 +17,7 @@ const INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(30 * 60);
 
 enum Status {
+    Paused,
     Checking,
     Current,
     Downloading(Version),
@@ -38,6 +40,7 @@ impl Updater {
             return None;
         }
         let current = Version::parse(option_env!("DBEAR_RELEASE_VERSION")?).ok()?;
+        trust::publishers()?;
         let target = std::env::current_exe().ok()?;
         if !target
             .file_name()?
@@ -48,8 +51,12 @@ impl Updater {
         }
         Some(Self {
             current,
+            status: if install::paused(&target) {
+                Status::Paused
+            } else {
+                Status::Checking
+            },
             target,
-            status: Status::Checking,
             next: Instant::now(),
             worker: None,
             open: Arc::new(Mutex::new(true)),
@@ -107,7 +114,7 @@ impl Updater {
                     };
             }
         }
-        if matches!(self.status, Status::Installed(_)) {
+        if matches!(self.status, Status::Installed(_) | Status::Paused) {
             return;
         }
         if Instant::now() >= self.next {
@@ -124,6 +131,11 @@ impl Updater {
         let p = ui::palette(ui);
         let version = format!("DBear {}", self.current);
         let (text, color, hint) = match &self.status {
+            Status::Paused => (
+                "Atualizações pausadas".into(),
+                p.warning,
+                "Para reativar, remova DBear.exe.updates-paused da pasta do executável e reabra o DBear.".into(),
+            ),
             Status::Checking => (
                 "Verificando versão…".into(),
                 p.muted,
@@ -170,6 +182,41 @@ impl Updater {
         {
             self.next = Instant::now();
             ui.ctx().request_repaint();
+        }
+    }
+}
+
+#[allow(
+    dead_code,
+    reason = "The desktop smoke example omits the CLI entry point"
+)]
+pub(crate) fn rollback() {
+    use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+    let dialog = || MessageDialog::new().set_title("DBear · Restaurar versão anterior");
+    if dialog()
+        .set_level(MessageLevel::Warning)
+        .set_buttons(MessageButtons::YesNo)
+        .set_description("Feche as outras janelas do DBear antes de continuar. Restaurar a versão anterior e pausar as atualizações automáticas nesta pasta?")
+        .show() != MessageDialogResult::Yes
+    {
+        return;
+    }
+    let restore = || {
+        let current = option_env!("DBEAR_RELEASE_VERSION")
+            .and_then(|s| Version::parse(s).ok())
+            .ok_or("A restauração requer uma versão estável do DBear.")?;
+        let target = std::env::current_exe().map_err(|e| e.to_string())?;
+        install::rollback(&target, &current, trust::verify)
+    };
+    match restore() {
+        Ok(version) => {
+            dialog().set_description(format!("Versão {version} restaurada. Abra o DBear novamente. Para reativar as atualizações, remova DBear.exe.updates-paused da pasta do executável.")).show();
+        }
+        Err(error) => {
+            dialog()
+                .set_level(MessageLevel::Error)
+                .set_description(error)
+                .show();
         }
     }
 }
@@ -227,6 +274,9 @@ mod tests {
         updater.poll(&ctx);
         assert!(updater.worker.is_none());
         assert!(matches!(updater.status, Status::Installed(_)));
+        updater.status = Status::Paused;
+        updater.poll(&ctx);
+        assert!(updater.worker.is_none());
         let open = Arc::clone(&updater.open);
         drop(updater);
         assert!(!*open.lock().unwrap());

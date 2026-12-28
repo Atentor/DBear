@@ -113,6 +113,7 @@ fn postgres_editor_guards_writes_and_exit() {
         connection,
         sql,
         script,
+        ..
     }) = app.dialog.take()
     else {
         panic!("unfiltered DELETE must require confirmation");
@@ -122,20 +123,71 @@ fn postgres_editor_guards_writes_and_exit() {
     assert_eq!(result(app.tab().unwrap()).affected, 3);
 
     execute(&mut app, "BEGIN; INSERT INTO guard VALUES (4,true);", true);
+    assert_eq!(
+        app.connections[0]
+            .live
+            .as_ref()
+            .unwrap()
+            .activity
+            .transaction,
+        Transaction::Open
+    );
+    assert!(app.history[0].caption().contains("afetadas"));
     assert!(!app.request_exit());
     wait(&mut app);
     assert!(!app.finish_exit_check());
     frame(&mut app, &ctx);
-    assert!(
-        matches!(app.dialog.take(), Some(Dialog::ExitTransaction(text)) if text.contains("Homologação"))
-    );
+    assert!(matches!(
+        app.dialog.take(),
+        Some(Dialog::ResolveTransaction(0))
+    ));
     assert!(!app.exit);
     execute(&mut app, "SELECT id FROM guard", false);
     assert_eq!(
         result(app.tab().unwrap()).sets[0].rows[0][0].as_deref(),
         Some("4")
     );
-    execute(&mut app, "ROLLBACK", true);
+    assert!(!app.request_exit());
+    wait(&mut app);
+    assert!(!app.finish_exit_check());
+    app.resolve_transaction(0, TxRequest::Commit);
+    wait(&mut app);
+    assert!(matches!(app.dialog.take(), Some(Dialog::CheckingExit(_))));
+    assert_eq!(
+        app.connections[0]
+            .live
+            .as_ref()
+            .unwrap()
+            .activity
+            .transaction,
+        Transaction::Idle
+    );
+    execute(&mut app, "BEGIN; DELETE FROM guard WHERE id=4", true);
+    app.new_tab(None, "SELECT 1/0".into(), Some(0));
+    app.execute(true);
+    wait(&mut app);
+    assert!(app.history[0].caption().contains("Erro"));
+    assert_eq!(
+        app.connections[0]
+            .live
+            .as_ref()
+            .unwrap()
+            .activity
+            .transaction,
+        Transaction::Aborted
+    );
+    assert!(!app.request_exit());
+    wait(&mut app);
+    assert!(!app.finish_exit_check());
+    frame(&mut app, &ctx);
+    app.resolve_transaction(0, TxRequest::Rollback);
+    wait(&mut app);
+    assert!(matches!(app.dialog.take(), Some(Dialog::CheckingExit(_))));
+    execute(&mut app, "SELECT id FROM guard", false);
+    assert_eq!(
+        result(app.tab().unwrap()).sets[0].rows[0][0].as_deref(),
+        Some("4")
+    );
     app.object_action(
         &ctx,
         0,
@@ -240,6 +292,17 @@ fn postgres_workspace_reopens_data_after_reconnection_without_replaying_sql() {
     assert_eq!(set.rows[0][0].as_deref(), Some("42"));
     app.new_tab(None, format!("DROP TABLE public.{name}"), Some(0));
     app.execute(true);
+    let Some(Dialog::ConfirmWrite {
+        tab,
+        connection,
+        sql,
+        script,
+        ..
+    }) = app.dialog.take()
+    else {
+        panic!("DROP must require approval");
+    };
+    app.execute_checked(script, Some((tab, connection, &sql)));
     wait(&mut app);
     result(app.tab().unwrap());
 }
@@ -279,6 +342,91 @@ fn equal_addresses_on_different_engines_are_distinct() {
     );
     app.login(Some(1));
     frame(&mut app, &ctx);
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
+fn postgres_editor_cancel_reaches_a_grid_save_already_waiting_for_a_row() {
+    use database::{GridBatch, GridChange};
+    let var = |k| env::var(k).unwrap();
+    let profile = Profile {
+        name: "Grade".into(),
+        host: var("PGHOST"),
+        port: var("PGPORT").parse().unwrap(),
+        database: var("PGDATABASE"),
+        user: var("PGUSER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    assert_eq!(profile.host, "127.0.0.1");
+    assert_eq!(var("PGSSLMODE"), "disable");
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &ctx,
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    app.connections[0].connecting =
+        Some(Session::connect(profile.clone(), var("PGPASSWORD"), || {}));
+    wait(&mut app);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let holder = Session::connect(profile, var("PGPASSWORD"), move || {
+        let _ = tx.send(());
+    });
+    let next = || {
+        rx.recv_timeout(Duration::from_secs(12)).unwrap();
+        holder.try_recv().unwrap()
+    };
+    assert!(matches!(next(), Event::Connected(_)));
+    let execute = |sql: &str| {
+        holder.send(Command::Execute(sql.into())).unwrap();
+        match next() {
+            Event::Finished(result) => result,
+            event => panic!("{event:?}"),
+        }
+    };
+    let table = format!("public.dbear_cancel_ui_{}", std::process::id());
+    execute(&format!(
+        "CREATE TABLE {table}(id int PRIMARY KEY, v text); INSERT INTO {table} VALUES(1, 'antes')"
+    ));
+    execute(&format!("BEGIN; SELECT * FROM {table} FOR UPDATE"));
+    app.new_tab(None, format!("SELECT * FROM {table}"), Some(0));
+    app.execute(false);
+    wait(&mut app);
+    let tab = app.tab_mut().unwrap();
+    let id = tab.id;
+    let r = result(tab);
+    let batch = GridBatch {
+        target: r.grid.as_ref().unwrap().as_ref().unwrap().clone(),
+        changes: vec![GridChange::Update {
+            original: r.sets[0].rows[0].clone(),
+            values: vec![(1, Some("depois".into()))],
+        }],
+    };
+    let live = app.connections[0].live.as_mut().unwrap();
+    live.session.send(Command::SaveGrid(batch)).unwrap();
+    live.running = Some(id);
+    app.tab_mut().unwrap().saving = Some(Saving::Sent);
+    let start = Instant::now();
+    while execute("SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))")
+        .sets[0].rows[0][0].as_deref() != Some("t")
+    {
+        assert!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    frame(&mut app, &ctx);
+    app.cancel();
+    wait(&mut app);
+    assert!(app.tab().unwrap().saving.is_none());
+    assert!(start.elapsed() < Duration::from_secs(8));
+    execute("ROLLBACK");
+    assert_eq!(
+        execute(&format!("SELECT v FROM {table}")).sets[0].rows[0][0].as_deref(),
+        Some("antes")
+    );
+    execute(&format!("DROP TABLE {table}"));
 }
 
 #[test]
@@ -363,8 +511,8 @@ fn concurrent_providers_keep_editor_tabs_catalogs_and_tools_isolated() {
         result(&app.tabs[1]).sets[0].rows[0][0].as_deref(),
         Some("7")
     );
-    assert_eq!(app.history[0].0, Some(1));
-    assert_eq!(app.history.last().unwrap().0, Some(0));
+    assert_eq!(app.history[0].connection, Some(1));
+    assert_eq!(app.history.last().unwrap().connection, Some(0));
     let saved = app.active;
     for id in [1, 0] {
         for query in [

@@ -596,6 +596,8 @@ impl ConnectionForm {
                                     egui::Checkbox::new(&mut self.remember_password, "Salvar senha"),
                                 )
                                 .on_hover_text("Guarda a senha no Gerenciador de Credenciais do Windows após conectar. Testar não salva alterações.");
+                                ui.checkbox(&mut self.profile.production, "Produção")
+                                    .on_hover_text("Destaca o perfil e pede confirmação antes de enviar SQL do editor.");
                             });
                             if cfg!(windows) && self.saved_profile.is_some() && !self.remember_password {
                                 ui.colored_label(p.muted,"Ao conectar, a senha salva será removida.");

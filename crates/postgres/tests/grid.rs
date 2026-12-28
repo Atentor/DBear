@@ -88,6 +88,104 @@ fn cell(value: &str) -> Option<String> {
 }
 
 #[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with two connections"]
+fn blocked_save_cancels_the_whole_batch_and_keeps_prior_work() {
+    assert_eq!(env::var("PGHOST").unwrap(), "127.0.0.1");
+    let db = Worker::connect();
+    let other = Worker::connect();
+    let table = format!("public.dbear_locked_save_{}", std::process::id());
+    db.execute(&format!(
+        "CREATE TABLE {table} (id int PRIMARY KEY, n int);
+         INSERT INTO {table} VALUES (1,1), (2,2), (3,3)"
+    ));
+    let sql = format!("SELECT * FROM {table} ORDER BY id");
+    let (target, original) = db.editable(&sql);
+    let changes = || {
+        original[..2]
+            .iter()
+            .map(|row| GridChange::Update {
+                original: row.clone(),
+                values: vec![(1, cell("42"))],
+            })
+            .collect::<Vec<_>>()
+    };
+    let pid = db.execute("SELECT pg_backend_pid()").sets[0].rows[0][0]
+        .clone()
+        .unwrap();
+    db.execute(&format!(
+        "BEGIN; SET LOCAL lock_timeout = 0; UPDATE {table} SET n=33 WHERE id=3"
+    ));
+    other.execute(&format!(
+        "BEGIN; SELECT * FROM {table} WHERE id=2 FOR UPDATE"
+    ));
+    db.session
+        .send(Command::SaveGrid(GridBatch {
+            target: target.clone(),
+            changes: changes(),
+        }))
+        .unwrap();
+    let started = std::time::Instant::now();
+    while other
+        .execute(&format!(
+            "SELECT pg_backend_pid() = ANY(pg_blocking_pids({pid}))"
+        ))
+        .sets[0]
+        .rows[0][0]
+        != cell("t")
+    {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        database::DatabaseSession::operation_status(&db.session)
+            .unwrap()
+            .can_cancel
+    );
+    db.session.cancel();
+    db.session.cancel();
+    let event = db.next();
+    assert!(
+        matches!(event, Event::Error(ref e) if e.contains("Cancelamento") && e.contains("revertido")),
+        "{event:?}"
+    );
+    assert_eq!(
+        db.execute("SHOW lock_timeout").sets[0].rows[0][0],
+        cell("0")
+    );
+
+    // A tighter server limit must still apply. This time let it expire.
+    db.execute("SET LOCAL lock_timeout = '180ms'");
+    let err = db.save(&target, changes()).unwrap_err();
+    assert!(err.contains("55P03") && err.contains("revertido"), "{err}");
+    assert_eq!(
+        db.execute("SHOW lock_timeout").sets[0].rows[0][0],
+        cell("180ms")
+    );
+    other.execute("ROLLBACK");
+    db.execute("COMMIT");
+    let mut expected = original;
+    expected[2][1] = cell("33");
+    assert_eq!(other.execute(&sql).sets[0].rows, expected);
+    db.execute("BEGIN; SET LOCAL lock_timeout = 0");
+    assert!(
+        db.save(
+            &target,
+            vec![GridChange::Delete {
+                original: expected[0].clone()
+            }]
+        )
+        .unwrap()
+        .in_transaction
+    );
+    assert_eq!(
+        db.execute("SHOW lock_timeout").sets[0].rows[0][0],
+        cell("0")
+    );
+    db.execute("ROLLBACK");
+    other.execute(&format!("DROP TABLE {table}"));
+}
+
+#[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_fetches_only_when_requested_on_the_original_session() {
     let db = Worker::connect();

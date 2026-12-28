@@ -154,10 +154,19 @@ pub trait DatabaseProvider: Sync {
     fn quick_sql(&self, query: QuickQuery) -> &'static str;
 }
 
+/// Non-terminal feedback. Only the normal event stream completes an operation.
+pub struct OperationStatus {
+    pub message: String,
+    pub can_cancel: bool,
+}
+
 /// Non-blocking, single-owner UI endpoint. Each provider owns the connection,
 /// its transaction and all cursors on a worker outside the rendering thread.
 pub trait DatabaseSession {
     fn send(&self, command: Command) -> Result<(), String>;
     fn try_recv(&self) -> Option<Event>;
     fn cancel(&self);
+    fn operation_status(&self) -> Option<OperationStatus> {
+        None
+    }
 }

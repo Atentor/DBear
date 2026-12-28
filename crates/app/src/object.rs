@@ -79,6 +79,10 @@ impl ObjectState {
         matches!(self.page, Page::Data(_) | Page::All)
     }
 
+    pub(crate) fn all_rows(&self) -> bool {
+        self.page == Page::All
+    }
+
     fn new(spec: Box<ObjectSpec>) -> Self {
         Self {
             spec,
@@ -163,7 +167,13 @@ impl ObjectState {
         };
         match self.page {
             Page::Diagram => self.legacy_diagram = None,
-            Page::Data(offset) => self.take_batch(set, offset),
+            Page::Data(offset) => {
+                self.take_batch(set, offset);
+                if result.truncated {
+                    self.paused = true;
+                    self.more = !set.rows.is_empty();
+                }
+            }
             Page::All => {
                 self.more = false;
                 self.next_offset = set.rows.len();
@@ -224,9 +234,16 @@ impl Tab {
             );
             return;
         }
+        current.retain_more(&mut batch);
         let mut next = batch.sets.remove(0);
         o.take_batch(&mut next, o.next_offset);
-        self.grid.append(set, next.rows);
+        if batch.truncated {
+            current.truncated = true;
+            current.notices.push_str(&batch.notices);
+            o.paused = true;
+            o.more = true;
+        }
+        self.grid.append(&mut current.sets[0], next.rows);
     }
 
     pub(crate) fn properties(&self, spec: &ObjectSpec) -> Option<&ResultSet> {
@@ -660,7 +677,7 @@ impl Tab {
                 if result.truncated {
                     ui.colored_label(
                         p.warning,
-                        "Resultado parcial. O limite de linhas ou de memória foi atingido.",
+                        "Resultado parcial. Confira o limite da grade ou o estado da leitura.",
                     );
                 }
                 if o.page == Page::Diagram {
@@ -683,7 +700,10 @@ impl Tab {
                     bar(ui, 32., 9., p.subtle, |ui| {
                         let n = set.rows.len();
                         if o.page == Page::All {
-                            ui.label(format!("{n} linhas"));
+                            if self.fetch.is_some() {
+                                ui.spinner();
+                            }
+                            ui.label(format!("{n} linhas carregadas"));
                         } else if let Page::Data(offset) = o.page {
                             let prev = ui
                                 .add_enabled_ui(offset > 0 && !busy, |ui| {
@@ -846,6 +866,7 @@ impl Tab {
                                     path,
                                 );
                                 if o.more
+                                    && ui.ctx().memory(|m| m.top_modal_layer().is_none())
                                     && !o.paused
                                     && !busy
                                     && !o.missing

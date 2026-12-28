@@ -1,4 +1,4 @@
-use super::{feed, install};
+use super::{feed, install, trust};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,9 +10,9 @@ use std::{
 };
 
 const RELEASES: &str = "https://api.github.com/repos/Atentor/DBear/releases?per_page=30";
-const MAX_EXE: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_EXE: u64 = 256 * 1024 * 1024;
 
-fn sha256(bytes: &[u8]) -> String {
+pub(super) fn sha256(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
     for byte in Sha256::digest(bytes) {
         write!(hex, "{byte:02x}").unwrap();
@@ -50,7 +50,7 @@ pub(super) fn check(
     open: &Mutex<bool>,
     downloading: impl FnOnce(Version),
 ) -> Result<Option<Version>, String> {
-    update_with(current, target, open, downloading, get)
+    update_with(current, target, open, downloading, get, trust::verify)
 }
 
 fn update_with(
@@ -59,6 +59,7 @@ fn update_with(
     open: &Mutex<bool>,
     downloading: impl FnOnce(Version),
     fetch: impl Fn(&str, u64) -> Result<Vec<u8>, String>,
+    verify: impl FnOnce(&Path) -> Result<trust::Verified, String>,
 ) -> Result<Option<Version>, String> {
     let releases = fetch(RELEASES, 4 * 1024 * 1024)?;
     let Some(release) = feed::select(&releases, current)? else {
@@ -73,13 +74,19 @@ fn update_with(
     if package.len() as u64 != release.size || sha256(&package) != release.sha256 {
         return Err("O pacote baixado está incompleto ou foi alterado.".into());
     }
-    let open = open.lock().map_err(|_| "Atualização interrompida.")?;
-    if !*open {
+    if !*open.lock().map_err(|_| "Atualização interrompida.")? {
         return Ok(None);
     }
     let folder = target.parent().ok_or("Pasta do DBear indisponível.")?;
     let staged = unpack(&package, folder)?;
-    install::replace(target, &staged, current, &release.version)?;
+    // Windows may consult revocation servers. Closing the app must not wait
+    // for this network call. Hold the exit lock only during replacement.
+    let verified = verify(&staged)?;
+    let open = open.lock().map_err(|_| "Atualização interrompida.")?;
+    if !*open {
+        return Ok(None);
+    }
+    install::replace(target, verified, current, &release.version)?;
     Ok(Some(release.version))
 }
 
@@ -116,14 +123,15 @@ mod tests {
     use serde_json::json;
     use std::{fs, io::Write};
 
-    // Simulate only GitHub's three HTTP responses. Exercise the same selection,
-    // size limits, checksums, ZIP reader and Windows installer as a release.
+    // Simulate the three GitHub responses. The Windows swap tests use local
+    // unsigned fixtures after independently asserting their rejection.
     fn simulate(
         target: &Path,
         package: &[u8],
         digest: &str,
         checksum: &str,
         open: bool,
+        verify: impl FnOnce(&Path) -> Result<trust::Verified, String>,
     ) -> Result<Option<Version>, String> {
         let releases = json!([{
             "tag_name": "v0.1.1", "draft": false, "prerelease": false,
@@ -152,6 +160,7 @@ mod tests {
                 assert!(bytes.len() as u64 <= limit);
                 Ok(bytes)
             },
+            verify,
         )
     }
 
@@ -163,13 +172,13 @@ mod tests {
         let package = b"corrupt";
         let digest = sha256(package);
         let wrong = "a".repeat(64);
-        let err = simulate(&target, package, &digest, &wrong, true).unwrap_err();
+        let err = simulate(&target, package, &digest, &wrong, true, trust::verify).unwrap_err();
         assert!(err.contains("SHA-256"));
-        let err = simulate(&target, package, &wrong, &wrong, true).unwrap_err();
+        let err = simulate(&target, package, &wrong, &wrong, true, trust::verify).unwrap_err();
         assert!(err.contains("alterado"));
-        assert!(simulate(&target, package, &digest, &digest, true).is_err());
+        assert!(simulate(&target, package, &digest, &digest, true, trust::verify).is_err());
         assert!(
-            simulate(&target, package, &digest, &digest, false)
+            simulate(&target, package, &digest, &digest, false, trust::verify)
                 .unwrap()
                 .is_none()
         );
@@ -214,7 +223,19 @@ mod tests {
         let old = fs::read(source.join("DBear.exe")).unwrap();
         let digest = sha256(&package);
         fs::write(&target, &old).unwrap();
-        let run = || simulate(&target, &package, &digest, &digest, true);
+        assert!(simulate(&target, &package, &digest, &digest, true, trust::verify).is_err());
+        assert_eq!(fs::read(&target).unwrap(), old);
+        assert!(!backup.exists());
+        let run = || {
+            simulate(
+                &target,
+                &package,
+                &digest,
+                &digest,
+                true,
+                trust::Verified::unsigned_fixture,
+            )
+        };
         fs::write(&backup, b"unrelated").unwrap();
         assert!(run().is_err());
         assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
@@ -231,5 +252,20 @@ mod tests {
         assert!(run().is_err());
         assert_eq!(fs::read(&backup).unwrap(), old);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        let next = Version::new(0, 1, 1);
+        // An unsigned local build must fail the actual release trust policy.
+        assert!(install::rollback(&target, &next, trust::verify).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), old);
+        assert!(!install::paused(&target));
+        let newer = fs::read(&target).unwrap();
+        assert_eq!(
+            install::rollback(&target, &next, trust::Verified::unsigned_fixture).unwrap(),
+            Version::new(0, 1, 0)
+        );
+        assert_eq!(fs::read(&target).unwrap(), old);
+        assert_eq!(fs::read(&backup).unwrap(), newer);
+        assert!(install::paused(&target));
+        assert!(run().is_err());
+        assert_eq!(fs::read(&target).unwrap(), old);
     }
 }

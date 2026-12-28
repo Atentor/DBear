@@ -13,6 +13,10 @@ impl WorkspaceFile {
         Self(path)
     }
 
+    pub fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+
     pub fn read(&self) -> io::Result<Option<Vec<u8>>> {
         let bytes = match fs::read(&self.0) {
             Ok(bytes) => bytes,

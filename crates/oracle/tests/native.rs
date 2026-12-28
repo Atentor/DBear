@@ -418,6 +418,112 @@ fn catalog_without_monitor_privileges() {
 }
 
 #[test]
+#[ignore = "requires restricted DBEAR_PUMP schema in disposable Oracle Free"]
+fn restricted_cancellation_reports_failure_without_replaying_a_blocked_update() {
+    let owner = Db::login("DBEAR_PUMP".into());
+    let blocked = Db::login("DBEAR_PUMP".into());
+    let witness = Db::connect();
+    let table = format!("DBEAR_WAIT_{}", std::process::id());
+    let sid = blocked
+        .sql("SELECT SYS_CONTEXT('USERENV','SID') FROM dual")
+        .sets[0]
+        .rows[0][0]
+        .clone()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    owner.sql(&format!(
+        "CREATE TABLE {table} (id NUMBER PRIMARY KEY, n NUMBER)"
+    ));
+    owner.sql(&format!("INSERT INTO {table} VALUES (1,0)"));
+    owner.sql("COMMIT");
+    owner.sql(&format!("UPDATE {table} SET n=1 WHERE id=1"));
+    blocked
+        .session
+        .send(Command::GridQuery(format!(
+            "UPDATE {table} SET n=n+1 WHERE id=1"
+        )))
+        .unwrap();
+    let start = std::time::Instant::now();
+    while witness
+        .sql(&format!(
+            "SELECT COUNT(*) FROM v$session WHERE sid={sid} AND blocking_session IS NOT NULL"
+        ))
+        .sets[0]
+        .rows[0][0]
+        .as_deref()
+        != Some("1")
+    {
+        assert!(start.elapsed() < Duration::from_secs(6));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    blocked.session.cancel();
+    let start = std::time::Instant::now();
+    loop {
+        let status = database::DatabaseSession::operation_status(&blocked.session).unwrap();
+        assert!(!status.can_cancel);
+        if status.message.contains("não confirmou a interrupção") {
+            break;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{}",
+            status.message
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        blocked
+            .session
+            .send(Command::GridQuery("COMMIT".into()))
+            .is_err()
+    );
+    owner.sql("ROLLBACK");
+    let event = blocked.event();
+    assert!(
+        matches!(&event, Event::Finished(r) if r.notices.contains("não confirmou a interrupção")),
+        "{event:?}"
+    );
+    let sql = format!("SELECT n FROM {table}");
+    assert_eq!(blocked.sql(&sql).sets[0].rows[0][0].as_deref(), Some("1"));
+    blocked.sql("ROLLBACK");
+    assert_eq!(owner.sql(&sql).sets[0].rows[0][0].as_deref(), Some("0"));
+    owner.sql(&format!("DROP TABLE {table} PURGE"));
+}
+
+#[test]
+#[ignore = "requires disposable Oracle Free"]
+fn oracle_editor_calls_have_a_timeout() {
+    // Isolate the short timeout from the parallel integration suite.
+    if env::var("DBEAR_ORACLE_CALL_TIMEOUT_SECS").as_deref() != Ok("1") {
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "oracle_editor_calls_have_a_timeout"])
+            .env("DBEAR_ORACLE_CALL_TIMEOUT_SECS", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let db = Db::connect();
+    let start = std::time::Instant::now();
+    let event = db.run(Command::GridQuery(
+        "BEGIN DBMS_SESSION.SLEEP(10); END;".into(),
+    ));
+    assert!(start.elapsed() < Duration::from_secs(8));
+    // If the server cannot answer the driver's interrupt within a second
+    // timeout, the driver closes the connection. Do not reuse that session.
+    match event {
+        Event::Error(message) if message.contains("Tempo limite") => {
+            db.sql("SELECT 1 FROM dual");
+        }
+        Event::Disconnected(message) if message.contains("tempo limite") => {
+            assert!(db.session.send(Command::LoadCatalog).is_err());
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
 #[ignore = "requires disposable Oracle Free"]
 fn memory_limits_apply_to_scripts_tables_and_cursor_lifetime() {
     let db = Db::connect();

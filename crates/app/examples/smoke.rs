@@ -622,7 +622,7 @@ impl eframe::App for Smoke {
                         .app
                         .history
                         .iter()
-                        .any(|(_, s)| s.contains("cadastro_formulario"))
+                        .any(|entry| entry.sql.contains("cadastro_formulario"))
                 );
                 println!(
                     "OK designer, catalog update, table tab reuse, error recovery and no SQL editor"
@@ -895,7 +895,8 @@ impl eframe::App for Smoke {
                         .app
                         .history
                         .iter()
-                        .any(|(_, sql)| sql.starts_with("DROP ") || sql.starts_with("ALTER "))
+                        .any(|entry| entry.sql.starts_with("DROP ")
+                            || entry.sql.starts_with("ALTER "))
                 );
                 println!("OK object menus, count, F2, Delete, cancel and F4");
                 let id = self.app.selected.unwrap();
@@ -988,9 +989,10 @@ impl eframe::App for Smoke {
                 self.app.new_tab(None, String::new(), Some(0));
                 self.app.tab_mut().unwrap().editor.text = "SELECT 136;".into();
                 self.app.flush_workspace().unwrap();
-                let saved = model::recovery::Workspace::open(file).unwrap();
-                assert_eq!(saved.layout().size, self.app.layout.size);
+                let size = self.app.layout.size;
                 self.app = test_app(&ctx);
+                let saved = model::recovery::Workspace::open(file).unwrap();
+                assert_eq!(saved.layout().size, size);
                 self.app.resume_workspace(Ok(saved));
                 let draft = self.app.tab().unwrap();
                 assert_eq!(draft.editor.text, "SELECT 136;");

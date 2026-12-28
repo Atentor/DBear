@@ -1,6 +1,21 @@
 use super::*;
 use database::{Engine, Profile, TlsMode};
 
+fn approve_ddl(app: &mut App) {
+    let Some(Dialog::ConfirmWrite {
+        tab,
+        connection,
+        sql,
+        script,
+        warning,
+    }) = app.dialog.take()
+    else {
+        panic!("DDL Oracle deve pedir confirmação");
+    };
+    assert!(warning.contains("Oracle"));
+    app.execute_checked(script, Some((tab, connection, &sql)));
+}
+
 struct OracleSmoke {
     app: App,
     tick: u32,
@@ -150,6 +165,7 @@ impl eframe::App for OracleSmoke {
                 app.new_tab(None, format!("CREATE TABLE {name} (id NUMBER PRIMARY KEY, produto VARCHAR2(80), valor NUMBER(10,2));\nINSERT INTO {name} VALUES (1,'Caderno',35.90);\nINSERT INTO {name} VALUES (2,'Caneta',4.70);\nCOMMIT;"),Some(0));
                 app.tab_mut().unwrap().refresh_after_success = true;
                 app.execute(true);
+                approve_ddl(app);
             }
             15 => {
                 app.new_tab(Some("Produtos".into()),format!("BEGIN\n    DBMS_OUTPUT.PUT_LINE('Catálogo de produtos');\nEND;\n/\n\nSELECT id, produto, valor\nFROM {}\nORDER BY id;",self.name),Some(0));
@@ -212,6 +228,7 @@ impl eframe::App for OracleSmoke {
                 app.dialog = None;
                 app.new_tab(None, format!("DROP TABLE {} PURGE", self.name), Some(0));
                 app.execute(true);
+                approve_ddl(app);
             }
             48 if PENDING_SCREENSHOTS.load(Ordering::Relaxed) > 0 => return,
             48 if self.check_vault => {
@@ -238,7 +255,9 @@ impl eframe::App for OracleSmoke {
                 app.execute(true);
             }
             48 => ctx.send_viewport_cmd(ViewportCommand::Close),
-            50 => {
+            // Closing now checks transactions asynchronously. While it waits,
+            // only a vault run has submitted the SELECT from step 48.
+            50 if self.check_vault => {
                 let Output::Finished(result) = &app.tab().unwrap().output else {
                     panic!("Oracle automatic reconnect did not complete");
                 };

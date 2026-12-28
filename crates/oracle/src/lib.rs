@@ -3,6 +3,7 @@ mod catalog;
 mod connect;
 mod dictionary;
 mod grid;
+mod interrupt;
 mod legacy;
 mod legacy_client;
 mod projection;
@@ -58,8 +59,25 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Message(msg) | Self::Uncertain(msg) => fmt.write_str(msg),
+            Self::Oci(err) if err.dpi_code() == Some(1067) => {
+                write!(
+                    fmt,
+                    "Tempo limite da chamada Oracle excedido. Confira o resultado antes de repetir. {err}"
+                )
+            }
             Self::Oci(err) => write!(fmt, "{err}"),
             Self::Driver(err) => {
+                if matches!(err.kind(), ErrorKind::CallTimeoutExceeded) {
+                    write!(
+                        fmt,
+                        "Tempo limite da chamada Oracle excedido. Confira o resultado antes de repetir. "
+                    )?;
+                } else if matches!(err.kind(), ErrorKind::UnableToRecover) {
+                    write!(
+                        fmt,
+                        "A sessão Oracle foi encerrada durante a recuperação de uma interrupção ou de um tempo limite. Confira o resultado antes de repetir. "
+                    )?;
+                }
                 write!(fmt, "{err}")?;
                 if matches!(
                     err.kind(),
@@ -102,6 +120,8 @@ struct Target {
 #[derive(Default)]
 struct Operation {
     cancelled: AtomicBool,
+    cancel_issue: OnceLock<String>,
+    saving: Option<Mutex<interrupt::SavePhase>>,
     // An in-flight ALTER SYSTEM must finish before the worker can publish
     // completion and accept another command on the same Oracle session.
     finished: Mutex<bool>,
@@ -252,6 +272,7 @@ impl Session {
         // network break while a rollback or commit is in progress.
         let op = Arc::new(Operation {
             interruptible: !matches!(command, Command::SaveGrid(_) | Command::ControlSession(..)),
+            saving: matches!(command, Command::SaveGrid(_)).then(Mutex::default),
             ..Default::default()
         });
         self.requests
@@ -263,14 +284,24 @@ impl Session {
     }
 
     pub fn try_recv(&self) -> Option<Event> {
-        let event = match self.events.try_recv() {
+        let mut event = match self.events.try_recv() {
             Ok(event) => event,
             Err(mpsc::TryRecvError::Disconnected) if self.state.get() != State::Closed => {
                 Event::Disconnected("A sessão Oracle foi interrompida.".into())
             }
             Err(_) => return None,
         };
-        self.current.take();
+        if let Some(op) = self.current.take()
+            && let Some(issue) = op.cancel_issue.get()
+        {
+            match &mut event {
+                Event::Finished(result) => result.notices.push_str(&format!("{issue}\n")),
+                Event::Error(message) | Event::Disconnected(message) => {
+                    *message = format!("{issue}\n{message}");
+                }
+                _ => {}
+            }
+        }
         self.state.set(if matches!(event, Event::Disconnected(_)) {
             State::Closed
         } else {
@@ -283,24 +314,27 @@ impl Session {
         let Some(op) = self.current.borrow().clone() else {
             return;
         };
-        if op.cancelled.swap(true, Ordering::AcqRel) || !op.interruptible {
+        if !op.request_stop() {
             return;
         }
         let target = self.target.clone();
         // Without ALTER SYSTEM privileges cancellation remains cooperative.
         // The worker still waits for the actual outcome of any DML in flight.
-        let _ = thread::Builder::new()
+        let request = op.clone();
+        if let Err(error) = thread::Builder::new()
             .name("oracle-cancel".into())
             .spawn(move || {
                 if let Some(target) = target.get() {
-                    let _ = op.interrupt(target);
-                } else if let Some(conn) = op.oci.get().and_then(std::sync::Weak::upgrade) {
-                    let done = op.finished.lock().unwrap();
-                    if !*done {
-                        let _ = conn.break_execution();
+                    if let Err(error) = request.interrupt(target) {
+                        request.report_failure(error);
                     }
+                } else {
+                    request.interrupt_oci();
                 }
-            });
+            })
+        {
+            op.report_failure(error);
+        }
     }
 }
 
@@ -344,6 +378,9 @@ impl DatabaseSession for Session {
     fn cancel(&self) {
         Session::cancel(self)
     }
+    fn operation_status(&self) -> Option<database::OperationStatus> {
+        self.current.borrow().as_ref()?.status()
+    }
 }
 
 impl Drop for Session {
@@ -358,6 +395,7 @@ fn serve(
     emit: &impl Fn(Event),
 ) -> Result<()> {
     let mut cursor: Option<query::Active> = None;
+    conn.set_call_timeout(Some(interrupt::timeout()))?;
     loop {
         let request = if let Some(c) = &mut cursor {
             match inbox.recv_timeout(Duration::from_millis(250)) {
@@ -375,10 +413,6 @@ fn serve(
             request
         };
         let (command, op) = request;
-        let internal = !matches!(command, Command::GridQuery(_) | Command::FetchRows(_));
-        if internal {
-            conn.set_call_timeout(Some(Duration::from_secs(60)))?;
-        }
         let result = op.check().and_then(|_| {
             if !matches!(command, Command::FetchRows(_) | Command::CheckTransaction) {
                 cursor.take();
@@ -413,11 +447,6 @@ fn serve(
             }
         });
         *op.finished.lock().unwrap() = true;
-        let reset = if internal {
-            conn.set_call_timeout(None)
-        } else {
-            Ok(())
-        };
         match result {
             Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {
                 result.notices.push_str("O Oracle concluiu o comando sem confirmar o cancelamento. Confira o resultado antes de repetir.\n");
@@ -431,7 +460,6 @@ fn serve(
             }
             Err(err) => emit(Event::Error(err.to_string())),
         }
-        reset?;
     }
     Ok(())
 }

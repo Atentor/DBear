@@ -13,7 +13,7 @@ use cursor::Cursor;
 use database::{Command, Event, Profile, ServerInfo, TlsMode};
 use std::cell::{Cell, RefCell};
 use std::error::Error as _;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc as channel;
 use tokio::time::timeout;
@@ -35,7 +35,7 @@ enum State {
 }
 
 enum Request {
-    Run(Command),
+    Run(Command, Option<Arc<grid_save::Control>>),
     Cancel,
 }
 
@@ -44,6 +44,7 @@ pub struct Session {
     requests: channel::UnboundedSender<Request>,
     events: mpsc::Receiver<Event>,
     state: Cell<State>,
+    save: RefCell<Option<Arc<grid_save::Control>>>,
     monitor: bool,
 }
 
@@ -86,6 +87,9 @@ impl database::DatabaseSession for Session {
     }
     fn cancel(&self) {
         self.cancel()
+    }
+    fn operation_status(&self) -> Option<database::OperationStatus> {
+        self.save.borrow().as_ref().map(|save| save.status())
     }
 }
 
@@ -143,6 +147,7 @@ impl Session {
             requests,
             events,
             state: Cell::new(State::Connecting),
+            save: RefCell::default(),
             monitor,
         }
     }
@@ -174,9 +179,11 @@ impl Session {
         {
             return Err("O SQL contém um caractere nulo.".into());
         }
+        let save = matches!(command, Command::SaveGrid(_)).then(Arc::default);
         self.requests
-            .send(Request::Run(command))
+            .send(Request::Run(command, save.clone()))
             .map_err(|_| "A conexão foi encerrada.".to_owned())?;
+        self.save.replace(save);
         self.state.set(State::Running);
         Ok(())
     }
@@ -189,6 +196,7 @@ impl Session {
             }
             Err(_) => return None,
         };
+        self.save.take();
         self.state.set(match &event {
             Event::Disconnected(_) => State::Closed,
             _ => State::Ready,
@@ -198,6 +206,11 @@ impl Session {
 
     pub fn cancel(&self) {
         if self.state.get() == State::Running {
+            if let Some(save) = &*self.save.borrow()
+                && !save.cancel()
+            {
+                return;
+            }
             self.state.set(State::Cancelling);
             let _ = self.requests.send(Request::Cancel);
         }
@@ -335,7 +348,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         };
         let Some(request) = request else { break };
         // Discard a cancellation that arrived after completion, before the next command.
-        let Request::Run(command) = request else {
+        let Request::Run(command, save) = request else {
             continue;
         };
         if let Command::FetchRows(handle) = &command {
@@ -359,7 +372,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             }
             Err(channel::error::TryRecvError::Disconnected) => return Ok(()),
             Err(channel::error::TryRecvError::Empty) => {}
-            Ok(Request::Run(_)) => return Err("Comandos sobrepostos na mesma sessão.".into()),
+            Ok(Request::Run(..)) => return Err("Comandos sobrepostos na mesma sessão.".into()),
         }
         let executing_sql = matches!(
             command,
@@ -375,13 +388,21 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         let outcome = {
             let operation = async {
                 match command {
-                    Command::CheckTransaction => {
-                        let open = match &active {
-                            Some(cursor) => !cursor.owned(),
-                            None => cursor::transaction_open(client).await?,
-                        };
-                        Ok(Event::TransactionOpen(open))
-                    }
+                    Command::CheckTransaction => match &active {
+                        Some(cursor) => Ok(Event::TransactionOpen(!cursor.owned())),
+                        None => match cursor::transaction_open(client).await {
+                            Ok(open) => Ok(Event::TransactionOpen(open)),
+                            Err(error)
+                                if error.code()
+                                    == Some(
+                                        &tokio_postgres::error::SqlState::IN_FAILED_SQL_TRANSACTION,
+                                    ) =>
+                            {
+                                Ok(Event::TransactionAborted)
+                            }
+                            Err(error) => Err(error),
+                        },
+                    },
                     Command::LoadCatalog => catalog::load(client, show_all_databases)
                         .await
                         .map(Event::Catalog),
@@ -403,7 +424,8 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         schema,
                         table,
                         oid,
-                    } => Ok(table_ddl::apply(client, &sql, &schema, &table, oid).await),
+                        column,
+                    } => Ok(table_ddl::apply(client, &sql, &schema, &table, oid, column).await),
                     Command::FetchRows(handle) => Cursor::fetch(client, &mut active, handle)
                         .await
                         .map(Event::Finished),
@@ -423,13 +445,15 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         });
                         Ok(Event::Finished(result))
                     }
-                    Command::SaveGrid(batch) => Ok(match grid_save::apply(client, batch).await {
-                        Ok(saved) => Event::GridSaved(saved),
-                        Err(grid_save::SaveError::Rejected(message)) => Event::Error(message),
-                        Err(grid_save::SaveError::Uncertain(message)) => {
-                            Event::GridSaveUncertain(message)
-                        }
-                    }),
+                    Command::SaveGrid(batch) => Ok(
+                        match grid_save::apply(client, batch, save.as_ref().unwrap()).await {
+                            Ok(saved) => Event::GridSaved(saved),
+                            Err(grid_save::SaveError::Rejected(message)) => Event::Error(message),
+                            Err(grid_save::SaveError::Uncertain(message)) => {
+                                Event::GridSaveUncertain(message)
+                            }
+                        },
+                    ),
                 }
             };
             tokio::pin!(operation);
@@ -439,12 +463,20 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                 request = inbox.recv() => {
                     // Cancel through a separate socket, with the original TLS policy. Keep
                     // the session busy until PostgreSQL reports the actual query outcome.
-                    let result = timeout(CANCEL_TIMEOUT, token.cancel_query(tls.clone())).await;
+                    // A save may already have reached rollback since the UI
+                    // requested a stop. Do not send a late interrupt then.
+                    let interrupt = save.as_ref().is_none_or(|control| control.canceled());
+                    if interrupt {
+                        let result = timeout(CANCEL_TIMEOUT, token.cancel_query(tls.clone())).await;
+                        // A canceled batch checks its local flag before COMMIT.
+                        // Preserve a user's transaction even if the auxiliary
+                        // socket fails. lock_timeout bounds a lock wait.
+                        if save.is_none() && !matches!(result, Ok(Ok(()))) {
+                            return Err("Não foi possível confirmar o cancelamento. Sessão encerrada. Confira o resultado antes de reenviar o SQL.".into());
+                        }
+                    }
                     if request.is_none() {
                         return Ok(());
-                    }
-                    if !matches!(result, Ok(Ok(()))) {
-                        return Err("Não foi possível confirmar o cancelamento. Sessão encerrada. Confira o resultado antes de reenviar o SQL.".into());
                     }
                     // Only a session drop can interrupt this wait. Never send a second cancel.
                     tokio::select! {
@@ -551,6 +583,7 @@ mod tests {
             requests,
             events,
             state: Cell::new(State::Ready),
+            save: RefCell::default(),
             monitor: false,
         };
         session.cancel();
@@ -558,7 +591,7 @@ mod tests {
         for _ in 0..5 {
             session.cancel();
         }
-        assert!(matches!(inbox.try_recv(), Ok(Request::Run(_))));
+        assert!(matches!(inbox.try_recv(), Ok(Request::Run(..))));
         assert!(matches!(inbox.try_recv(), Ok(Request::Cancel)));
         assert!(inbox.is_empty());
         sender.send(Event::Error("cancelado".into())).unwrap();
@@ -568,7 +601,7 @@ mod tests {
         assert!(matches!(session.try_recv(), Some(Event::Error(_))));
         session.send(Command::LoadCatalog).unwrap();
         session.cancel();
-        assert!(matches!(inbox.try_recv(), Ok(Request::Run(_))));
+        assert!(matches!(inbox.try_recv(), Ok(Request::Run(..))));
         assert!(matches!(inbox.try_recv(), Ok(Request::Cancel)));
     }
 

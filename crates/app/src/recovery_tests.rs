@@ -90,6 +90,7 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     let mut reordered = profiles();
     reordered[0].credential_id = Some("new-reference".into());
     reordered.reverse();
+    drop(app);
     let mut again = launch(&file, reordered);
     assert_eq!(again.layout.size, [1024., 700.]);
     assert!(!again.layout.maximized);
@@ -145,10 +146,12 @@ fn reopening_a_file_keeps_the_draft_without_overwriting_external_edits() {
     app.tab_mut().unwrap().editor.text = "rascunho".into();
     app.flush_workspace().unwrap();
     fs::write(&path, "nova versão").unwrap();
+    drop(app);
     let mut again = launch(&file, vec![]);
     again.save_file(false);
     assert_eq!(fs::read_to_string(&path).unwrap(), "nova versão");
-    assert!(again.notice.unwrap().contains("Salvar como"));
+    assert!(again.notice.as_deref().unwrap().contains("Salvar como"));
+    drop(again);
     fs::remove_file(&path).unwrap();
     let mut again = launch(&file, vec![]);
     again.save_file(false);
@@ -168,7 +171,11 @@ fn temporary_and_replaced_profiles_never_retarget_tabs_or_replay_pending_work() 
         sql: "DELETE PENDENTE".into(),
         script: true,
     };
-    app.history.push((Some(0), "historico local".into()));
+    app.history.push(crate::model::HistoryEntry::new(
+        Some(0),
+        1,
+        "historico local".into(),
+    ));
     app.push_tab("Sessões · Compras".into(), String::new(), Some(1), None)
         .sessions = Some(Box::default());
     app.new_tab(None, "texto".into(), Some(1));
@@ -188,6 +195,7 @@ fn temporary_and_replaced_profiles_never_retarget_tabs_or_replay_pending_work() 
     }
     let mut changed = profiles();
     changed[1].oracle_sid = false;
+    drop(app);
     let mut again = launch(&file, changed);
     again.poll();
     assert_eq!(again.tabs.len(), 2);
@@ -216,6 +224,7 @@ fn object_tabs_survive_two_offline_launches_and_disappear_with_their_profile() {
     app.dialog = None;
     let expected = app.tab().unwrap().object.as_ref().unwrap().bookmark();
     app.flush_workspace().unwrap();
+    drop(app);
     for _ in 0..2 {
         let mut again = launch(&file, profiles());
         frame(&mut again);
@@ -240,6 +249,7 @@ fn closing_a_tab_discards_it_and_home_is_a_real_selection() {
     app.tab_mut().unwrap().editor.text = "alterado".into();
     app.activate(None);
     app.flush_workspace().unwrap();
+    drop(app);
     let mut again = launch(&file, vec![]);
     assert!(again.active.is_none());
     let id = again.tabs[0].id;
@@ -247,6 +257,7 @@ fn closing_a_tab_discards_it_and_home_is_a_real_selection() {
     assert!(matches!(again.dialog, Some(Dialog::Discard(_))));
     again.close_tab(id, true);
     again.flush_workspace().unwrap();
+    drop(again);
     assert!(launch(&file, vec![]).tabs.is_empty());
 }
 
@@ -264,17 +275,66 @@ fn autosave_does_not_rewrite_unchanged_state_and_exit_waits_for_older_writes() {
     let recovery = app.recovery.as_mut().unwrap();
     assert!(recovery.pending.is_some());
     recovery.finish().unwrap();
-    assert_eq!(launch(&file, vec![]).tab().unwrap().editor.text, "primeiro");
+    assert!(
+        String::from_utf8(file.read().unwrap().unwrap())
+            .unwrap()
+            .contains("primeiro")
+    );
     tick(&mut app);
     assert!(app.recovery.as_ref().unwrap().pending.is_none());
     app.tab_mut().unwrap().editor.text = "parcial".into();
     tick(&mut app);
     app.tab_mut().unwrap().editor.text = "última tecla".into();
     eframe::App::on_exit(&mut app);
+    drop(app);
     assert_eq!(
         launch(&file, vec![]).tab().unwrap().editor.text,
         "última tecla"
     );
+}
+
+#[test]
+fn concurrent_process_drafts_survive_abrupt_exit() {
+    const CHILD: &str = "DBEAR_RECOVERY_TEST_CHILD";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let file = WorkspaceFile::at(PathBuf::from(dir).join("workspace.dat"));
+        let mut app = launch(&file, profiles());
+        assert!(app.tabs.is_empty());
+        app.new_tab(None, String::new(), Some(1));
+        app.tab_mut().unwrap().editor.text = "janela dois".into();
+        app.flush_workspace().unwrap();
+        std::process::exit(0); // Do not run destructors.
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, profiles());
+    app.new_tab(None, String::new(), Some(0));
+    app.tab_mut().unwrap().editor.text = "janela um".into();
+    app.flush_workspace().unwrap();
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    assert!(
+        cmd.env(CHILD, dir.path())
+            .arg("concurrent_process_drafts_survive_abrupt_exit")
+            .status()
+            .unwrap()
+            .success()
+    );
+    app.tab_mut().unwrap().editor.text.push('!');
+    app.flush_workspace().unwrap();
+    drop(app);
+    for _ in 0..2 {
+        let app = launch(&file, profiles());
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[0].editor.text, "janela um!");
+        assert_eq!(app.tabs[1].editor.text, "janela dois");
+        assert_eq!(app.tabs[1].connection, Some(1));
+        assert!(app.tabs.iter().all(|t| t.dirty() && !t.running()));
+    }
 }
 
 #[test]

@@ -1,7 +1,10 @@
 //! Virtualized result viewer and pending changes for a single result set.
 mod changes;
 mod clipboard;
+mod csv;
+pub use csv::CsvScope;
 mod edit;
+mod numeric;
 mod selection;
 mod tools;
 use database::{GridTarget, ResultSet};
@@ -627,15 +630,19 @@ impl DataGrid {
         let Some((col, direction)) = self.sorting else {
             return;
         };
-        // Values arrive as text. Compare integers exactly, including BIGINT keys.
-        // Use one comparison rule for the entire column to preserve transitivity.
+        // Use one comparison rule throughout. This also preserves transitivity
+        // while a user is editing a number and has entered an incomplete value.
         let value = |row: usize| set.rows[row][col].as_deref();
-        let integers = self
-            .order
-            .iter()
-            .copied()
-            .filter_map(value)
-            .all(|v| v.parse::<i128>().is_ok());
+        let numeric = set
+            .column_types
+            .get(col)
+            .is_none_or(|ty| numeric::supported(ty))
+            && self
+                .order
+                .iter()
+                .copied()
+                .filter_map(value)
+                .all(|v| numeric::parse(v).is_some());
         self.order.sort_by(|&a, &b| {
             let (a, b) = if direction == Direction::Ascending {
                 (a, b)
@@ -643,9 +650,7 @@ impl DataGrid {
                 (b, a)
             };
             match (value(a), value(b)) {
-                (Some(a), Some(b)) if integers => {
-                    a.parse::<i128>().ok().cmp(&b.parse::<i128>().ok())
-                }
+                (Some(a), Some(b)) if numeric => numeric::parse(a).cmp(&numeric::parse(b)),
                 (a, b) => b.is_some().cmp(&a.is_some()).then_with(|| a.cmp(&b)),
             }
         });
@@ -866,6 +871,41 @@ mod tests {
         ] {
             assert_eq!(char::from(type_icon(ty)), char::from(icon), "{ty}");
         }
+    }
+
+    #[test]
+    fn decimal_order_uses_provider_types_and_preserves_precision() {
+        let mut set = ResultSet {
+            columns: vec!["preço".into()],
+            rows: [
+                Some("10.00"),
+                Some("2.00"),
+                None,
+                Some("-9.75"),
+                Some("-10.02"),
+                Some("2.000000000000000000000000000000000000000000000000000002"),
+                Some("2.000000000000000000000000000000000000000000000000000001"),
+                Some("2E-30"),
+                Some("0"),
+            ]
+            .into_iter()
+            .map(|v| vec![v.map(str::to_owned)])
+            .collect(),
+            ..Default::default()
+        };
+        for ty in ["numeric", "NUMBER(38,7)", "DECIMAL", "float8"] {
+            set.column_types = vec![ty.into()];
+            let mut grid = DataGrid::default();
+            grid.sort(&set, 0);
+            assert_eq!(grid.order, [4, 3, 8, 7, 1, 6, 5, 0, 2]);
+            grid.sort(&set, 0);
+            assert_eq!(grid.order, [2, 0, 5, 6, 1, 7, 8, 3, 4]);
+        }
+        set.column_types = vec!["varchar".into()];
+        set.rows.truncate(2);
+        let mut grid = DataGrid::default();
+        grid.sort(&set, 0);
+        assert_eq!(grid.order, [0, 1]);
     }
 
     #[test]

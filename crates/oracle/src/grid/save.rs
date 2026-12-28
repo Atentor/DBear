@@ -63,7 +63,7 @@ pub(crate) fn save_batch(
         conn.execute_sql(&format!("SAVEPOINT {point}"))?;
     }
     let result = save(conn, &batch, op).and_then(|rows| {
-        op.check()?;
+        op.confirm_save()?;
         if !in_transaction && let Err(error) = conn.commit_batch() {
             let known = match &error {
                 Failure::Driver(e)=>e.db_error_code().is_some(),
@@ -80,6 +80,7 @@ pub(crate) fn save_batch(
     if let Err(ref error) = result
         && !matches!(error, Failure::Uncertain(_))
     {
+        op.undo_save();
         let undo = if in_transaction {
             conn.execute_sql(&format!("ROLLBACK TO SAVEPOINT {point}"))
         } else {
@@ -89,6 +90,9 @@ pub(crate) fn save_batch(
             return Err(Failure::Uncertain(format!(
                 "{error} Não foi possível confirmar a reversão do lote. {err}"
             )));
+        }
+        if op.cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("Cancelamento solicitado. O Oracle confirmou a reversão do lote.".into());
         }
     }
     result

@@ -14,6 +14,8 @@ use std::{
 use zeroize::Zeroizing;
 
 const VERSION: u32 = 1;
+#[path = "instances.rs"]
+mod instances;
 const INTERVAL: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
@@ -252,6 +254,7 @@ impl Snapshot {
 
 pub(crate) struct Workspace {
     file: WorkspaceFile,
+    _lease: std::fs::File,
     saved: Option<Snapshot>,
     pending: Option<JoinHandle<io::Result<Snapshot>>>,
     next_check: Instant,
@@ -259,8 +262,18 @@ pub(crate) struct Workspace {
 
 impl Workspace {
     pub fn open(file: WorkspaceFile) -> io::Result<Self> {
-        let saved = file
-            .read()?
+        let (file, lease, saved) = instances::open(file)?;
+        Ok(Self {
+            file,
+            _lease: lease,
+            saved,
+            pending: None,
+            next_check: Instant::now() + INTERVAL,
+        })
+    }
+
+    fn read(file: &WorkspaceFile) -> io::Result<Option<Snapshot>> {
+        file.read()?
             .map(|bytes| {
                 let mut snapshot: Snapshot = serde_json::from_slice(&Zeroizing::new(bytes))?;
                 if snapshot.version != VERSION {
@@ -271,13 +284,7 @@ impl Workspace {
                 *height = height.clamp(550., 16384.);
                 Ok(snapshot)
             })
-            .transpose()?;
-        Ok(Self {
-            file,
-            saved,
-            pending: None,
-            next_check: Instant::now() + INTERVAL,
-        })
+            .transpose()
     }
 
     pub fn layout(&self) -> LayoutState {
@@ -293,6 +300,13 @@ impl Workspace {
             );
         }
         Ok(())
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        // Never let a background writer outlive its lease.
+        let _ = self.finish();
     }
 }
 
