@@ -53,9 +53,11 @@ impl Cursor {
         client: &Client,
         sql: &str,
         active: &mut Option<Self>,
+        manual: bool,
     ) -> Result<QueryResult, Error> {
         let start = Instant::now();
-        let owned = !transaction_open(client).await?;
+        // The worker has already ensured the manual transaction is open.
+        let owned = !manual && !transaction_open(client).await?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (lease, released) = oneshot::channel();
         if owned {

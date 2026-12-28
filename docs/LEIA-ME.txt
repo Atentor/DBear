@@ -91,14 +91,20 @@ paginadas carregam até 100 linhas por lote. Role até o fim para ver mais.
 Ctrl + Shift + Enter executa o script. Separe blocos PL/SQL com uma barra
 sozinha em uma linha. F5 atualiza o catálogo.
 
-No PostgreSQL, revise o destino e o SQL ao confirmar UPDATE ou DELETE sem
-WHERE. Consultas paginadas usam uma transação automática de leitura quando
-você não abriu uma transação. Para executar uma função que grava dados em
-todas as linhas, revise a aba inteira e use Ctrl + Shift + Enter.
+Autocommit vem ligado por padrão. Altere a opção no formulário de conexão
+ou na barra inferior. O DBear lembra a escolha por perfil salvo. Com a opção
+desligada, use Commit para confirmar ou Rollback para reverter as alterações
+enviadas ao banco por todas as abas dessa conexão. Finalize a transação antes
+de trocar de modo. Após reverter, recarregue os dados e atualize o catálogo.
 
-As abas da mesma conexão compartilham a transação. No Oracle, execute COMMIT
-ou ROLLBACK antes de usar DDL. Mesmo um DDL que falhe pode confirmar alterações
-anteriores. Confira o SQL gerado e o destino antes de salvar uma alteração.
+No PostgreSQL, revise o destino e o SQL ao confirmar UPDATE ou DELETE sem
+WHERE. No modo manual, até um SELECT no editor abre uma transação. Para
+executar uma função que grava dados em todas as linhas, revise a aba inteira
+e use Ctrl + Shift + Enter.
+
+No Oracle, resolva as transações pendentes antes de usar DDL. Mesmo com o
+autocommit desligado, um DDL que falhe pode confirmar alterações anteriores.
+Confira o SQL gerado e o destino antes de salvar uma alteração.
 Na saída, escolha Confirmar, Reverter ou Voltar para cada transação aberta.
 Se o resultado for incerto, confira os dados no servidor antes de repetir.
 

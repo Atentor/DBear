@@ -1,5 +1,5 @@
 //! Volatile editor session details. Never serialize history into workspace snapshots.
-use super::{Command, Event, Id, Instant, Live, milliseconds};
+use super::{App, Command, Connection, Event, Id, Instant, Live, milliseconds};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub struct HistoryEntry {
@@ -81,6 +81,16 @@ pub enum TxRequest {
     Rollback,
 }
 
+impl Transaction {
+    pub(crate) fn allows(self, request: TxRequest) -> bool {
+        match request {
+            TxRequest::Inspect => true,
+            TxRequest::Commit => self == Self::Open,
+            TxRequest::Rollback => matches!(self, Self::Open | Self::Aborted),
+        }
+    }
+}
+
 pub struct Activity {
     pub number: u64,
     pub transaction: Transaction,
@@ -103,6 +113,13 @@ impl Default for Activity {
 }
 
 impl Activity {
+    pub(super) fn track(&mut self, tab: Id) {
+        if !self.tabs.contains(&tab) {
+            self.tabs.push(tab);
+        }
+        self.inspect_after_refresh = true;
+    }
+
     pub fn label(&self) -> &'static str {
         match (self.pending, self.transaction) {
             (Some(TxRequest::Commit), _) => "Confirmando…",
@@ -116,25 +133,52 @@ impl Activity {
     }
 }
 
+impl App {
+    pub(crate) fn transaction_ready(&self, conn: &Connection) -> bool {
+        conn.connecting.is_none()
+            && !conn.live.as_ref().is_some_and(Live::busy)
+            && !self
+                .tabs
+                .iter()
+                .any(|t| t.connection == Some(conn.id) && t.running())
+    }
+
+    pub(crate) fn can_change_autocommit(&self, conn: &Connection) -> bool {
+        self.transaction_ready(conn)
+            && conn
+                .live
+                .as_ref()
+                .is_none_or(|l| l.activity.transaction == Transaction::Idle)
+    }
+
+    pub(crate) fn set_autocommit(&mut self, id: Id, enabled: bool) {
+        let Some(index) = self.connections.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let conn = &self.connections[index];
+        if conn.profile.autocommit == enabled || !self.can_change_autocommit(conn) {
+            return;
+        }
+        let conn = &mut self.connections[index];
+        conn.profile.autocommit = enabled;
+        if conn.saved {
+            self.persist();
+        }
+    }
+}
+
 impl Live {
     pub fn transaction_request(&mut self, request: TxRequest) -> Result<(), String> {
         if self.busy() {
             return Err("A sessão está ocupada.".into());
         }
+        if !self.activity.transaction.allows(request) {
+            return Err("O estado da transação mudou. Verifique a sessão.".into());
+        }
         let command = match request {
             TxRequest::Inspect => Command::CheckTransaction,
-            TxRequest::Commit if self.activity.transaction == Transaction::Open => {
-                Command::Execute("COMMIT".into())
-            }
-            TxRequest::Rollback
-                if matches!(
-                    self.activity.transaction,
-                    Transaction::Open | Transaction::Aborted
-                ) =>
-            {
-                Command::Execute("ROLLBACK".into())
-            }
-            _ => return Err("O estado da transação mudou. Verifique a sessão.".into()),
+            TxRequest::Commit => Command::Execute("COMMIT".into()),
+            TxRequest::Rollback => Command::Execute("ROLLBACK".into()),
         };
         self.session.send(command)?;
         self.activity.pending = Some(request);

@@ -67,7 +67,7 @@ impl DataGrid {
         if self.changes.apply(set, saved) {
             self.reset_view(set);
             self.status = Some(Ok(if transaction {
-                "Aplicado na transação aberta. Use COMMIT ou ROLLBACK no editor SQL.".into()
+                "Lote aplicado à transação. Após um Rollback, recarregue os dados.".into()
             } else {
                 format!("{n} alteração(ões) salva(s).")
             }));

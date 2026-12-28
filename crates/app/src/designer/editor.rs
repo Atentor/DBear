@@ -281,11 +281,11 @@ impl App {
         {
             return;
         }
-        let Some(live) = self
+        let Some((live, autocommit)) = self
             .connections
             .iter_mut()
             .find(|c| Some(c.id) == tab.connection)
-            .and_then(|c| c.live.as_mut())
+            .and_then(|c| Some((c.live.as_mut()?, c.profile.autocommit)))
         else {
             if let Some(id) = tab.connection {
                 self.connect(id);
@@ -298,7 +298,7 @@ impl App {
         }
         self.notice = None;
         match form.sql(&live.catalog) {
-            Ok(sql) => form.apply(live, tab.id, sql),
+            Ok(sql) => form.apply(live, tab.id, sql, autocommit),
             // The editor already displays validation errors and disables Save.
             Err(_) if form.preview || !form.name.is_empty() || form.source.is_some() => {}
             Err(err) => form.error = Some(err),
@@ -356,6 +356,9 @@ impl App {
             .rename_to()
             .unwrap_or_else(|| target.map_or(form.name.as_str(), |s| &s.title));
         let message = match form.spec.kind {
+            _ if profile.engine == database::Engine::PostgreSql && !profile.autocommit => {
+                format!("{name} · Alterações aplicadas à transação. Use Commit ou Rollback.")
+            }
             "DATABASE" => format!("Banco {name} criado. Use uma nova conexão para acessá-lo."),
             "DROP" => format!("{name} · Exclusão aplicada à sessão."),
             "MAINTENANCE" => format!("{} · Concluído.", form.title()),

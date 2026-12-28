@@ -35,7 +35,11 @@ enum State {
 }
 
 enum Request {
-    Run(Command, Option<Arc<grid_save::Control>>),
+    Run {
+        command: Command,
+        autocommit: bool,
+        save: Option<Arc<grid_save::Control>>,
+    },
     Cancel,
 }
 
@@ -81,6 +85,9 @@ impl database::DatabaseProvider for Provider {
 impl database::DatabaseSession for Session {
     fn send(&self, command: Command) -> Result<(), String> {
         self.send(command)
+    }
+    fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String> {
+        self.send_with_autocommit(command, autocommit)
     }
     fn try_recv(&self) -> Option<Event> {
         self.try_recv()
@@ -152,8 +159,12 @@ impl Session {
         }
     }
 
-    /// No queuing or automatic replay, including after connection loss.
     pub fn send(&self, command: Command) -> Result<(), String> {
+        self.send_with_autocommit(command, true)
+    }
+
+    /// No queuing or automatic replay, including after connection loss.
+    pub fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String> {
         match self.state.get() {
             State::Connecting => return Err("A conexão ainda está em andamento.".into()),
             State::Closed => return Err("A conexão foi encerrada.".into()),
@@ -181,7 +192,11 @@ impl Session {
         }
         let save = matches!(command, Command::SaveGrid(_)).then(Arc::default);
         self.requests
-            .send(Request::Run(command, save.clone()))
+            .send(Request::Run {
+                command,
+                autocommit,
+                save: save.clone(),
+            })
             .map_err(|_| "A conexão foi encerrada.".to_owned())?;
         self.save.replace(save);
         self.state.set(State::Running);
@@ -348,7 +363,12 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         };
         let Some(request) = request else { break };
         // Discard a cancellation that arrived after completion, before the next command.
-        let Request::Run(command, save) = request else {
+        let Request::Run {
+            command,
+            autocommit,
+            save,
+        } = request
+        else {
             continue;
         };
         if let Command::FetchRows(handle) | Command::FetchBulkBatch(handle) = &command {
@@ -372,7 +392,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             }
             Err(channel::error::TryRecvError::Disconnected) => return Ok(()),
             Err(channel::error::TryRecvError::Empty) => {}
-            Ok(Request::Run(..)) => return Err("Comandos sobrepostos na mesma sessão.".into()),
+            Ok(Request::Run { .. }) => return Err("Comandos sobrepostos na mesma sessão.".into()),
         }
         let executing_sql = matches!(
             command,
@@ -387,6 +407,13 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         notices.borrow_mut().clear();
         let outcome = {
             let operation = async {
+                // Close any automatic read cursor before testing the real session.
+                // Manual work belongs to the user even after a cursor or tab closes.
+                let manual =
+                    !autocommit && query::needs_transaction(&command, &mut notices.borrow_mut());
+                if manual && !cursor::transaction_open(client).await? {
+                    client.batch_execute("BEGIN").await?;
+                }
                 match command {
                     Command::CheckTransaction => match &active {
                         Some(cursor) => Ok(Event::TransactionOpen(!cursor.owned())),
@@ -432,7 +459,10 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         table,
                         oid,
                         column,
-                    } => Ok(table_ddl::apply(client, &sql, &schema, &table, oid, column).await),
+                    } => Ok(table_ddl::apply(
+                        client, &sql, &schema, &table, oid, column, autocommit,
+                    )
+                    .await),
                     Command::FetchRows(handle) => {
                         Cursor::fetch(client, &mut active, handle, database::QUERY_BATCH_SIZE)
                             .await
@@ -449,7 +479,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         let mut result = if table {
                             query::run(client, &sql, query::Mode::Batch).await?
                         } else if !script && query::is_read_query(&sql) {
-                            Cursor::open(client, &sql, &mut active).await?
+                            Cursor::open(client, &sql, &mut active, manual).await?
                         } else {
                             query::run(client, &sql, query::Mode::Script).await?
                         };
@@ -460,7 +490,9 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         Ok(Event::Finished(result))
                     }
                     Command::SaveGrid(batch) => Ok(
-                        match grid_save::apply(client, batch, save.as_ref().unwrap()).await {
+                        match grid_save::apply(client, batch, save.as_ref().unwrap(), autocommit)
+                            .await
+                        {
                             Ok(saved) => Event::GridSaved(saved),
                             Err(grid_save::SaveError::Rejected(message)) => Event::Error(message),
                             Err(grid_save::SaveError::Uncertain(message)) => {
@@ -605,7 +637,13 @@ mod tests {
         for _ in 0..5 {
             session.cancel();
         }
-        assert!(matches!(inbox.try_recv(), Ok(Request::Run(..))));
+        assert!(matches!(
+            inbox.try_recv(),
+            Ok(Request::Run {
+                autocommit: true,
+                ..
+            })
+        ));
         assert!(matches!(inbox.try_recv(), Ok(Request::Cancel)));
         assert!(inbox.is_empty());
         sender.send(Event::Error("cancelado".into())).unwrap();
@@ -615,7 +653,7 @@ mod tests {
         assert!(matches!(session.try_recv(), Some(Event::Error(_))));
         session.send(Command::LoadCatalog).unwrap();
         session.cancel();
-        assert!(matches!(inbox.try_recv(), Ok(Request::Run(..))));
+        assert!(matches!(inbox.try_recv(), Ok(Request::Run { .. })));
         assert!(matches!(inbox.try_recv(), Ok(Request::Cancel)));
     }
 

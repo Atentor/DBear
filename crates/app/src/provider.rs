@@ -72,6 +72,12 @@ impl DatabaseSession for Saved {
             .ok_or("A conexão ainda está em andamento.")?
             .send(command)
     }
+    fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String> {
+        self.worker
+            .get()
+            .ok_or("A conexão ainda está em andamento.")?
+            .send_with_autocommit(command, autocommit)
+    }
     fn cancel(&self) {
         if let Some(worker) = self.worker.get() {
             worker.cancel();
@@ -127,6 +133,9 @@ impl Session {
             fn send(&self, command: Command) -> Result<(), String> {
                 assert!(matches!(command, Command::LoadCatalog));
                 Ok(())
+            }
+            fn send_with_autocommit(&self, _: Command, _: bool) -> Result<(), String> {
+                panic!("catalog fixture cannot run editor operations")
             }
             fn try_recv(&self) -> Option<Event> {
                 self.0.borrow_mut().pop_front()
@@ -187,8 +196,18 @@ impl Session {
     }
 
     pub fn send(&self, command: Command) -> Result<(), String> {
+        self.validate(&command)?;
+        self.worker.send(command)
+    }
+
+    pub fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String> {
+        self.validate(&command)?;
+        self.worker.send_with_autocommit(command, autocommit)
+    }
+
+    fn validate(&self, command: &Command) -> Result<(), String> {
         let caps = self.engine.capabilities();
-        let supported = match &command {
+        let supported = match command {
             Command::ListDatabases => caps.list_databases,
             Command::ListSessions => caps.sessions,
             Command::ControlSession(target, _) | Command::ExplainSession(target) => {
@@ -200,7 +219,7 @@ impl Session {
         if !supported {
             return Err(format!("Operação indisponível para {}.", self.engine));
         }
-        self.worker.send(command)
+        Ok(())
     }
 
     pub fn try_recv(&self) -> Option<Event> {

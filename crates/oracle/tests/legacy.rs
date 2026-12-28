@@ -157,6 +157,14 @@ mod common;
 
 #[test]
 #[ignore = "Disposable XE with DBEAR_TEST_OCI"]
+fn editor_autocommit() {
+    let db = Db::login(profile(), false);
+    let other = Db::login(profile(), false);
+    common::verify_autocommit(&db.0, || db.next(), |sql| other.sql(sql));
+}
+
+#[test]
+#[ignore = "Disposable XE with DBEAR_TEST_OCI"]
 fn catalog_grid_changes_conflicts_and_transactions() {
     let db = Db::login(profile(), false);
     let other = Db::login(profile(), false);

@@ -168,6 +168,14 @@ mod common;
 
 #[test]
 #[ignore = "requires disposable Oracle Free"]
+fn editor_autocommit() {
+    let db = Db::connect();
+    let other = Db::connect();
+    common::verify_autocommit(&db.session, || db.event(), |sql| other.sql(sql));
+}
+
+#[test]
+#[ignore = "requires disposable Oracle Free"]
 fn catalog_and_generated_page() {
     let db = Db::connect();
     let table = Fixture::new(&db, "META");

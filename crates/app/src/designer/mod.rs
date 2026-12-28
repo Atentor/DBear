@@ -368,7 +368,7 @@ impl Designer {
         (object.kind == database::ObjectKind::Table).then_some((schema, object))
     }
 
-    fn apply(&mut self, live: &mut Live, tab: Id, sql: String) {
+    fn apply(&mut self, live: &mut Live, tab: Id, sql: String, autocommit: bool) {
         let command = match self.table_target(&live.catalog) {
             Some((schema, object)) => Command::ApplyTableDdl {
                 sql,
@@ -383,7 +383,7 @@ impl Designer {
             },
             None => Command::ApplyDdl(sql),
         };
-        match live.session.send(command) {
+        match live.send_user(tab, command, autocommit) {
             Ok(()) => {
                 live.designing = Some(tab);
                 self.phase = Phase::Running;

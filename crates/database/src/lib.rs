@@ -5,6 +5,7 @@ pub use metadata::{CatalogScope, RelationSizes};
 mod read_budget;
 pub use read_budget::ReadBudget;
 pub mod oracle_sql;
+pub mod postgres_sql;
 pub use engine::{
     Capabilities, DatabaseProvider, DatabaseSession, Engine, OperationStatus, QuickQuery,
     SessionPurpose, Wake,
@@ -51,6 +52,9 @@ pub struct Profile {
     /// Mark an environment explicitly. Never infer it from the profile name.
     #[serde(default)]
     pub production: bool,
+    /// Shared by all editors, designers and data grids on this profile.
+    #[serde(default = "default_autocommit")]
+    pub autocommit: bool,
     pub user: String,
     pub tls: TlsMode,
     #[serde(default)]
@@ -58,6 +62,10 @@ pub struct Profile {
     /// Opaque reference to a credential in the operating system's vault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
+}
+
+fn default_autocommit() -> bool {
+    true
 }
 
 impl Default for Profile {
@@ -73,6 +81,7 @@ impl Default for Profile {
             database: String::new(),
             show_all_databases: false,
             production: false,
+            autocommit: default_autocommit(),
             user: String::new(),
             tls: TlsMode::default(),
             ca_file: String::new(),

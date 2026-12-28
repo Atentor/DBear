@@ -1,4 +1,78 @@
-use database::{Catalog, CatalogScope, Command, DbObject, Event, ObjectKind};
+use database::{
+    Catalog, CatalogScope, Command, DbObject, Event, GridBatch, GridChange, ObjectKind, QueryResult,
+};
+
+/// Observe committed rows from an independent connection, on both drivers.
+pub fn verify_autocommit(
+    session: &dbear_oracle::Session,
+    next: impl Fn() -> Event,
+    other: impl Fn(&str) -> QueryResult,
+) {
+    let run = |command, auto| {
+        session.send_with_autocommit(command, auto).unwrap();
+        next()
+    };
+    let sql = |text: &str, auto| match run(Command::GridQuery(text.into()), auto) {
+        Event::Finished(result) => result,
+        event => panic!("{text}: {event:?}"),
+    };
+    let table = format!("DBEAR_AUTO_{}", std::process::id());
+    let select = format!("SELECT id FROM {table} ORDER BY id");
+    let count = || other(&select).sets[0].rows.len();
+    let insert = |id| format!("INSERT INTO {table} VALUES ({id})");
+    sql(
+        &format!("CREATE TABLE {table} (id NUMBER PRIMARY KEY)"),
+        true,
+    );
+    assert!(!sql(&insert(1), true).notices.contains("Use COMMIT"));
+    sql(&format!("BEGIN {}; END;", insert(2)), true);
+    assert_eq!(count(), 2);
+
+    assert!(sql(&insert(3), false).notices.contains("Use COMMIT"));
+    sql(&insert(4), true);
+    assert_eq!(count(), 2);
+    sql("ROLLBACK", false);
+    sql(&format!("SAVEPOINT s; {}", insert(3)), true);
+    assert_eq!(count(), 2);
+    sql("ROLLBACK", true);
+
+    let failed = format!("{}; {}", insert(3), insert(1));
+    assert!(matches!(
+        run(Command::GridQuery(failed), true),
+        Event::Error(_)
+    ));
+    assert_eq!(count(), 2);
+    sql("ROLLBACK", true);
+
+    let target = sql(&select, false).grid.unwrap().unwrap();
+    let save = |id: i32, auto| {
+        run(
+            Command::SaveGrid(GridBatch {
+                target: target.clone(),
+                changes: vec![GridChange::Insert {
+                    values: vec![(0, Some(id.to_string()))],
+                }],
+            }),
+            auto,
+        )
+    };
+    assert!(matches!(save(1, false), Event::Error(_)));
+    assert!(matches!(
+        run(Command::CheckTransaction, false),
+        Event::TransactionOpen(false)
+    ));
+    assert!(matches!(save(3, false), Event::GridSaved(s) if s.in_transaction));
+    assert!(matches!(save(1, false), Event::Error(_)));
+    assert_eq!(sql(&select, false).sets[0].rows.len(), 3);
+    assert_eq!(count(), 2);
+    sql("ROLLBACK", false);
+    assert!(matches!(save(3, true), Event::GridSaved(s) if !s.in_transaction));
+    assert_eq!(count(), 3);
+    sql(&insert(4), false);
+    sql("COMMIT", false);
+    assert_eq!(count(), 4);
+    sql(&format!("DROP TABLE {table} PURGE"), true);
+}
 
 /// Exercise the very same catalog fragments on OCI/11g and the native driver.
 pub fn verify_fragments(mut run: impl FnMut(Command) -> Event, owner: &str, expected: &DbObject) {

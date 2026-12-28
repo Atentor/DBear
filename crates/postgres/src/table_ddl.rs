@@ -10,6 +10,7 @@ pub(super) async fn apply(
     table: &str,
     oid: u32,
     column: Option<(String, i32)>,
+    autocommit: bool,
 ) -> Event {
     let write = async {
         let name = format!("{}.{}", quote(schema), quote(table));
@@ -53,7 +54,7 @@ pub(super) async fn apply(
             .await
             .map_err(describe)
     };
-    match grid_save::transact(client, |_| write).await {
+    match grid_save::transact(client, autocommit, |_| write).await {
         Ok((result, _)) => Event::Finished(result),
         Err(SaveError::Rejected(message)) => Event::Error(message),
         Err(SaveError::Uncertain(message)) => Event::Disconnected(message),

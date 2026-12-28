@@ -598,6 +598,8 @@ impl ConnectionForm {
                                 .on_hover_text("Guarda a senha no Gerenciador de Credenciais do Windows após conectar. Testar não salva alterações.");
                                 ui.checkbox(&mut self.profile.production, "Produção")
                                     .on_hover_text("Destaca o perfil e pede confirmação antes de enviar SQL do editor.");
+                                ui.checkbox(&mut self.profile.autocommit, "Autocommit")
+                                    .on_hover_text("Confirma alterações automaticamente. Desmarque para controlar a transação com Commit e Rollback.");
                             });
                             if cfg!(windows) && self.saved_profile.is_some() && !self.remember_password {
                                 ui.colored_label(p.muted,"Ao conectar, a senha salva será removida.");
@@ -936,7 +938,7 @@ mod tests {
                     phase: egui::TouchPhase::Move,
                 },
             ]);
-            at_bottom = visible(&out, "Salvar perfil");
+            at_bottom = visible(&out, "Salvar perfil") && visible(&out, "Autocommit");
             assert!(visible(&out, message) && visible(&out, "Conectar"));
             out.drop_without_applying_deltas();
             if at_bottom {

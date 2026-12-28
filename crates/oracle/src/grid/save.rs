@@ -51,7 +51,8 @@ pub(crate) fn save_batch(
     if batch.changes.is_empty() || !batch.target.columns.iter().any(|c| c.key) {
         return Err("Lote sem alterações ou chave de edição.".into());
     }
-    let in_transaction = conn.transaction_open()?;
+    let existing = conn.transaction_open()?;
+    let in_transaction = existing || !op.autocommit;
     // Oracle replaces an older savepoint of the same name. Keep the identifier
     // short enough for Oracle 12 and unique even across repeated grid saves.
     let nonce = std::time::SystemTime::now()
@@ -59,7 +60,7 @@ pub(crate) fn save_batch(
         .unwrap_or_default()
         .as_nanos();
     let point = format!("dbear_{:x}", nonce as u64);
-    if in_transaction {
+    if existing {
         conn.execute_sql(&format!("SAVEPOINT {point}"))?;
     }
     let result = save(conn, &batch, op).and_then(|rows| {
@@ -81,7 +82,7 @@ pub(crate) fn save_batch(
         && !matches!(error, Failure::Uncertain(_))
     {
         op.undo_save();
-        let undo = if in_transaction {
+        let undo = if existing {
             conn.execute_sql(&format!("ROLLBACK TO SAVEPOINT {point}"))
         } else {
             conn.rollback_batch()

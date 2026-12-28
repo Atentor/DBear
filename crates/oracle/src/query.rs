@@ -1,5 +1,5 @@
 pub(crate) mod compile;
-use super::{Operation, Result, grid, values};
+use super::{Operation, Result, autocommit::SqlCommit, grid, values};
 use database::{
     Event, GridCursor, MAX_ROWS, QueryResult, ResultSet, oracle_sql::checked_statements,
 };
@@ -154,6 +154,7 @@ pub(super) fn run(
     } else {
         MAX_SCRIPT_BYTES
     };
+    let mut commit = SqlCommit::plan(op, &statements);
     let mut dml_pending = false;
     for (index, &sql) in statements.iter().enumerate() {
         op.check()?;
@@ -201,6 +202,10 @@ pub(super) fn run(
             }
         } else {
             let plsql = stmt.is_plsql();
+            if stmt.is_dml() || plsql {
+                commit.before_write(|| grid::transaction_open(conn))?;
+                op.check()?;
+            }
             if plsql {
                 conn.execute("BEGIN SYS.DBMS_OUTPUT.ENABLE(1000000); END;", &[])?;
                 op.check()?;
@@ -253,7 +258,8 @@ pub(super) fn run(
             }
         }
     }
-    if dml_pending {
+    let committed = commit.finish(op, || Ok(conn.commit()?))?;
+    if dml_pending && !committed {
         result
             .notices
             .push_str("Use COMMIT para confirmar as alterações ou ROLLBACK para desfazê-las.\n");

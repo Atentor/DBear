@@ -113,6 +113,7 @@ pub(super) async fn apply(
     client: &Client,
     batch: GridBatch,
     control: &Control,
+    autocommit: bool,
 ) -> Result<GridSaved, SaveError> {
     if batch.changes.is_empty() {
         return Err(SaveError::Rejected("Não há alterações para salvar.".into()));
@@ -132,7 +133,7 @@ pub(super) async fn apply(
         }
         control.finish(bounded_save(client, &batch, control, in_transaction).await)
     };
-    let (rows, in_transaction) = transact(client, write).await?;
+    let (rows, in_transaction) = transact(client, autocommit, write).await?;
     Ok(GridSaved {
         rows,
         in_transaction,
@@ -143,17 +144,23 @@ pub(super) async fn apply(
 /// committing or rolling back any changes made by the user before the save.
 pub(super) async fn transact<T, F: Future<Output = Result<T, String>>>(
     client: &Client,
+    autocommit: bool,
     write: impl FnOnce(bool) -> F,
 ) -> Result<(T, bool), SaveError> {
+    let open = transaction_open(client).await?;
+    if !open {
+        client.batch_execute("BEGIN").await.map_err(describe)?;
+    }
+    // In manual mode even the first batch belongs to a user transaction.
+    let in_transaction = open || !autocommit;
     // PostgreSQL stacks savepoints with identical names. Releasing our own
     // exposes a pre-existing one without altering the user's transaction.
-    let in_transaction = transaction_open(client).await?;
-    let start = if in_transaction {
-        "SAVEPOINT restgo_grid_save"
-    } else {
-        "BEGIN"
-    };
-    client.batch_execute(start).await.map_err(describe)?;
+    if in_transaction {
+        client
+            .batch_execute("SAVEPOINT restgo_grid_save")
+            .await
+            .map_err(describe)?;
+    }
     let finish = if in_transaction { RELEASE } else { "COMMIT" };
     let undo = if in_transaction { UNDO } else { "ROLLBACK" };
     let problem = match write(in_transaction).await {

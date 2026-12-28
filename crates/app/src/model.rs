@@ -105,6 +105,19 @@ impl Live {
             || self.designing.is_some()
     }
 
+    pub(crate) fn send_user(
+        &mut self,
+        tab: Id,
+        command: Command,
+        autocommit: bool,
+    ) -> Result<(), String> {
+        self.session.send_with_autocommit(command, autocommit)?;
+        // Include designer operations even when their successful response is
+        // consumed by a catalog refresh before normal tab handling.
+        self.activity.track(tab);
+        Ok(())
+    }
+
     pub fn refresh(&mut self) -> Result<(), String> {
         // Explicit DDL completion must see the editor's own transaction,
         // temporary state, SET ROLE, search_path and ALTER SESSION changes.
@@ -338,6 +351,7 @@ pub enum Dialog {
     SavingWorkspace(bool),
     ExitTransaction(String),
     ResolveTransaction(Id),
+    ConfirmTransaction(Id, TxRequest),
     Exit,
     ExitWithoutSaving(String),
 }
@@ -996,12 +1010,10 @@ impl App {
             return;
         };
         let conn = tab.connection;
-        let Some(live) = self
-            .connections
-            .iter_mut()
-            .find(|c| Some(c.id) == conn)
-            .and_then(|c| c.live.as_mut())
-        else {
+        let Some(connection) = self.connections.iter_mut().find(|c| Some(c.id) == conn) else {
+            return;
+        };
+        let Some(live) = &mut connection.live else {
             return;
         };
         let history = (tab.sql_tab() && sql.len() <= 256 * 1024).then(|| sql.clone());
@@ -1014,7 +1026,13 @@ impl App {
             Some(o) if o.data_page() => Command::TableData(sql),
             Some(_) => Command::Execute(sql),
         };
-        if let Err(e) = live.session.send(command) {
+        let sent = if tab.sql_tab() {
+            live.send_user(tab_id, command, connection.profile.autocommit)
+        } else {
+            // Object inspectors use GridQuery and Execute for internal reads too.
+            live.session.send(command)
+        };
+        if let Err(e) = sent {
             tab.output = Output::Error(e);
             return;
         }
@@ -1262,7 +1280,14 @@ impl App {
                 if let Some(request) = live.activity.pending.take() {
                     if let Err(error) = live.transaction_response(request, &event) {
                         if request != TxRequest::Inspect {
-                            self.dialog = None;
+                            if matches!(self.dialog, Some(Dialog::CheckingExit(_))) {
+                                self.dialog = None;
+                            }
+                            // A deferred constraint can fail at COMMIT and leave
+                            // the session idle. Never retry the write itself.
+                            if matches!(event, Event::Error(_)) {
+                                live.activity.inspect_after_refresh = true;
+                            }
                             self.notice = Some(format!(
                                 "{} · Confira o resultado no servidor antes de repetir a operação. {error}",
                                 conn.profile.name
@@ -1275,6 +1300,14 @@ impl App {
                                 conn.profile.name
                             )));
                         }
+                    } else if request != TxRequest::Inspect {
+                        let message = if request == TxRequest::Commit {
+                            "Transação confirmada."
+                        } else {
+                            "Transação revertida. Atualize o catálogo e os dados exibidos."
+                        };
+                        self.confirmation =
+                            Some((format!("{} · {message}", conn.profile.name), Instant::now()));
                     }
                     if !matches!(event, Event::Disconnected(_)) {
                         continue;
@@ -1309,13 +1342,10 @@ impl App {
                     .take()
                     .and_then(|id| self.tabs.iter_mut().find(|t| t.id == id));
                 if let Some(t) = &tab
-                    && (t.sql_tab() || t.saving.is_some() || matches!(event, Event::Error(_)))
+                    && (t.sql_tab() && t.fetch.is_some() || matches!(event, Event::Error(_)))
                     && !matches!(event, Event::Disconnected(_))
                 {
-                    if !live.activity.tabs.contains(&t.id) {
-                        live.activity.tabs.push(t.id);
-                    }
-                    live.activity.inspect_after_refresh = true;
+                    live.activity.track(t.id);
                 }
                 if tab
                     .as_ref()
@@ -1504,7 +1534,7 @@ impl App {
                 && let Some(Ok(target)) = &result.grid
                 && let Some(batch) = tab.grid.batch(&result.sets[tab.set], target)
             {
-                match live.session.send(Command::SaveGrid(batch)) {
+                match live.send_user(tab.id, Command::SaveGrid(batch), conn.profile.autocommit) {
                     Ok(()) => {
                         live.running = Some(tab.id);
                         tab.saving = Some(Saving::Sent);

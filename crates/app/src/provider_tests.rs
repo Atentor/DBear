@@ -49,6 +49,193 @@ fn result(tab: &Tab) -> &QueryResult {
     }
 }
 
+fn click_label(app: &mut App, label: &str) {
+    use egui::{Event, PointerButton, RawInput, Rect, Shape, vec2};
+    let ctx = app.ctx.clone();
+    let screen = Rect::from_min_size(Default::default(), vec2(800., 550.));
+    let render = |app: &mut App, events| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| app.shell(ui),
+        )
+    };
+    render(app, vec![]).drop_without_applying_deltas();
+    let output = render(app, vec![]);
+    let pos = output
+        .shapes
+        .iter()
+        .find_map(|shape| {
+            let Shape::Text(text) = &shape.shape else {
+                return None;
+            };
+            let rect = Rect::from_min_size(text.pos, text.galley.size());
+            (text.galley.text() == label && shape.clip_rect.intersect(screen).contains_rect(rect))
+                .then(|| rect.center())
+        })
+        .unwrap_or_else(|| panic!("Control outside the small window: {label}"));
+    output.drop_without_applying_deltas();
+    let mut events = vec![Event::PointerMoved(pos)];
+    for pressed in [true, false] {
+        events.push(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        });
+    }
+    render(app, events).drop_without_applying_deltas();
+}
+
+#[test]
+fn autocommit_switch_follows_the_active_tab_and_locks_while_busy_or_in_transaction() {
+    static SAVED: std::sync::Mutex<Vec<Profile>> = std::sync::Mutex::new(Vec::new());
+    let mut app = App::new(
+        &egui::Context::default(),
+        Ok(Settings {
+            profiles: vec![
+                Profile::default(),
+                Profile {
+                    production: true,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }),
+    );
+    app.settings_writer = Some(|settings| {
+        SAVED.lock().unwrap().clone_from(&settings.profiles);
+        Ok(())
+    });
+    app.connections[1].connecting = Some(Session::with_catalog(Default::default()));
+    app.poll();
+    app.new_tab(None, String::new(), Some(1));
+    app.selected = Some(0);
+    click_label(&mut app, "Autocommit");
+    assert!(app.connections[0].profile.autocommit);
+    assert!(!app.connections[1].profile.autocommit);
+    let start = Instant::now();
+    while app.writing_preferences() {
+        app.poll();
+        assert!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let profiles = std::mem::take(&mut *SAVED.lock().unwrap());
+    assert_eq!(profiles.len(), 2);
+    assert!(profiles[0].autocommit && !profiles[1].autocommit);
+    app.new_tab(None, String::new(), Some(1));
+    app.tab_mut().unwrap().saving = Some(Saving::Waiting);
+    click_label(&mut app, "Autocommit");
+    assert!(!app.connections[1].profile.autocommit);
+    app.tab_mut().unwrap().saving = None;
+    for state in [
+        Transaction::Open,
+        Transaction::Aborted,
+        Transaction::Unknown,
+    ] {
+        app.connections[1]
+            .live
+            .as_mut()
+            .unwrap()
+            .activity
+            .transaction = state;
+        click_label(&mut app, "Autocommit");
+        assert!(!app.connections[1].profile.autocommit);
+        if state == Transaction::Aborted {
+            click_label(&mut app, "Commit");
+            assert!(app.dialog.is_none());
+        }
+    }
+    app.connections[1]
+        .live
+        .as_mut()
+        .unwrap()
+        .activity
+        .transaction = Transaction::Idle;
+    app.connections[1].saved = false;
+    click_label(&mut app, "Autocommit");
+    assert!(app.connections[1].profile.autocommit);
+    assert!(!app.writing_preferences());
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
+fn postgres_status_controls_resolve_manual_work_across_tabs_without_exiting() {
+    let var = |k| env::var(k).unwrap();
+    assert_eq!(var("PGHOST"), "127.0.0.1");
+    assert_eq!(var("PGSSLMODE"), "disable");
+    let profile = Profile {
+        name: "Transações".into(),
+        host: var("PGHOST"),
+        port: var("PGPORT").parse().unwrap(),
+        database: var("PGDATABASE"),
+        user: var("PGUSER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    let mut app = App::new(
+        &egui::Context::default(),
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    app.connections[0].saved = false;
+    app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
+    let run = |app: &mut App, sql: &str, script| {
+        app.new_tab(None, sql.into(), Some(0));
+        app.execute(script);
+        wait(app);
+        result(app.tab().unwrap());
+    };
+    let state = |app: &App| {
+        app.connections[0]
+            .live
+            .as_ref()
+            .unwrap()
+            .activity
+            .transaction
+    };
+    run(
+        &mut app,
+        "CREATE TEMP TABLE tx_test(id int PRIMARY KEY)",
+        true,
+    );
+    assert_eq!(state(&app), Transaction::Idle);
+    click_label(&mut app, "Autocommit");
+    run(&mut app, "INSERT INTO tx_test VALUES(1)", false);
+    run(&mut app, "SELECT * FROM tx_test", false);
+    assert_eq!(state(&app), Transaction::Open);
+    assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 1);
+    click_label(&mut app, "Commit");
+    click_label(&mut app, "Confirmar (COMMIT)");
+    wait(&mut app);
+    assert!(app.dialog.is_none() && !app.exit);
+    assert_eq!(state(&app), Transaction::Idle);
+    assert!(!app.connections[0].profile.autocommit);
+    run(&mut app, "INSERT INTO tx_test VALUES(2)", true);
+    assert_eq!(state(&app), Transaction::Open);
+    app.new_tab(None, "SELECT 1/0".into(), Some(0));
+    app.execute(false);
+    wait(&mut app);
+    assert_eq!(state(&app), Transaction::Aborted);
+    click_label(&mut app, "Rollback");
+    click_label(&mut app, "Reverter");
+    wait(&mut app);
+    assert!(app.dialog.is_none() && !app.exit);
+    assert_eq!(state(&app), Transaction::Idle);
+    click_label(&mut app, "Autocommit");
+    run(&mut app, "SELECT * FROM tx_test", false);
+    assert_eq!(
+        result(app.tab().unwrap()).sets[0].rows,
+        [vec![Some("1".into())]]
+    );
+    assert_eq!(state(&app), Transaction::Idle);
+}
+
 #[test]
 #[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
 fn postgres_editor_guards_writes_and_exit() {

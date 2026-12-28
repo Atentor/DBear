@@ -1,4 +1,5 @@
 //! DBear Oracle Database provider. Each session owns a dedicated worker thread.
+mod autocommit;
 mod catalog;
 mod connect;
 mod dictionary;
@@ -119,6 +120,7 @@ struct Target {
 
 #[derive(Default)]
 struct Operation {
+    autocommit: bool,
     cancelled: AtomicBool,
     cancel_issue: OnceLock<String>,
     saving: Option<Mutex<interrupt::SavePhase>>,
@@ -246,6 +248,17 @@ impl Session {
     }
 
     pub fn send(&self, command: Command) -> std::result::Result<(), String> {
+        // Internal callers manage their own SQL transactions. A raw grid save
+        // retains its historical behavior of committing a standalone batch.
+        let autocommit = matches!(command, Command::SaveGrid(_));
+        self.send_with_autocommit(command, autocommit)
+    }
+
+    pub fn send_with_autocommit(
+        &self,
+        command: Command,
+        autocommit: bool,
+    ) -> std::result::Result<(), String> {
         match self.state.get() {
             State::Connecting => return Err("A conexão ainda está em andamento.".into()),
             State::Closed => return Err("A conexão foi encerrada.".into()),
@@ -271,6 +284,11 @@ impl Session {
         // Saves check cancellation between rows and before commit. Never send a
         // network break while a rollback or commit is in progress.
         let op = Arc::new(Operation {
+            autocommit: autocommit
+                && matches!(
+                    command,
+                    Command::GridQuery(_) | Command::Execute(_) | Command::SaveGrid(_)
+                ),
             interruptible: !matches!(command, Command::SaveGrid(_) | Command::ControlSession(..)),
             saving: matches!(command, Command::SaveGrid(_)).then(Mutex::default),
             ..Default::default()
@@ -371,6 +389,13 @@ impl database::DatabaseProvider for Provider {
 impl DatabaseSession for Session {
     fn send(&self, command: Command) -> std::result::Result<(), String> {
         Session::send(self, command)
+    }
+    fn send_with_autocommit(
+        &self,
+        command: Command,
+        autocommit: bool,
+    ) -> std::result::Result<(), String> {
+        Session::send_with_autocommit(self, command, autocommit)
     }
     fn try_recv(&self) -> Option<Event> {
         Session::try_recv(self)

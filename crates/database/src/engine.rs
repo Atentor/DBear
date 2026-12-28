@@ -163,7 +163,10 @@ pub struct OperationStatus {
 /// Non-blocking, single-owner UI endpoint. Each provider owns the connection,
 /// its transaction and all cursors on a worker outside the rendering thread.
 pub trait DatabaseSession {
+    /// Internal operations and explicit transaction control use the provider directly.
     fn send(&self, command: Command) -> Result<(), String>;
+    /// Apply the editor's transaction mode to this submission on the same session.
+    fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String>;
     fn try_recv(&self) -> Option<Event>;
     fn cancel(&self);
     fn operation_status(&self) -> Option<OperationStatus> {

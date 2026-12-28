@@ -115,6 +115,22 @@ mod tests {
     }
 
     #[test]
+    fn autocommit_defaults_on_and_round_trips_per_profile() {
+        let old = r#"{"name":"Local","host":"db","port":5432,"database":"a","user":"dev","tls":"Disable"}"#;
+        let mut profile: Profile = serde_json::from_str(old).unwrap();
+        assert!(profile.autocommit && Profile::default().autocommit);
+        profile.autocommit = false;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let settings = Settings {
+            profiles: vec![profile, Profile::default()],
+            ..Default::default()
+        };
+        settings.write(&path).unwrap();
+        assert_eq!(Settings::read(&path).unwrap().profiles, settings.profiles);
+    }
+
+    #[test]
     fn profile_round_trip_without_password() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");

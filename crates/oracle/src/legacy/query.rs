@@ -1,6 +1,6 @@
 //! OCI executes each statement once and keeps an owned result set for later fetches.
 use super::{Operation, grid, values};
-use crate::{Failure, Result};
+use crate::{Failure, Result, autocommit::SqlCommit};
 use database::{
     Event, GridCursor, MAX_ROWS, QueryResult, ResultSet, oracle_sql::checked_statements,
 };
@@ -241,6 +241,7 @@ pub(super) fn run(
     let paged = single && mode == Mode::Editor;
     let mut remaining = if single { QUERY_BYTES } else { SCRIPT_BYTES };
     let mut result = QueryResult::default();
+    let mut commit = SqlCommit::plan(op, &statements);
     let mut dml_pending = false;
     for (i, &sql) in statements.iter().enumerate() {
         op.check()?;
@@ -250,6 +251,10 @@ pub(super) fn run(
             .exclude_from_cache()
             .build()?;
         if !stmt.is_query() {
+            if stmt.is_dml() || stmt.is_plsql() {
+                commit.before_write(|| super::transaction_open(conn))?;
+                op.check()?;
+            }
             if stmt.is_dml() {
                 dml_pending = true;
             } else if stmt.is_ddl()
@@ -304,7 +309,8 @@ pub(super) fn run(
             End::More => result.truncated |= rows.next().transpose()?.is_some(),
         }
     }
-    if dml_pending {
+    let committed = commit.finish(op, || Ok(conn.commit()?))?;
+    if dml_pending && !committed {
         result
             .notices
             .push_str("Use COMMIT para confirmar as alterações ou ROLLBACK para desfazê-las.\n");

@@ -44,6 +44,19 @@ impl Worker {
         self.session.try_recv().unwrap()
     }
 
+    fn submit(&self, command: Command, autocommit: bool) -> Event {
+        database::DatabaseSession::send_with_autocommit(&self.session, command, autocommit)
+            .unwrap();
+        self.next()
+    }
+
+    fn manual(&self, command: Command) -> QueryResult {
+        match self.submit(command, false) {
+            Event::Finished(result) => result,
+            event => panic!("expected manual query results, got {event:?}"),
+        }
+    }
+
     fn query(&self, command: Command) -> QueryResult {
         self.session.send(command).unwrap();
         match self.next() {
@@ -85,6 +98,120 @@ impl Worker {
 
 fn cell(value: &str) -> Option<String> {
     Some(value.to_owned())
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with two connections"]
+fn manual_sql_stays_private_until_commit_and_restarts_after_rollback() {
+    assert_eq!(env::var("PGHOST").unwrap(), "127.0.0.1");
+    let db = Worker::connect();
+    let other = Worker::connect();
+    let table = format!("public.dbear_manual_sql_{}", std::process::id());
+    db.execute(&format!("CREATE TABLE {table} (id int PRIMARY KEY)"));
+    let insert = |n| Command::GridQuery(format!("INSERT INTO {table} VALUES ({n})"));
+    let count = |worker: &Worker| {
+        worker
+            .execute(&format!("SELECT count(*) FROM {table}"))
+            .sets[0]
+            .rows[0][0]
+            .clone()
+    };
+    let state = || db.submit(Command::CheckTransaction, false);
+    assert!(matches!(db.submit(insert(1), true), Event::Finished(_)));
+    assert_eq!(count(&other), cell("1"));
+    db.manual(Command::TableData(format!("SELECT * FROM {table}")));
+    assert!(matches!(state(), Event::TransactionOpen(false)));
+
+    db.manual(insert(2));
+    assert!(matches!(state(), Event::TransactionOpen(true)));
+    assert_eq!(count(&other), cell("1"));
+    db.manual(Command::GridQuery("SAVEPOINT kept".into()));
+    assert!(matches!(db.submit(insert(2), false), Event::Error(e) if e.contains("23505")));
+    assert!(matches!(state(), Event::TransactionAborted));
+    db.manual(Command::GridQuery("-- repair\nROLLBACK TO kept".into()));
+    assert_eq!(count(&db), cell("2"));
+    db.manual(Command::GridQuery("COMMIT".into()));
+    assert!(matches!(state(), Event::TransactionOpen(false)));
+    assert_eq!(count(&other), cell("2"));
+
+    db.manual(Command::GridScript(format!(
+        "INSERT INTO {table} VALUES (3); DELETE FROM {table} WHERE id=1"
+    )));
+    assert!(matches!(state(), Event::TransactionOpen(true)));
+    db.execute("ROLLBACK");
+    assert_eq!(
+        db.execute(&format!("SELECT * FROM {table} ORDER BY id"))
+            .sets[0]
+            .rows,
+        [vec![cell("1")], vec![cell("2")]]
+    );
+
+    // Explicit options must survive and ROLLBACK must reach an aborted session.
+    db.manual(Command::GridQuery("/* user */ BEGIN READ ONLY".into()));
+    assert!(matches!(db.submit(insert(4), false), Event::Error(e) if e.contains("25006")));
+    db.manual(Command::GridScript("ROLLBACK".into()));
+    assert!(matches!(state(), Event::TransactionOpen(false)));
+    let result = db.manual(Command::GridQuery("SELECT generate_series(1, 200)".into()));
+    assert!(result.cursor.is_some());
+    assert!(matches!(state(), Event::TransactionOpen(true)));
+    drop(result);
+    db.manual(insert(5));
+    assert_eq!(count(&other), cell("2"));
+    db.execute("ROLLBACK");
+    db.execute(&format!("DROP TABLE {table}"));
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn first_manual_grid_save_and_designer_changes_are_reversible() {
+    let db = Worker::connect();
+    db.execute("CREATE TEMP TABLE manual_edits(id int PRIMARY KEY)");
+    let (target, _) = db.editable("SELECT id FROM manual_edits");
+    let save = || {
+        Command::SaveGrid(GridBatch {
+            target: target.clone(),
+            changes: vec![GridChange::Insert {
+                values: vec![(0, cell("1"))],
+            }],
+        })
+    };
+    let rows = || db.execute("SELECT * FROM manual_edits").sets[0].rows.len();
+    assert!(matches!(db.submit(save(), false), Event::GridSaved(saved) if saved.in_transaction));
+    assert!(matches!(db.submit(save(), false), Event::Error(_)));
+    assert_eq!(rows(), 1);
+    db.execute("ROLLBACK");
+    assert_eq!(rows(), 0);
+    for command in [
+        Command::ApplyDdl("ALTER TABLE manual_edits ADD COLUMN extra int".into()),
+        Command::ApplyTableDdl {
+            sql: "ALTER TABLE manual_edits ADD COLUMN extra int".into(),
+            schema: target.schema.clone(),
+            table: target.table.clone(),
+            oid: target.oid,
+            column: None,
+        },
+    ] {
+        db.manual(command);
+        assert_eq!(
+            db.execute("SELECT * FROM manual_edits").sets[0]
+                .columns
+                .len(),
+            2
+        );
+        db.execute("ROLLBACK");
+        assert_eq!(
+            db.execute("SELECT * FROM manual_edits").sets[0]
+                .columns
+                .len(),
+            1
+        );
+    }
+    assert!(matches!(db.submit(save(), true), Event::GridSaved(saved) if !saved.in_transaction));
+    assert!(matches!(
+        db.submit(Command::CheckTransaction, true),
+        Event::TransactionOpen(false)
+    ));
+    assert_eq!(rows(), 1);
 }
 
 #[test]

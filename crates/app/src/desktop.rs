@@ -8,7 +8,88 @@ use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
 const HEADER_HEIGHT: f32 = 42.;
-const STATUS_HEIGHT: f32 = 24.;
+const STATUS_HEIGHT: f32 = 32.;
+
+fn transaction_buttons(ui: &mut Ui, state: Transaction, ready: bool) -> Option<TxRequest> {
+    let p = palette(ui);
+    let mut clicked = None;
+    ui.add_space(4.);
+    let mut button = |request, label: &str, icon, color: egui::Color32, hint: &str| {
+        let enabled = ready && state.allows(request);
+        let font = bold(13.);
+        let width = ui
+            .painter()
+            .layout_no_wrap(label.into(), font.clone(), p.text)
+            .size()
+            .x;
+        let response = ui.add_enabled(
+            enabled,
+            egui::Button::new("")
+                .frame(false)
+                .min_size(vec2(width + 40., 24.)),
+        );
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+        let rect = response.rect;
+        let active = response.hovered() || response.has_focus();
+        let (fill, ink) = if !enabled {
+            (color.gamma_multiply(0.09), p.muted)
+        } else if response.is_pointer_button_down_on() {
+            (color.gamma_multiply(0.76), egui::Color32::WHITE)
+        } else if active {
+            (
+                color.lerp_to_gamma(egui::Color32::BLACK, 0.16),
+                egui::Color32::WHITE,
+            )
+        } else {
+            (color, egui::Color32::WHITE)
+        };
+        ui.painter().rect_filled(rect, 5., fill);
+        if response.has_focus() {
+            ui.painter()
+                .rect_stroke(rect.expand(1.), 6., (1., p.text), egui::StrokeKind::Outside);
+        }
+        glyph(ui, rect.left_center() + vec2(16., 0.), icon, 15., ink);
+        ui.painter().text(
+            rect.left_center() + vec2(29., 0.),
+            egui::Align2::LEFT_CENTER,
+            label,
+            font,
+            ink,
+        );
+        if response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(hint)
+            .clicked()
+        {
+            clicked = Some(request);
+        }
+    };
+    if state == Transaction::Unknown {
+        button(
+            TxRequest::Inspect,
+            "Verificar",
+            Icon::RefreshCw,
+            p.primary,
+            "Consultar novamente o estado da transação.",
+        );
+    } else {
+        button(
+            TxRequest::Commit,
+            "Commit",
+            Icon::Check,
+            p.primary,
+            "Confirmar as alterações de todas as abas desta conexão.",
+        );
+        button(
+            TxRequest::Rollback,
+            "Rollback",
+            Icon::Undo2,
+            egui::Color32::from_rgb(185, 48, 66),
+            "Reverter toda a transação desta conexão.",
+        );
+    }
+    clicked
+}
 
 /// Treat a discrete wheel notch as a complete movement in this frame.
 /// egui otherwise interpolates line deltas across many repaints. Marking
@@ -179,6 +260,7 @@ impl App {
                     Dialog::CheckingExit(_)
                         | Dialog::ExitTransaction(_)
                         | Dialog::ResolveTransaction(_)
+                        | Dialog::ConfirmTransaction(..)
                 )
             )
         {
@@ -271,9 +353,15 @@ impl App {
     }
 
     pub(crate) fn resolve_transaction(&mut self, id: Id, request: TxRequest) {
-        if !matches!(self.dialog, Some(Dialog::ResolveTransaction(target)) if target == id) {
-            return;
-        }
+        let exiting = match self.dialog {
+            Some(Dialog::ResolveTransaction(target)) if target == id => true,
+            Some(Dialog::ConfirmTransaction(target, action))
+                if target == id && action == request =>
+            {
+                false
+            }
+            _ => return,
+        };
         self.dialog = None;
         let Some(live) = self
             .connections
@@ -285,7 +373,10 @@ impl App {
             return;
         };
         match live.transaction_request(request) {
-            Ok(()) => self.dialog = Some(Dialog::CheckingExit(std::time::Instant::now())),
+            Ok(()) if exiting => {
+                self.dialog = Some(Dialog::CheckingExit(std::time::Instant::now()))
+            }
+            Ok(()) => self.confirmation = None,
             Err(error) => self.notice = Some(error),
         }
     }
@@ -436,12 +527,31 @@ impl App {
 
     fn status(&mut self, ui: &mut Ui) {
         let p = palette(ui);
+        let mut change = None;
+        let mut transaction = None;
         bar(ui, STATUS_HEIGHT, 10., p.subtle, |ui| {
             let label = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).color(p.muted).size(12.));
             let conn = self.connection(self.tab().map_or(self.selected, |t| t.connection));
             let production = conn.is_some_and(|c| c.profile.production);
             if production {
                 ui.label(RichText::new("PRODUÇÃO").size(12.).color(p.danger).strong());
+                ui::spacer(ui);
+            }
+            if let Some(c) = conn {
+                let mut enabled = c.profile.autocommit;
+                let label = RichText::new("Autocommit").size(12.).color(if enabled {
+                    p.text
+                } else {
+                    p.warning
+                });
+                let checkbox = egui::Checkbox::new(&mut enabled, label);
+                if ui.add_enabled(self.can_change_autocommit(c), checkbox)
+                    .on_hover_text(format!("{} · Desmarque para controlar a transação de todas as abas com Commit e Rollback.", c.profile.name))
+                    .on_disabled_hover_text("Aguarde o término da operação e finalize a transação antes de mudar o autocommit.")
+                    .changed()
+                {
+                    change = Some((c.id, enabled));
+                }
                 ui::spacer(ui);
             }
             let (r, _) = ui.allocate_exact_size(vec2(12., 12.), Sense::hover());
@@ -461,23 +571,37 @@ impl App {
                 ui.label(RichText::new(state.label()).size(12.).color(color)).on_hover_text(
                     format!("Sessão {} de {} · As abas SQL deste perfil compartilham a mesma transação.", state.number, c.profile.name)
                 );
+                if state.transaction != Transaction::Idle || !c.profile.autocommit {
+                    transaction =
+                        transaction_buttons(ui, state.transaction, self.transaction_ready(c))
+                            .map(|request| (c.id, request));
+                }
                 ui::spacer(ui);
                 let compact = ui.available_width() < 680.;
-                label(
-                    ui,
-                    &if compact {
-                        profile_driver(&c.profile).to_string()
-                    } else {
-                        format!("{} {}", profile_driver(&c.profile), l.info.version)
-                    },
-                );
-                ui::spacer(ui);
+                if ui.available_width() >= 470. {
+                    label(
+                        ui,
+                        &if compact {
+                            profile_driver(&c.profile).to_string()
+                        } else {
+                            format!("{} {}", profile_driver(&c.profile), l.info.version)
+                        },
+                    );
+                    ui::spacer(ui);
+                }
                 let db = if c.profile.engine == database::Engine::Oracle && c.profile.oracle_sid {
                     format!("{} @ SID {}", l.info.user, l.info.database)
                 } else {
                     format!("{} @ {}", l.info.user, l.info.database)
                 };
-                label(ui, &short(&db, if compact { 20 } else { 34 })).on_hover_text(db);
+                let limit = if ui.available_width() < 370. {
+                    12
+                } else if compact {
+                    20
+                } else {
+                    34
+                };
+                label(ui, &short(&db, limit)).on_hover_text(db);
                 ui::spacer(ui);
                 match c.profile.tls {
                     TlsMode::VerifyFull => {
@@ -520,15 +644,17 @@ impl App {
                 if ui.available_width() < 100. {
                     return;
                 }
-                let time = milliseconds(l.info.connect_elapsed);
-                let time = if ui.available_width() > 325. {
-                    format!("Conexão {time}")
-                } else {
-                    time
-                };
-                label(ui, &time).on_hover_text(
-                    "Tempo para conectar ao servidor, sem o carregamento do catálogo.",
-                );
+                if ui.available_width() >= 250. {
+                    let time = milliseconds(l.info.connect_elapsed);
+                    let time = if ui.available_width() > 325. {
+                        format!("Conexão {time}")
+                    } else {
+                        time
+                    };
+                    label(ui, &time).on_hover_text(
+                        "Tempo para conectar ao servidor, sem o carregamento do catálogo.",
+                    );
+                }
                 if ui.available_width() > 420. {
                     ui::spacer(ui);
                     if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
@@ -553,10 +679,12 @@ impl App {
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 if let Some(updater) = &mut self.updater {
                     updater.status(ui);
-                    if ui.available_width() < 180. {
-                        return;
+                    if ui.available_width() >= 195. {
+                        ui::spacer(ui);
                     }
-                    ui::spacer(ui);
+                }
+                if ui.available_width() < 180. {
+                    return;
                 }
                 if let Some(design) = self.tab().and_then(|tab| tab.design.as_ref()) {
                     label(ui, design.title());
@@ -580,6 +708,23 @@ impl App {
                 }
             });
         });
+        if let Some((id, enabled)) = change {
+            self.set_autocommit(id, enabled);
+        }
+        if let Some((id, request)) = transaction {
+            if request == TxRequest::Inspect {
+                if let Some(live) = self
+                    .connections
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .and_then(|c| c.live.as_mut())
+                {
+                    self.notice = live.transaction_request(request).err();
+                }
+            } else {
+                self.dialog = Some(Dialog::ConfirmTransaction(id, request));
+            }
+        }
     }
 
     fn navigator(&mut self, ui: &mut Ui) {
@@ -973,8 +1118,12 @@ impl App {
                 self.export_dialog(ctx);
                 return;
             }
-            Dialog::ResolveTransaction(id) => {
+            Dialog::ResolveTransaction(id) | Dialog::ConfirmTransaction(id, _) => {
                 let id = *id;
+                let requested = match dialog {
+                    Dialog::ConfirmTransaction(_, request) => Some(*request),
+                    _ => None,
+                };
                 let Some(c) = self.connection(Some(id)).filter(|c| c.live.is_some()) else {
                     self.dialog = None;
                     return;
@@ -984,10 +1133,15 @@ impl App {
                 let mut choice = None;
                 let modal = ui::dialog(
                     ctx,
-                    egui::Id::unique(("transaction-exit", id)),
+                    egui::Id::unique(("transaction-confirm", id)),
                     510.,
                     |ui| {
-                        ui.label(RichText::new(state.label()).font(bold(20.)));
+                        let title = match requested {
+                            Some(TxRequest::Commit) => "Confirmar a transação?",
+                            Some(TxRequest::Rollback) => "Reverter a transação?",
+                            _ => state.label(),
+                        };
+                        ui.label(RichText::new(title).font(bold(20.)));
                         if profile.production {
                             ui.colored_label(palette(ui).danger, "PRODUÇÃO");
                         }
@@ -1003,6 +1157,9 @@ impl App {
                         if state.transaction == Transaction::Aborted {
                             ui.label("A transação falhou. Volte ao editor para recuperar um ponto de salvamento ou reverta a transação inteira.");
                         }
+                        if requested == Some(TxRequest::Rollback) {
+                            ui.label("Após reverter, atualize o catálogo e recarregue os dados exibidos.");
+                        }
                         ScrollArea::vertical().max_height(100.).show(ui, |ui| {
                             for tab in self.tabs.iter().filter(|t| state.tabs.contains(&t.id)) {
                                 ui.label(format!("• {}", tab.name));
@@ -1014,14 +1171,17 @@ impl App {
                                 ui.close();
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if state.transaction == Transaction::Open
+                                if state.transaction.allows(TxRequest::Commit)
+                                    && requested != Some(TxRequest::Rollback)
                                     && action(ui, Icon::Check, "Confirmar (COMMIT)", Kind::Primary)
                                         .clicked()
                                 {
                                     choice = Some(TxRequest::Commit);
                                 }
-                                if action(ui, Icon::AlertTriangle, "Reverter", Kind::Danger)
-                                    .clicked()
+                                if state.transaction.allows(TxRequest::Rollback)
+                                    && requested != Some(TxRequest::Commit)
+                                    && action(ui, Icon::AlertTriangle, "Reverter", Kind::Danger)
+                                        .clicked()
                                 {
                                     choice = Some(TxRequest::Rollback);
                                 }
@@ -1101,8 +1261,13 @@ impl App {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(format!(
-                                    "{}  ·  {}@{}:{} / {}",
-                                    p.name, p.user, p.host, p.port, p.database
+                                    "{}  ·  {}@{}:{} / {}  ·  Autocommit {}",
+                                    p.name,
+                                    p.user,
+                                    p.host,
+                                    p.port,
+                                    p.database,
+                                    if p.autocommit { "ligado" } else { "desligado" }
                                 ))
                                 .strong(),
                             );

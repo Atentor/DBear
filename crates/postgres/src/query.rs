@@ -1,4 +1,7 @@
-use database::{MAX_ROWS, QueryResult, ResultSet};
+use database::{
+    Command, MAX_ROWS, QueryResult, ResultSet,
+    postgres_sql::{Kind, tokens},
+};
 use futures_util::TryStreamExt;
 use sqlparser::{
     ast::{Expr, Query, Select, SetExpr, Statement, Value, Visit, Visitor},
@@ -11,6 +14,37 @@ use tokio_postgres::{Client, Error, SimpleQueryMessage};
 
 const MAX_SETS: usize = 100;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+/// In manual mode, leave the user's BEGIN options intact and let ROLLBACK
+/// reach the server even when an aborted transaction rejects the usual probe.
+/// Never split or rewrite the script.
+pub(super) fn needs_transaction(command: &Command, notices: &mut String) -> bool {
+    let sql = match command {
+        Command::Execute(sql) | Command::GridQuery(sql) | Command::GridScript(sql) => sql,
+        Command::ApplyDdl(_) => return true,
+        // Grid saves and table DDL have their own savepoint guard.
+        _ => return false,
+    };
+    let mut tokens = tokens(sql)
+        .filter(|(kind, _)| !matches!(kind, Kind::Space | Kind::Comment))
+        .map(|(_, value)| value)
+        .skip_while(|&value| value == ";")
+        .peekable();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    let explicit = ["BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT"]
+        .iter()
+        .any(|keyword| first.eq_ignore_ascii_case(keyword))
+        || (first.eq_ignore_ascii_case("PREPARE")
+            && tokens
+                .peek()
+                .is_some_and(|word| word.eq_ignore_ascii_case("TRANSACTION")));
+    if explicit && tokens.any(|t| t == ";") && tokens.any(|t| t != ";") {
+        notices.push_str("O script controla a transação. Após COMMIT ou ROLLBACK, use BEGIN para manter as próximas alterações do script pendentes.\n");
+    }
+    !explicit
+}
 
 pub(super) fn single_query(sql: &str) -> Option<Box<Query>> {
     // Bound the work on the session thread, including long left-associative
@@ -193,6 +227,50 @@ pub(super) async fn run(client: &Client, sql: &str, mode: Mode) -> Result<QueryR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_mode_leaves_explicit_controls_and_utility_commands_alone() {
+        let mut notices = String::new();
+        for sql in [
+            " ; /* leading /* nested */ comment */ bEgIn READ ONLY;",
+            " -- abc\rSTART TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "END WORK",
+            "ABORT",
+            "PREPARE /* 2PC */ TRANSACTION 'example'",
+            "COMMIT AND CHAIN; -- done",
+            "ROLLBACK TO SAVEPOINT x;",
+            "ROLLBACK PREPARED 'example'",
+            "; ; -- empty",
+        ] {
+            assert!(
+                !needs_transaction(&Command::GridQuery(sql.into()), &mut notices),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT 'COMMIT'",
+            "DO $$ BEGIN NULL; END; $$",
+            "SAVEPOINT x",
+            "PREPARE change AS INSERT INTO t VALUES (1)",
+            "UPDATE t SET n = 2; DELETE FROM t",
+        ] {
+            assert!(
+                needs_transaction(&Command::GridScript(sql.into()), &mut notices),
+                "{sql}"
+            );
+        }
+        for command in [
+            Command::TableData("SELECT 1".into()),
+            Command::CheckTransaction,
+            Command::LoadCatalog,
+        ] {
+            assert!(!needs_transaction(&command, &mut notices));
+        }
+        assert!(notices.is_empty());
+        let command = Command::GridScript("COMMIT; /* next */ INSERT INTO t VALUES(1)".into());
+        assert!(!needs_transaction(&command, &mut notices));
+        assert!(notices.contains("BEGIN"));
+    }
 
     #[test]
     fn preserves_empty_sets_nulls_and_duplicate_column_names() {
