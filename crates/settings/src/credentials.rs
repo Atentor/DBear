@@ -23,23 +23,29 @@ mod native {
             profile.tls,
             &profile.ca_file,
         );
-        // Keep the exact v1 bytes for PostgreSQL and native Oracle services.
-        // A matching name on a SID or use of a different OCI client is a
-        // separate login destination, even when the TCP address is identical.
+        // Keep the exact v1/v2 bytes for existing credentials. Opting into 10G
+        // must never make a password saved under a stricter policy available.
         let extended = profile.engine == database::Engine::Oracle
             && (profile.oracle_legacy || profile.oracle_sid);
-        let binding = if extended {
-            serde_json::to_vec(&(
-                destination,
-                profile.oracle_sid,
-                profile.oracle_legacy,
-                profile.oracle_legacy.then_some(&profile.oracle_client_dir),
-            ))
+        let (version, binding) = if profile.oracle_allow_10g {
+            if !profile.can_allow_oracle_10g() {
+                return Err("O verificador 10G exige o driver Oracle nativo e TCPS com verificação de certificado e host.".into());
+            }
+            ("v3", serde_json::to_vec(&(destination, profile.oracle_sid)))
+        } else if extended {
+            (
+                "v2",
+                serde_json::to_vec(&(
+                    destination,
+                    profile.oracle_sid,
+                    profile.oracle_legacy,
+                    profile.oracle_legacy.then_some(&profile.oracle_client_dir),
+                )),
+            )
         } else {
-            serde_json::to_vec(&destination)
-        }
-        .map_err(|_| "Não foi possível identificar a conexão.")?;
-        let version = if extended { "v2" } else { "v1" };
+            ("v1", serde_json::to_vec(&destination))
+        };
+        let binding = binding.map_err(|_| "Não foi possível identificar a conexão.")?;
         let mut name = format!("RestGO DBAdmin/{}/{version}/", profile.engine);
         for byte in Sha256::digest(binding) {
             write!(name, "{byte:02x}").expect("writing to a string cannot fail");
@@ -144,9 +150,31 @@ mod native {
                         assert!(targets.insert(other));
                     } else {
                         assert_eq!(other, key);
+                        p.oracle_allow_10g = true;
+                        let opt_in = target(&p, "reference").unwrap();
+                        assert!(opt_in.contains("/v3/"));
+                        assert!(targets.insert(opt_in));
+                        p.oracle_allow_10g = false;
+                        assert_eq!(target(&p, "reference").unwrap(), key);
                     }
                 }
             }
+        }
+
+        #[test]
+        fn oracle_10g_credentials_require_native_verified_tcps() {
+            let mut p = Profile {
+                engine: database::Engine::Oracle,
+                oracle_allow_10g: true,
+                ..sample()
+            };
+            for mode in [TlsMode::Require, TlsMode::Disable] {
+                p.tls = mode;
+                assert!(target(&p, "ref").is_err());
+            }
+            p.tls = TlsMode::VerifyFull;
+            p.oracle_legacy = true;
+            assert!(target(&p, "ref").is_err());
         }
 
         #[test]

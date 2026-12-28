@@ -57,6 +57,15 @@ Primeira conexão
    Windows e não acompanham o executável.
 5. Marque Produção para destacar o perfil e confirmar o SQL antes de enviá-lo.
 
+Verificador de senha Oracle 10G (0x939)
+
+Uma conta antiga pode pedir 10G mesmo em um servidor moderno. O suporte
+é experimental e ainda depende de confirmação com uma conta 10G real.
+Use Oracle nativo com TCPS e Verificar certificado e host. Somente se a
+conta exigir, marque Permitir verificador de senha 10G (0x939) e digite a
+senha novamente. O método é menos seguro e ignora diferenças entre
+maiúsculas e minúsculas. Consulte oracle-autenticacao.md para os limites.
+
 Depuração de funções e procedures
 
 Use o botão direito no Explorador e escolha Depurar. Marque um ponto

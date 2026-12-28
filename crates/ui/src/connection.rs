@@ -56,6 +56,9 @@ impl ConnectionForm {
     pub fn new(mut profile: Profile, remember: bool) -> Self {
         let saved_profile = profile.credential_id.as_ref().map(|_| profile.clone());
         profile.credential_id = None;
+        if !profile.can_allow_oracle_10g() {
+            profile.oracle_allow_10g = false;
+        }
         Self {
             port: profile.port.to_string(),
             native_oracle_tls: if profile.oracle_legacy {
@@ -75,11 +78,12 @@ impl ConnectionForm {
         }
     }
 
-    /// Reuse the vault entry only while the original destination and TLS policy match.
+    /// Reuse the vault entry only for the original destination and login policy.
     fn saved_reference(&self) -> Option<&str> {
         let saved = self.saved_profile.as_ref()?;
         let draft = &self.profile;
         if saved.engine == draft.engine
+            && saved.oracle_allow_10g == draft.oracle_allow_10g
             && (draft.engine != Engine::Oracle
                 || (saved.oracle_sid == draft.oracle_sid
                     && saved.oracle_legacy == draft.oracle_legacy
@@ -132,10 +136,20 @@ impl ConnectionForm {
     }
 
     fn clear_destination(&mut self) {
+        // An exception for one service or trust policy must not follow edits.
+        self.profile.oracle_allow_10g = false;
         self.password.zeroize();
         self.show_password = false;
         self.available_databases = None;
         self.status = None;
+    }
+
+    fn set_oracle_allow_10g(&mut self, allow: bool) {
+        let allow = allow && self.profile.can_allow_oracle_10g();
+        if self.profile.oracle_allow_10g != allow {
+            self.clear_destination();
+            self.profile.oracle_allow_10g = allow;
+        }
     }
 
     fn oracle_options(&mut self, legacy: bool, sid: bool) {
@@ -195,6 +209,9 @@ impl ConnectionForm {
             .filter(|port| *port > 0)
             .ok_or("Informe uma porta de 1 a 65535.")?;
         p.host = p.host.trim().to_string();
+        if p.oracle_allow_10g && !p.can_allow_oracle_10g() {
+            return Err("O verificador 10G exige o driver Oracle nativo e TCPS com verificação de certificado e host.".into());
+        }
         if p.engine == Engine::Oracle {
             p.show_all_databases = false;
             p.database = p.database.trim().to_owned();
@@ -255,6 +272,9 @@ impl ConnectionForm {
             p.ca_file = p.ca_file.trim().to_string();
         }
         p.credential_id = self.saved_reference().map(str::to_owned);
+        if p.oracle_allow_10g && p.credential_id.is_none() && self.password.is_empty() {
+            return Err("Digite a senha para permitir o verificador 10G neste perfil.".into());
+        }
         Ok(p)
     }
 
@@ -377,6 +397,20 @@ impl ConnectionForm {
             }
             if browse {
                 *act = Some(ConnectAction::PickCa);
+            }
+            if self.profile.can_allow_oracle_10g() {
+                let mut allow = self.profile.oracle_allow_10g;
+                if ui
+                    .checkbox(&mut allow, "Permitir verificador de senha 10G (0x939)")
+                    .changed()
+                {
+                    self.set_oracle_allow_10g(allow);
+                }
+                let p = palette(ui);
+                ui.colored_label(
+                    if allow { p.warning } else { p.muted },
+                    "Use apenas se a conta exigir. Mesmo com TCPS, o 10G é menos seguro e não distingue maiúsculas de minúsculas.",
+                );
             }
         } else if self.profile.tls == TlsMode::Require {
             ui.colored_label(
@@ -778,6 +812,86 @@ mod tests {
             },
             true,
         )
+    }
+
+    #[test]
+    fn oracle_10g_opt_in_never_reuses_a_password_from_another_policy() {
+        let mut form = oracle_login();
+        assert!(!form.profile.oracle_allow_10g && form.using_saved_password());
+        form.password = "typed".into();
+        form.status = Some(Ok("Conectado".into()));
+        form.set_oracle_allow_10g(true);
+        assert!(form.password.is_empty() && form.status.is_none());
+        assert!(!form.using_saved_password());
+        assert!(form.validated().unwrap_err().contains("Digite a senha"));
+        form.password = "confirmed".into();
+        let mut profile = form.validated().unwrap();
+        assert!(profile.oracle_allow_10g && profile.credential_id.is_none());
+        profile.credential_id = Some("opt-in".into());
+        let mut reopened = ConnectionForm::new(profile, true);
+        assert!(reopened.using_saved_password());
+        assert!(reopened.validated().unwrap().oracle_allow_10g);
+        reopened.set_oracle_allow_10g(false);
+        assert!(!reopened.using_saved_password());
+        assert!(reopened.validated().unwrap().credential_id.is_none());
+        form.set_oracle_allow_10g(false);
+        assert!(form.password.is_empty() && form.using_saved_password());
+    }
+
+    #[test]
+    fn oracle_10g_requires_native_tcps_and_does_not_follow_destination_changes() {
+        let mut form = oracle_login();
+        for mode in [TlsMode::Disable, TlsMode::Require] {
+            form.set_oracle_allow_10g(true);
+            assert!(form.profile.oracle_allow_10g);
+            form.set_tls(mode);
+            assert!(!form.profile.oracle_allow_10g);
+            form.set_oracle_allow_10g(true);
+            assert!(!form.profile.oracle_allow_10g);
+            form.set_tls(TlsMode::VerifyFull);
+            assert!(!form.profile.oracle_allow_10g);
+        }
+        form.set_oracle_allow_10g(true);
+        form.set_ca_file("another.pem".into());
+        assert!(!form.profile.oracle_allow_10g);
+        form.set_oracle_allow_10g(true);
+        form.oracle_options(false, true);
+        assert!(!form.profile.oracle_allow_10g);
+        form.set_oracle_allow_10g(true);
+        form.oracle_options(true, true);
+        form.set_oracle_allow_10g(true);
+        assert!(!form.profile.oracle_allow_10g);
+        form.oracle_options(false, true);
+        assert!(!form.profile.oracle_allow_10g);
+        form.set_oracle_allow_10g(true);
+        form.change_engine(Engine::PostgreSql);
+        form.set_oracle_allow_10g(true);
+        assert!(!form.profile.oracle_allow_10g);
+    }
+
+    #[test]
+    fn oracle_10g_checkbox_is_visible_only_for_native_verified_tcps() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let visible = |form: &mut ConnectionForm| {
+            let frame = ctx.run_ui(Default::default(), |ui| {
+                ui.set_width(520.);
+                form.tls_fields(ui, &mut None);
+            });
+            let shown = frame.shapes.iter().any(|s| {
+                matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().contains("10G (0x939)"))
+            });
+            frame.drop_without_applying_deltas();
+            shown
+        };
+        let mut form = oracle_login();
+        assert!(visible(&mut form));
+        form.set_tls(TlsMode::Disable);
+        assert!(!visible(&mut form));
+        form.oracle_options(true, false);
+        assert!(!visible(&mut form));
+        form.change_engine(Engine::PostgreSql);
+        assert!(!visible(&mut form));
     }
 
     #[test]

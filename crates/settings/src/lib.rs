@@ -100,6 +100,12 @@ mod tests {
         );
         assert_eq!(profile.tls, database::TlsMode::VerifyFull);
         assert_eq!(profile.credential_id.as_deref(), Some("old"));
+        assert!(!profile.oracle_allow_10g && !Profile::default().oracle_allow_10g);
+        let compatible = Profile {
+            oracle_allow_10g: true,
+            credential_id: None,
+            ..profile.clone()
+        };
         profile.oracle_sid = true;
         profile.oracle_legacy = true;
         profile.oracle_client_dir = r"C:\Oracle\instantclient_11_2".into();
@@ -107,7 +113,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("settings.json");
         let settings = Settings {
-            profiles: vec![profile],
+            profiles: vec![profile, compatible],
             ..Default::default()
         };
         settings.write(&file).unwrap();

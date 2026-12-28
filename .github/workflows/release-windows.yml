@@ -109,6 +109,8 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Executar os testes do workspace
         run: cargo test --workspace --locked
+      - name: Verificar a autenticação do driver Oracle nativo
+        run: cargo test --locked -p oracledb --lib messages::auth::legacy
       - name: Testar a assinatura, a instalação e a reversão
         run: ./scripts/test-windows-update.ps1
       - name: Compilar e conferir a versão do executável

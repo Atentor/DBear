@@ -38,6 +38,9 @@ pub struct Profile {
     /// Use the locally installed Instant Client instead of the native driver.
     #[serde(default)]
     pub oracle_legacy: bool,
+    /// Explicit opt-in for the 10G verifier on native Oracle over verified TCPS.
+    #[serde(default)]
+    pub oracle_allow_10g: bool,
     /// Interpret database as an Oracle SID. Existing profiles use Service Name.
     #[serde(default)]
     pub oracle_sid: bool,
@@ -74,6 +77,7 @@ impl Default for Profile {
         Self {
             engine: Engine::default(),
             oracle_legacy: false,
+            oracle_allow_10g: false,
             oracle_sid: false,
             oracle_client_dir: String::new(),
             name: String::new(),
@@ -88,6 +92,13 @@ impl Default for Profile {
             ca_file: String::new(),
             credential_id: None,
         }
+    }
+}
+
+impl Profile {
+    /// Profile eligibility only. The driver must verify the actual transport.
+    pub fn can_allow_oracle_10g(&self) -> bool {
+        self.engine == Engine::Oracle && !self.oracle_legacy && self.tls == TlsMode::VerifyFull
     }
 }
 

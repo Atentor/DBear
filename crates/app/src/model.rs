@@ -796,6 +796,7 @@ impl App {
         // Vault references are scoped to the original database as well as the server.
         let mut profile = origin.profile.clone();
         profile.database = name.to_owned();
+        profile.oracle_allow_10g = false;
         profile.credential_id = None;
         let base = format!("{} / {name}", origin.profile.name);
         profile.name = base.clone();
@@ -1684,6 +1685,7 @@ fn same_driver(a: &Profile, b: &Profile) -> bool {
         && (a.engine != database::Engine::Oracle
             || (a.oracle_sid == b.oracle_sid
                 && a.oracle_legacy == b.oracle_legacy
+                && a.oracle_allow_10g == b.oracle_allow_10g
                 && (!a.oracle_legacy || a.oracle_client_dir == b.oracle_client_dir)))
 }
 
@@ -1721,6 +1723,9 @@ mod tests {
             ..Default::default()
         };
         let mut b = a.clone();
+        b.oracle_allow_10g = true;
+        assert!(!same_target(&a, &b));
+        b.oracle_allow_10g = false;
         b.oracle_sid = true;
         assert!(!same_target(&a, &b));
         assert_eq!(target_kind(&b), "SID");

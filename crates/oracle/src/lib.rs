@@ -77,6 +77,23 @@ impl std::fmt::Display for Failure {
                 )
             }
             Self::Oci(err) => write!(fmt, "{err}"),
+            Self::Driver(err) if matches!(err.kind(), ErrorKind::LegacyVerifierDisabled) => {
+                fmt.write_str(
+                    "O Oracle solicitou o verificador de senha 10G (0x939). A senha não foi validada. A compatibilidade 10G exige TCPS com certificado e host verificados e autorização no perfil.",
+                )
+            }
+            Self::Driver(err) if matches!(err.kind(), ErrorKind::AuthRequiresTcps) => {
+                fmt.write_str("A autenticação Oracle exige TCPS com certificado e host verificados.")
+            }
+            Self::Driver(err) if matches!(err.kind(), ErrorKind::LegacyRedirect) => {
+                fmt.write_str("Com 10G habilitado, o DBear recusa redirecionamentos para outro host.")
+            }
+            Self::Driver(err) if matches!(err.kind(), ErrorKind::InvalidAuthChallenge) => {
+                fmt.write_str("O Oracle enviou um desafio de autenticação inválido ou incompatível.")
+            }
+            Self::Driver(err) if matches!(err.kind(), ErrorKind::InvalidServerProof) => {
+                fmt.write_str("Não foi possível validar a resposta de autenticação do servidor Oracle.")
+            }
             Self::Driver(err) => {
                 if matches!(err.kind(), ErrorKind::CallTimeoutExceeded) {
                     write!(
@@ -123,6 +140,7 @@ enum State {
 
 struct Target {
     config: ClientConfig,
+    verifier_type: Option<u32>,
     sid: i32,
     serial: i32,
     instance: usize,
@@ -234,6 +252,7 @@ impl Session {
                 drop(password);
                 let conn = config.login(monitor)?;
                 let _ = destination.set(Target {
+                    verifier_type: conn.password_verifier_type()?,
                     sid: conn.session_id()? as i32,
                     serial: conn.serial_num()? as i32,
                     instance: conn.instance_id()?,
@@ -264,6 +283,11 @@ impl Session {
             target,
             current: RefCell::default(),
         }
+    }
+
+    /// Type code from the native login, without any credential material.
+    pub fn password_verifier_type(&self) -> Option<u32> {
+        self.target.get().and_then(|target| target.verifier_type)
     }
 
     pub fn send(&self, command: Command) -> std::result::Result<(), String> {

@@ -29,7 +29,11 @@ try {
     if (-not $binary -or [IO.Path]::GetFileName($binary) -cne 'DBear.exe') {
         throw 'Missing Windows executable.'
     }
-    $files = @($binary, "$root\docs\LEIA-ME.txt", "$root\docs\depuracao.md", "$root\docs\oracle-legado.md", "$root\THIRD_PARTY_NOTICES.md")
+    $files = @(
+        $binary, "$root\docs\LEIA-ME.txt", "$root\docs\depuracao.md",
+        "$root\docs\oracle-legado.md", "$root\docs\oracle-autenticacao.md",
+        "$root\THIRD_PARTY_NOTICES.md", "$root\vendor\oracledb\LICENSE-DES.txt"
+    )
     $zip = Join-Path (Split-Path -Parent $binary) 'DBear-portable.zip'
     Compress-Archive -LiteralPath $files -DestinationPath $zip -CompressionLevel Optimal -Force
     Add-Type -AssemblyName System.IO.Compression.FileSystem

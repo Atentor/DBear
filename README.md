@@ -93,6 +93,8 @@ No PostgreSQL, o modo manual abre a transação no primeiro comando do editor, i
 3. Use **Testar** e depois **Conectar**. O perfil antigo sem identificador de banco continua PostgreSQL. No Windows, **Salvar senha** vincula a credencial ao provedor, servidor, porta, serviço, usuário e política de TLS.
 4. Expanda a conexão no Explorador até **Esquemas**. O catálogo prioriza o esquema atual e lista objetos de aplicação acessíveis. Abra uma tabela para examinar propriedades, registros, chaves e diagrama. A aba **DDL** consulta o servidor sob demanda. **F5** recarrega o catálogo após alterações externas.
 
+O driver nativo negocia os verificadores de senha 11G e 12C automaticamente. Uma conta antiga pode exigir 10G (`0x939`) mesmo em servidores modernos. A [compatibilidade experimental com 10G](docs/oracle-autenticacao.md) requer autorização no perfil e TCPS com verificação de certificado e host. Falta validar um login real com esse método.
+
 ![SQL e PL/SQL em uma conexão local com dados de exemplo](docs/oracle.png)
 
 ### Executar SQL e PL/SQL
@@ -129,7 +131,7 @@ No menu do serviço, escolha **Exportar com Data Pump** ou **Importar com Data P
 
 O arquivo e o log ficam no servidor Oracle. O escopo é o esquema do usuário conectado. A exportação preserva arquivos existentes. A importação ignora tabelas existentes e pode criar objetos ou executar código. Use somente arquivos confiáveis e prefira um esquema vazio. Em caso de interrupção, consulte o log e **Operações do Data Pump** antes de tentar novamente. [Referência do DBMS_DATAPUMP](https://docs.oracle.com/en/database/oracle/oracle-database/26/arpls/DBMS_DATAPUMP.html).
 
-O driver nativo [Oracle para Rust](https://github.com/oracle/rust-oracledb) está fixado em `26.0.0-beta.7`. Antes de distribuir, valide a versão de servidor, o serviço, os certificados, os privilégios e o volume de dados usados na sua instalação. A configuração de conexão exposta pelo DBear usa usuário, senha e Service Name ou SID. Autenticação externa e carteiras com certificado de cliente não estão disponíveis no formulário.
+O DBear usa a [revisão local `26.0.0-beta.7+dbear.1`](vendor/oracledb/DBEAR.md) do [driver Oracle para Rust](https://github.com/oracle/rust-oracledb). Antes de distribuir, valide a versão de servidor, o serviço, os certificados, os privilégios e o volume de dados usados na sua instalação. A configuração de conexão exposta pelo DBear usa usuário, senha e Service Name ou SID. Autenticação externa e carteiras com certificado de cliente não estão disponíveis no formulário.
 
 ## Conectar ao PostgreSQL
 

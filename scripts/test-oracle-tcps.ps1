@@ -78,7 +78,8 @@ exit 1
     $env:DBEAR_TCPS_CA = $ca
     $env:DBEAR_TCPS_PASSWORD = $env:APP_USER_PASSWORD
     $env:DBEAR_TCPS_PORT = (Invoke-TestDocker port $container 2484/tcp).Split(':')[-1]
-    cargo test --locked -p dbear-oracle --test tcps -- --ignored --nocapture
+    # Never run the separate existing-account 10G test as part of this fixture.
+    cargo test --locked -p dbear-oracle --test tcps -- --ignored --exact verifies_ca_and_server_name_and_uses_tcps --nocapture
     if ($LASTEXITCODE -ne 0) { throw "TCPS test failed." }
 } finally {
     Pop-Location

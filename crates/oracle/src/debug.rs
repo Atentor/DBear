@@ -89,6 +89,7 @@ pub fn run(
         let cancel = match &exec {
             Db::Native(c) => Some(crate::Target {
                 config: ClientConfig::new(&profile, &password)?,
+                verifier_type: c.password_verifier_type()?,
                 sid: c.session_id()? as i32,
                 serial: c.serial_num()? as i32,
                 instance: c.instance_id()?,

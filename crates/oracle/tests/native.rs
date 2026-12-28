@@ -2,8 +2,8 @@
 //! and ORACLE_PASSWORD at a disposable local Oracle test PDB with CREATE TABLE
 //! and CREATE TRIGGER. The optional restricted account test uses DBEAR_PUMP.
 use database::{
-    Command, Engine, Event, GridBatch, GridChange, GridTarget, ObjectKind, Profile, QueryResult,
-    TlsMode,
+    CatalogScope, Command, Engine, Event, GridBatch, GridChange, GridTarget, ObjectKind, Profile,
+    QueryResult, TlsMode,
 };
 use dbear_oracle::Session;
 use std::{env, sync::mpsc, time::Duration};
@@ -19,6 +19,15 @@ impl Db {
     }
 
     fn login(user: String) -> Self {
+        let db = Self::start(user, env::var("ORACLE_PASSWORD").unwrap());
+        match db.event() {
+            Event::Connected(server) => assert!(!server.version.is_empty()),
+            other => panic!("connect: {other:?}"),
+        }
+        db
+    }
+
+    fn start(user: String, password: String) -> Self {
         let host = env::var("ORACLE_HOST").unwrap();
         assert!(matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1"));
         let profile = Profile {
@@ -31,15 +40,10 @@ impl Db {
             ..Default::default()
         };
         let (sender, wake) = mpsc::channel();
-        let session = Session::connect(profile, env::var("ORACLE_PASSWORD").unwrap(), move || {
+        let session = Session::connect(profile, password, move || {
             let _ = sender.send(());
         });
-        let db = Self { session, wake };
-        match db.event() {
-            Event::Connected(server) => assert!(!server.version.is_empty()),
-            other => panic!("connect: {other:?}"),
-        }
-        db
+        Self { session, wake }
     }
 
     fn event(&self) -> Event {
@@ -64,6 +68,47 @@ impl Db {
             target: target.clone(),
             changes,
         }))
+    }
+}
+
+#[test]
+#[ignore = "requires a disposable local Oracle account, includes one invalid password attempt"]
+fn native_login_rejection_and_reconnect() {
+    let user = env::var("ORACLE_USER").unwrap();
+    let password = env::var("ORACLE_PASSWORD").unwrap();
+    let db = Db::connect();
+    let result = db.sql("SELECT banner FROM v$version WHERE banner LIKE 'Oracle%'");
+    let code = db.session.password_verifier_type().unwrap();
+    assert!(matches!(code, 0xb152 | 0x1b25 | 0x4815));
+    println!(
+        "Native login: {}, verifier=0x{code:x}",
+        result.sets[0].rows[0][0].as_deref().unwrap()
+    );
+    drop(db);
+
+    let wrong = if password.eq_ignore_ascii_case("invalid") {
+        "other"
+    } else {
+        "invalid"
+    };
+    let denied = Db::start(user, wrong.into());
+    match denied.event() {
+        Event::Disconnected(error) => assert!(error.contains("ORA-01017"), "{error}"),
+        event => panic!("Expected ORA-01017, got {event:?}"),
+    }
+    assert!(denied.session.send(Command::CheckTransaction).is_err());
+    assert_eq!(denied.session.password_verifier_type(), None);
+
+    let db = Db::connect();
+    assert_eq!(db.session.password_verifier_type(), Some(code));
+    let result = db.sql("SELECT 1 FROM dual");
+    assert_eq!(result.sets[0].rows[0][0].as_deref(), Some("1"));
+    db.sql("SAVEPOINT dbear_login");
+    db.sql("ROLLBACK TO dbear_login");
+    db.sql("COMMIT");
+    match db.run(Command::LoadMetadata(CatalogScope::Roots)) {
+        Event::Catalog(catalog) => assert!(!catalog.schemas.is_empty()),
+        event => panic!("catalog: {event:?}"),
     }
 }
 

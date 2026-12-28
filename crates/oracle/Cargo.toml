@@ -7,10 +7,14 @@ publish.workspace = true
 
 [dependencies]
 database.workspace = true
-oracledb = "=26.0.0-beta.7"
+oracledb = { path = "../../vendor/oracledb", version = "=26.0.0-beta.7" }
 oracle = "=0.6.3"
 rustls-pki-types = "1"
 serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["sync"] }
 zeroize = "1"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+rustls = "0.23"

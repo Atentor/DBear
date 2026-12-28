@@ -35,6 +35,12 @@ impl ClientConfig {
             return Err("Host ou nome de serviço Oracle inválido. Use apenas o host e o nome do serviço, sem descritor de conexão.".into());
         }
         let protocol = match profile.tls {
+            _ if profile.oracle_allow_10g && !profile.can_allow_oracle_10g() => {
+                return Err(
+                    "O verificador 10G (0x939) exige TCPS com verificação de certificado e host."
+                        .into(),
+                );
+            }
             TlsMode::Disable => "tcp",
             TlsMode::VerifyFull => "tcps",
             TlsMode::Require => {
@@ -53,6 +59,7 @@ impl ClientConfig {
         let mut config = Config::default()
             .set_program("DBear")?
             .set_credentials(&profile.user, password)
+            .set_allow_10g_verifier(profile.oracle_allow_10g)
             .set_transport_connect_timeout(Some(LOGIN_TIMEOUT))
             .set_connect_string(&descriptor)?;
         let mut wallet = None;
@@ -129,6 +136,45 @@ mod tests {
             user: "user".into(),
             ..Profile::default()
         }
+    }
+
+    #[test]
+    fn ten_g_requires_verified_tcps_at_both_layers() {
+        let mut profile = sample();
+        profile.oracle_allow_10g = true;
+        assert!(ClientConfig::new(&profile, "unused").is_ok());
+        for mode in [TlsMode::Disable, TlsMode::Require] {
+            profile.tls = mode;
+            assert!(ClientConfig::new(&profile, "unused").is_err());
+        }
+        let config = Config::default()
+            .set_credentials("test", "unused")
+            .set_allow_10g_verifier(true)
+            .set_connect_string("127.0.0.1:1/TEST")
+            .unwrap();
+        assert!(matches!(
+            oracledb::connect(config),
+            Err(e) if matches!(e.kind(), oracledb::ErrorKind::AuthRequiresTcps)
+        ));
+    }
+
+    #[test]
+    fn login_deadline_includes_a_silent_listener() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let profile = Profile {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            tls: TlsMode::Disable,
+            ..sample()
+        };
+        // Keep the TCP connection queued without replying to Oracle Net CONNECT.
+        let config = ClientConfig::new(&profile, "unused").unwrap();
+        let Err(error) = config.open(Duration::from_millis(250)) else {
+            panic!("A silent listener cannot establish an Oracle session");
+        };
+        assert_eq!(error.to_string(), "Tempo esgotado ao conectar ao Oracle.");
+        listener.set_nonblocking(true).unwrap();
+        drop(listener.accept().unwrap());
     }
 
     #[test]

@@ -2,9 +2,11 @@
 
 ## Oracle Database driver for Rust
 
-O DBear incorpora [rust-oracledb](https://github.com/oracle/rust-oracledb) sob a [Universal Permissive License, versão 1.0](https://oss.oracle.com/licenses/upl).
+O DBear incorpora uma [revisão local](vendor/oracledb/DBEAR.md) de [rust-oracledb](https://github.com/oracle/rust-oracledb) sob a [Universal Permissive License, versão 1.0](https://oss.oracle.com/licenses/upl). A extensão de compatibilidade com o verificador 10G é mantida pelo DBear.
 
 Copyright (c) 2026, Oracle and/or its affiliates.
+
+O modo opcional 10G usa [RustCrypto des 0.9.0](https://crates.io/crates/des/0.9.0) sob a licença MIT, reproduzida em [LICENSE-DES.txt](vendor/oracledb/LICENSE-DES.txt).
 
 ## Conectividade OCI opcional
 
