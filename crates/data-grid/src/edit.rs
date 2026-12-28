@@ -82,6 +82,12 @@ impl DataGrid {
 
     fn reset_view(&mut self, set: &ResultSet) {
         self.editor = None;
+        // Saved deletes and discarded inserts can invalidate physical indices
+        // while a new filter is still being computed.
+        if set.rows.len() < self.row_count {
+            self.order.clear();
+            self.order.extend(0..set.rows.len());
+        }
         self.row_count = set.rows.len();
         self.reorder(set);
     }
@@ -95,13 +101,14 @@ impl DataGrid {
         destination: &str,
     ) {
         let fresh = self.prepare(set);
+        self.advance_order(ui.ctx(), set);
         let target = source
             .and_then(|s| s.as_ref().ok())
             .filter(|t| t.columns.len() == set.columns.len());
         let p = ui::palette(ui);
         if saving {
             bar(ui, 32., 8., p.subtle, |ui| {
-                ui.spinner();
+                ui::busy(ui);
                 ui.label("Salvando alterações…");
             });
             ui.disable();
@@ -214,6 +221,8 @@ impl DataGrid {
             return Ok(());
         }
         let valid = |r: usize, c: usize| !target.columns[c].generated && !self.changes.deleted(r);
+        // Opening and cancelling the editor leaves the sorted prefix valid.
+        self.view_dirty |= !matches!(intent, Intent::Edit(_));
         match intent {
             Intent::Toggle => {
                 for &i in &s.rows {
@@ -465,6 +474,7 @@ impl DataGrid {
     fn finish_input(&mut self, ui: &Ui, set: &mut ResultSet) {
         if self.editor.as_ref().is_some_and(|e| e.cancel || e.apply) {
             let e = self.editor.take().unwrap();
+            self.view_dirty |= !e.cancel && (e.modified || e.batch > 1);
             if !e.cancel && e.batch > 1 {
                 if e.text.len().saturating_mul(e.batch) > 16 * 1024 * 1024 {
                     self.status = Some(Err("O preenchimento excede 16 MiB.".into()));
@@ -479,9 +489,9 @@ impl DataGrid {
                     }
                 }
             } else if !e.cancel && e.modified {
-                if let Some(width) = self.widths.get_mut(e.col) {
-                    *width =
-                        width.max((20. + 7. * e.text.chars().take(40).count() as f32).min(320.));
+                if let Some(&width) = self.widths.get(e.col) {
+                    let needed = (20. + 7. * e.text.chars().take(40).count() as f32).min(320.);
+                    self.resize_column(e.col, width.max(needed));
                 }
                 self.changes.put(set, e.row, e.col, Some(e.text));
                 self.status = None;
@@ -532,10 +542,14 @@ impl DataGrid {
             if save && deleted > 0 {
                 ui.colored_label(p.warning, "As linhas marcadas serão excluídas do banco.");
             }
-            if save && self.order.len() != set.rows.len() {
+            if save
+                && (self.order.len() != set.rows.len()
+                    || ((self.ordering.is_some() || self.deferred_order.is_some())
+                        && (!self.search.trim().is_empty() || self.exact.is_some())))
+            {
                 ui.colored_label(
                     p.warning,
-                    "A gravação inclui alterações ocultas pelo filtro.",
+                    "A gravação inclui todas as alterações, inclusive as ocultas pelo filtro.",
                 );
             }
             if !save {
@@ -629,6 +643,44 @@ mod tests {
         assert_eq!(g.order, [3, 0]);
         assert_eq!(g.batch(&set, &t).unwrap().changes.len(), 1);
         assert_eq!(set.rows[0][1].as_deref(), Some("Ana Maria"));
+    }
+
+    #[test]
+    fn cancelling_an_edit_keeps_selection_when_sorted_pages_arrive() {
+        let (mut grid, mut set, target) = sample();
+        grid.sort(&set, 0);
+        grid.select((1, 1), false);
+        grid.handle(&mut set, Some(&target), Intent::Edit(false))
+            .unwrap();
+        grid.append(&mut set, vec![vec![Some("0".into()), None, None]]);
+        assert_eq!(grid.selected_row(), Some(0));
+        grid.editor.as_mut().unwrap().cancel = true;
+        egui::Context::default()
+            .run_ui(Default::default(), |ui| {
+                grid.finish_input(ui, &mut set);
+            })
+            .drop_without_applying_deltas();
+        grid.append(&mut set, vec![vec![Some("-1".into()), None, None]]);
+        grid.prepare(&set);
+        assert_eq!(grid.order, [3, 2, 1, 0]);
+        assert_eq!(grid.selected_row(), Some(0));
+        assert_eq!(grid.selected, Some((3, 1)));
+        assert!(!grid.dirty());
+    }
+
+    #[test]
+    fn sorted_page_after_local_edit_rebuilds_against_current_cell_values() {
+        let (mut grid, mut set, target) = sample();
+        grid.sort(&set, 1);
+        grid.select((1, 1), false);
+        grid.handle(&mut set, Some(&target), Intent::Paste("Alice".into()))
+            .unwrap();
+        grid.append(
+            &mut set,
+            vec![vec![Some("3".into()), Some("Amy".into()), None]],
+        );
+        assert_eq!(grid.order, [1, 2, 0]);
+        assert_eq!(grid.batch(&set, &target).unwrap().changes.len(), 1);
     }
 
     #[test]

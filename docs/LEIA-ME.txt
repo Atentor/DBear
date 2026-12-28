@@ -3,6 +3,15 @@ DBear para Windows x64
 Extraia o ZIP e abra DBear.exe. PostgreSQL e Oracle nativo já estão
 incluídos. Para Oracle 10g ou 11g, consulte o modo legado abaixo.
 
+Desempenho
+
+No velocímetro da barra inferior, Automático escolhe a preferência
+gráfica. Hardware legado reduz animações e prioriza OpenGL. Alto
+desempenho prioriza WGPU. Reabra o DBear para mudar o renderizador.
+Se houver falha gráfica, tente DBear.exe --glow ou DBear.exe --wgpu.
+O Explorador pode usar uma sessão adicional por perfil. Se o servidor
+recusar essa sessão, use F5 após o aviso para carregar o catálogo.
+
 Atualizações automáticas
 
 As versões estáveis consultam o GitHub ao abrir e a cada quatro horas.
@@ -61,7 +70,8 @@ configurar a conexão e diagnosticar erros.
 Consultas
 
 Ctrl + N abre uma consulta. Confira a conexão selecionada na aba.
-Ctrl + Enter executa a seleção ou a instrução no cursor.
+Ctrl + Enter executa a seleção ou a instrução no cursor. Consultas
+paginadas carregam até 100 linhas por lote. Role até o fim para ver mais.
 Ctrl + Shift + Enter executa o script. Separe blocos PL/SQL com uma barra
 sozinha em uma linha. F5 atualiza o catálogo.
 

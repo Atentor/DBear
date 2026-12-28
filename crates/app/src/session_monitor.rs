@@ -152,7 +152,7 @@ impl SessionMonitor {
                     )
                     .clicked();
                 } else if status.is_some() {
-                    ui.spinner();
+                    ui::busy(ui);
                 }
                 let color = if self.error.is_some() {
                     p.danger
@@ -255,6 +255,16 @@ impl App {
                 continue;
             };
             if Some(tab.id) == self.active && monitor.worker.is_none() && monitor.error.is_none() {
+                if conn.profile.credential_id.is_some() {
+                    let ctx = self.ctx.clone();
+                    monitor.worker = Some(Session::saved(
+                        conn.profile.clone(),
+                        database::SessionPurpose::Monitor,
+                        move || ctx.request_repaint(),
+                    ));
+                    monitor.pending = Some(Pending::Connect);
+                    continue;
+                }
                 match conn.utility_password() {
                     Ok(password) => {
                         let ctx = self.ctx.clone();

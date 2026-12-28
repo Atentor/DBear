@@ -88,6 +88,7 @@ fn batch(
 pub(super) fn fetch(
     active: &mut Option<Active>,
     handle: GridCursor,
+    batch_size: usize,
     op: &Operation,
 ) -> Result<Event> {
     let started = Instant::now();
@@ -98,7 +99,7 @@ pub(super) fn fetch(
     if cursor.expired() {
         return Err("Cursor encerrado. Execute a consulta novamente.".into());
     }
-    let (set, end) = batch(&mut cursor.rows, op, MAX_ROWS, &mut cursor.remaining)?;
+    let (set, end) = batch(&mut cursor.rows, op, batch_size, &mut cursor.remaining)?;
     let mut result = QueryResult {
         sets: vec![set],
         elapsed: started.elapsed(),
@@ -237,6 +238,7 @@ pub(super) fn run(
         return Err("Informe um comando SQL ou PL/SQL.".into());
     }
     let single = statements.len() == 1;
+    let paged = single && mode == Mode::Editor;
     let mut remaining = if single { QUERY_BYTES } else { SCRIPT_BYTES };
     let mut result = QueryResult::default();
     let mut dml_pending = false;
@@ -273,6 +275,8 @@ pub(super) fn run(
         }
         let limit = if mode == Mode::Table {
             usize::MAX
+        } else if paged {
+            database::QUERY_BATCH_SIZE
         } else {
             MAX_ROWS
         };
@@ -285,7 +289,7 @@ pub(super) fn run(
         match end {
             End::Done => (),
             End::Limit => result.truncated = true,
-            End::More if single && mode == Mode::Editor => {
+            End::More if paged => {
                 let (lease, released) = oneshot::channel();
                 let id = NEXT_CURSOR.fetch_add(1, Ordering::Relaxed);
                 *active = Some(Active {

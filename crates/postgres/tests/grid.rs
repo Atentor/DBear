@@ -195,10 +195,10 @@ fn grid_fetches_only_when_requested_on_the_original_session() {
     ));
     assert!(matches!(result.grid, Some(Ok(_))));
     let mut rows = result.sets.remove(0).rows;
-    assert_eq!(rows.len(), 1000);
+    assert_eq!(rows.len(), 100);
     while let Some(cursor) = result.cursor.take() {
         result = db.query(Command::FetchRows(cursor));
-        assert!(result.sets[0].rows.len() <= 1000);
+        assert!(result.sets[0].rows.len() <= 100);
         rows.extend(result.sets.remove(0).rows);
     }
     assert_eq!(rows.len(), 7012);
@@ -208,11 +208,21 @@ fn grid_fetches_only_when_requested_on_the_original_session() {
             .all(|(i, row)| row[0] == Some((i + 1).to_string()))
     );
 
-    // Row 1001 must not even be evaluated before the first scroll.
+    // Bulk reads keep the same cursor and can be followed by normal scrolling.
+    let mut page = db.query(Command::GridQuery("SELECT generate_series(1,1205)".into()));
+    let mut bulk = db.query(Command::FetchBulkBatch(page.cursor.take().unwrap()));
+    assert_eq!(bulk.sets[0].rows.len(), 1000);
+    assert_eq!(bulk.sets[0].rows[0][0], cell("101"));
+    let next = db.query(Command::FetchRows(bulk.cursor.take().unwrap()));
+    assert_eq!(next.sets[0].rows.len(), 100);
+    assert_eq!(next.sets[0].rows[0][0], cell("1101"));
+    drop(next);
+
+    // Row 101 must not even be evaluated before the first scroll.
     let mut first = db.query(Command::GridQuery(
-        "SELECT 1 / (i - 1001) FROM generate_series(1, 2000) i".into(),
+        "SELECT 1 / (i - 101) FROM generate_series(1, 2000) i".into(),
     ));
-    assert_eq!(first.sets[0].rows.len(), 1000);
+    assert_eq!(first.sets[0].rows.len(), 100);
     db.session
         .send(Command::FetchRows(first.cursor.take().unwrap()))
         .unwrap();
@@ -238,7 +248,7 @@ fn automatic_cursor_never_commits_a_partial_function_call_batch() {
                FROM generate_series(1, 2000) AS s(n)";
     let count = || db.execute("SELECT count(*) FROM pg_temp.fetch_log").sets[0].rows[0][0].clone();
     let first = db.query(Command::GridQuery(sql.into()));
-    assert_eq!(first.sets[0].rows.len(), 1000);
+    assert_eq!(first.sets[0].rows.len(), 100);
     assert_eq!(first.sets[0].rows[0][1], cell("on"));
     assert!(first.cursor.is_some());
     drop(first);
@@ -302,11 +312,11 @@ fn grid_closes_only_its_cursor_and_preserves_user_transactions() {
         db.execute("select count(*) from txcheck").sets[0].rows[0][0],
         cell("0")
     );
-    let mut current = db.query(Command::GridQuery("SELECT generate_series(1,1001)".into()));
+    let mut current = db.query(Command::GridQuery("SELECT generate_series(1,101)".into()));
     db.session.send(Command::FetchRows(stale)).unwrap();
     assert!(matches!(db.next(), Event::Error(_)));
     let last = db.query(Command::FetchRows(current.cursor.take().unwrap()));
-    assert_eq!(last.sets[0].rows[0][0], cell("1001"));
+    assert_eq!(last.sets[0].rows[0][0], cell("101"));
     assert!(last.cursor.is_none());
     drop(db.query(Command::GridQuery("SELECT generate_series(1,5000)".into())));
     assert_eq!(
@@ -320,9 +330,9 @@ fn grid_closes_only_its_cursor_and_preserves_user_transactions() {
 fn cancelling_a_slow_fetch_releases_the_automatic_transaction() {
     let db = Worker::connect();
     let mut result = db.query(Command::GridQuery(
-        "SELECT i, CASE WHEN i = 1001 THEN pg_sleep(8) END FROM generate_series(1,2000) i".into(),
+        "SELECT i, CASE WHEN i = 101 THEN pg_sleep(8) END FROM generate_series(1,2000) i".into(),
     ));
-    assert_eq!(result.sets[0].rows.len(), 1000);
+    assert_eq!(result.sets[0].rows.len(), 100);
     db.session
         .send(Command::FetchRows(result.cursor.take().unwrap()))
         .unwrap();

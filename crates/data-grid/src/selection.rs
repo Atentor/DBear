@@ -11,6 +11,8 @@ pub(super) enum Axis {
 
 #[derive(Default)]
 pub(super) struct Selection {
+    // A click or drag is rectangular. Build cell masks only when Ctrl adds
+    // holes or combines independent ranges.
     mask: Vec<bool>,
     base: Vec<bool>,
     anchor: Option<Cell>,
@@ -21,13 +23,53 @@ pub(super) struct Selection {
     pub count: usize,
 }
 
+impl Selection {
+    pub(super) fn anchored(&self) -> bool {
+        self.anchor.is_some()
+    }
+}
+
 impl DataGrid {
     pub(super) fn in_range(&self, r: usize, c: usize) -> bool {
-        self.selection
-            .mask
+        let s = &self.selection;
+        if s.mask.is_empty() {
+            return s.count != 0
+                && (s.cols[0]..=s.cols[s.cols.len() - 1]).contains(&c)
+                && s.rows.binary_search(&r).is_ok();
+        }
+        s.mask
             .get(r * self.widths.len() + c)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// A cursor page may insert records between selected rows. Preserve
+    /// exactly the old cells (including Ctrl holes), not the display range.
+    pub(super) fn shift_selection(&mut self, insert_before: &[usize]) {
+        if insert_before.is_empty() {
+            return;
+        }
+        let s = &mut self.selection;
+        let w = self.widths.len();
+        for mask in [&mut s.mask, &mut s.base] {
+            if !mask.is_empty() {
+                let mut end = self.order.len() - insert_before.len();
+                mask.resize(self.order.len() * w, false);
+                for (i, &at) in insert_before.iter().enumerate().rev() {
+                    mask.copy_within(at * w..end * w, (at + i + 1) * w);
+                    mask[(at + i) * w..(at + i + 1) * w].fill(false);
+                    end = at;
+                }
+            }
+        }
+        for r in s
+            .rows
+            .iter_mut()
+            .chain(s.anchor.as_mut().map(|cell| &mut cell.0))
+            .chain(self.selected.as_mut().map(|cell| &mut cell.0))
+        {
+            *r += insert_before.partition_point(|&at| at <= *r);
+        }
     }
     pub(super) fn select(&mut self, cell: Cell, extend: bool) {
         self.pick(cell, Axis::Cell, extend, false);
@@ -42,13 +84,31 @@ impl DataGrid {
         if start {
             s.anchor = Some(cell);
             if add {
-                s.base.clone_from(&s.mask)
+                if s.mask.is_empty() {
+                    s.base.clear();
+                    s.base.resize(h * w, false);
+                    if let [first, ..] = s.cols.as_slice() {
+                        let end = s.cols[s.cols.len() - 1] + 1;
+                        for &row in &s.rows {
+                            s.base[row * w + *first..row * w + end].fill(true);
+                        }
+                    }
+                } else {
+                    s.base.clone_from(&s.mask);
+                }
+            } else if s.base.capacity() > 64 * 1024 {
+                // Don't retain two large dense Ctrl-selection masks for the
+                // lifetime of a tab once it returns to ordinary clicks.
+                s.base = Vec::new();
+                s.mask = Vec::new();
             } else {
-                s.base.clear()
+                s.base.clear();
             }
         }
         // Shift can extend a selection into a batch appended since the click.
-        s.base.resize(h * w, false);
+        if !s.base.is_empty() {
+            s.base.resize(h * w, false);
+        }
         if start {
             s.remove = add
                 && match axis {
@@ -70,12 +130,20 @@ impl DataGrid {
         } else {
             b.min(c)..b.max(c) + 1
         };
+        s.rows.clear();
+        s.cols.clear();
+        if s.base.is_empty() {
+            s.mask.clear();
+            s.count = rows.len() * cols.len();
+            s.rows.extend(rows);
+            s.cols.extend(cols);
+            self.selected = Some(cell);
+            return;
+        }
         s.mask.clone_from(&s.base);
         for y in rows {
             s.mask[y * w + cols.start..y * w + cols.end].fill(!s.remove);
         }
-        s.rows.clear();
-        s.cols.clear();
         s.count = 0;
         let mut included = vec![false; w];
         for (y, line) in s.mask.chunks_exact(w).enumerate() {
@@ -111,15 +179,19 @@ impl DataGrid {
         axis: Axis,
         focus: egui::Id,
     ) {
+        if self.ordering.is_some() || !response.enabled() {
+            return;
+        }
         let start = response.drag_started_by(egui::PointerButton::Primary);
         if response.clicked() || start || response.secondary_clicked() {
             let m = response.ctx.input(|i| i.modifiers);
-            let inside = match axis {
-                Axis::Cell => self.in_range(cell.0, cell.1),
-                Axis::Row => (0..self.widths.len()).all(|c| self.in_range(cell.0, c)),
-                Axis::Column => (0..self.order.len()).all(|r| self.in_range(r, cell.1)),
-            };
-            if !response.secondary_clicked() || !inside {
+            let inside = response.secondary_clicked()
+                && match axis {
+                    Axis::Cell => self.in_range(cell.0, cell.1),
+                    Axis::Row => (0..self.widths.len()).all(|c| self.in_range(cell.0, c)),
+                    Axis::Column => (0..self.order.len()).all(|r| self.in_range(r, cell.1)),
+                };
+            if !inside {
                 self.pick(cell, axis, m.shift, m.command);
             }
             response.ctx.memory_mut(|m| m.request_focus(focus));
@@ -187,5 +259,44 @@ impl DataGrid {
             text.push_str(newline);
         }
         text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn common_selections_never_allocate_a_mask_per_cell() {
+        let mut grid = DataGrid {
+            widths: vec![95.; 1000],
+            order: (0..10_000).collect(),
+            ..Default::default()
+        };
+        grid.select((5000, 500), false);
+        grid.select((7000, 999), true);
+        assert!(grid.in_range(6000, 700));
+        assert!(!grid.in_range(4999, 700));
+        grid.select_all();
+        assert_eq!(grid.selection.count, 10_000_000);
+        assert_eq!(grid.selection.mask.capacity(), 0);
+        assert_eq!(grid.selection.base.capacity(), 0);
+    }
+
+    #[test]
+    fn ordinary_click_releases_large_disjoint_selection_buffers() {
+        let mut grid = DataGrid {
+            widths: vec![95.; 100],
+            order: (0..1000).collect(),
+            ..Default::default()
+        };
+        grid.select((2, 2), false);
+        grid.pick((999, 97), Axis::Cell, false, true);
+        assert_eq!(grid.selection.count, 2);
+        assert!(!grid.selection.mask.is_empty());
+        grid.select((750, 60), false);
+        assert_eq!(grid.selection.mask.capacity(), 0);
+        assert_eq!(grid.selection.base.capacity(), 0);
+        assert!(grid.in_range(750, 60));
     }
 }

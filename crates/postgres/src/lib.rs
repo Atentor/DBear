@@ -351,7 +351,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         let Request::Run(command, save) = request else {
             continue;
         };
-        if let Command::FetchRows(handle) = &command {
+        if let Command::FetchRows(handle) | Command::FetchBulkBatch(handle) = &command {
             if handle.lease.is_closed() || active.as_ref().is_none_or(|c| c.id != handle.id) {
                 emit(Event::Error(
                     "Cursor encerrado. Execute a consulta novamente.".into(),
@@ -403,9 +403,16 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                             Err(error) => Err(error),
                         },
                     },
-                    Command::LoadCatalog => catalog::load(client, show_all_databases)
-                        .await
-                        .map(Event::Catalog),
+                    Command::LoadCatalog => {
+                        catalog::load(client, show_all_databases, database::CatalogScope::Full)
+                            .await
+                            .map(Event::Catalog)
+                    }
+                    Command::LoadMetadata(scope) => {
+                        catalog::load(client, show_all_databases, scope)
+                            .await
+                            .map(Event::Catalog)
+                    }
                     Command::ListDatabases => {
                         catalog::databases(client).await.map(Event::Databases)
                     }
@@ -426,9 +433,16 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         oid,
                         column,
                     } => Ok(table_ddl::apply(client, &sql, &schema, &table, oid, column).await),
-                    Command::FetchRows(handle) => Cursor::fetch(client, &mut active, handle)
-                        .await
-                        .map(Event::Finished),
+                    Command::FetchRows(handle) => {
+                        Cursor::fetch(client, &mut active, handle, database::QUERY_BATCH_SIZE)
+                            .await
+                            .map(Event::Finished)
+                    }
+                    Command::FetchBulkBatch(handle) => {
+                        Cursor::fetch(client, &mut active, handle, database::MAX_ROWS)
+                            .await
+                            .map(Event::Finished)
+                    }
                     Command::GridQuery(sql)
                     | Command::GridScript(sql)
                     | Command::TableData(sql) => {

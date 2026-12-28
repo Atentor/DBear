@@ -3,6 +3,31 @@ use theme::{Icon, Palette, bold, icon_font};
 
 pub const ACTION_HEIGHT: f32 = 26.;
 
+/// Keep progress visible without requesting frames at monitor frequency.
+pub fn busy(ui: &mut Ui) {
+    let size = ui.spacing().interact_size.y;
+    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let color = palette(ui).accent;
+    if ui.style().animation_time == 0. {
+        glyph(ui, rect.center(), Icon::Clock, 15., color);
+        return;
+    }
+    let t = ui.input(|i| (i.time * 12.).floor() as f32);
+    let radius = size.min(20.) * 0.37;
+    for i in 0..10 {
+        let r = egui::Vec2::angled((t + i as f32) * std::f32::consts::TAU / 12.) * radius;
+        ui.painter().circle_filled(
+            rect.center() + r,
+            1.3,
+            color.gamma_multiply((i + 1) as f32 / 10.),
+        );
+    }
+    ui.ctx().request_repaint_after_secs(1. / 12.);
+}
+
 pub fn dialog<R>(
     ctx: &egui::Context,
     id: egui::Id,

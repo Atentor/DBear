@@ -129,16 +129,27 @@ fn statements_results_and_cursor() {
             Some("texto".into()),
         ]
     );
-    let result = db.sql("select level n from dual connect by level <= 1005");
-    assert_eq!(result.sets[0].rows.len(), 1000);
-    match db.run(Command::FetchRows(result.cursor.unwrap())) {
+    let result = db.sql("select level n from dual connect by level <= 205");
+    assert_eq!(result.sets[0].rows.len(), 100);
+    let Event::Finished(next) = db.run(Command::FetchRows(result.cursor.unwrap())) else {
+        panic!("fetch")
+    };
+    assert_eq!(next.sets[0].rows.len(), 100);
+    assert_eq!(next.sets[0].rows[0][0].as_deref(), Some("101"));
+    match db.run(Command::FetchRows(next.cursor.unwrap())) {
         Event::Finished(last) => {
             assert_eq!(last.sets[0].rows.len(), 5);
-            assert_eq!(last.sets[0].rows[4][0].as_deref(), Some("1005"));
+            assert_eq!(last.sets[0].rows[4][0].as_deref(), Some("205"));
             assert!(last.cursor.is_none());
         }
         other => panic!("fetch: {other:?}"),
     }
+    let page = db.sql("select level n from dual connect by level <= 1101");
+    let Event::Finished(bulk) = db.run(Command::FetchBulkBatch(page.cursor.unwrap())) else {
+        panic!("bulk fetch")
+    };
+    assert_eq!(bulk.sets[0].rows.len(), 1000);
+    assert_eq!(bulk.sets[0].rows[0][0].as_deref(), Some("101"));
     let result = db.sql("select level n from dual connect by level <= 1100");
     let cursor = result.cursor.unwrap();
     db.sql("SELECT USER FROM DUAL");
@@ -152,6 +163,8 @@ fn statements_results_and_cursor() {
     );
     db.sql("SELECT 1 FROM DUAL");
 }
+
+mod common;
 
 #[test]
 #[ignore = "requires disposable Oracle Free"]
@@ -172,6 +185,7 @@ fn catalog_and_generated_page() {
         .find(|obj| obj.kind == ObjectKind::Table && &obj.name == t)
         .unwrap();
     assert!(object.oid > 0);
+    common::verify_fragments(|command| db.run(command), &schema.name, object);
     assert_eq!(object.columns.len(), 6);
     assert_eq!(object.columns[0].details.identity, "a");
     assert!(object.columns[0].primary_key);

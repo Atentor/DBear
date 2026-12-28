@@ -2,9 +2,12 @@
 pub(super) mod context;
 
 use self::context::{Context, Source, Target};
-use crate::dialect;
+use crate::{
+    dialect,
+    metadata::{Demand, Retry},
+};
 use database::{Catalog, DbObject, Engine, ObjectKind, Schema};
-use std::ops::Range;
+use std::{collections::HashMap, ops::Range, sync::Arc};
 
 #[rustfmt::skip]
 const AFTER_TABLE: &[&str] = &[
@@ -31,7 +34,7 @@ pub(super) enum Kind {
 
 pub(super) struct Item {
     pub insert: String,
-    pub detail: String,
+    pub detail: Arc<str>,
     pub kind: Kind,
 }
 
@@ -52,7 +55,7 @@ pub(super) fn relation(object: &DbObject) -> bool {
     )
 }
 
-fn ident(engine: Engine, name: &str) -> String {
+fn plain_ident(engine: Engine, name: &str) -> bool {
     let plain = match engine {
         Engine::PostgreSql => {
             name.starts_with(|c: char| c == '_' || c.is_ascii_lowercase())
@@ -68,11 +71,28 @@ fn ident(engine: Engine, name: &str) -> String {
                 && !dialect::oracle_type(name)
         }
     };
-    if plain && !dialect::keyword(engine, name) {
-        name.to_owned()
+    plain && !dialect::keyword(engine, name)
+}
+
+fn write_ident(target: &mut String, engine: Engine, name: &str) {
+    if plain_ident(engine, name) {
+        target.push_str(name);
     } else {
-        format!("\"{}\"", name.replace('"', "\"\""))
+        target.push('"');
+        for ch in name.chars() {
+            if ch == '"' {
+                target.push(ch);
+            }
+            target.push(ch);
+        }
+        target.push('"');
     }
+}
+
+fn ident(engine: Engine, name: &str) -> String {
+    let mut result = String::with_capacity(name.len() + 2);
+    write_ident(&mut result, engine, name);
+    result
 }
 
 fn next_alias(engine: Engine, sources: &[Source]) -> String {
@@ -102,7 +122,8 @@ struct Matches<'a> {
     oracle_legacy: bool,
     default_schema: &'a str,
     prefix: String,
-    items: Vec<(u8, Item)>,
+    // Stable buckets for the five priorities, prefix matches before infixes.
+    items: [Vec<Item>; 10],
 }
 
 impl Matches<'_> {
@@ -133,17 +154,35 @@ impl Matches<'_> {
     }
 
     fn add(&mut self, name: &str, priority: u8, item: impl FnOnce() -> Item) {
-        let mut rank = priority;
+        let mut rank = priority as usize;
         if !name.starts_with(&self.prefix) {
-            let lower = name.to_lowercase();
-            if !lower.starts_with(&self.prefix) {
-                if self.prefix.len() < 2 || !lower.contains(&self.prefix) {
-                    return;
+            if name.is_ascii() {
+                let prefix = self.prefix.as_bytes();
+                let bytes = name.as_bytes();
+                if !bytes
+                    .get(..prefix.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+                {
+                    if prefix.len() < 2
+                        || !bytes
+                            .windows(prefix.len())
+                            .any(|s| s.eq_ignore_ascii_case(prefix))
+                    {
+                        return;
+                    }
+                    rank += 5;
                 }
-                rank += 10;
+            } else {
+                let lower = name.to_lowercase();
+                if !lower.starts_with(&self.prefix) {
+                    if self.prefix.len() < 2 || !lower.contains(&self.prefix) {
+                        return;
+                    }
+                    rank += 5;
+                }
             }
         }
-        self.items.push((rank, item()));
+        self.items[rank].push(item());
     }
 
     fn tables(&mut self, ctx: &Context<'_>, schemas: &[Schema]) {
@@ -165,6 +204,12 @@ impl Matches<'_> {
                 });
             }
             let qualify = ctx.qualifier.is_none() && !self.implicit(&s.name);
+            let owner = if qualify {
+                format!("{}.", ident(engine, &s.name))
+            } else {
+                String::new()
+            };
+            let mut details: HashMap<&str, Arc<str>> = HashMap::new();
             for obj in s.objects.iter().filter(|o| relation(o)) {
                 self.add(&obj.name, u8::from(qualify), || {
                     let (kind, label) = match obj.kind {
@@ -174,14 +219,18 @@ impl Matches<'_> {
                         ObjectKind::ForeignTable => (Kind::Table, "Tabela estrangeira"),
                         _ => (Kind::Table, "Tabela"),
                     };
-                    let mut insert = ident(engine, &obj.name);
-                    if qualify {
-                        insert = format!("{}.{insert}", ident(engine, &s.name));
-                    }
+                    let mut insert =
+                        String::with_capacity(owner.len() + obj.name.len() + suffix.len() + 2);
+                    insert.push_str(&owner);
+                    write_ident(&mut insert, engine, &obj.name);
                     insert.push_str(&suffix);
                     Item {
                         insert,
-                        detail: format!("{} · {label}", s.name),
+                        detail: Arc::clone(
+                            details
+                                .entry(label)
+                                .or_insert_with(|| format!("{} · {label}", s.name).into()),
+                        ),
                         kind,
                     }
                 });
@@ -199,7 +248,7 @@ impl Matches<'_> {
                 }
                 Item {
                     insert,
-                    detail: format!("{qualifier} · {}", col.data_type),
+                    detail: format!("{qualifier} · {}", col.data_type).into(),
                     kind: Kind::Column,
                 }
             });
@@ -233,7 +282,7 @@ impl Matches<'_> {
                         };
                         Item {
                             insert,
-                            detail: format!("{} · {kind}", s.name),
+                            detail: format!("{} · {kind}", s.name).into(),
                             kind: Kind::Function,
                         }
                     });
@@ -253,7 +302,7 @@ impl Matches<'_> {
                     } else {
                         format!("{}.{}", ident(engine, &s.name), ident(engine, name))
                     },
-                    detail: format!("{} · {}", s.name, obj.name),
+                    detail: format!("{} · {}", s.name, obj.name).into(),
                     kind: Kind::Function,
                 });
             }
@@ -273,7 +322,7 @@ impl Matches<'_> {
         let add = |matches: &mut Self, member: &str| {
             matches.add(member, 1, || Item {
                 insert: ident(Engine::Oracle, member),
-                detail: format!("{owner}.{q}"),
+                detail: format!("{owner}.{q}").into(),
                 kind: Kind::Function,
             });
         };
@@ -325,7 +374,7 @@ impl Matches<'_> {
             if !ctx.unqualified && q != "(" {
                 self.add(q, 0, || Item {
                     insert: format!("{}.", ident(engine, q)),
-                    detail: source.name.clone(),
+                    detail: source.name.as_str().into(),
                     kind: Kind::Alias,
                 });
             }
@@ -423,6 +472,7 @@ impl Completion {
         )
     }
 
+    #[cfg(test)]
     pub fn suggest_for(
         engine: Engine,
         oracle_legacy: bool,
@@ -430,6 +480,26 @@ impl Completion {
         cursor: usize,
         catalog: Option<&Catalog>,
         manual: bool,
+    ) -> Option<Self> {
+        Self::suggest_with(
+            engine,
+            oracle_legacy,
+            text,
+            cursor,
+            catalog,
+            manual,
+            &mut Demand::default(),
+        )
+    }
+
+    pub(super) fn suggest_with(
+        engine: Engine,
+        oracle_legacy: bool,
+        text: &str,
+        cursor: usize,
+        catalog: Option<&Catalog>,
+        manual: bool,
+        demand: &mut Demand,
     ) -> Option<Self> {
         let ctx = Context::parse(engine, text, cursor)?;
         if !manual
@@ -450,6 +520,9 @@ impl Completion {
         {
             return None;
         }
+        if let Some(catalog) = catalog {
+            demand.request(catalog, &ctx, Retry::Complete(manual));
+        }
         let schemas = catalog.map_or(&[][..], |c| c.schemas.as_slice());
         let default_schema = catalog.map_or("", |c| c.default_schema.as_str());
         let mut matches = Matches {
@@ -465,7 +538,7 @@ impl Completion {
                 .trim_start_matches('"')
                 .replace("\"\"", "\"")
                 .to_lowercase(),
-            items: Vec::new(),
+            items: Default::default(),
         };
         match ctx.target {
             Target::Expression => matches.expressions(&ctx, schemas),
@@ -482,16 +555,20 @@ impl Completion {
             }
             _ => matches.tables(&ctx, schemas),
         }
-        if !manual {
-            matches.items.retain(|(_, item)| item.insert != ctx.prefix);
+        let mut buckets = matches.items.into_iter().filter(|b| !b.is_empty());
+        let mut items = buckets.next()?;
+        for mut bucket in buckets {
+            items.append(&mut bucket);
         }
-        if matches.items.is_empty() {
+        if !manual {
+            items.retain(|item| item.insert != ctx.prefix);
+        }
+        if items.is_empty() {
             return None;
         }
-        matches.items.sort_by_key(|(rank, _)| *rank);
         Some(Self {
             replace: ctx.replace,
-            items: matches.items.into_iter().map(|(_, item)| item).collect(),
+            items,
             selected: 0,
         })
     }

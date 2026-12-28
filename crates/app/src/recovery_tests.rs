@@ -124,6 +124,7 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     );
     assert_eq!(fs::read_to_string(&script).unwrap(), "SELECT 1;");
     again.save_file(false);
+    crate::model::script_file::tests::wait(&mut again);
     assert!(!again.tab().unwrap().dirty());
     assert_eq!(fs::read_to_string(&script).unwrap(), "SELECT 'edição';");
     again.sidebar = true;
@@ -149,12 +150,14 @@ fn reopening_a_file_keeps_the_draft_without_overwriting_external_edits() {
     drop(app);
     let mut again = launch(&file, vec![]);
     again.save_file(false);
+    crate::model::script_file::tests::wait(&mut again);
     assert_eq!(fs::read_to_string(&path).unwrap(), "nova versão");
     assert!(again.notice.as_deref().unwrap().contains("Salvar como"));
     drop(again);
     fs::remove_file(&path).unwrap();
     let mut again = launch(&file, vec![]);
     again.save_file(false);
+    crate::model::script_file::tests::wait(&mut again);
     assert!(!path.exists());
     assert_eq!(again.tab().unwrap().editor.text, "rascunho");
     assert!(again.tab().unwrap().dirty());
@@ -262,11 +265,73 @@ fn closing_a_tab_discards_it_and_home_is_a_real_selection() {
 }
 
 #[test]
+fn autosave_reuses_unmodified_sql_without_aliasing_a_new_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, vec![]);
+    app.new_tab(None, "select 1;\n".repeat(10_000), None);
+    app.flush_workspace().unwrap();
+    let saved = &app.recovery.as_ref().unwrap().saved.as_ref().unwrap().tabs[0].content;
+    let Content::Sql { text, .. } = saved else {
+        panic!()
+    };
+    let base = Arc::clone(&text.0);
+    app.tab_mut().unwrap().editor.restore_selection([3, 2]);
+    let moved = Snapshot::capture(&app);
+    let Content::Sql { text, .. } = &moved.tabs[0].content else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&base, &text.0));
+    app.tab_mut().unwrap().editor.text.push_str("-- mudança");
+    let edited = Snapshot::capture(&app);
+    let Content::Sql {
+        text,
+        original: Some(original),
+        ..
+    } = &edited.tabs[0].content
+    else {
+        panic!()
+    };
+    assert!(Arc::ptr_eq(&base, &original.0));
+    assert!(!Arc::ptr_eq(&base, &text.0));
+    assert!(text.0.ends_with("-- mudança"));
+}
+
+#[test]
+fn autosave_finishes_without_rearming_and_coalesces_edits_during_a_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, vec![]);
+    let tick = |app: &mut App| {
+        app.recovery.as_mut().unwrap().next_check = Instant::now();
+        app.autosave_workspace();
+    };
+    app.new_tab(None, "first".into(), None);
+    tick(&mut app);
+    assert!(!app.recovery.as_ref().unwrap().scheduled);
+    assert!(app.recovery.as_ref().unwrap().pending.is_some());
+    app.tab_mut().unwrap().editor.text = "second".into();
+    app.schedule_workspace();
+    app.tab_mut().unwrap().editor.text = "last".into();
+    app.schedule_workspace();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while app.recovery.as_ref().unwrap().pending.is_some() {
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(2));
+        tick(&mut app);
+    }
+    assert!(!app.recovery.as_ref().unwrap().scheduled);
+    drop(app);
+    assert_eq!(launch(&file, vec![]).tab().unwrap().editor.text, "last");
+}
+
+#[test]
 fn autosave_does_not_rewrite_unchanged_state_and_exit_waits_for_older_writes() {
     let dir = tempfile::tempdir().unwrap();
     let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
     let mut app = launch(&file, vec![]);
     let tick = |app: &mut App| {
+        app.schedule_workspace();
         app.recovery.as_mut().unwrap().next_check = Instant::now();
         app.autosave_workspace();
     };
@@ -282,10 +347,11 @@ fn autosave_does_not_rewrite_unchanged_state_and_exit_waits_for_older_writes() {
     );
     tick(&mut app);
     assert!(app.recovery.as_ref().unwrap().pending.is_none());
+    assert!(!app.recovery.as_ref().unwrap().scheduled);
     app.tab_mut().unwrap().editor.text = "parcial".into();
     tick(&mut app);
     app.tab_mut().unwrap().editor.text = "última tecla".into();
-    eframe::App::on_exit(&mut app);
+    eframe::App::on_exit(&mut app, None);
     drop(app);
     assert_eq!(
         launch(&file, vec![]).tab().unwrap().editor.text,

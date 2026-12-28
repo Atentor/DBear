@@ -15,7 +15,27 @@ impl eframe::App for App {
         if self.exit {
             return;
         }
-        ctx.input(|i| self.layout.update_window(i.viewport()));
+        if matches!(self.dialog, Some(Dialog::SavingWorkspace(_))) {
+            if self.save_before_exit() {
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            } else if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            return;
+        }
+        let old_layout = self.layout;
+        let interacted = ctx.input(|i| {
+            self.layout.update_window(i.viewport());
+            i.pointer.any_down()
+                || i.events.iter().any(|e| {
+                    !matches!(
+                        e,
+                        egui::Event::PointerMoved(_)
+                            | egui::Event::MouseMoved(_)
+                            | egui::Event::PointerGone
+                    )
+                })
+        });
         self.poll();
         if self.finish_exit_check() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -28,6 +48,9 @@ impl eframe::App for App {
             return;
         }
         self.autosave_workspace();
+        if interacted || self.layout != old_layout {
+            self.schedule_workspace();
+        }
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let Some(updater) = &mut self.updater {
             updater.poll(ctx);
@@ -84,11 +107,13 @@ impl eframe::App for App {
         }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        if !self.exit {
+        if matches!(self.dialog, Some(Dialog::SavingWorkspace(_))) {
+            self.dialogs(ui.ctx());
+        } else if !self.exit {
             self.shell(ui);
         }
     }
-    fn on_exit(&mut self) {
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
         #[cfg(all(windows, target_arch = "x86_64"))]
         self.updater.take();
         if !self.exit {
@@ -110,6 +135,14 @@ enum Nav {
 
 impl App {
     pub(crate) fn request_exit(&mut self) -> bool {
+        if self.writing_preferences() {
+            self.notice = Some("Aguarde a gravação das configurações antes de sair.".into());
+            return false;
+        }
+        if self.script_pending() {
+            self.notice = Some("Aguarde a operação com o script antes de sair.".into());
+            return false;
+        }
         if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running())
             || matches!(&self.dialog, Some(Dialog::Export(export)) if export.running())
             || matches!(&self.dialog, Some(Dialog::DataPump(form)) if form.running())
@@ -230,9 +263,21 @@ impl App {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn wait_for_exit_save(&mut self) {
+        let now = std::time::Instant::now();
+        while !self.exit && matches!(self.dialog, Some(Dialog::SavingWorkspace(_))) {
+            assert!(now.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.save_before_exit();
+        }
+    }
+
     fn save_before_exit(&mut self) -> bool {
-        match self.flush_workspace() {
-            Ok(()) => self.exit = true,
+        let started = matches!(self.dialog, Some(Dialog::SavingWorkspace(true)));
+        self.dialog = Some(Dialog::SavingWorkspace(started));
+        match self.save_for_exit(started) {
+            Ok(done) => self.exit = done,
             Err(error) => {
                 self.dialog = Some(Dialog::ExitWithoutSaving(format!(
                     "Não foi possível salvar a área de trabalho. {error} Se sair agora, você poderá perder os últimos rascunhos SQL. Cancele para salvar os scripts em arquivos ou tentar novamente."
@@ -313,20 +358,24 @@ impl App {
                     });
                 });
             });
-        if let Some(msg) = self.notice.clone() {
+        if let Some(msg) = self.notice.as_ref() {
             let color = p.danger;
+            let mut close = false;
             Panel::top("notice")
                 .frame(Frame::NONE.fill(p.bg).inner_margin(Margin::symmetric(9, 2)))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if tool(ui, Icon::X, "Fechar aviso") {
-                            self.notice = None;
-                            self.confirmation = None;
+                            close = true;
                         }
-                        ui.add(egui::Label::new(RichText::new(&msg).color(color)).truncate())
-                            .on_hover_text(&msg);
+                        ui.add(egui::Label::new(RichText::new(msg).color(color)).truncate())
+                            .on_hover_text(msg);
                     });
                 });
+            if close {
+                self.notice = None;
+                self.confirmation = None;
+            }
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(p.surface))
@@ -454,6 +503,28 @@ impl App {
             }
             let driver = conn.map_or("SQL", |c| profile_driver(&c.profile));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                use settings::Performance;
+                if self.script_pending() { ui::busy(ui); }
+                let previous = self.performance;
+                ui.menu_button(theme::icon(Icon::Gauge, 14., p.muted), |ui| {
+                    ui.label("Desempenho");
+                    for (mode, name) in [
+                        (Performance::Automatic, "Automático"),
+                        (Performance::High, "Alto desempenho"),
+                        (Performance::Legacy, "Hardware legado"),
+                    ] {
+                        if ui.selectable_value(&mut self.performance, mode, name).clicked() {
+                            ui.close();
+                        }
+                    }
+                    ui.separator();
+                    ui.set_max_width(240.);
+                    ui.label("O modo legado reduz animações. A troca do renderizador vale na próxima abertura.");
+                }).response.on_hover_text("Desempenho");
+                if previous != self.performance {
+                    theme::performance(ui.ctx(), self.performance.legacy());
+                    self.persist();
+                }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 if let Some(updater) = &mut self.updater {
                     updater.status(ui);
@@ -645,12 +716,12 @@ impl App {
                         );
                     }
                     if connecting {
-                        egui::Spinner::new().size(13.).paint_at(
+                        glyph(
                             ui,
-                            egui::Rect::from_center_size(
-                                r.right_center() - vec2(10., 0.),
-                                vec2(14., 14.),
-                            ),
+                            r.right_center() - vec2(10., 0.),
+                            Icon::Clock,
+                            13.,
+                            p.accent,
                         );
                     } else {
                         ui.painter().circle_filled(
@@ -746,11 +817,11 @@ impl App {
                                 nav = Some(Nav::Disconnect(id));
                             }
                             if live.loading {
-                                ui.spinner();
+                                ui::busy(ui);
                             }
                         });
                         ui.push_id(id, |ui| {
-                            if !live.loading
+                            if live.catalog.loaded(&database::CatalogScope::Roots)
                                 && let Some(action) = conn.tree.show(
                                     ui,
                                     &live.info.database,
@@ -809,6 +880,9 @@ impl App {
 
     pub(crate) fn object_action(&mut self, ctx: &egui::Context, id: Id, action: explorer::Action) {
         use explorer::Action;
+        let Some(action) = self.prepare_action(id, action) else {
+            return;
+        };
         self.selected = Some(id);
         match action {
             Action::Select => {}
@@ -926,6 +1000,15 @@ impl App {
                 }
                 return;
             }
+            Dialog::SavingWorkspace(_) => {
+                ui::dialog(ctx, egui::Id::unique("workspace-close"), 310., |ui| {
+                    ui.horizontal(|ui| {
+                        ui::busy(ui);
+                        ui.label("Salvando a área de trabalho…");
+                    });
+                });
+                return;
+            }
             Dialog::CheckingExit(_) => {
                 let resolving = self.connections.iter().any(|c| {
                     c.live.as_ref().is_some_and(|l| {
@@ -937,7 +1020,7 @@ impl App {
                 });
                 let modal = ui::dialog(ctx, egui::Id::unique("checking-exit"), 360., |ui| {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        ui::busy(ui);
                         ui.label(if resolving {
                             "Aguardando o banco…"
                         } else {
@@ -1083,6 +1166,15 @@ impl App {
                 "As transações abertas nesta conexão serão revertidas. Os scripts permanecerão abertos.",
                 "Desconectar",
             ),
+            Dialog::Forgetting => {
+                ui::dialog(ctx, egui::Id::unique("forget"), 320., |ui| {
+                    ui.horizontal(|ui| {
+                        ui::busy(ui);
+                        ui.label("Atualizando perfil…");
+                    });
+                });
+                return;
+            }
             Dialog::ForgetPassword(_) => (
                 "Esquecer senha?",
                 "A senha deste perfil será removida do Gerenciador de Credenciais do Windows. O perfil será mantido.",
@@ -1157,42 +1249,8 @@ impl App {
                         c.disconnect(&mut self.tabs);
                     }
                 }
-                Dialog::ForgetPassword(id) => match self.forget_password(id) {
-                    Ok(()) => self.persist(),
-                    Err(error) => self.notice = Some(error),
-                },
-                Dialog::Forget(id) => {
-                    if let Err(error) = self.forget_password(id) {
-                        self.notice = Some(error);
-                        return;
-                    }
-                    self.connections.retain(|c| c.id != id);
-                    self.tabs.retain(|t| {
-                        t.connection != Some(id) || (t.object.is_none() && t.sessions.is_none())
-                    });
-                    if self.tab().is_none() {
-                        self.active = None;
-                    }
-                    if self.selected == Some(id) {
-                        self.selected = match self.connections.as_slice() {
-                            [only] => Some(only.id),
-                            _ => None,
-                        };
-                    }
-                    for tab in &mut self.tabs {
-                        if tab.connection == Some(id) {
-                            tab.editor.dismiss_completion();
-                            tab.connection = None;
-                            // Old result rows must never be saved through the next profile.
-                            if let Output::Finished(result) = &mut tab.output {
-                                result.grid = Some(Err("Perfil removido. Execute a consulta de novo na conexão desejada.".into()));
-                                tab.grid = Default::default();
-                            }
-                        }
-                    }
-                    self.history.retain(|entry| entry.connection != Some(id));
-                    self.persist();
-                }
+                Dialog::ForgetPassword(id) => self.begin_forget(id, false),
+                Dialog::Forget(id) => self.begin_forget(id, true),
                 Dialog::Exit | Dialog::ExitTransaction(_) => {
                     if self.save_before_exit() {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -1211,7 +1269,7 @@ impl App {
 }
 
 pub fn short(s: &str, limit: usize) -> String {
-    if s.chars().count() > limit {
+    if s.len() > limit && s.chars().nth(limit).is_some() {
         format!(
             "{}…",
             s.chars().take(limit.saturating_sub(1)).collect::<String>()
@@ -1245,13 +1303,16 @@ mod tests {
         // Block replacement without changing permissions on the user's machine.
         std::fs::create_dir(&path).unwrap();
         assert!(!app.request_exit());
+        app.wait_for_exit_save();
         assert!(matches!(
             app.dialog.take(),
             Some(Dialog::ExitWithoutSaving(_))
         ));
         assert!(!app.exit && app.tab().unwrap().dirty());
         std::fs::remove_dir(&path).unwrap();
-        assert!(app.request_exit());
+        app.request_exit();
+        app.wait_for_exit_save();
+        assert!(app.exit);
         drop(app);
         let mut again = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
         again.resume_workspace(recovery::Workspace::open(file));

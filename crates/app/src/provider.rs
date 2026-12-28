@@ -25,10 +25,99 @@ pub(crate) fn quick_sql_for(profile: &Profile, query: QuickQuery) -> &'static st
 
 pub(crate) struct Session {
     pub engine: Engine,
+    pub(crate) manual_password: Option<zeroize::Zeroizing<String>>,
     worker: Box<dyn DatabaseSession>,
 }
 
+/// Resolve the vault off the UI thread. The resulting provider still owns
+/// its session and cursors for exactly as long as this endpoint exists.
+struct Saved {
+    profile: Profile,
+    purpose: SessionPurpose,
+    secret: std::sync::mpsc::Receiver<Result<zeroize::Zeroizing<String>, String>>,
+    wake: std::sync::Arc<dyn Fn() + Send + Sync>,
+    worker: std::cell::OnceCell<Box<dyn DatabaseSession>>,
+}
+
+impl DatabaseSession for Saved {
+    fn try_recv(&self) -> Option<Event> {
+        if let Some(worker) = self.worker.get() {
+            return worker.try_recv();
+        }
+        let mut password = match self.secret.try_recv() {
+            Ok(Ok(password)) => password,
+            Ok(Err(e)) => return Some(Event::Disconnected(e)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(_) => {
+                return Some(Event::Disconnected(
+                    "Não foi possível ler a senha salva.".into(),
+                ));
+            }
+        };
+        let wake = self.wake.clone();
+        self.worker
+            .get_or_init(|| {
+                provider(self.profile.engine).open(
+                    self.profile.clone(),
+                    std::mem::take(&mut *password),
+                    self.purpose,
+                    Box::new(move || wake()),
+                )
+            })
+            .try_recv()
+    }
+    fn send(&self, command: Command) -> Result<(), String> {
+        self.worker
+            .get()
+            .ok_or("A conexão ainda está em andamento.")?
+            .send(command)
+    }
+    fn cancel(&self) {
+        if let Some(worker) = self.worker.get() {
+            worker.cancel();
+        }
+    }
+    fn operation_status(&self) -> Option<database::OperationStatus> {
+        self.worker.get()?.operation_status()
+    }
+}
+
 impl Session {
+    pub fn saved(
+        profile: Profile,
+        purpose: SessionPurpose,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (tx, secret) = std::sync::mpsc::sync_channel(1);
+        let wake = std::sync::Arc::new(wake);
+        let notify = wake.clone();
+        let target = profile.clone();
+        if std::thread::Builder::new()
+            .name("dbear-vault".into())
+            .spawn(move || {
+                if tx
+                    .send(settings::credentials::load(&target).map(zeroize::Zeroizing::new))
+                    .is_ok()
+                {
+                    notify();
+                }
+            })
+            .is_err()
+        {
+            wake();
+        }
+        Self {
+            engine: profile.engine,
+            manual_password: None,
+            worker: Box::new(Saved {
+                profile,
+                purpose,
+                secret,
+                wake,
+                worker: Default::default(),
+            }),
+        }
+    }
     #[cfg(test)]
     pub(crate) fn with_catalog(catalog: database::Catalog) -> Self {
         use std::{cell::RefCell, collections::VecDeque};
@@ -55,6 +144,7 @@ impl Session {
         let events = [Event::Connected(info), Event::Catalog(catalog)];
         Self {
             engine,
+            manual_password: None,
             worker: Box::new(Worker(RefCell::new(events.into()))),
         }
     }
@@ -64,7 +154,13 @@ impl Session {
         password: String,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::open(profile, password, wake, SessionPurpose::Editor)
+        let secret = profile
+            .credential_id
+            .is_none()
+            .then(|| zeroize::Zeroizing::new(password.clone()));
+        let mut session = Self::open(profile, password, wake, SessionPurpose::Editor);
+        session.manual_password = secret;
+        session
     }
 
     pub fn connect_monitor(
@@ -75,7 +171,7 @@ impl Session {
         Self::open(profile, password, wake, SessionPurpose::Monitor)
     }
 
-    fn open(
+    pub(crate) fn open(
         profile: Profile,
         password: String,
         wake: impl Fn() + Send + Sync + 'static,
@@ -83,7 +179,11 @@ impl Session {
     ) -> Self {
         let engine = profile.engine;
         let worker = provider(engine).open(profile, password, purpose, Box::new(wake));
-        Self { engine, worker }
+        Self {
+            engine,
+            worker,
+            manual_password: None,
+        }
     }
 
     pub fn send(&self, command: Command) -> Result<(), String> {

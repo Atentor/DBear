@@ -2,7 +2,11 @@ use crate::{Operation, Result, catalog, dictionary::Dictionary};
 use database::{Catalog, Engine};
 use oracle::Connection;
 
-pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
+pub(super) fn load(
+    conn: &Connection,
+    op: &Operation,
+    scope: database::CatalogScope,
+) -> Result<Catalog> {
     let (version, _) = conn.server_version()?;
     let info = conn.query_row("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), SYS_CONTEXT('USERENV','SESSION_USER'), SYS_CONTEXT('USERENV','SERVICE_NAME'), SESSIONTIMEZONE FROM sys.dual", &[])?;
     let mut catalog = Catalog {
@@ -32,8 +36,13 @@ pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
             format!("Fuso horário · {}", info.get::<_, String>(3)?),
         ],
     );
-    catalog::populate(Dictionary::Oci(conn), op, &mut catalog)?;
-    super::sessions::sections(conn, &mut catalog);
+    catalog::populate(Dictionary::Oci(conn), op, &mut catalog, &scope)?;
+    if matches!(
+        scope,
+        database::CatalogScope::Full | database::CatalogScope::Sections
+    ) {
+        super::sessions::sections(conn, &mut catalog);
+    }
     op.check()?;
     Ok(catalog)
 }

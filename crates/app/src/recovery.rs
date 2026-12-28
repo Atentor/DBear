@@ -8,6 +8,7 @@ use std::{
     collections::HashSet,
     io,
     path::PathBuf,
+    sync::Arc,
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -86,11 +87,42 @@ struct SavedTab {
     content: Content,
 }
 
+/// A cursor move or a change in another tab should not copy every SQL
+/// buffer again. Compare bytes before sharing, even if a tab was reordered.
+/// Keep the version-1 JSON contract: each saved buffer is a plain string.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[serde(from = "String")]
+struct SavedText(Arc<String>);
+
+impl From<String> for SavedText {
+    fn from(text: String) -> Self {
+        Self(Arc::new(text))
+    }
+}
+
+impl Serialize for SavedText {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+
+impl SavedText {
+    fn capture(text: &str, previous: Option<&Self>) -> Self {
+        if let Some(old) = previous
+            && old.0.as_str() == text
+        {
+            old.clone()
+        } else {
+            Self::from(text.to_owned())
+        }
+    }
+}
+
 #[derive(PartialEq, Serialize, Deserialize)]
 enum Content {
     Sql {
-        text: String,
-        original: Option<String>,
+        text: SavedText,
+        original: Option<SavedText>,
         path: Option<PathBuf>,
         selection: [usize; 2],
         collapsed: bool,
@@ -119,12 +151,23 @@ impl Snapshot {
         let index = |id| ids.iter().position(|&saved| Some(saved) == id);
         let mut active = None;
         let mut tabs = Vec::new();
+        let previous = app.recovery.as_ref().and_then(|w| w.saved.as_ref());
         for tab in &app.tabs {
             let profile = index(tab.connection);
             let content = if tab.sql_tab() {
+                let (old_text, old_original) = match previous
+                    .and_then(|snapshot| snapshot.tabs.get(tabs.len()))
+                    .map(|saved| &saved.content)
+                {
+                    Some(Content::Sql { text, original, .. }) => {
+                        (Some(text), Some(original.as_ref().unwrap_or(text)))
+                    }
+                    _ => (None, None),
+                };
                 Content::Sql {
-                    text: tab.editor.text.clone(),
-                    original: (tab.editor.text != tab.original).then(|| tab.original.clone()),
+                    text: SavedText::capture(&tab.editor.text, old_text),
+                    original: (tab.editor.text != tab.original)
+                        .then(|| SavedText::capture(&tab.original, old_original)),
                     path: tab.path.clone(),
                     selection: tab.editor.selection_indices(),
                     collapsed: tab.collapsed,
@@ -209,9 +252,9 @@ impl Snapshot {
                     messages,
                     refresh_after_success,
                 } => {
-                    let tab = app.push_tab(name, text.clone(), connection, None);
+                    let tab = app.push_tab(name, text.0.as_ref().clone(), connection, None);
                     if let Some(base) = original {
-                        tab.original.clone_from(base);
+                        tab.original.clone_from(base.0.as_ref());
                     }
                     tab.path.clone_from(path);
                     tab.editor.restore_selection(*selection);
@@ -258,6 +301,7 @@ pub(crate) struct Workspace {
     saved: Option<Snapshot>,
     pending: Option<JoinHandle<io::Result<Snapshot>>>,
     next_check: Instant,
+    scheduled: bool,
 }
 
 impl Workspace {
@@ -269,6 +313,7 @@ impl Workspace {
             saved,
             pending: None,
             next_check: Instant::now() + INTERVAL,
+            scheduled: false,
         })
     }
 
@@ -311,6 +356,19 @@ impl Drop for Workspace {
 }
 
 impl App {
+    pub(crate) fn schedule_workspace(&mut self) {
+        if let Some(workspace) = self.recovery.as_mut()
+            && !workspace.scheduled
+        {
+            workspace.scheduled = true;
+            self.ctx.request_repaint_after(
+                workspace
+                    .next_check
+                    .saturating_duration_since(Instant::now()),
+            );
+        }
+    }
+
     pub(crate) fn resume_workspace(&mut self, workspace: io::Result<Workspace>) {
         match workspace {
             Ok(workspace) => {
@@ -320,6 +378,7 @@ impl App {
                 // Never replace profile bindings if settings could not be read.
                 if self.settings_writer.is_some() {
                     self.recovery = Some(workspace);
+                    self.schedule_workspace();
                 }
             }
             Err(error) => {
@@ -334,7 +393,7 @@ impl App {
         let Some(workspace) = &mut self.recovery else {
             return;
         };
-        if self.exit {
+        if self.exit || (!workspace.scheduled && workspace.pending.is_none()) {
             return;
         }
         let now = Instant::now();
@@ -343,16 +402,26 @@ impl App {
             return;
         }
         workspace.next_check = now + INTERVAL;
-        self.ctx.request_repaint_after(INTERVAL);
         if workspace.pending.as_ref().is_some_and(|w| !w.is_finished()) {
+            self.ctx.request_repaint_after(INTERVAL);
             return;
         }
         if let Err(error) = workspace.finish() {
             self.notice = Some(format!("Falha ao salvar a área de trabalho. {error}"));
+            workspace.scheduled = true;
+        }
+        // The final wake for a successful writer only drops its handle.
+        // A new snapshot is needed only if a change arrived in the meantime.
+        if !workspace.scheduled {
+            return;
         }
         let current = Snapshot::capture(self);
         let workspace = self.recovery.as_mut().unwrap();
+        workspace.scheduled = false;
         if workspace.saved.as_ref() != Some(&current) {
+            // One delayed check collects the writer and retries a failed save.
+            // A stable snapshot never keeps an idle window awake.
+            self.ctx.request_repaint_after(INTERVAL);
             let file = workspace.file.clone();
             let writer = thread::Builder::new()
                 .name("workspace".into())
@@ -363,10 +432,44 @@ impl App {
             match writer {
                 Ok(writer) => workspace.pending = Some(writer),
                 Err(error) => {
+                    workspace.scheduled = true;
                     self.notice = Some(format!("Falha ao salvar a área de trabalho. {error}"))
                 }
             }
         }
+    }
+
+    /// Poll the previous write before starting the final one. The window
+    /// remains responsive and the lease is held until the last rename.
+    pub(crate) fn save_for_exit(&mut self, started: bool) -> io::Result<bool> {
+        let Some(workspace) = self.recovery.as_mut() else {
+            return self.flush_workspace().map(|_| true);
+        };
+        if workspace.pending.as_ref().is_some_and(|w| !w.is_finished()) {
+            self.ctx.request_repaint_after(Duration::from_millis(40));
+            return Ok(false);
+        }
+        let result = workspace.finish();
+        if started {
+            result?;
+        }
+        let current = Snapshot::capture(self);
+        let workspace = self.recovery.as_mut().unwrap();
+        if workspace.saved.as_ref() == Some(&current) {
+            return Ok(true);
+        }
+        let file = workspace.file.clone();
+        let ctx = self.ctx.clone();
+        workspace.pending = Some(thread::Builder::new().name("workspace-exit".into()).spawn(
+            move || {
+                let result = current.write(&file);
+                ctx.request_repaint();
+                result.map(|_| current)
+            },
+        )?);
+        self.dialog = Some(super::Dialog::SavingWorkspace(true));
+        self.ctx.request_repaint_after(Duration::from_millis(100));
+        Ok(false)
     }
 
     pub(crate) fn flush_workspace(&mut self) -> io::Result<()> {

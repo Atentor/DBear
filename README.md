@@ -22,6 +22,10 @@ Mantenha o nome `DBear.exe` e a permissão de gravação na pasta. Ao sair de um
 
 Para voltar a uma versão anterior assinada, feche o DBear e execute `.\DBear.exe --rollback` no PowerShell, na pasta do programa. A restauração exige uma cópia válida em `DBear.exe.bak` e pausa as atualizações. [Confira como reativá-las](docs/distribuicao-windows.md#reversão).
 
+### Desempenho
+
+Na barra inferior, abra **Desempenho** pelo ícone do velocímetro. **Automático** é o padrão. **Hardware legado** reduz animações e prioriza OpenGL na próxima abertura. **Alto desempenho** prioriza WGPU. Veja [medições, limites, testes e compatibilidade gráfica](docs/desempenho.md).
+
 ### Compilar localmente
 
 Para compilar, use Rust estável 1.95 ou mais recente com o alvo MSVC, as ferramentas de compilação C++ do Visual Studio para Windows e CMake para as dependências nativas do driver. Na raiz deste repositório, execute `cargo run --locked` para desenvolvimento.
@@ -105,7 +109,7 @@ Depois de editar pelo SQL, execute `COMMIT` ou `ROLLBACK` conforme o resultado d
 ### Editar dados e objetos no Oracle
 
 - A grade permite editar uma projeção direta de tabela com chave primária completa ou uma coluna única obrigatória. Consultas com junções, agregações e expressões podem ser abertas para leitura. Para testar, abra **Dados** de uma tabela com chave. Altere uma célula, pressione **Ctrl + S** e confira o lote. O DBear relê a linha sob bloqueio e rejeita conflitos. Uma transação preexistente fica sob controle do usuário. Na ausência dela, o DBear confirma o lote concluído.
-- A consulta individual do editor busca até 1.000 linhas por lote. O provedor Oracle tem teto de 64 MiB por consulta e a grade tem um limite adicional de 32 MiB por padrão. Um cursor ocioso expira em dois minutos. Um script com vários comandos guarda até 100 conjuntos de resultados, 1.000 linhas por consulta e 16 MiB no total. Um LOB de mais de 8 MiB na representação exibida exige uma projeção menor. Use `DBMS_LOB.SUBSTR` para ler um trecho.
+- A consulta individual do editor busca até 100 linhas por lote. O provedor Oracle tem teto de 64 MiB por consulta e a grade tem um limite adicional de 32 MiB por padrão. Um cursor ocioso expira em dois minutos. Um script com vários comandos guarda até 100 conjuntos de resultados, 1.000 linhas por consulta e 16 MiB no total. Um LOB de mais de 8 MiB na representação exibida exige uma projeção menor. Use `DBMS_LOB.SUBSTR` para ler um trecho.
 - O menu do objeto oferece as ações aplicáveis. Há formulários para tabelas, colunas, chaves, índices, sequências, views, funções, procedures, packages, tipos, sinônimos e triggers. O designer preserva maiúsculas e minúsculas dos nomes entre aspas. Para trabalhar com nomes sem aspas em SQL Oracle, prefira criá-los em maiúsculas.
 - O monitor usa uma conexão separada e consulta `V$SESSION` e `V$SQL` da instância. O plano usa o cursor existente por `DBMS_XPLAN.DISPLAY_CURSOR`. Essas consultas dependem dos privilégios da conta. Consultas comuns e o catálogo podem ser usados sem permissão para monitorar o servidor. No modo nativo, cancelar uma execução já iniciada pode exigir `ALTER SYSTEM` e uma conexão auxiliar na mesma instância. Sem esse acesso, o cancelamento pode aguardar o fim do comando ou do lote atual.
 
@@ -122,7 +126,7 @@ O driver nativo [Oracle para Rust](https://github.com/oracle/rust-oracledb) est�
 1. Obtenha o host, a porta, o banco, o usuário, a senha e o modo TLS com o administrador do PostgreSQL ou no painel do RestGo. O acesso direto precisa estar habilitado para a rede do cliente.
 2. Em **Nova conexão**, informe o DNS ou IP e a porta do PostgreSQL. Use o nome real do banco provisionado. A porta HTTP, o slug da API e a credencial Master não servem para essa conexão.
 3. Escolha o modo TLS conforme a política do servidor. A opção padrão é **Verificar certificado e host**.
-4. **Testar** abre uma conexão temporária sem alterar o perfil ou a senha. **Conectar** inicia a sessão e carrega o catálogo. **Salvar perfil** guarda os parâmetros da conexão. No Windows, marque também **Salvar senha** se quiser reutilizá-la nas próximas conexões.
+4. **Testar** abre uma conexão temporária sem alterar o perfil ou a senha. **Conectar** inicia a sessão SQL. O Explorador carrega os metadados conforme você navega, com até uma conexão auxiliar por perfil ativo. Se o servidor limitar sessões adicionais, use **F5** para atualizar pela sessão do editor após o aviso. **Salvar perfil** guarda os parâmetros da conexão. No Windows, marque também **Salvar senha** se quiser reutilizá-la nas próximas conexões.
 5. No Explorador, siga **Bancos de dados → banco do perfil → Esquemas → esquema → Tabelas**. Clique uma vez para expandir a estrutura ou duas vezes para abrir a tabela em uma aba. O tamanho inclui índices e armazenamento auxiliar.
 6. Busque objetos e colunas pelo nome. Em **Administrar**, abra as sessões do servidor ou os bloqueios do banco. O botão de atualização do Explorador recarrega o catálogo do perfil.
 
@@ -347,7 +351,7 @@ Se você pedir uma execução enquanto o perfil está desconectado e a senha est
 
 ## Editar dados na grade
 
-Com **Ctrl + Enter**, um `SELECT` compatível abre um cursor no PostgreSQL e traz até 1.000 linhas. Ao rolar até o fim da grade, o DBear pede o próximo lote. **Exibir todos** busca os lotes restantes em sequência, respeitando o `LIMIT` e a memória disponível para a grade. A busca, a ordenação local e a cópia usam as linhas carregadas. A ordenação de decimais reconhecidos pelo tipo do banco preserva a precisão.
+Com **Ctrl + Enter**, um `SELECT` compatível abre um cursor no PostgreSQL e traz até 100 linhas por lote. Ao rolar até o fim da grade, o DBear pede o próximo lote. **Exibir todos** busca os lotes restantes em sequência, respeitando o `LIMIT` e a memória disponível para a grade. A busca, a ordenação local e a cópia usam as linhas carregadas. A ordenação de decimais reconhecidos pelo tipo do banco preserva a precisão.
 
 Cada sessão compartilhada mantém um cursor de leitura do editor por vez. A leitura termina ao chegar ao fim, fechar a aba, iniciar outra operação na mesma sessão ou ficar dois minutos sem buscar um lote. As linhas já recebidas continuam disponíveis enquanto o resultado estiver aberto. Para continuar após o encerramento do cursor, execute a consulta novamente. Se a sessão já estava em uma transação, o DBear fecha apenas o cursor e deixa o controle da transação com o usuário.
 

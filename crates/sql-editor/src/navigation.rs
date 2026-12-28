@@ -5,7 +5,9 @@ use crate::{
         context::{Context, Target},
         relation,
     },
-    dialect, relations,
+    dialect,
+    metadata::{Demand, Retry},
+    relations,
 };
 use database::{Catalog, Column, DbObject, Engine, ObjectKind as Kind};
 use egui::{
@@ -13,6 +15,7 @@ use egui::{
     text::{CCursorRange, CharIndex},
     text_edit::TextEditOutput,
 };
+#[cfg(test)]
 use std::ops::Range;
 
 #[cfg(test)]
@@ -158,11 +161,7 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Option<Obj
     Some(ObjectLink::Object(schema, object))
 }
 
-fn link_at<'a>(
-    catalog: &'a Catalog,
-    text: &str,
-    byte: usize,
-) -> Option<(Range<usize>, ObjectLink<'a>)> {
+fn link_context<'t>(catalog: &Catalog, text: &'t str, byte: usize) -> Option<Context<'t>> {
     // Completion expects a caret. Place it just after the actual glyph so the
     // first and last letters are both clickable, without including adjacent space.
     let cursor = byte + text[byte..].chars().next()?.len_utf8();
@@ -171,8 +170,31 @@ fn link_at<'a>(
     if !ctx.replace.contains(&byte) || (raw.starts_with('"') && !raw.ends_with('"')) {
         return None;
     }
-    let link = resolve(catalog, &ctx, raw)?;
+    Some(ctx)
+}
+
+#[cfg(test)]
+fn link_at<'a>(
+    catalog: &'a Catalog,
+    text: &str,
+    byte: usize,
+) -> Option<(Range<usize>, ObjectLink<'a>)> {
+    let ctx = link_context(catalog, text, byte)?;
+    let link = resolve(catalog, &ctx, &text[ctx.replace.clone()])?;
     Some((ctx.replace, link))
+}
+
+pub(super) fn follow<'a>(
+    catalog: &'a Catalog,
+    text: &str,
+    byte: usize,
+    demand: &mut Demand,
+) -> Option<ObjectLink<'a>> {
+    let ctx = link_context(catalog, text, byte)?;
+    if demand.request(catalog, &ctx, Retry::Follow(byte)) {
+        return None;
+    }
+    resolve(catalog, &ctx, &text[ctx.replace.clone()])
 }
 
 pub(super) fn interact<'a>(
@@ -181,6 +203,7 @@ pub(super) fn interact<'a>(
     clip: Rect,
     previous: CCursorRange,
     catalog: &'a Catalog,
+    demand: &mut Demand,
 ) -> Option<ObjectLink<'a>> {
     let m = ui.input(|i| i.modifiers);
     if !(m.ctrl || m.command)
@@ -213,7 +236,19 @@ pub(super) fn interact<'a>(
         .sum();
     let text = out.galley.text();
     let byte = text.byte_index_from_char_index(CharIndex(offset + col)).0;
-    let (range, link) = link_at(catalog, text, byte)?;
+    let ctx = link_context(catalog, text, byte)?;
+    let range = &ctx.replace;
+    let clicked = out.response.clicked_by(egui::PointerButton::Primary);
+    let pending = if clicked {
+        demand.request(catalog, &ctx, Retry::Follow(byte))
+    } else {
+        Demand::default().request(catalog, &ctx, Retry::Follow(byte))
+    };
+    let link = if pending {
+        None
+    } else {
+        Some(resolve(catalog, &ctx, &text[range.clone()])?)
+    };
     let start = col.saturating_sub(text[range.start..byte].chars().count());
     let end = col + text[byte..range.end].chars().count();
     let point = |column| {
@@ -228,10 +263,9 @@ pub(super) fn interact<'a>(
     );
     ui.set_cursor_icon(CursorIcon::PointingHand);
     // TextEdit moves the caret on press, before the click is reported on release.
-    let clicked = out.response.clicked_by(egui::PointerButton::Primary);
     if clicked || ui.input(|i| i.pointer.primary_pressed()) {
         out.state.cursor.set_char_range(Some(previous));
         out.state.clone().store(ui.ctx(), out.response.id);
     }
-    clicked.then_some(link)
+    clicked.then_some(link).flatten()
 }

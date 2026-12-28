@@ -5,6 +5,7 @@ use crate::sql::{self, Kind};
 use database::Engine;
 use egui::{Color32, TextFormat, text::LayoutJob};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use theme::Palette;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -300,27 +301,67 @@ pub fn highlight(text: &str, dark: bool) -> LayoutJob {
 }
 
 pub fn highlight_for(engine: Engine, text: &str, dark: bool) -> LayoutJob {
-    let palette = Palette::new(dark);
-    let mut job = LayoutJob {
-        keep_trailing_whitespace: true,
-        ..Default::default()
-    };
-    let mut format = TextFormat {
+    Colors::parse(engine, text).layout(text, 0..text.len(), dark)
+}
+
+fn format(palette: &Palette) -> TextFormat {
+    TextFormat {
         font_id: theme::script_font(),
         line_height: Some(20.0),
         color: palette.text,
         ..Default::default()
-    };
-    if text.is_empty() {
-        job.append("", 0.0, format);
-        return job;
     }
-    let tokens: Vec<_> = sql::tokens(engine, text).collect();
-    let roles = classify(engine, &tokens);
-    // egui can merge adjacent runs. Resolve all roles before appending text.
-    for ((_, raw), role) in tokens.into_iter().zip(roles) {
-        format.color = role.color(dark, &palette);
-        job.append(raw, 0.0, format.clone());
-    }
+}
+
+pub(super) fn plain(text: String, dark: bool) -> LayoutJob {
+    let mut job = LayoutJob::simple_format(text, format(&Palette::new(dark)));
+    job.keep_trailing_whitespace = true;
     job
+}
+
+/// Compact theme-independent runs. Only materialize font sections in the
+/// viewport, even when an alias comes from elsewhere in the statement.
+pub(super) struct Colors(Vec<(usize, Role)>);
+
+impl Colors {
+    pub(super) fn parse(engine: Engine, text: &str) -> Self {
+        let tokens: Vec<_> = sql::tokens(engine, text).collect();
+        let roles = classify(engine, &tokens);
+        let mut offset = 0;
+        Self(
+            tokens
+                .into_iter()
+                .zip(roles)
+                .map(|((_, raw), role)| {
+                    offset += raw.len();
+                    (offset, role)
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn layout(&self, text: &str, range: Range<usize>, dark: bool) -> LayoutJob {
+        if range.is_empty() {
+            return plain(String::new(), dark);
+        }
+        let palette = Palette::new(dark);
+        let mut format = format(&palette);
+        let mut job = LayoutJob {
+            text: String::with_capacity(range.len()),
+            keep_trailing_whitespace: true,
+            ..Default::default()
+        };
+        let mut at = range.start;
+        let start = self.0.partition_point(|&(end, _)| end <= at);
+        for &(end, role) in &self.0[start..] {
+            let end = end.min(range.end);
+            format.color = role.color(dark, &palette);
+            job.append(&text[at..end], 0.0, format.clone());
+            at = end;
+            if at >= range.end {
+                break;
+            }
+        }
+        job
+    }
 }

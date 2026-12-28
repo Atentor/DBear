@@ -89,25 +89,17 @@ impl App {
             .next()
             .and_then(|s| s.parse().ok())
             .unwrap_or(live.catalog.server_version_num / 10000);
-        let bin = self
-            .postgres_bin
-            .clone()
-            .filter(|dir| dir.is_absolute() && operation.executable(dir).is_file())
-            .or_else(|| operation.find_bin(major));
-        let (installer, error) = if bin.is_none() {
-            match Installer::start(major) {
+        let (installer, error) =
+            match Installer::discover(&self.ctx, operation, major, self.postgres_bin.clone()) {
                 Ok(installer) => (Some(installer), None),
                 Err(e) => (None, Some(e)),
-            }
-        } else {
-            (None, None)
-        };
+            };
         self.notice = None;
         self.dialog = Some(Dialog::Backup(Box::new(BackupDialog {
             id,
             operation,
             file: None,
-            bin,
+            bin: None,
             chosen_bin: false,
             installer,
             major,
@@ -171,9 +163,9 @@ impl BackupDialog {
             .bin
             .clone()
             .ok_or("Selecione a pasta bin do PostgreSQL.")?;
-        let job = Job::start(
+        let job = Job::start_with_password(
             conn.profile.clone(),
-            conn.utility_password()?,
+            conn.password_source()?,
             bin,
             file,
             self.operation,
@@ -187,15 +179,16 @@ impl BackupDialog {
     }
 
     fn show(&mut self, ctx: &egui::Context, conn: &Connection) -> bool {
-        if let Some(installer) = &mut self.installer {
-            if let Some(result) = installer.poll() {
-                self.installer = None;
-                match result {
-                    Ok(bin) => self.bin = Some(bin),
-                    Err(error) => self.error = Some(error),
+        if let Some(installer) = &mut self.installer
+            && let Some(result) = installer.poll()
+        {
+            self.installer = None;
+            match result {
+                Ok(bin) => self.bin = Some(bin),
+                Err(error) => {
+                    self.chosen_bin = false;
+                    self.error = Some(error);
                 }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(150));
             }
         }
         let profile = &conn.profile;
@@ -399,14 +392,18 @@ impl BackupDialog {
             .set_title("Pasta bin do PostgreSQL")
             .pick_folder()
         {
+            // Drop any previous receiver before checking the new directory.
+            // Stale replies can no longer replace the selected path.
             self.installer = None;
-            if self.operation.executable(&bin).is_file() {
-                self.bin = Some(bin);
-                self.chosen_bin = true;
-                self.error = None;
-            } else {
-                self.bin = None;
-                self.error = Some(format!("A pasta escolhida não contém {tool_name}."));
+            self.bin = None;
+            self.chosen_bin = false;
+            self.error = None;
+            match Installer::selected(ui.ctx(), self.operation, bin) {
+                Ok(installer) => {
+                    self.chosen_bin = true;
+                    self.installer = Some(installer);
+                }
+                Err(e) => self.error = Some(e),
             }
         }
         if let Some(installer) = &self.installer {
@@ -423,7 +420,7 @@ impl BackupDialog {
             .clicked()
         {
             self.error = None;
-            match Installer::start(self.major) {
+            match Installer::start(ui.ctx(), self.major) {
                 Ok(installer) => self.installer = Some(installer),
                 Err(e) => self.error = Some(e),
             }
@@ -468,10 +465,10 @@ impl BackupDialog {
                     "Gerando backup"
                 };
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    ui::busy(ui);
                     ui.label(format!("{label}…  ·  {} s", start.elapsed().as_secs()));
                 });
-                ui.ctx().request_repaint_after(Duration::from_millis(100));
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
             }
             Stage::Finished(Ok(warnings)) => {
                 ui.colored_label(

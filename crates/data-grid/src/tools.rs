@@ -12,7 +12,8 @@ impl DataGrid {
     ) {
         let p = palette(ui);
         let current = self.cell();
-        let writable = target.filter(|_| !self.uncertain);
+        let updating = self.ordering.is_some() || self.deferred_order.is_some();
+        let writable = target.filter(|_| !self.uncertain && !updating);
         let editable = current.is_some_and(|(row, col)| {
             !self.changes.deleted(row) && writable.is_some_and(|t| !t.columns[col].generated)
         });
@@ -154,14 +155,24 @@ impl DataGrid {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tool(
+                if updating {
+                    ui.colored_label(
+                        p.accent,
+                        if self.sorting.is_some() {
+                            "Ordenando…"
+                        } else {
+                            "Filtrando…"
+                        },
+                    );
+                } else if tool(
                     ui,
                     Icon::Download,
                     "Exportar CSV. Escolha as linhas carregadas ou leia em lotes.",
                 ) {
                     self.request = Some(GridRequest::Export(CsvScope::Visible));
                 }
-                if ui.available_width() > 145.
+                if !updating
+                    && ui.available_width() > 145.
                     && tool(ui, Icon::Copy, "Copiar grade com cabeçalhos")
                     && !set.columns.is_empty()
                 {
@@ -177,15 +188,22 @@ impl DataGrid {
                     if tool(ui, Icon::X, "Limpar filtros") {
                         self.intent = Some(Intent::Clear);
                     }
-                    ui.colored_label(p.accent, format!("{}/{}", self.order.len(), set.rows.len()));
+                    if !updating {
+                        ui.colored_label(
+                            p.accent,
+                            format!("{}/{}", self.order.len(), set.rows.len()),
+                        );
+                    }
                 }
                 if let Some((col, value)) = &self.exact {
                     ui.label(theme::icon(Icon::ListFilter, 14., p.accent))
-                        .on_hover_text(format!(
-                            "{} = {}",
-                            set.columns[*col],
-                            value.as_deref().unwrap_or("NULL")
-                        ));
+                        .on_hover_ui(|ui| {
+                            ui.label(format!(
+                                "{} = {}",
+                                set.columns[*col],
+                                value.as_deref().unwrap_or("NULL")
+                            ));
+                        });
                 }
                 let response = ui.add(
                     TextEdit::singleline(&mut self.search)
@@ -194,7 +212,7 @@ impl DataGrid {
                         .hint_text("Filtrar linhas…"),
                 );
                 if response.changed() {
-                    self.reorder(set);
+                    self.search_changed(ui.ctx(), set);
                 }
                 if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
                     response.request_focus();

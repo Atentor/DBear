@@ -87,12 +87,23 @@ impl Job {
         operation: Operation,
     ) -> Result<Self, String> {
         let password = Zeroizing::new(password);
+        Self::start_with_password(profile, move || Ok(password), bin_dir, file, operation)
+    }
+
+    pub fn start_with_password(
+        profile: Profile,
+        password: impl FnOnce() -> Result<Zeroizing<String>, String> + Send + 'static,
+        bin_dir: PathBuf,
+        file: PathBuf,
+        operation: Operation,
+    ) -> Result<Self, String> {
         let (stop, cancel) = mpsc::channel();
         let (send, result) = mpsc::channel();
         thread::Builder::new()
             .name(operation.tool().into())
             .spawn(move || {
-                let outcome = run(&profile, &password, &bin_dir, &file, operation, cancel);
+                let outcome = password()
+                    .and_then(|pw| run(&profile, &pw, &bin_dir, &file, operation, cancel));
                 let _ = send.send(outcome);
             })
             .map_err(|e| format!("Falha ao iniciar a operação. {e}"))?;

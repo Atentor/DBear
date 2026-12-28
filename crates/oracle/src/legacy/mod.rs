@@ -147,11 +147,12 @@ pub(super) fn serve(
             .then(|| op.watch_legacy())
             .transpose()?;
         let outcome = op.check().and_then(|_| {
-            if !matches!(command, Command::FetchRows(_) | Command::CheckTransaction) {
+            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction) {
                 cursor.take();
             }
             match command {
-                Command::LoadCatalog => catalog::load(&conn, &op).map(Event::Catalog),
+                Command::LoadCatalog => catalog::load(&conn, &op, database::CatalogScope::Full).map(Event::Catalog),
+                Command::LoadMetadata(scope) => catalog::load(&conn, &op, scope).map(Event::Catalog),
                 Command::CheckTransaction => transaction_open(&conn).map(Event::TransactionOpen),
                 Command::ListDatabases => Err("O Oracle usa o serviço ou SID definido no perfil.".into()),
                 Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_) => {
@@ -169,7 +170,8 @@ pub(super) fn serve(
                 }
                 Command::GridQuery(sql) => query::run(&conn, &sql, query::Mode::Editor, &mut cursor, &op),
                 Command::TableData(sql) => query::run(&conn, &sql, query::Mode::Table, &mut cursor, &op),
-                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, &op),
+                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, database::QUERY_BATCH_SIZE, &op),
+                Command::FetchBulkBatch(handle) => query::fetch(&mut cursor, handle, database::MAX_ROWS, &op),
                 Command::SaveGrid(batch) => grid::apply(&conn, batch, &op).map(Event::GridSaved),
             }
         });

@@ -95,9 +95,9 @@ impl DataPumpDialog {
     }
 
     fn start(&mut self, conn: &Connection) -> Result<(), String> {
-        let job = Job::start(
+        let job = Job::start_with_password(
             conn.profile.clone(),
-            conn.utility_password()?,
+            conn.password_source()?,
             self.request.clone(),
         )?;
         self.stage = Stage::Running {

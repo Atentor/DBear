@@ -1,8 +1,201 @@
+use super::{App, Id};
 use std::{
     fs,
-    io::{self, Write},
-    path::Path,
+    io::{self, BufRead, Write},
+    path::{Path, PathBuf},
+    sync::mpsc,
 };
+
+enum Completed {
+    Open {
+        path: PathBuf,
+        text: String,
+        original: String,
+        selected: Option<Id>,
+        active: Option<Id>,
+    },
+    Save(PathBuf, String, Id),
+}
+
+pub(super) struct Task {
+    pub saving: Option<Id>,
+    done: mpsc::Receiver<Result<Completed, String>>,
+}
+
+impl App {
+    pub(crate) fn script_pending(&self) -> bool {
+        self.script_task.is_some()
+    }
+
+    fn script_job(
+        &mut self,
+        saving: Option<Id>,
+        job: impl FnOnce() -> Result<Completed, String> + Send + 'static,
+    ) {
+        let (tx, done) = mpsc::sync_channel(1);
+        let ctx = self.ctx.clone();
+        match std::thread::Builder::new()
+            .name("dbear-script".into())
+            .spawn(move || {
+                let _ = tx.send(job());
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.script_task = Some(Task { saving, done }),
+            Err(e) => self.notice = Some(format!("Falha ao iniciar a operação com o script. {e}")),
+        }
+    }
+
+    pub fn open_file(&mut self) {
+        if self.script_pending() {
+            return;
+        }
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Script SQL", &["sql"])
+            .pick_file()
+        {
+            self.read_script(path);
+        }
+    }
+
+    fn read_script(&mut self, path: PathBuf) {
+        if let Some(t) = self.tabs.iter().find(|t| t.path.as_ref() == Some(&path)) {
+            self.activate(Some(t.id));
+            return;
+        }
+        let selected = self.selected;
+        let active = self.active;
+        self.script_job(None, move || {
+            let sql = fs::read_to_string(&path)
+                .map_err(|e| format!("Falha ao ler o arquivo SQL em UTF-8. {e}"))?;
+            // Allocate the editable copy off the UI thread as well.
+            Ok(Completed::Open {
+                path,
+                text: sql.clone(),
+                original: sql,
+                selected,
+                active,
+            })
+        });
+    }
+
+    pub fn save_file(&mut self, as_new: bool) {
+        if self.script_pending() {
+            return;
+        }
+        let Some(tab) = self.tab().filter(|tab| tab.sql_tab()) else {
+            return;
+        };
+        let path = tab.path.clone().filter(|_| !as_new).or_else(|| {
+            rfd::FileDialog::new()
+                .add_filter("Script SQL", &["sql"])
+                .set_file_name(format!("{}.sql", tab.name.trim_end_matches(".sql")))
+                .save_file()
+        });
+        let Some(path) = path else { return };
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.id != tab.id && t.path.as_ref() == Some(&path))
+        {
+            self.notice = Some("Este arquivo já está aberto em outra aba.".into());
+            return;
+        }
+        let existing = !as_new && tab.path.is_some();
+        let original = (existing && tab.original != tab.editor.text).then(|| tab.original.clone());
+        let id = tab.id;
+        let text = tab.editor.text.clone();
+        self.script_job(Some(id), move || {
+            // Compare before staging and once more before the atomic replace.
+            let expected = existing.then_some(original.as_deref().unwrap_or(&text));
+            if let Some(expected) = expected {
+                match compare_file(&path, expected, Some(&text)) {
+                    Ok((_, true)) => return Ok(Completed::Save(path, text, id)),
+                    Ok((true, _)) => {}
+                    _ => return Err("O arquivo mudou ou está indisponível. Use Salvar como (Ctrl+Shift+S) para guardar o texto desta aba.".into()),
+                }
+            }
+            save(&path, expected, |out| out.write_all(text.as_bytes()))
+                .map_err(|e| format!("Não foi possível salvar o script. {e}"))?;
+            Ok(Completed::Save(path, text, id))
+        });
+    }
+
+    pub(super) fn poll_script(&mut self) {
+        let Some(task) = &self.script_task else {
+            return;
+        };
+        let result = match task.done.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(_) => Err("Operação com o arquivo SQL interrompida.".into()),
+        };
+        self.script_task = None;
+        self.schedule_workspace();
+        match result {
+            Ok(Completed::Open {
+                path,
+                text,
+                original,
+                selected,
+                active,
+            }) => {
+                let name = path
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let foreground =
+                    self.active == active && self.selected == selected && self.dialog.is_none();
+                let selected = self.connection(selected).map(|c| c.id);
+                let tab = self.push_tab(name, String::new(), selected, None);
+                tab.path = Some(path);
+                tab.editor.text = text;
+                tab.original = original;
+                let id = tab.id;
+                // A slow disk must not redirect typing from another tab.
+                if !foreground {
+                    return;
+                }
+                self.activate(Some(id));
+                if selected.is_none() && self.dialog.is_none() && !self.connections.is_empty() {
+                    self.choose(super::ChooseAction::Tab);
+                }
+            }
+            Ok(Completed::Save(path, text, id)) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                    // Edits made since Ctrl+S must remain dirty.
+                    tab.original = text;
+                    tab.name = path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    tab.path = Some(path);
+                }
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+}
+
+/// Check both possibilities in one pass and bounded memory, even if an
+/// external program replaced the file with a much larger one. Compare raw
+/// bytes so transport chunks can split a UTF-8 character or CRLF safely.
+fn compare_file(path: &Path, expected: &str, draft: Option<&str>) -> io::Result<(bool, bool)> {
+    let mut file = io::BufReader::with_capacity(64 * 1024, fs::File::open(path)?);
+    let mut expected = Some(expected.as_bytes());
+    let mut draft = draft.map(str::as_bytes);
+    while expected.is_some() || draft.is_some() {
+        let chunk = file.fill_buf()?;
+        if chunk.is_empty() {
+            break;
+        }
+        expected = expected.and_then(|s| s.strip_prefix(chunk));
+        draft = draft.and_then(|s| s.strip_prefix(chunk));
+        let len = chunk.len();
+        file.consume(len);
+    }
+    Ok((expected == Some(&[]), draft == Some(&[])))
+}
 
 /// Stage the complete UTF-8 script on the same volume, then replace the destination.
 pub(super) fn save(
@@ -29,7 +222,7 @@ pub(super) fn save(
     }
     staging.as_file().sync_all()?;
     if let Some(expected) = expected
-        && fs::read_to_string(&target)? != expected
+        && !compare_file(&target, expected, None)?.0
     {
         return Err(io::Error::other(
             "O arquivo mudou. Use Salvar como para guardar a edição.",
@@ -40,8 +233,35 @@ pub(super) fn save(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    pub(crate) fn wait(app: &mut App) {
+        let start = std::time::Instant::now();
+        while app.script_pending() {
+            assert!(start.elapsed().as_secs() < 10);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            app.poll_script();
+        }
+    }
+
+    #[test]
+    fn save_completes_on_its_own_tab_without_marking_new_edits_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("script.sql");
+        fs::write(&path, "before").unwrap();
+        let mut app = App::new(&Default::default(), Ok(Default::default()));
+        app.read_script(path.clone());
+        wait(&mut app);
+        app.tabs[0].editor.text = "saved".into();
+        app.save_file(false);
+        app.tabs[0].editor.text = "new edit".into();
+        app.new_tab(None, "other".into(), None);
+        wait(&mut app);
+        assert_eq!(fs::read_to_string(path).unwrap(), "saved");
+        assert_eq!(app.tabs[0].original, "saved");
+        assert!(app.tabs[0].dirty());
+        assert_eq!(app.tab().unwrap().editor.text, "other");
+    }
     #[test]
     fn failed_write_and_concurrent_edit_keep_the_last_valid_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -62,5 +282,45 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "external");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn recovery_open_does_not_steal_focus_after_a_tab_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("script.sql");
+        fs::write(&path, "select 'ação';").unwrap();
+        let mut app = App::new(&Default::default(), Ok(Default::default()));
+        app.read_script(path.clone());
+        app.new_tab(None, "typing here".into(), None);
+        wait(&mut app);
+        assert_eq!(app.tab().unwrap().editor.text, "typing here");
+        let loaded = app.tabs.last().unwrap();
+        assert_eq!(loaded.path, Some(path));
+        assert_eq!(loaded.editor.text, "select 'ação';");
+        assert!(!loaded.dirty());
+    }
+
+    #[test]
+    fn recovery_compare_file_checks_every_chunk_and_end_of_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multibyte.sql");
+        let draft = format!("{}🐻\r\n", "a".repeat(65_535));
+        let shorter = &draft[..draft.len() - 2];
+        fs::write(&path, &draft).unwrap();
+        assert_eq!(
+            compare_file(&path, shorter, Some(&draft)).unwrap(),
+            (false, true)
+        );
+        fs::write(&path, shorter).unwrap();
+        assert_eq!(
+            compare_file(&path, shorter, Some(&draft)).unwrap(),
+            (true, false)
+        );
+        fs::write(&path, []).unwrap();
+        assert_eq!(compare_file(&path, "", None).unwrap(), (true, false));
+        fs::write(&path, [0xff]).unwrap();
+        assert_eq!(
+            compare_file(&path, "", Some(&draft)).unwrap(),
+            (false, false)
+        );
     }
 }

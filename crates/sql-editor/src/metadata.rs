@@ -1,0 +1,158 @@
+//! Ask the connection owner to resolve missing metadata without ever
+//! blocking an edit. Remember intent, never references into a previous catalog.
+use crate::{
+    SqlEditor,
+    completion::{
+        context::{Context, Target},
+        relation,
+    },
+};
+use database::{Catalog, CatalogScope, Engine, ObjectKind};
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogRequest {
+    Objects,
+    Columns {
+        schema: Option<String>,
+        name: String,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Retry {
+    Complete(bool),
+    Follow(usize),
+}
+
+#[derive(Default)]
+pub(super) struct Demand {
+    waiting: Option<(CatalogScope, Retry)>,
+    request: Option<CatalogRequest>,
+    ready: bool,
+}
+
+impl SqlEditor {
+    pub fn take_catalog_request(&mut self) -> Option<CatalogRequest> {
+        self.demand.request.take()
+    }
+
+    /// Call after applying asynchronous catalog updates. Re-evaluate the
+    /// original request only when its own scope is available.
+    pub fn catalog_updated(&mut self) {
+        self.demand.ready = self.demand.waiting.is_some();
+    }
+}
+
+impl Demand {
+    pub(super) fn dismiss_completion(&mut self) {
+        if matches!(self.waiting, Some((_, Retry::Complete(_)))) {
+            *self = Self::default();
+        }
+    }
+
+    pub(super) fn resume(&mut self, catalog: &Catalog) -> Option<Retry> {
+        if !self.ready {
+            return None;
+        }
+        self.ready = false;
+        let (scope, action) = self.waiting.as_ref()?;
+        if !catalog.loaded(scope) {
+            return None;
+        }
+        let action = *action;
+        *self = Self::default();
+        Some(action)
+    }
+
+    /// Resolve one source at a time. A late result can populate the catalog
+    /// but can never apply a completion or open a link in a different script.
+    pub(super) fn request(&mut self, catalog: &Catalog, ctx: &Context<'_>, action: Retry) -> bool {
+        if catalog.partial.is_none() {
+            return false;
+        }
+        let scope = if !catalog.loaded(&CatalogScope::Names) {
+            if matches!(action, Retry::Complete(false))
+                && ctx.target == Target::Expression
+                && ctx.qualifier.is_none()
+                && ctx.sources.is_empty()
+                && !ctx.previous.eq_ignore_ascii_case("call")
+                && !(catalog.engine == Engine::Oracle && ctx.previous.eq_ignore_ascii_case("begin"))
+            {
+                return false;
+            }
+            CatalogScope::Names
+        } else if let Some(scope) = missing_columns(catalog, ctx) {
+            scope
+        } else {
+            return false;
+        };
+        self.request = Some(match &scope {
+            CatalogScope::Object(owner, _, _, name) => CatalogRequest::Columns {
+                schema: Some(owner.clone()),
+                name: name.clone(),
+            },
+            _ => CatalogRequest::Objects,
+        });
+        self.waiting = Some((scope, action));
+        self.ready = false;
+        true
+    }
+}
+
+fn missing_columns(catalog: &Catalog, ctx: &Context<'_>) -> Option<CatalogScope> {
+    if ctx.target != Target::Expression || ctx.next == "." || ctx.next == "(" {
+        return None;
+    }
+    let default = match (catalog.default_schema.as_str(), catalog.engine) {
+        ("", Engine::PostgreSql) => "public",
+        (owner, _) => owner,
+    };
+    let lookup = |owner: Option<&str>, name: &str, package: bool| {
+        let find = |schema: Option<&str>| {
+            catalog
+                .schemas
+                .iter()
+                .filter(|s| schema.is_none_or(|n| n == s.name))
+                .find_map(|s| {
+                    s.objects
+                        .iter()
+                        .find(|o| {
+                            o.name == name
+                                && (relation(o) || (package && o.kind == ObjectKind::Package))
+                        })
+                        .map(|o| (&s.name, o))
+                })
+        };
+        let (schema, object) = find(Some(owner.unwrap_or(default))).or_else(|| {
+            if owner.is_some() {
+                None
+            } else {
+                find((catalog.engine == Engine::Oracle).then_some("PUBLIC"))
+            }
+        })?;
+        let scope =
+            CatalogScope::Object(schema.clone(), object.kind, object.oid, object.name.clone());
+        (!catalog.loaded(&scope)).then_some(scope)
+    };
+    let qualifier = ctx.qualifier.as_deref();
+    let mut matching = ctx
+        .sources
+        .iter()
+        .filter(|s| qualifier.is_none_or(|q| s.qualifier() == q))
+        .peekable();
+    if let Some(q) = qualifier
+        && (ctx.owner.is_some() || matching.peek().is_none())
+    {
+        return lookup(ctx.owner.as_deref(), q, catalog.engine == Engine::Oracle);
+    }
+    matching.find_map(|s| {
+        if s.schema.is_none() && ctx.ctes.contains(&s.name) {
+            None
+        } else {
+            lookup(s.schema.as_deref(), &s.name, false)
+        }
+    })
+}

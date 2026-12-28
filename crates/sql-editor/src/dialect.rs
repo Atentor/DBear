@@ -63,8 +63,16 @@ pub fn keywords(engine: Engine) -> &'static [&'static str] {
 }
 
 pub fn keyword(engine: Engine, raw: &str) -> bool {
+    // All keywords are short ASCII words. Avoid allocating one uppercase
+    // String for each candidate table in a broad completion request.
+    let mut bytes = [0u8; 32];
+    let Some(buf) = bytes.get_mut(..raw.len()) else {
+        return false;
+    };
+    buf.copy_from_slice(raw.as_bytes());
+    buf.make_ascii_uppercase();
     keywords(engine)
-        .binary_search(&raw.to_ascii_uppercase().as_str())
+        .binary_search_by(|word| word.as_bytes().cmp(buf))
         .is_ok()
 }
 
@@ -81,5 +89,8 @@ pub fn oracle_builtins() -> impl Iterator<Item = &'static str> {
 fn oracle_lists_are_sorted() {
     for list in [ORACLE_KEYWORDS, ORACLE_TYPES, ORACLE_FUNCTIONS] {
         assert!(list.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+    for engine in [Engine::PostgreSql, Engine::Oracle] {
+        assert!(keywords(engine).iter().all(|word| keyword(engine, word)));
     }
 }

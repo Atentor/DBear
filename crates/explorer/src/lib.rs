@@ -1,9 +1,10 @@
 //! Shared navigator. Database-specific object actions and inspectors live in menu.
 
-use database::{Catalog, Engine, ObjectKind};
+use database::{Catalog, CatalogScope, Engine, ObjectKind};
 use egui::Id;
 use egui::{Align2, FontId, Rect, Response, Sense, Ui, vec2};
 use std::collections::HashSet;
+use std::time::Duration;
 use theme::Icon;
 use ui::{glyph, palette};
 
@@ -11,6 +12,8 @@ mod create;
 mod ddl;
 pub use create::Design;
 mod menu;
+mod projection;
+use projection::{Projection, Row};
 mod relation;
 pub use menu::{Action, Change, Group, ObjectIdentity, ObjectSpec, Target};
 
@@ -37,7 +40,53 @@ pub struct Tree {
     selected: Option<Id>,
     action: Option<Action>,
     scope: u64,
+    projection: Option<Projection>,
+    dirty: bool,
+    search: Search,
+    menu_request: Option<CatalogScope>,
+    visible_request: Option<CatalogScope>,
+    pending_copy: Option<Id>,
+    size_request: Option<CatalogScope>,
+    size_deadline: Option<f64>,
 }
+
+#[derive(Default)]
+struct Search {
+    requested: String,
+    active: String,
+    deadline: Option<f64>,
+}
+
+impl Search {
+    fn update(&mut self, ui: &Ui, filter: &str) -> bool {
+        let filter = filter.trim();
+        if self.requested != filter {
+            self.requested.clear();
+            self.requested.push_str(filter);
+            if filter.is_empty() {
+                self.deadline = None;
+                let changed = !self.active.is_empty();
+                self.active.clear();
+                return changed;
+            }
+            self.deadline = Some(ui.input(|i| i.time) + 0.16);
+        }
+        let Some(deadline) = self.deadline else {
+            return false;
+        };
+        let remaining = deadline - ui.input(|i| i.time);
+        if remaining > 0. {
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(remaining));
+            return false;
+        }
+        self.deadline = None;
+        self.active = filter.to_lowercase();
+        true
+    }
+}
+
+const ROW_HEIGHT: f32 = 20.;
 
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -71,7 +120,7 @@ fn row(
     suffix: &str,
 ) -> Response {
     let p = palette(ui);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 20.), Sense::click());
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     if !ui.is_rect_visible(r) {
         return resp;
     }
@@ -103,20 +152,24 @@ fn row(
     } else {
         r.width() * 0.28
     };
-    let suffix_rect = ui
-        .painter()
-        .with_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
-            r.right_top() - vec2(max_width, 0.),
-            r.right_bottom(),
-        )))
-        .text(
-            r.right_center() - vec2(6., 0.),
-            Align2::RIGHT_CENTER,
-            suffix,
-            FontId::proportional(12.),
-            p.muted,
-        );
-    let right = r.right() - (suffix_rect.width() + 12.).min(max_width + 4.);
+    let suffix_width = if suffix.is_empty() {
+        0.
+    } else {
+        ui.painter()
+            .with_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
+                r.right_top() - vec2(max_width, 0.),
+                r.right_bottom(),
+            )))
+            .text(
+                r.right_center() - vec2(6., 0.),
+                Align2::RIGHT_CENTER,
+                suffix,
+                FontId::proportional(12.),
+                p.muted,
+            )
+            .width()
+    };
+    let right = r.right() - (suffix_width + 12.).min(max_width + 4.);
     let label_rect = ui
         .painter()
         .with_clip_rect(
@@ -134,8 +187,10 @@ fn row(
             },
             p.text,
         );
-    if label_rect.right() > right || suffix_rect.width() > max_width {
-        resp.on_hover_text(format!("{label}  {suffix}"))
+    if label_rect.right() > right || suffix_width > max_width {
+        resp.on_hover_ui(|ui| {
+            ui.label(format!("{label}  {suffix}"));
+        })
     } else {
         resp
     }
@@ -150,6 +205,7 @@ impl Tree {
 
     pub fn restore_expansion(&mut self, toggled: HashSet<u64>) {
         self.toggled = toggled;
+        self.invalidate_catalog();
     }
 
     fn expanded(&self, key: Id, default: bool) -> bool {
@@ -157,84 +213,82 @@ impl Tree {
     }
 
     fn toggle(&mut self, key: Id) {
+        self.dirty = true;
         let key = key.value();
         if !self.toggled.remove(&key) {
             self.toggled.insert(key);
         }
     }
 
-    fn folder(
-        &mut self,
-        ui: &mut Ui,
-        depth: usize,
-        key: Id,
-        group: Group<'_>,
-        default: bool,
-        force: bool,
-    ) -> bool {
-        let open = force || self.expanded(key, default);
-        let sessions = group.label == "Sessões";
-        let icon = if sessions {
-            Icon::Users
-        } else if open {
-            Icon::FolderOpen
-        } else {
-            Icon::Folder
-        };
-        let resp = row(ui, depth, Some(open), icon, group.label, "");
-        self.context(&resp, key, Target::Folder(group));
-        if resp.clicked() && !resp.double_clicked() {
-            let chevron_right = resp.rect.left() + 18. + depth as f32 * 13.;
-            if sessions
-                && resp
-                    .interact_pointer_pos()
-                    .is_some_and(|p| p.x > chevron_right)
-            {
-                self.action = Some(Action::Sessions(None));
-            } else if !force {
-                self.toggle(key);
-            }
-        }
-        if sessions {
-            resp.on_hover_text("Abrir o gerenciador de sessões.");
-        }
-        open
+    /// Call after merging, replacing or dropping the connection's catalog.
+    /// Expanded IDs and the active search survive a refresh.
+    pub fn invalidate_catalog(&mut self) {
+        self.projection = None;
+        self.menu_request = None;
+        self.visible_request = None;
+        self.size_request = None;
+        self.size_deadline = None;
     }
 
-    fn section(
-        &mut self,
-        ui: &mut Ui,
-        depth: usize,
-        key: Id,
-        group: Group<'_>,
-        items: Option<&Vec<String>>,
-        needle: &str,
-    ) -> bool {
-        let items = items.map_or(&[][..], Vec::as_slice);
-        let all = group.label.to_lowercase().contains(needle);
-        let mut matches = items
-            .iter()
-            .filter(|s| all || s.to_lowercase().contains(needle))
-            .peekable();
-        if !all && matches.peek().is_none() {
-            return false;
-        }
-        if self.folder(ui, depth, key, group, false, !needle.is_empty()) {
-            if items.is_empty() {
-                row(ui, depth + 1, None, Icon::ListOrdered, "Nenhum item", "");
+    /// A single pending scope keeps demand bounded, even after restoring many
+    /// open branches. A context menu takes precedence over restored branches.
+    pub fn request(&self) -> Option<&CatalogScope> {
+        self.menu_request.as_ref().or_else(|| {
+            self.projection
+                .as_ref()?
+                .request
+                .as_ref()
+                .or(self.visible_request.as_ref())
+                .or_else(|| {
+                    self.size_request
+                        .as_ref()
+                        .filter(|_| self.size_deadline.is_none())
+                })
+        })
+    }
+
+    // Coalesce rapid scrolling into one bounded request for the viewport at
+    // rest. More than 64 visible relations are served by successive batches.
+    fn visible_sizes(&mut self, ui: &Ui, catalog: &Catalog, rows: &[Row]) {
+        let mut ids = [0; 64];
+        let mut count = 0;
+        if catalog.engine == Engine::PostgreSql
+            && catalog.partial.is_some()
+            && self.search.deadline.is_none()
+        {
+            for node in rows {
+                if let Row::Object(at, _) = node {
+                    let (_, obj) = at.get(catalog);
+                    if catalog.needs_size(obj) {
+                        ids[count] = obj.oid;
+                        count += 1;
+                        if count == ids.len() {
+                            break;
+                        }
+                    }
+                }
             }
-            for item in matches {
-                let icon = if group.label == "Sessões" {
-                    Icon::Users
-                } else {
-                    Icon::Braces
-                };
-                let resp = row(ui, depth + 1, None, icon, item, "");
-                self.context(&resp, key.with(item), Target::Item(group, item));
-                resp.on_hover_text("Duplo clique para abrir  ·  Ctrl+C para copiar");
+        }
+        if count == 0 {
+            self.size_request = None;
+            self.size_deadline = None;
+            return;
+        }
+        let ids = &ids[..count];
+        if !matches!(&self.size_request, Some(CatalogScope::Sizes(old)) if old == ids) {
+            self.size_request = Some(CatalogScope::Sizes(ids.to_vec()));
+            self.size_deadline = Some(ui.input(|i| i.time) + 0.12);
+        }
+        if let Some(deadline) = self.size_deadline {
+            let remaining = deadline - ui.input(|i| i.time);
+            if remaining > 0. {
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs_f64(remaining));
+            } else {
+                self.size_deadline = None;
+                ui.ctx().request_repaint();
             }
         }
-        true
     }
 
     pub fn show(
@@ -244,179 +298,56 @@ impl Tree {
         catalog: &Catalog,
         filter: &str,
     ) -> Option<Action> {
-        let needle = filter.trim().to_lowercase();
         self.dialect = catalog.into();
-        let oracle = self.dialect.engine == Engine::Oracle;
-        let search = !needle.is_empty();
         self.scope = ui.scope_id().value();
-        let mut found = false;
-        let root = Id::unique("server");
-        let db = root.with(("db", database));
-        let sections = &catalog.sections;
-        let visible = |names: &[&str]| {
-            !search
-                || names.iter().any(|name| {
-                    name.to_lowercase().contains(&needle)
-                        || sections.get(*name).is_some_and(|items| {
-                            items
-                                .iter()
-                                .any(|item| item.to_lowercase().contains(&needle))
-                        })
-                })
-        };
-        if self.folder(
-            ui,
-            1,
-            root.with("dbs"),
-            Group::new(if oracle {
-                "Serviços e instâncias"
-            } else {
-                "Bancos de dados"
-            }),
-            true,
-            search,
-        ) {
-            let multiple = catalog.databases.iter().any(|name| name != database);
-            let open = search || self.expanded(db, !multiple);
-            found |= search && database.to_lowercase().contains(&needle);
-            let resp = row(
-                ui,
-                2,
-                Some(open),
-                Icon::Database,
-                database,
-                if multiple { "Conectado" } else { "" },
-            );
-            self.context(&resp, db, Target::Database(database));
-            if resp.clicked() && !resp.double_clicked() && !search {
-                self.toggle(db);
-            }
-            if open {
-                if self.folder(
-                    ui,
-                    3,
-                    db.with("schemas"),
-                    Group::new("Esquemas"),
-                    true,
-                    search,
-                ) {
-                    found |= self.schemas(ui, catalog, &needle);
-                }
-                let extras: &[&str] = if oracle {
-                    &[]
-                } else {
-                    &[
-                        "Triggers de evento",
-                        "Publicações",
-                        "Assinaturas",
-                        "Extensões",
-                    ]
-                };
-                for &name in extras {
-                    found |= self.section(
-                        ui,
-                        3,
-                        db.with(name),
-                        Group::new(name),
-                        sections.get(name),
-                        &needle,
-                    );
-                }
-                let storage: &[&str] = if oracle {
-                    &["Espaços de tabelas"]
-                } else {
-                    &["Espaços de tabelas", "Servidores estrangeiros"]
-                };
-                if visible(storage)
-                    && self.folder(
-                        ui,
-                        3,
-                        db.with("storage"),
-                        Group::new("Armazenamento"),
-                        false,
-                        search,
-                    )
-                {
-                    for &name in storage {
-                        found |= self.section(
-                            ui,
-                            4,
-                            db.with(name),
-                            Group::new(name),
-                            sections.get(name),
-                            &needle,
-                        );
-                    }
-                }
-                found |= self.section(
-                    ui,
-                    3,
-                    db.with("info"),
-                    Group::new("Informações do sistema"),
-                    sections.get("Banco"),
-                    &needle,
-                );
-                found |= self.section(
-                    ui,
-                    3,
-                    db.with("roles"),
-                    Group::new("Papéis"),
-                    sections.get("Papéis"),
-                    &needle,
-                );
-            }
-            for name in catalog
-                .databases
+        let previous_menu = self.menu_request.take();
+        if self.search.update(ui, filter) {
+            self.invalidate_catalog();
+        }
+        let cached = self
+            .projection
+            .take()
+            .filter(|view| view.database == database);
+        let rebuilt = cached.is_none();
+        let view = cached.unwrap_or_else(|| Projection::build(self, database, catalog));
+        self.dirty = false;
+
+        // This is one of several trees in the same ScrollArea. Reserve the
+        // full height while emitting widgets only for the intersecting rows.
+        let height = ROW_HEIGHT + ui.spacing().item_spacing.y;
+        let top = ui.next_widget_position().y;
+        let clip = ui.clip_rect();
+        let start = (((clip.top() - top) / height).floor() as usize).min(view.rows.len());
+        let end = (((clip.bottom() - top) / height).ceil() as usize).clamp(start, view.rows.len());
+        ui.add_space(start as f32 * height);
+        ui.skip_ahead_auto_ids(start);
+        for node in &view.rows[start..end] {
+            self.render(ui, catalog, &view, node);
+        }
+        self.visible_sizes(ui, catalog, &view.rows[start..end]);
+        // Restoring a workspace can expand thousands of objects. Read only
+        // visible placeholders, including the child of the last visible row.
+        let previous_demand = self.visible_request.take();
+        if start < end && view.request.is_none() {
+            self.visible_request = view.rows[start..(end + 1).min(view.rows.len())]
                 .iter()
-                .filter(|_| self.dialect.engine.capabilities().list_databases)
-            {
-                if name == database || (search && !name.to_lowercase().contains(&needle)) {
-                    continue;
-                }
-                found = true;
-                let resp = row(ui, 2, None, Icon::Database, name, "Abrir")
-                    .on_hover_text("Abrir uma conexão com este banco de dados");
-                if resp.clicked() {
-                    self.action = Some(Action::OpenDatabase(name.clone()));
-                }
-            }
+                .find_map(|row| row.demand(catalog));
         }
-        let admin: &[&str] = if oracle && !sections.contains_key("Bloqueios") {
-            &["Sessões"]
-        } else {
-            &["Sessões", "Bloqueios"]
-        };
-        if visible(admin)
-            && self.folder(
-                ui,
-                1,
-                root.with("admin"),
-                Group::new("Administrar"),
-                false,
-                search,
-            )
+        ui.add_space((view.rows.len() - end) as f32 * height);
+        // The application dispatches requests in logic(), before drawing. Wake
+        // it once for newly discovered demand, never poll while waiting for I/O.
+        if self.dirty
+            || (rebuilt && view.request.is_some())
+            || (self.visible_request.is_some() && self.visible_request != previous_demand)
+            || (self.menu_request.is_some() && self.menu_request != previous_menu)
         {
-            for &name in admin {
-                found |= self.section(
-                    ui,
-                    2,
-                    root.with(name),
-                    Group::new(name),
-                    sections.get(name),
-                    &needle,
-                );
-            }
+            ui.ctx().request_repaint();
         }
-        found |= self.section(
-            ui,
-            1,
-            root.with("info"),
-            Group::new("Informações do sistema"),
-            sections.get("Servidor"),
-            &needle,
-        );
-        if search && !found {
-            ui.colored_label(palette(ui).muted, "Nenhum objeto encontrado");
+        if !self.dirty {
+            self.projection = Some(view);
+        }
+        if self.menu_request.is_none() {
+            self.pending_copy = None;
         }
         let mut action = self.action.take();
         if let Some(Action::Inspect { spec, .. }) = &mut action {
@@ -425,219 +356,160 @@ impl Tree {
         action
     }
 
-    fn schemas(&mut self, ui: &mut Ui, catalog: &Catalog, needle: &str) -> bool {
-        let searching = !needle.is_empty();
-        let mut found = false;
-        for schema in &catalog.schemas {
-            let schema_match = !searching || schema.name.to_lowercase().contains(needle);
-            let matches = |obj: &database::DbObject| {
-                schema_match
-                    || obj.name.to_lowercase().contains(needle)
-                    || obj
-                        .columns
-                        .iter()
-                        .any(|c| c.name.to_lowercase().contains(needle))
-                    || obj
-                        .sections
-                        .values()
-                        .flatten()
-                        .any(|s| s.to_lowercase().contains(needle))
-            };
-            if !schema_match && !schema.objects.iter().any(matches) {
-                continue;
-            }
-            found = true;
-            let schema_id = Id::unique(("schema", &schema.name));
-            let default = schema.name == catalog.default_schema
-                || (self.dialect.engine == Engine::PostgreSql && schema.name == "public")
-                || catalog.schemas.len() == 1;
-            let open = searching || self.expanded(schema_id, default);
-            let resp = row(ui, 4, Some(open), Icon::Layers, &schema.name, "");
-            self.context(&resp, schema_id, Target::Schema(&schema.name));
-            if resp.clicked() && !resp.double_clicked() && !searching {
-                self.toggle(schema_id);
-            }
-            if !open {
-                continue;
-            }
-            for kind in [
-                ObjectKind::Table,
-                ObjectKind::ForeignTable,
-                ObjectKind::View,
-                ObjectKind::MaterializedView,
-                ObjectKind::Index,
-                ObjectKind::Function,
-                ObjectKind::Procedure,
-                ObjectKind::Sequence,
-                ObjectKind::DataType,
-                ObjectKind::Aggregate,
-                ObjectKind::Package,
-                ObjectKind::PackageBody,
-                ObjectKind::Synonym,
-                ObjectKind::Trigger,
-            ] {
-                match self.dialect.engine {
-                    Engine::PostgreSql
-                        if matches!(
-                            kind,
-                            ObjectKind::Package
-                                | ObjectKind::PackageBody
-                                | ObjectKind::Synonym
-                                | ObjectKind::Trigger
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Engine::Oracle
-                        if matches!(kind, ObjectKind::ForeignTable | ObjectKind::Aggregate) =>
-                    {
-                        continue;
-                    }
-                    _ => {}
-                }
-                let (label, icon) = group(kind);
-                let mut objects = schema
-                    .objects
-                    .iter()
-                    .filter(|o| o.kind == kind && matches(o))
-                    .peekable();
-                let empty = objects.peek().is_none();
-                if searching && empty {
-                    continue;
-                }
-                let group_id = schema_id.with(kind);
-                if !self.folder(
+    fn render(&mut self, ui: &mut Ui, catalog: &Catalog, view: &Projection, node: &Row) {
+        let searching = !self.search.active.is_empty();
+        match *node {
+            Row::Database { open, multiple } => {
+                let db = view.database.as_str();
+                let key = Id::unique("server").with(("db", db));
+                let resp = row(
                     ui,
-                    5,
-                    group_id,
-                    Group::schema(label, &schema.name),
-                    kind == ObjectKind::Table && !empty,
-                    searching,
-                ) {
-                    continue;
+                    2,
+                    Some(open),
+                    Icon::Database,
+                    db,
+                    if multiple { "Conectado" } else { "" },
+                );
+                self.context(&resp, key, Target::Database(db), catalog);
+                if resp.clicked() && !resp.double_clicked() && !searching {
+                    self.toggle(key);
                 }
-                if empty {
-                    row(ui, 6, None, icon, "Nenhum item", "");
+            }
+            Row::Other(i) => {
+                let name = &catalog.databases[i];
+                let resp = row(ui, 2, None, Icon::Database, name, "Abrir")
+                    .on_hover_text("Abrir uma conexão com este banco de dados");
+                if resp.clicked() {
+                    self.action = Some(Action::OpenDatabase(name.clone()));
                 }
-                for obj in objects {
-                    let key = group_id.with(obj.oid);
-                    let all = schema_match || obj.name.to_lowercase().contains(needle);
-                    let open = !all || self.expanded(key, false);
-                    let can_read = matches!(
-                        kind,
-                        ObjectKind::Table
-                            | ObjectKind::ForeignTable
-                            | ObjectKind::View
-                            | ObjectKind::MaterializedView
+            }
+            Row::Schema(i, open) => {
+                let name = &catalog.schemas[i].name;
+                let key = projection::schema_key(name);
+                let resp = row(ui, 4, Some(open), Icon::Layers, name, "");
+                self.context(&resp, key, Target::Schema(name), catalog);
+                if resp.clicked() && !resp.double_clicked() && !searching {
+                    self.toggle(key);
+                }
+            }
+            Row::Folder(index) => {
+                let folder = &view.folders[index];
+                let group = folder.group(catalog);
+                let sessions = group.label == "Sessões";
+                let icon = if sessions {
+                    Icon::Users
+                } else if folder.open {
+                    Icon::FolderOpen
+                } else {
+                    Icon::Folder
+                };
+                let resp = row(ui, folder.depth, Some(folder.open), icon, group.label, "");
+                self.context(&resp, folder.key, Target::Folder(group), catalog);
+                if resp.clicked() && !resp.double_clicked() {
+                    let chevron_right = resp.rect.left() + 18. + folder.depth as f32 * 13.;
+                    if sessions
+                        && resp
+                            .interact_pointer_pos()
+                            .is_some_and(|p| p.x > chevron_right)
+                    {
+                        self.action = Some(Action::Sessions(None));
+                    } else if !folder.forced {
+                        self.toggle(folder.key);
+                    }
+                }
+                if sessions {
+                    resp.on_hover_text("Abrir o gerenciador de sessões.");
+                }
+            }
+            Row::Item(index, item) => {
+                let folder = &view.folders[index];
+                let group = folder.group(catalog);
+                let item = &folder.items(catalog)[item];
+                let icon = if group.label == "Sessões" {
+                    Icon::Users
+                } else {
+                    Icon::Braces
+                };
+                let resp = row(ui, folder.depth + 1, None, icon, item, "");
+                self.context(
+                    &resp,
+                    folder.key.with(item),
+                    Target::Item(group, item),
+                    catalog,
+                );
+                resp.on_hover_text("Duplo clique para abrir  ·  Ctrl+C para copiar");
+            }
+            Row::Object(at, open) => {
+                let (schema, obj) = at.get(catalog);
+                let key = projection::object_key(schema, obj);
+                let expandable = projection::expandable(obj.kind);
+                if self.selected == Some(key) {
+                    let r = egui::Rect::from_min_size(
+                        ui.next_widget_position(),
+                        vec2(ui.available_width(), ROW_HEIGHT),
                     );
-                    let package =
-                        self.dialect.engine == Engine::Oracle && kind == ObjectKind::Package;
-                    if self.selected == Some(key) {
-                        let r = egui::Rect::from_min_size(
-                            ui.next_widget_position(),
-                            vec2(ui.available_width(), 20.),
-                        );
-                        ui.painter().rect_filled(r, 3, palette(ui).tint);
-                    }
-                    let resp = row(
-                        ui,
-                        6,
-                        (can_read || package).then_some(open),
-                        icon,
-                        &obj.name,
-                        obj.size.as_deref().unwrap_or(""),
-                    );
-                    self.context(&resp, key, Target::Object(&schema.name, obj));
-                    if (can_read || package) && resp.clicked() && !resp.double_clicked() {
-                        self.toggle(key);
-                    }
-                    resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
-
-                    if open && package {
-                        self.section(
-                            ui,
-                            7,
-                            key.with("procedures"),
-                            Group::table("Procedimentos", &schema.name, obj),
-                            obj.sections.get("Procedimentos"),
-                            if all { "" } else { needle },
-                        );
-                    }
-                    if open && can_read {
-                        if (all
-                            || obj
-                                .columns
-                                .iter()
-                                .any(|c| c.name.to_lowercase().contains(needle)))
-                            && self.folder(
-                                ui,
-                                7,
-                                key.with("cols"),
-                                Group::table("Colunas", &schema.name, obj),
-                                true,
-                                !all,
-                            )
-                        {
-                            for col in &obj.columns {
-                                if !all && !col.name.to_lowercase().contains(needle) {
-                                    continue;
-                                }
-                                let info = format!(
-                                    "{}  ·  {}{}",
-                                    col.data_type,
-                                    if col.nullable { "NULL" } else { "NOT NULL" },
-                                    if col.primary_key { "  ·  PK" } else { "" }
-                                );
-                                let resp = row(
-                                    ui,
-                                    8,
-                                    None,
-                                    if col.primary_key {
-                                        Icon::KeyRound
-                                    } else {
-                                        Icon::Columns2
-                                    },
-                                    &col.name,
-                                    &col.data_type,
-                                );
-                                self.context(
-                                    &resp,
-                                    key.with(("column", &col.name)),
-                                    Target::Column(&schema.name, obj, col),
-                                );
-                                resp.on_hover_text(format!(
-                                    "{info}\nDuplo clique para abrir a coluna"
-                                ));
-                            }
-                        }
-                        for name in [
-                            "Restrições",
-                            "Chaves estrangeiras",
-                            "Referências",
-                            "Índices",
-                            "Triggers",
-                            "Políticas",
-                            "Regras",
-                        ] {
-                            if self.dialect.engine == Engine::Oracle
-                                && matches!(name, "Regras" | "Políticas")
-                            {
-                                continue;
-                            }
-                            self.section(
-                                ui,
-                                7,
-                                key.with(name),
-                                Group::table(name, &schema.name, obj),
-                                obj.sections.get(name),
-                                if all { "" } else { needle },
-                            );
-                        }
-                    }
+                    ui.painter().rect_filled(r, 3, palette(ui).tint);
                 }
+                let resp = row(
+                    ui,
+                    6,
+                    expandable.then_some(open),
+                    group(obj.kind).1,
+                    &obj.name,
+                    obj.size.as_deref().unwrap_or(""),
+                );
+                self.context(&resp, key, Target::Object(schema, obj), catalog);
+                if expandable && resp.clicked() && !resp.double_clicked() {
+                    self.toggle(key);
+                }
+                resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
+            }
+            Row::Column(at, index) => {
+                let (schema, obj) = at.get(catalog);
+                let col = &obj.columns[index];
+                let key = projection::object_key(schema, obj).with(("column", &col.name));
+                let icon = if col.primary_key {
+                    Icon::KeyRound
+                } else {
+                    Icon::Columns2
+                };
+                let resp = row(ui, 8, None, icon, &col.name, &col.data_type);
+                self.context(&resp, key, Target::Column(schema, obj, col), catalog);
+                resp.on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "{}  ·  {}{}\nDuplo clique para abrir a coluna",
+                        col.data_type,
+                        if col.nullable { "NULL" } else { "NOT NULL" },
+                        if col.primary_key { "  ·  PK" } else { "" }
+                    ));
+                });
+            }
+            Row::Loading(_)
+            | Row::PendingSection(_)
+            | Row::PendingGroup(..)
+            | Row::PendingObject(_) => {
+                let depth = match *node {
+                    Row::Loading(d) | Row::PendingSection(d) => d,
+                    Row::PendingGroup(..) => 6,
+                    _ => 7,
+                };
+                row(
+                    ui,
+                    depth,
+                    None,
+                    Icon::ListOrdered,
+                    "Metadados pendentes",
+                    "",
+                );
+            }
+            Row::Empty(depth, kind) => {
+                let icon = kind.map_or(Icon::ListOrdered, |k| group(k).1);
+                row(ui, depth, None, icon, "Nenhum item", "");
+            }
+            Row::NoMatches => {
+                ui.colored_label(palette(ui).muted, "Nenhum objeto encontrado");
             }
         }
-        found
     }
 }
 

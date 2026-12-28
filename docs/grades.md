@@ -2,7 +2,7 @@
 
 ## Consultas grandes
 
-No editor SQL, uma consulta compatível busca até 1.000 linhas por lote. Na aba **Dados**, a primeira página traz até 200 linhas. A rolagem pede mais linhas conforme necessário. **Exibir todos** pede confirmação e continua em lotes até terminar a consulta, atingir um limite ou receber um pedido de cancelamento.
+No editor SQL, uma consulta compatível busca até 100 linhas por lote. Na aba **Dados**, a primeira página traz até 200 linhas. A rolagem pede mais linhas conforme necessário. **Exibir todos** pede confirmação e continua em lotes de até 1.000 linhas. A leitura para quando a consulta termina, atinge um limite ou você cancela.
 
 Na aba **Dados**, **Exibir todos** inicia a leitura desde o começo do objeto. No editor, o DBear continua o cursor atual. Use **Ctrl + .** para interromper a leitura. Confira o contador e o aviso de resultado parcial antes de interpretar a grade como o resultado completo.
 

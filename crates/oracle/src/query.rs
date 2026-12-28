@@ -83,6 +83,7 @@ fn batch(
 pub(super) fn fetch(
     active: &mut Option<Active>,
     handle: GridCursor,
+    batch_size: usize,
     op: &Operation,
 ) -> Result<Event> {
     if handle.lease.is_closed() || active.as_ref().is_none_or(|c| c.id != handle.id) {
@@ -93,7 +94,7 @@ pub(super) fn fetch(
     if c.expired() {
         return Err("Cursor encerrado. Execute a consulta novamente.".into());
     }
-    let (set, more) = batch(&mut c.cursor, op, MAX_ROWS, &mut c.remaining)?;
+    let (set, more) = batch(&mut c.cursor, op, batch_size, &mut c.remaining)?;
     let mut result = QueryResult {
         sets: vec![set],
         elapsed: started.elapsed(),
@@ -170,6 +171,8 @@ pub(super) fn run(
             }
             let limit = if mode == Mode::Table {
                 usize::MAX
+            } else if paged {
+                database::QUERY_BATCH_SIZE
             } else {
                 MAX_ROWS
             };

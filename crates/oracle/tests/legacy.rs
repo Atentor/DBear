@@ -111,14 +111,26 @@ fn service_sid_plsql_lobs_and_fetch() {
                 None
             ]
         );
-        let q = db.sql("SELECT level n FROM dual CONNECT BY level <= 1005");
-        assert_eq!(q.sets[0].rows.len(), 1000);
-        let Event::Finished(last) = db.request(Command::FetchRows(q.cursor.unwrap())) else {
+        let q = db.sql("SELECT level n FROM dual CONNECT BY level <= 205");
+        assert_eq!(q.sets[0].rows.len(), 100);
+        let Event::Finished(next) = db.request(Command::FetchRows(q.cursor.unwrap())) else {
+            panic!("fetch")
+        };
+        assert_eq!(next.sets[0].rows.len(), 100);
+        assert_eq!(next.sets[0].rows[0][0].as_deref(), Some("101"));
+        let Event::Finished(last) = db.request(Command::FetchRows(next.cursor.unwrap())) else {
             panic!("cursor")
         };
         assert_eq!(last.sets[0].rows.len(), 5);
-        assert_eq!(last.sets[0].rows[4][0].as_deref(), Some("1005"));
+        assert_eq!(last.sets[0].rows[4][0].as_deref(), Some("205"));
         assert!(last.cursor.is_none());
+        let page = db.sql("SELECT level n FROM dual CONNECT BY level <= 1101");
+        let Event::Finished(bulk) = db.request(Command::FetchBulkBatch(page.cursor.unwrap()))
+        else {
+            panic!("bulk fetch")
+        };
+        assert_eq!(bulk.sets[0].rows.len(), 1000);
+        assert_eq!(bulk.sets[0].rows[0][0].as_deref(), Some("101"));
     }
 }
 
@@ -141,6 +153,8 @@ fn read_only_account_needs_no_monitor_privileges() {
     assert!(db.sql("SELECT 1 FROM dual").sets[0].rows.len() == 1);
 }
 
+mod common;
+
 #[test]
 #[ignore = "Disposable XE with DBEAR_TEST_OCI"]
 fn catalog_grid_changes_conflicts_and_transactions() {
@@ -159,6 +173,7 @@ fn catalog_grid_changes_conflicts_and_transactions() {
         .find(|o| o.name == name)
         .unwrap();
     assert!(obj.columns[0].primary_key && obj.columns[0].details.identity.is_empty());
+    common::verify_fragments(|command| db.request(command), &cat.schemas[0].name, obj);
     assert_eq!(obj.columns[2].details.default_sql.as_deref(), Some("3.14"));
     assert_eq!(obj.columns[1].data_type, "VARCHAR2(100 CHAR)");
     assert!(!obj.sections["Chaves estrangeiras"].is_empty());

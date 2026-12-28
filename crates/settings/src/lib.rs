@@ -11,9 +11,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Performance {
+    #[default]
+    Automatic,
+    High,
+    Legacy,
+}
+
+impl Performance {
+    pub fn legacy(self) -> bool {
+        match self {
+            Self::High => false,
+            Self::Legacy => true,
+            Self::Automatic => {
+                #[cfg(target_arch = "x86_64")]
+                if !std::is_x86_feature_detected!("avx2") {
+                    return true;
+                }
+                std::thread::available_parallelism().is_ok_and(|n| n.get() <= 4)
+            }
+        }
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    pub performance: Performance,
     pub dark: bool,
     pub profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +89,19 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_settings_default_to_automatic_and_explicit_modes_round_trip() {
+        let mut s: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.performance, Performance::Automatic);
+        for mode in [Performance::High, Performance::Legacy] {
+            s.performance = mode;
+            let restored: Settings =
+                serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
+            assert_eq!(restored.performance, mode);
+            assert_eq!(mode.legacy(), mode == Performance::Legacy);
+        }
+    }
 
     #[test]
     fn old_oracle_services_preserve_native_tls_and_legacy_profiles_round_trip() {

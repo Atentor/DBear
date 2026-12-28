@@ -5,6 +5,9 @@ mod csv;
 pub use csv::CsvScope;
 mod edit;
 mod numeric;
+mod order;
+#[cfg(test)]
+mod performance;
 mod selection;
 mod tools;
 use database::{GridTarget, ResultSet};
@@ -31,18 +34,27 @@ enum Direction {
     Descending,
 }
 
+enum DeferredOrder {
+    Rebuild,
+    AppendFrom(usize),
+}
+
 /// Keep one grid per result. Sorting changes only the display order, never the SQL.
 #[derive(Default)]
 pub struct DataGrid {
     widths: Vec<f32>,
+    edges: Vec<f32>,
     order: Vec<usize>,
+    ordering: Option<order::Task>,
+    numeric_sort: bool,
+    view_dirty: bool,
     sorting: Option<(usize, Direction)>,
     selected: Option<(usize, usize)>,
     detail_page: Option<usize>,
     selection: Selection,
     row_count: usize,
     near_end: bool,
-    pending_reorder: bool,
+    deferred_order: Option<DeferredOrder>,
     changes: changes::Changes,
     editor: Option<Editor>,
     intent: Option<Intent>,
@@ -69,13 +81,18 @@ impl DataGrid {
         }
         self.near_end = false;
         self.row_count = set.rows.len();
+        if self.ordering.is_some() || self.deferred_order.is_some() {
+            // A scan includes new pages. A sort or pending edit will merge
+            // them on completion, including pages received between frames.
+            return;
+        }
         if self.sorting.is_none() && self.search.is_empty() && self.exact.is_none() {
             self.order.extend(start..self.row_count);
-        } else if self.editor.is_some() {
+        } else if self.editor.is_some() || self.detail_page.is_some() {
             // A multi-cell edit still needs its original selection.
-            self.pending_reorder = true;
+            self.deferred_order = Some(DeferredOrder::AppendFrom(start));
         } else {
-            self.reorder(set);
+            self.merge_page(set, start);
         }
     }
 
@@ -98,6 +115,7 @@ impl DataGrid {
         mut action: impl FnMut(usize, Key) -> bool,
     ) {
         let new_set = self.prepare(set);
+        self.advance_order(ui.ctx(), set);
         self.draw(ui, set, None, new_set, &mut action);
     }
 
@@ -112,11 +130,44 @@ impl DataGrid {
                 row_count: set.rows.len(),
                 ..Self::default()
             };
-        } else if self.pending_reorder && self.editor.is_none() {
-            self.reorder(set);
+            self.edges.resize(self.widths.len() + 1, 0.);
+            self.remeasure_from(0);
+        } else if self.editor.is_none()
+            && self.detail_page.is_none()
+            && let Some(deferred) = self.deferred_order.take()
+        {
+            match deferred {
+                DeferredOrder::AppendFrom(start) => self.merge_page(set, start),
+                DeferredOrder::Rebuild => self.reorder(set),
+            }
         }
 
         new_set
+    }
+
+    fn remeasure_from(&mut self, start: usize) {
+        for col in start..self.widths.len() {
+            self.edges[col + 1] = self.edges[col] + self.widths[col];
+        }
+    }
+
+    fn resize_column(&mut self, col: usize, width: f32) {
+        if self.widths[col] != width {
+            self.widths[col] = width;
+            self.remeasure_from(col);
+        }
+    }
+
+    fn visible_columns(&self, left: f32, right: f32) -> std::ops::Range<usize> {
+        let first = self
+            .edges
+            .partition_point(|&edge| edge <= left)
+            .saturating_sub(1);
+        let end = self
+            .edges
+            .partition_point(|&edge| edge < right)
+            .min(self.widths.len());
+        first..end
     }
 
     fn draw(
@@ -138,7 +189,10 @@ impl DataGrid {
             scroll = scroll.scroll_offset(Vec2::ZERO);
         }
         scroll.show_viewport(ui, |ui, viewport| {
-            let width = GUTTER + self.widths.iter().sum::<f32>();
+            if self.ordering.is_some() {
+                ui.disable();
+            }
+            let width = GUTTER + self.edges.last().copied().unwrap_or_default();
             let height = HEADER + ROW * self.order.len() as f32;
             ui.set_min_size(vec2(width, height));
             let area = ui.clip_rect();
@@ -169,7 +223,12 @@ impl DataGrid {
                 self.select_all();
                 focus.request_focus();
             }
-            if focus.has_focus() && self.detail_page.is_none() && self.editor.is_none() {
+            if ui.is_enabled()
+                && focus.has_focus()
+                && self.detail_page.is_none()
+                && self.editor.is_none()
+                && self.ordering.is_none()
+            {
                 let handled = if target.is_none()
                     && let Some((row, column)) = self.cell()
                     && let Some(key) = ui.input(|i| {
@@ -191,7 +250,7 @@ impl DataGrid {
             if std::mem::take(&mut self.reveal)
                 && let Some((r, c)) = self.selected
             {
-                let start = ui.max_rect().min + vec2(self.widths[..c].iter().sum(), r as f32 * ROW);
+                let start = ui.max_rect().min + vec2(self.edges[c], r as f32 * ROW);
                 ui.scroll_to_rect(
                     Rect::from_min_size(start, vec2(GUTTER + self.widths[c], HEADER + ROW)),
                     None,
@@ -202,25 +261,25 @@ impl DataGrid {
             // row numbers stay fixed while both axes share a single scroll area.
             let first = (viewport.top() / ROW).floor() as usize;
             let end = ((viewport.bottom() - HEADER) / ROW).ceil() as usize;
-            self.near_end = !self.pending_reorder
+            self.near_end = self.ordering.is_none()
+                && self.deferred_order.is_none()
                 && end.saturating_add(3) >= self.order.len()
                 && (viewport.top() > 0. || (self.search.is_empty() && self.exact.is_none()));
             let body = area.with_min_y(header.bottom());
             let content = area.with_min_x(area.left() + GUTTER);
-            let mut x = ui.max_rect().left() + GUTTER;
-            let mut visible = Vec::new();
-            for col in 0..self.widths.len() {
-                if x >= area.right() {
-                    break;
-                }
-                let rect = Rect::from_min_size(pos2(x, area.top()), vec2(self.widths[col], HEADER));
-                x = rect.right();
-                if x > content.left() {
-                    self.header(ui, set, col, rect, content, target);
-                    visible.push((col, rect.x_range()));
-                }
+            let origin = ui.max_rect().left() + GUTTER;
+            let visible = self.visible_columns(content.left() - origin, area.right() - origin);
+            for col in visible.clone() {
+                let rect = Rect::from_min_size(
+                    pos2(origin + self.edges[col], area.top()),
+                    vec2(self.widths[col], HEADER),
+                );
+                self.header(ui, set, col, rect, content, target);
             }
             let painter = ui.painter_at(body);
+            // A closed context menu has no per-cell state. Keep calling egui
+            // for an open popup and for secondary clicks (also long presses).
+            let popup_open = egui::Popup::is_any_open(ui.ctx());
             for row in first..end.min(self.order.len()) {
                 let y = ui.max_rect().top() + HEADER + row as f32 * ROW;
                 let row_rect = Rect::from_x_y_ranges(body.x_range(), y..=y + ROW);
@@ -236,7 +295,9 @@ impl DataGrid {
                     )
                     .on_hover_text("Selecionar linha · Ctrl para alternar · Shift para estender");
                 self.gesture(&number, (row, 0), Axis::Row, focus.id);
-                number.context_menu(|ui| self.cell_menu(ui, set, target));
+                if popup_open || number.secondary_clicked() {
+                    number.context_menu(|ui| self.cell_menu(ui, set, target));
+                }
                 let selected_row = self.selection.rows.binary_search(&row).is_ok();
                 painter.rect_filled(
                     gutter,
@@ -266,7 +327,8 @@ impl DataGrid {
                         p.muted
                     },
                 );
-                for &(col, range) in &visible {
+                for col in visible.clone() {
+                    let range = origin + self.edges[col]..=origin + self.edges[col + 1];
                     let rect = Rect::from_x_y_ranges(range, row_rect.y_range());
                     let clipped = rect.intersect(body).intersect(content);
                     if !clipped.is_positive() {
@@ -301,19 +363,22 @@ impl DataGrid {
                             self.detail_page = Some(0);
                         }
                     }
-                    cell.context_menu(|ui| self.cell_menu(ui, set, target));
+                    if popup_open || cell.secondary_clicked() {
+                        cell.context_menu(|ui| self.cell_menu(ui, set, target));
+                    }
                     let painter = ui.painter_at(clipped);
                     let changed = self.changes.changed(set, source, col);
+                    let in_range = self.in_range(row, col);
                     if deleted {
                         painter.rect_filled(rect, 0, p.danger.gamma_multiply(0.14));
                     } else if changed && !added {
                         painter.rect_filled(rect, 0, p.warning.gamma_multiply(0.15));
-                    } else if added || self.in_range(row, col) {
+                    } else if added || in_range {
                         painter.rect_filled(rect, 0, p.tint);
                     } else if cell.hovered() {
                         painter.rect_filled(rect, 0, p.hover);
                     }
-                    if self.in_range(row, col) && (changed || added || deleted) {
+                    if in_range && (changed || added || deleted) {
                         painter.rect_filled(rect, 0, p.accent.gamma_multiply(0.14));
                     }
                     if changed {
@@ -369,13 +434,18 @@ impl DataGrid {
                         painter.hline(rect.x_range(), rect.center().y, (1., p.danger));
                     }
                 }
-                painter.hline(area.left()..=x.min(area.right()), y + ROW, (1.0, p.line));
+                let right = (ui.max_rect().left() + width).min(area.right());
+                painter.hline(area.left()..=right, y + ROW, (1.0, p.line));
             }
             let bottom = (ui.max_rect().top() + height)
                 .min(area.bottom())
                 .max(header.bottom());
-            for (_, range) in visible {
-                painter.vline(range.max, header.bottom()..=bottom, (1.0, p.line));
+            for col in visible {
+                painter.vline(
+                    origin + self.edges[col + 1],
+                    header.bottom()..=bottom,
+                    (1.0, p.line),
+                );
             }
             ui.painter()
                 .vline(content.left(), area.top()..=bottom, (1.0, p.line));
@@ -422,27 +492,31 @@ impl DataGrid {
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if let Some(f) = field {
-                format!(
-                    "{}  ·  {}{}{}{}\nSelecionar coluna · Ctrl para alternar · Shift para estender",
-                    f.name,
-                    f.data_type,
-                    if primary {
-                        "  ·  Chave primária"
-                    } else if f.key {
-                        "  ·  Chave única"
-                    } else {
-                        ""
-                    },
-                    if !f.nullable { "  ·  NOT NULL" } else { "" },
-                    if f.generated { "  ·  Gerada" } else { "" }
-                )
-            } else {
-                format!(
-                    "{}  ·  {}\nSelecionar coluna · Ctrl para alternar · Shift para estender",
-                    set.columns[col],
-                    data_type.unwrap_or("Tipo indisponível")
-                )
+            .on_hover_ui(|ui| {
+                let usage = "Selecionar coluna · Ctrl para alternar · Shift para estender";
+                let hint = if let Some(f) = field {
+                    format!(
+                        "{}  ·  {}{}{}{}\n{usage}",
+                        f.name,
+                        f.data_type,
+                        if primary {
+                            "  ·  Chave primária"
+                        } else if f.key {
+                            "  ·  Chave única"
+                        } else {
+                            ""
+                        },
+                        if !f.nullable { "  ·  NOT NULL" } else { "" },
+                        if f.generated { "  ·  Gerada" } else { "" }
+                    )
+                } else {
+                    format!(
+                        "{}  ·  {}\n{usage}",
+                        set.columns[col],
+                        data_type.unwrap_or("Tipo indisponível")
+                    )
+                };
+                ui.label(hint);
             });
         self.gesture(
             &title,
@@ -463,6 +537,9 @@ impl DataGrid {
             .on_hover_text("Ordenar linhas carregadas");
         if sort.clicked() {
             self.sort(set, col);
+            if self.ordering.is_some() {
+                ui.ctx().request_repaint();
+            }
         }
         let painter = ui.painter_at(clip);
         let sorted = self.sorting.filter(|&(column, _)| column == col);
@@ -521,10 +598,12 @@ impl DataGrid {
                 if button.clicked() {
                     self.request = Some(GridRequest::OpenTable(dest.oid));
                 }
-                button.on_hover_text(format!(
-                    "Abrir tabela {}.{}  ·  FK → {}",
-                    dest.schema, dest.table, dest.column
-                ));
+                button.on_hover_ui(|ui| {
+                    ui.label(format!(
+                        "Abrir tabela {}.{}  ·  FK → {}",
+                        dest.schema, dest.table, dest.column
+                    ));
+                });
             } else {
                 egui::Popup::menu(&button).show(|ui| {
                     ui.strong("Abrir tabela referenciada");
@@ -586,10 +665,11 @@ impl DataGrid {
             )
             .on_hover_cursor(CursorIcon::ResizeHorizontal);
         if resize.double_clicked() {
-            self.widths[col] = suggested_width(set, col);
+            self.resize_column(col, suggested_width(set, col));
         } else if resize.dragged() {
-            self.widths[col] = (self.widths[col] + resize.drag_delta().x)
+            let width = (self.widths[col] + resize.drag_delta().x)
                 .clamp(76.0 + key_width(set, col), 1200.0);
+            self.resize_column(col, width);
         }
         let border = if resize.hovered() || resize.dragged() {
             (2.0, p.accent)
@@ -606,54 +686,6 @@ impl DataGrid {
             _ => Some((col, Direction::Ascending)),
         };
         self.reorder(set);
-    }
-
-    fn reorder(&mut self, set: &ResultSet) {
-        self.pending_reorder = false;
-        self.selected = None;
-        self.selection = Selection::default();
-        let needle = self.search.trim().to_lowercase();
-        self.order = (0..set.rows.len())
-            .filter(|&row| {
-                self.exact
-                    .as_ref()
-                    .is_none_or(|(c, value)| set.rows[row][*c] == *value)
-                    && (needle.is_empty()
-                        || set.rows[row].iter().any(|v| {
-                            v.as_deref()
-                                .unwrap_or("NULL")
-                                .to_lowercase()
-                                .contains(&needle)
-                        }))
-            })
-            .collect();
-        let Some((col, direction)) = self.sorting else {
-            return;
-        };
-        // Use one comparison rule throughout. This also preserves transitivity
-        // while a user is editing a number and has entered an incomplete value.
-        let value = |row: usize| set.rows[row][col].as_deref();
-        let numeric = set
-            .column_types
-            .get(col)
-            .is_none_or(|ty| numeric::supported(ty))
-            && self
-                .order
-                .iter()
-                .copied()
-                .filter_map(value)
-                .all(|v| numeric::parse(v).is_some());
-        self.order.sort_by(|&a, &b| {
-            let (a, b) = if direction == Direction::Ascending {
-                (a, b)
-            } else {
-                (b, a)
-            };
-            match (value(a), value(b)) {
-                (Some(a), Some(b)) if numeric => numeric::parse(a).cmp(&numeric::parse(b)),
-                (a, b) => b.is_some().cmp(&a.is_some()).then_with(|| a.cmp(&b)),
-            }
-        });
     }
 
     fn keyboard(&mut self, ui: &Ui, id: egui::Id, set: &ResultSet, target: Option<&GridTarget>) {
@@ -694,7 +726,7 @@ impl DataGrid {
                 extend,
                 false,
             );
-            let start = ui.max_rect().min + vec2(self.widths[..c].iter().sum(), r as f32 * ROW);
+            let start = ui.max_rect().min + vec2(self.edges[c], r as f32 * ROW);
             ui.scroll_to_rect(
                 Rect::from_min_size(start, vec2(GUTTER + self.widths[c], HEADER + ROW)),
                 None,
@@ -777,10 +809,21 @@ fn page_text(value: &str, page: usize) -> &str {
 }
 
 fn draw_text(painter: &Painter, rect: Rect, text: &str, font: FontId, color: Color32) {
-    let preview = text[..text.floor_char_boundary(768)].replace(['\t', '\r', '\n'], " ");
+    let text = &text[..text.floor_char_boundary(768)];
+    let preview = if text
+        .as_bytes()
+        .iter()
+        .any(|b| matches!(b, b'\t' | b'\r' | b'\n'))
+    {
+        text.replace(['\t', '\r', '\n'], " ")
+    } else {
+        text.to_owned()
+    };
     let mut job = LayoutJob::simple_singleline(preview, font, color);
     let padding = f32::from(CELL_PADDING);
     job.wrap = TextWrapping::truncate_at_width(rect.width() - 2.0 * padding);
+    // egui's GalleyCache keys on the preview, wrapping, font and scale.
+    // Keeping a second persistent galley would bypass font-atlas invalidation.
     let galley = painter.layout_job(job);
     painter.galley(
         rect.left_center() + vec2(padding, -galley.size().y / 2.0),
@@ -961,6 +1004,60 @@ mod tests {
         let commands = frame.platform_output.commands.clone();
         frame.drop_without_applying_deltas();
         commands
+    }
+
+    #[test]
+    fn context_menu_opens_on_right_click_and_survives_a_pointer_move() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let set = ResultSet {
+            columns: vec!["a".into()],
+            rows: vec![vec![None]; 4],
+            ..Default::default()
+        };
+        let mut grid = DataGrid::default();
+        frame(&ctx, &mut grid, &set, vec![]);
+        let pos = pos2(70., 40.);
+        for pressed in [true, false] {
+            frame(
+                &ctx,
+                &mut grid,
+                &set,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Secondary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        assert!(egui::Popup::is_any_open(&ctx));
+        frame(
+            &ctx,
+            &mut grid,
+            &set,
+            vec![Event::PointerMoved(pos2(90., 50.))],
+        );
+        assert!(egui::Popup::is_any_open(&ctx));
+        assert_eq!(grid.cell(), Some((0, 0)));
+    }
+
+    #[test]
+    fn visible_columns_use_updated_edges_and_exclude_touching_boundaries() {
+        let mut grid = DataGrid::default();
+        let set = ResultSet {
+            columns: vec!["x".into(); 10_000],
+            ..Default::default()
+        };
+        grid.prepare(&set);
+        grid.resize_column(9995, 300.);
+        let x = grid.edges[9995];
+        assert_eq!(grid.visible_columns(x, x + 300.), 9995..9996);
+        assert_eq!(grid.visible_columns(x - 1., x + 301.), 9994..9997);
+        assert_eq!(grid.visible_columns(x + 300., f32::INFINITY), 9996..10_000);
     }
 
     #[test]

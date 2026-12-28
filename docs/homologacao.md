@@ -1,5 +1,9 @@
 # Homologação do DBear
 
+## Desempenho em cada versão
+
+Execute o [roteiro de desempenho](desempenho.md#como-repetir) em release. Registre as medições na mesma máquina e compare com a versão anterior. Inclua o teste com o catálogo bloqueado e a verificação em hardware legado antes de comunicar compatibilidade ou metas de fluidez.
+
 ## O que verificar antes do piloto
 
 Use uma cópia dos dados e perfis de teste. Guarde o número da versão, o SHA-256 do pacote, o sistema operacional, a versão do servidor e o driver usado. Anote o resultado de cada etapa sem copiar comandos com dados privados para chamados ou relatórios.

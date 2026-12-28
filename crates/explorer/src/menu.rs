@@ -1,7 +1,7 @@
 //! Build the menu only while it is open. SQL is generated from the catalog
 //! identity of the clicked node, never from the active editor's connection.
 use super::{Design, Dialect, Tree, quote};
-use database::{Column, DbObject, Engine, ObjectKind as Kind};
+use database::{Catalog, Column, DbObject, Engine, ObjectKind as Kind};
 use egui::{Id, Key, Modifiers, Response, Ui};
 use theme::Icon;
 
@@ -1162,7 +1162,26 @@ impl Target<'_> {
 }
 
 impl Tree {
-    pub(super) fn context(&mut self, resp: &Response, key: Id, target: Target<'_>) {
+    fn waiting_details(&mut self, target: Target<'_>, catalog: &Catalog) -> bool {
+        if let Target::Object(schema, obj) = target
+            && super::projection::expandable(obj.kind)
+        {
+            let scope = super::projection::details(schema, obj);
+            if !catalog.loaded(&scope) {
+                self.menu_request = Some(scope);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn context(
+        &mut self,
+        resp: &Response,
+        key: Id,
+        target: Target<'_>,
+        catalog: &Catalog,
+    ) {
         let mut requested = None;
         if resp.clicked() || resp.secondary_clicked() {
             self.selected = Some(key);
@@ -1180,7 +1199,9 @@ impl Tree {
                     Some("F2")
                 } else if i.key_pressed(Key::Delete) && i.modifiers == Modifiers::NONE {
                     Some("Del")
-                } else if i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::C) {
+                } else if self.pending_copy == Some(key)
+                    || (i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::C))
+                {
                     Some("Ctrl+Shift+C")
                 } else if i.events.iter().any(|e| matches!(e, egui::Event::Copy)) {
                     Some("Ctrl+C")
@@ -1192,6 +1213,8 @@ impl Tree {
                 requested = target.inspect_for(self.dialect, Some("Propriedades"));
             } else if shortcut == Some("Open") {
                 requested = target.inspect_for(self.dialect, None);
+            } else if shortcut == Some("Ctrl+Shift+C") && self.waiting_details(target, catalog) {
+                self.pending_copy = Some(key);
             } else if let Some(key) = shortcut
                 && let Some(entry) = target
                     .menu(self.dialect)
@@ -1206,7 +1229,15 @@ impl Tree {
         if resp.double_clicked() {
             requested = target.inspect_for(self.dialect, None);
         }
-        popup.show(|ui| target.show_menu(self.dialect, ui, &mut requested));
+        // Generators, in particular the Oracle legacy projection, must see
+        // real columns even if the object has never been expanded.
+        popup.show(|ui| {
+            if self.waiting_details(target, catalog) {
+                ui.label("Detalhes pendentes");
+            } else {
+                target.show_menu(self.dialect, ui, &mut requested);
+            }
+        });
         if let Some(action) = requested {
             self.action = Some(target.route_for(self.dialect, action));
         }

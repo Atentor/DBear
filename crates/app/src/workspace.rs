@@ -153,10 +153,35 @@ impl App {
                     ui.set_height(height);
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.;
-                        for tab in &self.tabs {
+                        let mut visible = 0..self.tabs.len();
+                        if overflow {
+                            let origin = ui.next_widget_position();
+                            let clip = ui.clip_rect();
+                            let count = self.tabs.len();
+                            visible.start =
+                                (((clip.left() - origin.x) / limit).floor() as usize).min(count);
+                            visible.end = (((clip.right() - origin.x) / limit).ceil() as usize)
+                                .min(count)
+                                .max(visible.start);
+                            if reveal
+                                && let Some(i) =
+                                    self.tabs.iter().position(|t| Some(t.id) == self.active)
+                            {
+                                ui.scroll_to_rect(
+                                    Rect::from_min_size(
+                                        origin + vec2(i as f32 * limit, 0.),
+                                        vec2(limit, height),
+                                    ),
+                                    None,
+                                );
+                            }
+                            ui.add_space(visible.start as f32 * limit);
+                            ui.skip_ahead_auto_ids(visible.start);
+                        }
+                        for tab in &self.tabs[visible.clone()] {
                             let active = Some(tab.id) == self.active;
                             let resp = tab_button(ui, Some(tab), active, height, limit, overflow);
-                            if active && reveal {
+                            if active && reveal && !overflow {
                                 resp.scroll_to_me(None);
                             }
                             if resp.clicked() {
@@ -190,7 +215,12 @@ impl App {
                                 .connection(tab.connection)
                                 .map_or("Sem conexão", |c| c.profile.name.as_str());
                             let path = tab.object.as_ref().map_or(&tab.name, |o| &o.spec.path);
-                            resp.on_hover_text(format!("{db}  ·  {path}"));
+                            resp.on_hover_ui(|ui| {
+                                ui.label(format!("{db}  ·  {path}"));
+                            });
+                        }
+                        if overflow {
+                            ui.add_space((self.tabs.len() - visible.end) as f32 * limit);
                         }
                     });
                 });
@@ -213,28 +243,32 @@ impl App {
         ui.menu_button(theme::icon(Icon::ChevronDown, 15., p.muted), |ui| {
             ui.set_style(ui.ctx().global_style());
             ui.set_width(290.);
-            ScrollArea::vertical().max_height(340.).show(ui, |ui| {
-                if ui
-                    .selectable_label(self.active.is_none(), "Início")
-                    .clicked()
-                {
-                    activate = Some(None);
-                    ui.close();
-                }
-                for tab in &self.tabs {
-                    let name = self
-                        .connection(tab.connection)
-                        .map_or("Sem conexão", |c| &c.profile.name);
-                    let entry = format!("{}  ·  {}", short(&tab.name, 24), short(name, 20));
-                    if ui
-                        .selectable_label(self.active == Some(tab.id), entry)
-                        .clicked()
-                    {
-                        activate = Some(Some(tab.id));
-                        ui.close();
+            if ui
+                .selectable_label(self.active.is_none(), "Início")
+                .clicked()
+            {
+                activate = Some(None);
+                ui.close();
+            }
+            let row_height = ui.spacing().interact_size.y;
+            ScrollArea::vertical()
+                .id_salt("entries")
+                .max_height(310.)
+                .show_rows(ui, row_height, self.tabs.len(), |ui, rows| {
+                    for tab in &self.tabs[rows] {
+                        let name = self
+                            .connection(tab.connection)
+                            .map_or("Sem conexão", |c| &c.profile.name);
+                        let entry = format!("{}  ·  {}", short(&tab.name, 24), short(name, 20));
+                        if ui
+                            .selectable_label(self.active == Some(tab.id), entry)
+                            .clicked()
+                        {
+                            activate = Some(Some(tab.id));
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
         })
         .response
         .on_hover_text("Abas abertas  ·  Ctrl+Tab");
@@ -374,7 +408,7 @@ impl App {
             });
             ui::spacer(ui);
             if saving {
-                ui.spinner();
+                ui::busy(ui);
             } else if running {
                 if action(ui, Icon::Square, "Cancelar", Kind::Danger)
                     .on_hover_text("Ctrl+.")
@@ -437,9 +471,21 @@ impl App {
                             let sql = &entry.sql;
                             ui.label(RichText::new(entry.caption()).color(p.muted).size(11.));
                             count += 1;
-                            let line =
-                                short(&sql.split_whitespace().collect::<Vec<_>>().join(" "), 48);
-                            if ui.button(line).on_hover_text(short(sql, 480)).clicked() {
+                            let line = short(
+                                &sql.split_whitespace()
+                                    .take(49)
+                                    .map(|word| short(word, 49))
+                                    .collect::<Vec<_>>()
+                                    .join(" "),
+                                48,
+                            );
+                            if ui
+                                .button(line)
+                                .on_hover_ui(|ui| {
+                                    ui.label(short(sql, 480));
+                                })
+                                .clicked()
+                            {
                                 reopen = Some(sql.clone());
                                 ui.close();
                             }
@@ -554,6 +600,10 @@ impl App {
             if let Some(action) = target.open(catalog) {
                 self.object_action(ui.ctx(), profile.id, action);
             }
+        } else if let Some(request) = tab.editor.take_catalog_request()
+            && let Some(id) = tab.connection
+        {
+            self.editor_metadata(id, request);
         }
     }
 }
@@ -647,7 +697,7 @@ impl Tab {
                     }
                     if more {
                         if self.fetch.is_some() {
-                            ui.spinner();
+                            ui::busy(ui);
                         } else {
                             show_all = show_all_button(ui);
                             if show_all {
@@ -678,7 +728,12 @@ impl Tab {
                 p.accent,
             ),
             Output::Running(start) => {
-                ui.ctx().request_repaint_after_secs(0.1);
+                ui.ctx()
+                    .request_repaint_after_secs(if ui.style().animation_time == 0. {
+                        0.5
+                    } else {
+                        0.1
+                    });
                 placeholder(
                     ui,
                     Icon::Clock,

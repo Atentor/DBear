@@ -42,6 +42,9 @@ pub(crate) struct ObjectState {
 }
 
 impl ObjectState {
+    pub(crate) fn needs_metadata(&self) -> bool {
+        self.resume_section.is_some() && self.missing
+    }
     pub(crate) fn bookmark(&self) -> ObjectBookmark {
         ObjectBookmark {
             identity: self.spec.identity(),
@@ -287,6 +290,7 @@ impl Tab {
         }
         let old = o.spec.path.clone();
         o.legacy_diagram = None;
+        o.spec.resolve_index(catalog);
         o.missing = !o.spec.refresh(catalog);
         if o.missing {
             o.summary = None;
@@ -368,6 +372,21 @@ impl App {
             return;
         }
         let Some(id) = tab.connection else { return };
+        if page == Page::Diagram
+            && let Some(o) = &tab.object
+            && o.spec.oracle_legacy()
+            && self
+                .connection(Some(id))
+                .and_then(|c| c.live.as_ref())
+                .is_some_and(|l| l.catalog.partial.is_some())
+        {
+            let request = explorer::Action::Inspect {
+                spec: o.spec.clone(),
+                page: Some("Diagrama"),
+            };
+            self.object_action(&self.ctx.clone(), id, request);
+            return;
+        }
         if let Some(o) = &tab.object
             && o.resume_section.is_some()
             && let Some(conn) = self.connection(Some(id))
@@ -465,7 +484,7 @@ impl App {
                 ui.add_space(8.);
                 if loading {
                     ui.horizontal(|ui| {
-                        ui.spinner();
+                        ui::busy(ui);
                         ui.label("Carregando catálogo…");
                     });
                     return false;
@@ -487,6 +506,19 @@ impl App {
             }
             return;
         }
+        if let Some(cat) = catalog
+            && !cat.loaded(&database::CatalogScope::Names)
+            && matches!(object.spec.target(cat), Some(explorer::Target::Schema(_)))
+            && !matches!(object.page_label(), "Geral" | "DDL")
+        {
+            self.editor_metadata(connection, sql_editor::CatalogRequest::Objects);
+        }
+        let catalog = self
+            .connections
+            .iter()
+            .find(|c| c.id == connection)
+            .and_then(|c| c.live.as_ref())
+            .map(|l| &l.catalog);
         let command = ui
             .push_id(("object", id), |ui| {
                 ui.set_width(ui.available_width());
@@ -562,7 +594,7 @@ impl Tab {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.saving == Some(Saving::Sent) {
-                    ui.spinner();
+                    ui::busy(ui);
                 } else if busy {
                     if tool(ui, Icon::Square, "Cancelar  ·  Ctrl+.") {
                         task = Some(Task::Cancel);
@@ -640,7 +672,7 @@ impl Tab {
         match &mut self.output {
             Output::Waiting { .. } | Output::Running(_) => {
                 bar(ui, 38., 12., p.surface, |ui| {
-                    ui.spinner();
+                    ui::busy(ui);
                     ui.colored_label(
                         p.muted,
                         if matches!(self.output, Output::Waiting { .. }) {
@@ -701,7 +733,7 @@ impl Tab {
                         let n = set.rows.len();
                         if o.page == Page::All {
                             if self.fetch.is_some() {
-                                ui.spinner();
+                                ui::busy(ui);
                             }
                             ui.label(format!("{n} linhas carregadas"));
                         } else if let Page::Data(offset) = o.page {
@@ -727,7 +759,7 @@ impl Tab {
                                 task = Some(Task::Load(Page::Data(o.next_offset)));
                             }
                             if o.fetching {
-                                ui.spinner();
+                                ui::busy(ui);
                             } else if (o.more || offset > 0) && !busy {
                                 ui::spacer(ui);
                                 if crate::workspace::show_all_button(ui) {

@@ -25,6 +25,7 @@ pub(super) fn anchor(out: &TextEditOutput, cursor: CCursorRange) -> Rect {
 pub(super) struct Input {
     pub on_popup: bool,
     pub scroll: bool,
+    pub resumed: Option<bool>,
     manual: bool,
     typing: bool,
     accept: bool,
@@ -76,6 +77,9 @@ impl SqlEditor {
                 if matches!(key, Key::Backspace | Key::Delete) {
                     keys.typing = true;
                 }
+                if *key == Key::Escape && modifiers.is_none() && self.completion.is_none() {
+                    self.dismiss_completion();
+                }
                 if self.completion.is_none() || !modifiers.is_none() {
                     return true;
                 }
@@ -104,18 +108,45 @@ impl SqlEditor {
             self.dismiss_completion();
             return;
         }
-        let refresh = keys.manual || (out.response.changed() && keys.typing);
+        let typing = out.response.changed() && keys.typing;
+        let now = ui.input(|i| i.time);
+        if keys.manual || out.response.changed() || previous != self.selection {
+            self.dismiss_completion();
+        }
+        if typing
+            && !keys.manual
+            && (self.text.len() > 64 * 1024
+                || catalog.is_some_and(|c| {
+                    c.schemas.iter().map(|s| s.objects.len()).sum::<usize>() > 4096
+                }))
+        {
+            self.complete_after = Some(now + 0.1);
+        }
+        let mut refresh = keys.manual
+            || typing
+            || (keys.resumed.is_some()
+                && !keys.accept
+                && previous == self.selection
+                && !out.response.changed());
+        if let Some(due) = self.complete_after {
+            if now < due {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+                return;
+            }
+            self.complete_after = None;
+            refresh = true;
+        }
         if refresh {
-            self.completion = Completion::suggest_for(
+            self.completion = Completion::suggest_with(
                 self.engine,
                 self.oracle_legacy,
                 &self.text,
                 self.cursor_byte(),
                 catalog,
-                keys.manual,
+                keys.manual || keys.resumed.unwrap_or(false),
+                &mut self.demand,
             );
-        } else if out.response.changed() || previous != self.selection {
-            self.dismiss_completion();
         }
         let Some(list) = &mut self.completion else {
             return;
@@ -147,6 +178,7 @@ impl SqlEditor {
 
     fn accept(&mut self, ui: &Ui, out: TextEditOutput, catalog: Option<&Catalog>) {
         let list = self.completion.take().unwrap();
+        self.demand.dismiss_completion();
         let item = &list.items[list.selected];
         let mut state = out.state;
         // Keep Tab/Enter or a click as one undoable edit, separate from typing.
@@ -155,18 +187,26 @@ impl SqlEditor {
         state.set_undoer(undo);
         let end = list.replace.start + item.insert.len();
         self.text.replace_range(list.replace, &item.insert);
+        crate::layout::Document::sync(
+            &mut self.highlighted,
+            &mut self.brackets,
+            self.engine,
+            &self.text,
+        );
+        self.text_changed();
         self.selection = CCursorRange::one(CCursor::new(self.text[..end].chars().count()));
         state.cursor.set_char_range(Some(self.selection));
         state.store(ui.ctx(), self.id);
         self.reveal_cursor = true;
         if item.insert.ends_with('.') {
-            self.completion = Completion::suggest_for(
+            self.completion = Completion::suggest_with(
                 self.engine,
                 self.oracle_legacy,
                 &self.text,
                 end,
                 catalog,
                 false,
+                &mut self.demand,
             );
         }
         ui.ctx().request_discard("layout after SQL completion");

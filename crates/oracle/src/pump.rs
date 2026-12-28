@@ -57,16 +57,22 @@ pub struct Job {
 impl Job {
     pub fn start(profile: Profile, password: String, request: Request) -> Result<Self, String> {
         let password = Zeroizing::new(password);
+        Self::start_with_password(profile, move || Ok(password), request)
+    }
+
+    pub fn start_with_password(
+        profile: Profile,
+        password: impl FnOnce() -> Result<Zeroizing<String>, String> + Send + 'static,
+        request: Request,
+    ) -> Result<Self, String> {
         request.validate()?;
         let (tx, rx) = mpsc::channel();
         let (stop, abort) = mpsc::channel();
         thread::Builder::new()
             .name("oracle-data-pump".into())
             .spawn(move || {
-                let session = connect(&profile, &password);
-                drop(password);
-                let result = session
-                    .map_err(|e| e.to_string())
+                let result = password()
+                    .and_then(|pw| connect(&profile, &pw).map_err(|e| e.to_string()))
                     .and_then(|conn| perform(conn.as_ref(), &request, &tx, &abort));
                 let _ = tx.send(Status::Finished(result));
             })

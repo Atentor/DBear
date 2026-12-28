@@ -349,7 +349,7 @@ impl Designer {
         }
         ui::bar(ui, 38., 7., p.subtle, |ui| {
             if self.pending() {
-                ui.spinner();
+                ui::busy(ui);
                 ui.colored_label(
                     p.accent,
                     if self.phase == Phase::Refreshing {

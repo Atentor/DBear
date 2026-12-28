@@ -1,4 +1,6 @@
-use database::{Catalog, Column, ColumnDetails, DbObject, FieldType, ObjectKind, Schema};
+use database::{
+    Catalog, CatalogScope, Column, ColumnDetails, DbObject, FieldType, ObjectKind, Schema,
+};
 use futures_util::TryStreamExt;
 use tokio_postgres::{Client, Error, types::ToSql};
 
@@ -33,19 +35,87 @@ pub(super) async fn databases(client: &Client) -> Result<Vec<String>, Error> {
         .collect()
 }
 
-/// One ordered query preserves empty schemas/tables, column order and overloads.
-pub(super) async fn load(client: &Client, show_all_databases: bool) -> Result<Catalog, Error> {
-    let stream = client
-        .query_raw(
-            include_str!("catalog.sql"),
-            std::iter::empty::<&dyn ToSql>(),
-        )
-        .await?;
-    tokio::pin!(stream);
+fn codes(kind: ObjectKind) -> &'static [&'static str] {
+    match kind {
+        ObjectKind::Table => &["r", "p"],
+        ObjectKind::View => &["v"],
+        ObjectKind::MaterializedView => &["m"],
+        ObjectKind::ForeignTable => &["f"],
+        ObjectKind::Sequence => &["S"],
+        ObjectKind::Function => &["function"],
+        ObjectKind::Procedure => &["procedure"],
+        ObjectKind::Aggregate => &["aggregate"],
+        ObjectKind::Index => &["i", "I"],
+        ObjectKind::DataType => &["type"],
+        _ => &[],
+    }
+}
+
+pub(super) async fn load(
+    client: &Client,
+    show_all_databases: bool,
+    scope: CatalogScope,
+) -> Result<Catalog, Error> {
     let mut catalog = Catalog {
         default_schema: "public".into(),
         ..Catalog::default()
     };
+    if let CatalogScope::Sizes(oids) = &scope {
+        // Partitioned parents and indexes have no size of their own. As in
+        // the full snapshot, omit them instead of displaying a misleading 0.
+        let rows = client
+            .query(
+                "SELECT c.oid, pg_catalog.pg_total_relation_size(c.oid)
+               FROM pg_catalog.pg_class AS c
+              WHERE c.oid = ANY($1::oid[]) AND c.relkind IN ('r','m','i')
+                AND pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')",
+                &[oids],
+            )
+            .await?;
+        for row in rows {
+            if let Some(bytes) = row.try_get::<_, Option<i64>>(1)? {
+                catalog.put_relation_size(row.try_get(0)?, compact_size(bytes));
+            }
+        }
+        return Ok(catalog);
+    }
+    if matches!(scope, CatalogScope::Roots) {
+        catalog.server_version_num = client
+            .query_one("SELECT current_setting('server_version_num')::int", &[])
+            .await?
+            .get::<_, i32>(0) as u32;
+        for row in client
+            .query(
+                "SELECT nspname::text AS name FROM pg_catalog.pg_namespace
+            WHERE nspname NOT LIKE 'pg!_%' ESCAPE '!' AND nspname <> 'information_schema'
+            AND pg_catalog.has_schema_privilege(oid, 'USAGE')
+            ORDER BY (nspname='public') DESC, nspname COLLATE \"C\"",
+                &[],
+            )
+            .await?
+        {
+            catalog.schemas.push(Schema {
+                name: row.try_get(0)?,
+                objects: Vec::new(),
+            });
+        }
+        if show_all_databases {
+            catalog.databases = databases(client).await?;
+        }
+        return Ok(catalog);
+    }
+    let (schema, kinds, oid) = match &scope {
+        CatalogScope::Group(name, kind) => (Some(name), Some(codes(*kind)), None),
+        CatalogScope::Object(name, kind, oid, _) => (Some(name), Some(codes(*kind)), Some(*oid)),
+        CatalogScope::Sections => (None, Some(&[][..]), None),
+        _ => (None, None, None),
+    };
+    let details = matches!(scope, CatalogScope::Object(..) | CatalogScope::Full);
+    let sections = matches!(scope, CatalogScope::Sections | CatalogScope::Full);
+    let full = scope == CatalogScope::Full;
+    let args: [&(dyn ToSql + Sync); 6] = [&schema, &kinds, &oid, &details, &sections, &full];
+    let stream = client.query_raw(include_str!("catalog.sql"), args).await?;
+    tokio::pin!(stream);
     while let Some(row) = stream.try_next().await? {
         let Some(schema) = row.try_get::<_, Option<&str>>(0)? else {
             let section = row.try_get::<_, &str>(1)?;
@@ -151,7 +221,7 @@ pub(super) async fn load(client: &Client, show_all_databases: bool) -> Result<Ca
     for schema in &mut catalog.schemas {
         schema.objects.sort_by_key(|o| o.kind);
     }
-    if show_all_databases {
+    if show_all_databases && full {
         catalog.databases = databases(client).await?;
     }
     Ok(catalog)

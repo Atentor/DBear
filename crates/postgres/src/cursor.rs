@@ -1,7 +1,7 @@
 //! One forward-only cursor per shared session. A new command releases it
 //! before running, so editor commands never inherit our transaction.
 use super::query::{self, Mode};
-use database::{GridCursor, MAX_ROWS, QueryResult};
+use database::{GridCursor, QUERY_BATCH_SIZE, QueryResult};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -71,7 +71,8 @@ impl Cursor {
         // parser and server disagree on statement boundaries.
         let declare = format!("DECLARE dbear_grid_{id} NO SCROLL CURSOR FOR {sql}");
         client.execute_typed(&declare, &[]).await?;
-        let mut result = Self::fetch(client, active, GridCursor { id, lease }).await?;
+        let mut result =
+            Self::fetch(client, active, GridCursor { id, lease }, QUERY_BATCH_SIZE).await?;
         result.elapsed = start.elapsed();
         Ok(result)
     }
@@ -80,13 +81,14 @@ impl Cursor {
         client: &Client,
         active: &mut Option<Self>,
         handle: GridCursor,
+        batch_size: usize,
     ) -> Result<QueryResult, Error> {
-        let sql = format!("FETCH FORWARD {MAX_ROWS} FROM dbear_grid_{}", handle.id);
+        let sql = format!("FETCH FORWARD {batch_size} FROM dbear_grid_{}", handle.id);
         let mut result = query::run(client, &sql, Mode::Batch).await?;
         if result
             .sets
             .first()
-            .is_some_and(|set| set.rows.len() == MAX_ROWS)
+            .is_some_and(|set| set.rows.len() == batch_size)
         {
             result.cursor = Some(handle);
         } else if let Some(cursor) = active.take() {

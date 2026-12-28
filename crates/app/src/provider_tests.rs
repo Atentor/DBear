@@ -31,7 +31,7 @@ fn wait(app: &mut App) {
         if app
             .connections
             .iter()
-            .all(|c| c.live.as_ref().is_some_and(|l| !l.busy()))
+            .all(|c| c.live.as_ref().is_some_and(|l| !l.busy() && !l.loading))
             && app.tabs.iter().all(|t| !t.running())
         {
             return;
@@ -200,7 +200,8 @@ fn postgres_editor_guards_writes_and_exit() {
     assert!(result(app.tab().unwrap()).cursor.is_some());
     assert!(!app.request_exit());
     wait(&mut app);
-    assert!(app.finish_exit_check());
+    app.finish_exit_check();
+    app.wait_for_exit_save();
     assert!(app.exit);
 }
 

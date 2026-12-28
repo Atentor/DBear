@@ -42,10 +42,11 @@ struct Source {
 type Page = Result<QueryResult, String>;
 
 struct Writer {
+    ctx: egui::Context,
     scope: CsvScope,
     table_sql: Option<String>,
     progress: Arc<Progress>,
-    request: mpsc::Sender<Command>,
+    request: mpsc::SyncSender<Command>,
     response: mpsc::Receiver<Page>,
 }
 
@@ -55,6 +56,9 @@ impl Writer {
         self.request
             .send(command)
             .map_err(|_| io::Error::other("Sessão encerrada."))?;
+        // The UI can sleep while we write. Wake it only after publishing the
+        // next command so that the next page never waits for a progress tick.
+        self.ctx.request_repaint();
         let result = self
             .response
             .recv()
@@ -94,7 +98,7 @@ impl Writer {
                 })?;
                 source.result.truncated = true;
                 source.result.notices.push_str("\nO restante do cursor foi destinado à exportação. Execute a consulta novamente para voltar a paginar.");
-                Some(Command::FetchRows(cursor))
+                Some(Command::FetchBulkBatch(cursor))
             } else {
                 None
             }
@@ -111,7 +115,7 @@ impl Writer {
                 .grid
                 .write_csv(rows, CsvScope::All, header, &mut out, progress)?;
             header = false;
-            command = page.cursor.map(Command::FetchRows);
+            command = page.cursor.map(Command::FetchBulkBatch);
         }
         out.flush()?;
         drop(out);
@@ -141,16 +145,17 @@ impl Export {
         self.job.is_some()
     }
 
-    fn start(&mut self, tab: &mut Tab, path: PathBuf) -> Result<(), String> {
+    fn start(&mut self, tab: &mut Tab, path: PathBuf, ctx: &egui::Context) -> Result<(), String> {
         if tab.id != self.tab || tab.running() || !matches!(tab.output, Output::Finished(_)) {
             return Err("Aguarde a consulta terminar e tente novamente.".into());
         }
-        let (request, incoming) = mpsc::channel();
+        let (request, incoming) = mpsc::sync_channel(1);
         let (response, pages) = mpsc::channel();
         let (input, source) = mpsc::channel();
         let (done, finished) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         let mut writer = Writer {
+            ctx: ctx.clone(),
             scope: self.scope,
             table_sql: tab
                 .object
@@ -167,7 +172,9 @@ impl Export {
             .spawn(move || {
                 if let Ok(mut state) = source.recv() {
                     let result = writer.save(&mut state, &path);
-                    let _ = done.send((state, result));
+                    if done.send((state, result)).is_ok() {
+                        writer.ctx.request_repaint();
+                    }
                 }
             })
             .map_err(|e| format!("Falha ao iniciar a exportação. {e}"))?;
@@ -297,7 +304,7 @@ impl App {
             let mut cancel = false;
             let modal = ui::dialog(ctx, id, 410., |ui| {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    ui::busy(ui);
                     ui.label(format!(
                         "Exportando CSV · {} linhas",
                         job.progress.rows.load(Ordering::Relaxed)
@@ -313,7 +320,11 @@ impl App {
                 ctx.request_repaint();
                 return;
             }
-            ctx.request_repaint_after_secs(0.03);
+            // The database and the writer both signal completion. Only the
+            // secondary row counter needs periodic refresh during disk writes.
+            if export.job.as_ref().is_some_and(|job| !job.fetching) {
+                ctx.request_repaint_after(Duration::from_millis(200));
+            }
         } else {
             let Output::Finished(result) = &tab.output else {
                 return;
@@ -383,7 +394,7 @@ impl App {
                     .set_file_name("resultado.csv")
                     .save_file()
             {
-                if let Err(err) = export.start(tab, path) {
+                if let Err(err) = export.start(tab, path, ctx) {
                     self.notice = Some(err);
                     return;
                 }
@@ -399,6 +410,72 @@ mod tests {
     use super::*;
     use database::{ReadBudget, TlsMode};
     use std::{env, fs, io::BufRead};
+
+    #[test]
+    fn page_request_wakes_ui_before_waiting_for_reply() {
+        let ctx = egui::Context::default();
+        let (wake, wakes) = mpsc::channel();
+        ctx.set_repaint_observer(move |info| {
+            let _ = wake.send(info.delay);
+        });
+        let (request, incoming) = mpsc::sync_channel(1);
+        let (reply, response) = mpsc::channel();
+        let writer = Writer {
+            ctx,
+            scope: CsvScope::All,
+            table_sql: None,
+            progress: Arc::default(),
+            request,
+            response,
+        };
+        let worker =
+            std::thread::spawn(move || writer.fetch(Command::GridQuery("SELECT 1".into())));
+        assert_eq!(
+            wakes.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Duration::ZERO
+        );
+        assert!(matches!(incoming.try_recv(), Ok(Command::GridQuery(_))));
+        reply.send(Err("fim".into())).unwrap();
+        assert_eq!(worker.join().unwrap().unwrap_err().to_string(), "fim");
+    }
+
+    #[test]
+    fn writer_completion_wakes_ui_and_returns_the_original_result() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(Settings::default()));
+        app.new_tab(None, String::new(), None);
+        let tab = app.tab_mut().unwrap();
+        let set = database::ResultSet {
+            columns: vec!["nome".into()],
+            rows: vec![vec![Some("Café".into())]],
+            ..Default::default()
+        };
+        ctx.run_ui(Default::default(), |ui| tab.grid.show(ui, &set))
+            .drop_without_applying_deltas();
+        tab.output = Output::Finished(QueryResult {
+            sets: vec![set],
+            ..Default::default()
+        });
+        let mut export = Export {
+            tab: tab.id,
+            scope: CsvScope::Visible,
+            job: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("visible.csv");
+        let (wake, wakes) = mpsc::channel();
+        ctx.set_repaint_observer(move |info| {
+            let _ = wake.send(info.delay);
+        });
+        export.start(tab, path.clone(), &ctx).unwrap();
+        assert_eq!(
+            wakes.recv_timeout(Duration::from_secs(5)).unwrap(),
+            Duration::ZERO
+        );
+        assert!(export.step(tab, None, false));
+        assert_eq!(result(tab).sets[0].rows[0][0].as_deref(), Some("Café"));
+        assert_eq!(fs::read_to_string(path).unwrap(), "nome\r\nCafé\r\n");
+    }
 
     fn result(tab: &Tab) -> &QueryResult {
         match &tab.output {
@@ -429,8 +506,9 @@ mod tests {
             scope: CsvScope::All,
             job: None,
         };
+        let ctx = app.ctx.clone();
         export
-            .start(app.tab_mut().unwrap(), path.to_owned())
+            .start(app.tab_mut().unwrap(), path.to_owned(), &ctx)
             .unwrap();
         let started = Instant::now();
         loop {
@@ -522,7 +600,7 @@ mod tests {
         );
         assert_eq!(export(&mut app, &csv, false), 100000);
         assert_eq!(lines(), 100001);
-        assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 1000);
+        assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 100);
         app.execute(false);
         wait(&mut app);
         app.tab_mut().unwrap().fetch = Some(Fetch::All);

@@ -414,11 +414,12 @@ fn serve(
         };
         let (command, op) = request;
         let result = op.check().and_then(|_| {
-            if !matches!(command, Command::FetchRows(_) | Command::CheckTransaction) {
+            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction) {
                 cursor.take();
             }
             match command {
-                Command::LoadCatalog => catalog::load(conn, &op).map(Event::Catalog),
+                Command::LoadCatalog => catalog::load(conn, &op, database::CatalogScope::Full).map(Event::Catalog),
+                Command::LoadMetadata(scope) => catalog::load(conn, &op, scope).map(Event::Catalog),
                 Command::CheckTransaction => grid::transaction_open(conn).map(Event::TransactionOpen),
                 Command::ListDatabases => Err("O Oracle usa o serviço definido no perfil.".into()),
                 Command::ListSessions
@@ -442,7 +443,8 @@ fn serve(
                 Command::TableData(sql) => {
                     query::run(conn, &sql, query::Mode::Table, &mut cursor, &op)
                 }
-                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, &op),
+                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, database::QUERY_BATCH_SIZE, &op),
+                Command::FetchBulkBatch(handle) => query::fetch(&mut cursor, handle, database::MAX_ROWS, &op),
                 Command::SaveGrid(batch) => grid::apply(conn, batch, &op).map(Event::GridSaved),
             }
         });

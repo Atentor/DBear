@@ -8,6 +8,8 @@ mod dialect;
 mod edit;
 #[cfg(test)]
 mod highlight_tests;
+mod layout;
+mod metadata;
 mod navigation;
 mod popup;
 mod relations;
@@ -16,6 +18,7 @@ mod sql;
 mod syntax;
 mod tools;
 
+pub use metadata::CatalogRequest;
 pub use navigation::ObjectLink;
 pub use sql::{execution_warning, has_unfiltered_write};
 pub use syntax::{highlight, highlight_for};
@@ -24,16 +27,29 @@ pub use tools::shortcuts;
 use database::{Catalog, Engine};
 use egui::{
     Align2, Frame, Id, Layout, ScrollArea, Shape, Stroke, TextEdit, Ui, UiBuilder, pos2,
-    text::{CCursor, CCursorRange, LayoutJob},
+    text::{CCursor, CCursorRange},
     vec2,
 };
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use layout::Document;
+use std::sync::atomic::{AtomicU64, Ordering};
 use theme::Palette;
 
 const PADDING: i8 = 9;
+
+/// egui keeps persisted TextEditState entries after a widget disappears.
+/// State clones share the undo stack, which can retain many full scripts.
+/// Clear just this editor's stack when the tab is dropped, without taking
+/// a Context lock or touching any other editor.
+#[derive(Default)]
+struct UndoOwner(Option<egui::text_edit::TextEditState>);
+
+impl Drop for UndoOwner {
+    fn drop(&mut self) {
+        if let Some(state) = &mut self.0 {
+            state.clear_undoer();
+        }
+    }
+}
 
 pub struct SqlEditor {
     pub text: String,
@@ -44,10 +60,13 @@ pub struct SqlEditor {
     selection: CCursorRange,
     restore_cursor: bool,
     position: (usize, usize),
-    highlighted: Option<(bool, LayoutJob)>,
+    highlighted: Option<Document>,
+    undo: UndoOwner,
     brackets: brackets::Brackets,
     tools: tools::Tools,
     completion: Option<completion::Completion>,
+    demand: metadata::Demand,
+    complete_after: Option<f64>,
     reveal_cursor: bool,
 }
 
@@ -71,9 +90,12 @@ impl SqlEditor {
             restore_cursor: false,
             position: (1, 1),
             highlighted: None,
+            undo: Default::default(),
             brackets: Default::default(),
             tools: Default::default(),
             completion: None,
+            demand: Default::default(),
+            complete_after: None,
             reveal_cursor: false,
         }
     }
@@ -90,6 +112,7 @@ impl SqlEditor {
             self.oracle_legacy = oracle_legacy;
             self.tools.search.engine = engine;
             self.dismiss_completion();
+            self.demand = Default::default();
             self.highlighted = None;
         }
     }
@@ -124,6 +147,7 @@ impl SqlEditor {
 
     /// Restore the selection even before this tab has been displayed.
     pub fn restore_selection(&mut self, indices: [usize; 2]) {
+        self.demand = Default::default();
         let len = self.text.chars().count();
         let [anchor, caret] = indices.map(|index| CCursor::new(index.min(len)));
         self.selection = CCursorRange::two(anchor, caret);
@@ -138,6 +162,8 @@ impl SqlEditor {
 
     pub fn dismiss_completion(&mut self) {
         self.completion = None;
+        self.complete_after = None;
+        self.demand.dismiss_completion();
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -157,11 +183,12 @@ impl SqlEditor {
         if std::mem::take(&mut self.focus) {
             ui.memory_mut(|m| m.request_focus(self.id));
         }
-        if self
-            .highlighted
-            .as_ref()
-            .is_none_or(|(_, job)| job.text != self.text)
-        {
+        if Document::sync(
+            &mut self.highlighted,
+            &mut self.brackets,
+            self.engine,
+            &self.text,
+        ) {
             self.text_changed();
         }
         // TextEdit collapses selections whenever it lacks focus. Apply the
@@ -171,8 +198,7 @@ impl SqlEditor {
         }
         self.show_tools(ui);
         let (_, area) = ui.allocate_space(ui.available_size());
-        let galley = layout(ui, self.engine, &self.text, &mut self.highlighted);
-        let digits = galley.rows.len().max(1).ilog10() as f32 + 1.0;
+        let digits = self.highlighted.as_ref().unwrap().count().ilog10() as f32 + 1.0;
         let gutter = (18.0 + digits * 8.0).max(38.0).min(area.width());
         let mut body = area;
         body.min.x += gutter;
@@ -186,7 +212,7 @@ impl SqlEditor {
                 .layout(Layout::top_down(egui::Align::Min)),
         );
         child.shrink_clip_rect(body);
-        let input = self.completion_input(ui);
+        let mut input = self.completion_input(ui);
         let previous = self.selection;
         let result = ScrollArea::both()
             .id_salt(self.id)
@@ -195,12 +221,27 @@ impl SqlEditor {
             .auto_shrink([false, false])
             .animated(false)
             .show_viewport(&mut child, |ui, viewport| {
+                let galley = self.highlighted.as_mut().unwrap().layout(
+                    ui,
+                    self.engine,
+                    &self.brackets,
+                    viewport,
+                );
                 let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
-                    if text.as_str() == galley.text() {
-                        Arc::clone(&galley)
-                    } else {
-                        layout(ui, self.engine, text.as_str(), &mut self.highlighted)
-                    }
+                    // TextEdit can apply multiple mutations in one pass,
+                    // even returning to its initial text after an undo.
+                    Document::sync(
+                        &mut self.highlighted,
+                        &mut self.brackets,
+                        self.engine,
+                        text.as_str(),
+                    );
+                    self.highlighted.as_mut().unwrap().layout(
+                        ui,
+                        self.engine,
+                        &self.brackets,
+                        viewport,
+                    )
                 };
                 let width = viewport.width().max(galley.size().x + 2.0 * PADDING as f32);
                 let out = TextEdit::multiline(&mut self.text)
@@ -220,6 +261,7 @@ impl SqlEditor {
                 out
             });
         let mut out = result.inner;
+        self.undo.0 = Some(out.state.clone());
         if out.response.changed() {
             self.text_changed();
         }
@@ -227,8 +269,31 @@ impl SqlEditor {
         if std::mem::take(&mut self.focus) || (input.on_popup && out.response.lost_focus()) {
             out.response.request_focus();
         }
+        if catalog.is_none()
+            || !out.response.has_focus()
+            || ui.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape))
+        {
+            self.demand = Default::default();
+        }
         let link = catalog.and_then(|catalog| {
-            navigation::interact(ui, &mut out, result.inner_rect, previous, catalog)
+            if out.response.has_focus()
+                && let Some(action) = self.demand.resume(catalog)
+            {
+                match action {
+                    metadata::Retry::Complete(manual) => input.resumed = Some(manual),
+                    metadata::Retry::Follow(byte) => {
+                        return navigation::follow(catalog, &self.text, byte, &mut self.demand);
+                    }
+                }
+            }
+            navigation::interact(
+                ui,
+                &mut out,
+                result.inner_rect,
+                previous,
+                catalog,
+                &mut self.demand,
+            )
         });
         if out.response.has_focus()
             && let Some(range) = out.state.cursor.range(&out.galley)
@@ -241,6 +306,7 @@ impl SqlEditor {
             out.state.clone().store(ui.ctx(), self.id);
         }
         if previous != self.selection {
+            self.demand = Default::default();
             self.tools.cursor_moved(self.selection);
         }
         let caret = out.galley.layout_from_cursor(self.selection.primary);
@@ -305,23 +371,6 @@ impl SqlEditor {
     }
 }
 
-fn layout(
-    ui: &Ui,
-    engine: Engine,
-    text: &str,
-    cache: &mut Option<(bool, LayoutJob)>,
-) -> Arc<egui::Galley> {
-    let dark = ui.visuals().dark_mode;
-    if cache
-        .as_ref()
-        .is_none_or(|(mode, job)| *mode != dark || job.text != text)
-    {
-        *cache = Some((dark, highlight_for(engine, text, dark)));
-    }
-    let job = &cache.as_ref().unwrap().1;
-    ui.fonts_mut(|f| f.layout_job(job.clone()))
-}
-
 #[rustfmt::skip]
 const KEYWORDS: &[&str] = &[
     "ALL", "ALTER", "ANALYZE", "AND", "ANY", "ARRAY", "AS", "ASC", "AUTHORIZATION", "BEGIN",
@@ -356,6 +405,25 @@ fn test_context() -> egui::Context {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, RawInput, Rect};
+
+    #[test]
+    fn dropping_a_tab_releases_its_persisted_undo_stack() {
+        let ctx = test_context();
+        let mut editor = SqlEditor::new("select 1;");
+        let id = editor.id;
+        editor.request_focus();
+        ctx.run_ui(Default::default(), |ui| editor.show(ui))
+            .drop_without_applying_deltas();
+        let undo = || {
+            egui::text_edit::TextEditState::load(&ctx, id)
+                .unwrap()
+                .undoer()
+        };
+        let different = (CCursorRange::default(), "select 2;".to_owned());
+        assert!(undo().has_undo(&different));
+        drop(editor);
+        assert!(!undo().has_undo(&different));
+    }
 
     #[test]
     fn operators_render_as_individual_characters() {

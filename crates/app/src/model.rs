@@ -14,6 +14,11 @@ use zeroize::Zeroizing;
 
 #[path = "activity.rs"]
 mod activity;
+#[path = "catalog_reader.rs"]
+mod catalog_reader;
+#[path = "preferences.rs"]
+mod preferences;
+use database::CatalogScope;
 #[path = "csv_export.rs"]
 mod csv_export;
 #[path = "recovery.rs"]
@@ -58,11 +63,13 @@ pub struct Connection {
 }
 
 pub struct Live {
+    editor_used: bool,
     // Only for manual logins without a saved credential. Cleared on disconnect.
     session_password: Option<Zeroizing<String>>,
     pub session: Session,
     pub info: ServerInfo,
     pub catalog: Catalog,
+    reader: catalog_reader::Reader,
     pub loading: bool,
     pub activity: Activity,
     pub designing: Option<Id>,
@@ -70,10 +77,13 @@ pub struct Live {
 }
 
 impl Live {
-    fn new(session: Session, info: ServerInfo, profile: &Profile) -> Self {
+    fn new(mut session: Session, info: ServerInfo, profile: &Profile) -> Self {
         Self {
-            session_password: None,
+            editor_used: false,
+            session_password: session.manual_password.take(),
+            reader: Default::default(),
             catalog: Catalog {
+                partial: Some(Default::default()),
                 engine: session.engine,
                 oracle_legacy: profile.engine == database::Engine::Oracle && profile.oracle_legacy,
                 ..Default::default()
@@ -89,13 +99,16 @@ impl Live {
 
     pub fn busy(&self) -> bool {
         self.running.is_some()
-            || self.loading
+            || self.loading && !self.reader.active()
             || self.activity.pending.is_some()
             || self.designing.is_some()
     }
 
     pub fn refresh(&mut self) -> Result<(), String> {
+        // Explicit DDL completion must see the editor's own transaction,
+        // temporary state, SET ROLE, search_path and ALTER SESSION changes.
         self.session.send(Command::LoadCatalog)?;
+        self.reader = Default::default();
         self.loading = true;
         Ok(())
     }
@@ -104,26 +117,40 @@ impl Live {
 impl Connection {
     pub(crate) fn disconnect(&mut self, tabs: &mut [Tab]) {
         self.live = None;
+        self.tree.invalidate_catalog();
         self.open = false;
         for tab in tabs.iter_mut().filter(|t| t.connection == Some(self.id)) {
             tab.editor.dismiss_completion();
         }
     }
 
-    pub(crate) fn utility_password(&self) -> Result<String, String> {
+    pub(crate) fn password_source(
+        &self,
+    ) -> Result<impl FnOnce() -> Result<Zeroizing<String>, String> + Send + 'static + use<>, String>
+    {
         let live = self
             .live
             .as_ref()
             .ok_or("Conecte o perfil antes de continuar.")?;
-        if self.profile.credential_id.is_some() {
-            return credentials::load(&self.profile).map_err(|_| {
-                "Senha salva indisponível. Desconecte e conecte novamente o perfil.".into()
-            });
-        }
-        live.session_password
-            .as_deref()
-            .cloned()
-            .ok_or_else(|| "Desconecte e conecte novamente o perfil antes de continuar.".into())
+        let profile = self.profile.clone();
+        let manual = live.session_password.clone();
+        Ok(move || {
+            if profile.credential_id.is_some() {
+                credentials::load(&profile)
+                    .map(Zeroizing::new)
+                    .map_err(|_| {
+                        "Senha salva indisponível. Desconecte e conecte novamente o perfil.".into()
+                    })
+            } else {
+                manual.ok_or_else(|| {
+                    "Desconecte e conecte novamente o perfil antes de continuar.".into()
+                })
+            }
+        })
+    }
+    pub(crate) fn utility_password(&self) -> Result<String, String> {
+        let mut secret = self.password_source()?()?;
+        Ok(std::mem::take(&mut *secret))
     }
 }
 
@@ -223,13 +250,38 @@ pub struct Login {
     pub existing: Option<Id>,
     pub form: ConnectionForm,
     pending: Option<PendingLogin>,
+    commit: Option<preferences::Commit>,
+    check: Option<preferences::Job<()>>,
+    unlock: Option<(Profile, LoginPurpose, preferences::Job<Zeroizing<String>>)>,
 }
 
 struct PendingLogin {
     session: Session,
     profile: Profile,
     purpose: LoginPurpose,
-    session_password: Option<Zeroizing<String>>,
+}
+
+impl Login {
+    fn authenticate(
+        &mut self,
+        ctx: &egui::Context,
+        profile: Profile,
+        purpose: LoginPurpose,
+        password: String,
+    ) {
+        let ctx = ctx.clone();
+        self.form.status = None;
+        let mut target = profile.clone();
+        if !(self.form.remember && self.form.remember_password) {
+            target.credential_id = None;
+        }
+        let session = Session::connect(target, password, move || ctx.request_repaint());
+        self.pending = Some(PendingLogin {
+            session,
+            profile,
+            purpose,
+        });
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -259,6 +311,7 @@ pub enum Dialog {
     Discard(Id),
     Disconnect(Id),
     ForgetPassword(Id),
+    Forgetting,
     Forget(Id),
     ConfirmWrite {
         tab: Id,
@@ -268,6 +321,7 @@ pub enum Dialog {
         warning: &'static str,
     },
     CheckingExit(Instant),
+    SavingWorkspace(bool),
     ExitTransaction(String),
     ResolveTransaction(Id),
     Exit,
@@ -287,6 +341,7 @@ pub struct App {
     pub notice: Option<String>,
     pub confirmation: Option<(String, Instant)>,
     pub dark: bool,
+    pub performance: settings::Performance,
     pub(crate) postgres_bin: Option<PathBuf>,
     pub filter: String,
     pub sidebar: bool,
@@ -295,6 +350,8 @@ pub struct App {
     pub reveal_tab: bool,
     pub exit: bool,
     pub history: Vec<HistoryEntry>,
+    script_task: Option<script_file::Task>,
+    writes: preferences::Writes,
     next_id: Id,
     next_sql: usize,
     pending_relation: Option<(Id, u32)>,
@@ -310,6 +367,7 @@ impl App {
         let settings = settings.unwrap_or_default();
         theme::install(ctx);
         theme::apply(ctx, settings.dark);
+        theme::performance(ctx, settings.performance.legacy());
         let connections: Vec<_> = settings
             .profiles
             .into_iter()
@@ -329,6 +387,8 @@ impl App {
             #[cfg(all(windows, target_arch = "x86_64"))]
             updater: update::Updater::for_release(),
             logo: crate::brand::Logo::new(ctx),
+            script_task: None,
+            writes: Default::default(),
             next_id: connections.len() as Id,
             next_sql: 1,
             pending_relation: None,
@@ -341,6 +401,7 @@ impl App {
             notice,
             confirmation: None,
             dark: settings.dark,
+            performance: settings.performance,
             postgres_bin: settings.postgres_bin,
             filter: String::new(),
             sidebar: true,
@@ -350,46 +411,6 @@ impl App {
             exit: false,
             history: Vec::new(),
         }
-    }
-    pub fn persist(&mut self) {
-        if let Err(error) = self.write_profiles(None, None) {
-            self.notice = Some(error);
-        }
-    }
-
-    // Stage the replacement before changing the in-memory profile or its old credential.
-    fn write_profiles(&self, replace: Option<Id>, new: Option<&Profile>) -> Result<(), String> {
-        let write = self.settings_writer.ok_or(
-            "As configurações estão indisponíveis. Desmarque Salvar perfil para conectar.",
-        )?;
-        let mut profiles = Vec::new();
-        for connection in &self.connections {
-            if Some(connection.id) == replace {
-                profiles.extend(new.cloned());
-            } else if connection.saved {
-                profiles.push(connection.profile.clone());
-            }
-        }
-        if replace.is_none() {
-            profiles.extend(new.cloned());
-        }
-        write(&Settings {
-            dark: self.dark,
-            profiles,
-            postgres_bin: self.postgres_bin.clone(),
-        })
-        .map_err(|e| format!("Não foi possível salvar as configurações. {e}"))
-    }
-
-    pub fn forget_password(&mut self, id: Id) -> Result<(), String> {
-        let Some(c) = self.connections.iter_mut().find(|c| c.id == id) else {
-            return Ok(());
-        };
-        if c.profile.credential_id.is_some() {
-            credentials::delete(&c.profile)?;
-            c.profile.credential_id = None;
-        }
-        Ok(())
     }
     pub(crate) fn id(&mut self) -> Id {
         let next = self.next_id;
@@ -476,6 +497,7 @@ impl App {
     }
 
     fn focus_tab(&mut self, id: Option<Id>) {
+        self.schedule_workspace();
         self.active = id;
         self.reveal_tab = true;
         if let Some(tab) = self.tab_mut().filter(|tab| tab.sql_tab()) {
@@ -501,6 +523,14 @@ impl App {
         self.activate(next);
     }
     pub fn close_tab(&mut self, id: Id, force: bool) {
+        if self
+            .script_task
+            .as_ref()
+            .is_some_and(|task| task.saving == Some(id))
+        {
+            self.notice = Some("Aguarde a gravação do script antes de fechar a aba.".into());
+            return;
+        }
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
@@ -526,80 +556,6 @@ impl App {
                     .map(|t| t.id),
             );
         }
-    }
-    pub fn open_file(&mut self) {
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Script SQL", &["sql"])
-            .pick_file()
-        {
-            if let Some(t) = self.tabs.iter().find(|t| t.path.as_ref() == Some(&path)) {
-                self.activate(Some(t.id));
-                return;
-            }
-            match std::fs::read_to_string(&path) {
-                Ok(sql) => {
-                    self.new_tab(
-                        path.file_name().map(|s| s.to_string_lossy().to_string()),
-                        sql,
-                        self.selected,
-                    );
-                    self.tab_mut().unwrap().path = Some(path);
-                }
-                Err(e) => self.notice = Some(format!("Falha ao ler o arquivo SQL em UTF-8. {e}")),
-            }
-        }
-    }
-    pub fn save_file(&mut self, as_new: bool) {
-        let Some(tab) = self.tab().filter(|tab| tab.sql_tab()) else {
-            return;
-        };
-        // A recovered buffer can be older than the file. Check only on an
-        // explicit save, so opening DBear never waits on a network share.
-        if !as_new && let Some(path) = &tab.path {
-            match std::fs::read_to_string(path) {
-                Ok(contents) if contents == tab.original => {}
-                Ok(contents) if contents == tab.editor.text => {
-                    self.tab_mut().unwrap().original = contents;
-                    return;
-                }
-                _ => {
-                    self.notice = Some(
-                        "O arquivo mudou ou está indisponível. Use Salvar como (Ctrl+Shift+S) para guardar o texto desta aba.".into()
-                    );
-                    return;
-                }
-            }
-        }
-        let path = tab.path.clone().filter(|_| !as_new).or_else(|| {
-            rfd::FileDialog::new()
-                .add_filter("Script SQL", &["sql"])
-                .set_file_name(format!("{}.sql", tab.name.trim_end_matches(".sql")))
-                .save_file()
-        });
-        let Some(path) = path else { return };
-        if self
-            .tabs
-            .iter()
-            .any(|t| t.id != tab.id && t.path.as_ref() == Some(&path))
-        {
-            self.notice = Some("Este arquivo já está aberto em outra aba.".into());
-            return;
-        }
-        let original = (!as_new && tab.path.is_some()).then_some(tab.original.as_str());
-        if let Err(e) = script_file::save(&path, original, |out| {
-            out.write_all(tab.editor.text.as_bytes())
-        }) {
-            self.notice = Some(format!("Não foi possível salvar o script. {e}"));
-            return;
-        }
-        let tab = self.tab_mut().unwrap();
-        tab.original = tab.editor.text.clone();
-        tab.name = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        tab.path = Some(path);
     }
     pub fn choose(&mut self, action: ChooseAction) {
         if self.connections.is_empty() {
@@ -668,21 +624,12 @@ impl App {
             self.login(Some(id));
             return false;
         }
-        let password = match credentials::load(&c.profile) {
-            Ok(password) => password,
-            Err(error) => {
-                c.open = false;
-                self.login(Some(id));
-                if let Some(Dialog::Login(login)) = &mut self.dialog {
-                    login.form.saved_password_unavailable(error);
-                }
-                return false;
-            }
-        };
         let ctx = self.ctx.clone();
-        c.connecting = Some(Session::connect(c.profile.clone(), password, move || {
-            ctx.request_repaint()
-        }));
+        c.connecting = Some(Session::saved(
+            c.profile.clone(),
+            database::SessionPurpose::Editor,
+            move || ctx.request_repaint(),
+        ));
         c.open = true;
         self.notice = None;
         true
@@ -692,16 +639,17 @@ impl App {
         let entry = self.connection(id);
         let profile = entry.map(|c| c.profile.clone()).unwrap_or_default();
         let remember = self.settings_writer.is_some() && entry.is_none_or(|c| c.saved);
-        let mut form = ConnectionForm::new(profile, remember);
-        if let Some(c) = entry
-            && c.profile.credential_id.is_some()
-            && let Err(error) = credentials::check(&c.profile)
-        {
-            form.saved_password_unavailable(error);
-        }
+        let check = profile.credential_id.is_some().then(|| {
+            let target = profile.clone();
+            preferences::Job::start(&self.ctx, move || credentials::check(&target))
+        });
+        let form = ConnectionForm::new(profile, remember);
         self.dialog = Some(Dialog::Login(Box::new(Login {
             existing: id,
             form,
+            check,
+            commit: None,
+            unlock: None,
             pending: None,
         })));
     }
@@ -756,6 +704,9 @@ impl App {
         self.dialog = Some(Dialog::Login(Box::new(Login {
             existing: None,
             form: ConnectionForm::new(profile, false),
+            check: None,
+            commit: None,
+            unlock: None,
             pending: None,
         })));
     }
@@ -764,16 +715,29 @@ impl App {
         let Some(Dialog::Login(login)) = &mut self.dialog else {
             return;
         };
-        if let Some(event) = login
-            .pending
-            .as_ref()
-            .and_then(|pending| pending.session.try_recv())
+        if login.commit.is_some() {
+            self.complete_login(ctx);
+            return;
+        }
+        if let Some(result) = login.unlock.as_ref().and_then(|(_, _, job)| job.poll()) {
+            let (profile, purpose, _) = login.unlock.take().unwrap();
+            match result {
+                Ok(mut secret) => {
+                    login.authenticate(ctx, profile, purpose, std::mem::take(&mut *secret))
+                }
+                Err(e) => login.form.saved_password_unavailable(e),
+            }
+        }
+        if self.writes.running.is_none()
+            && let Some(event) = login
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.session.try_recv())
         {
             let PendingLogin {
                 session,
-                mut profile,
+                profile,
                 purpose,
-                session_password,
             } = login.pending.take().unwrap();
             match event {
                 Event::Connected(_) if purpose == LoginPurpose::ListDatabases => {
@@ -783,7 +747,6 @@ impl App {
                                 session,
                                 profile,
                                 purpose,
-                                session_password,
                             })
                         }
                         Err(error) => login.form.status = Some(Err(error)),
@@ -806,74 +769,17 @@ impl App {
                     login.form.status = Some(Ok(message));
                 }
                 Event::Connected(info) => {
-                    let Some(Dialog::Login(mut login)) = self.dialog.take() else {
-                        unreachable!()
-                    };
-                    let existing = login.existing;
-                    let saved = login.form.remember;
-                    let previous = self
-                        .connection(existing)
-                        .filter(|c| c.saved)
-                        .map(|c| &c.profile);
-                    let warning = match commit_profile(previous, &mut profile, &login.form, |p| {
-                        self.write_profiles(existing, saved.then_some(p))
-                    }) {
-                        Ok(warning) => warning,
-                        Err(error) => {
-                            login.form.status = Some(Err(format!(
-                                "O servidor aceitou a conexão, mas o perfil não foi atualizado. {error}"
-                            )));
-                            self.dialog = Some(Dialog::Login(login));
-                            return;
-                        }
-                    };
-                    let mut live = Live::new(session, info, &profile);
-                    live.session_password = session_password;
-                    self.notice = live.refresh().err().or(warning);
-                    let id = existing.unwrap_or_else(|| self.id());
-                    let mut entry = Connection {
-                        id,
-                        profile,
-                        saved,
-                        connecting: None,
-                        live: Some(live),
-                        open: true,
-                        tree: Tree::default(),
-                    };
-                    if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
-                        if !same_target(&c.profile, &entry.profile) {
-                            self.history.retain(|entry| entry.connection != Some(id));
-                        } else {
-                            entry.tree.restore_expansion(c.tree.expansion().clone());
-                        }
-                        *c = entry;
-                    } else {
-                        self.connections.push(entry);
-                    }
-                    self.selected = Some(id);
-                    self.filter.clear();
-                    self.sidebar = true;
-                    if self.tab().is_some_and(|t| t.connection.is_none()) {
-                        self.tab_mut().unwrap().connection = Some(id);
-                    } else if self.tab().and_then(|t| t.connection) != Some(id) {
-                        let existing_tab = self
-                            .tabs
-                            .iter()
-                            .find(|t| t.connection == Some(id))
-                            .map(|t| t.id);
-                        if let Some(tab) = existing_tab {
-                            self.activate(Some(tab));
-                        } else {
-                            self.new_tab(None, String::new(), Some(id));
-                        }
-                    }
+                    self.save_login(profile, session, info);
                     return;
                 }
                 Event::Disconnected(e) | Event::Error(e) => login.form.status = Some(Err(e)),
                 _ => {}
             }
         }
-        match login.form.show(ctx, login.pending.is_some()) {
+        match login.form.show(
+            ctx,
+            login.pending.is_some() || login.unlock.is_some() || login.check.is_some(),
+        ) {
             Some(ConnectAction::Cancel) => self.dialog = None,
             Some(ConnectAction::PickCa) => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -926,18 +832,16 @@ impl App {
                     return;
                 }
                 // Never populate an editable field or its undo history with a vault secret.
-                let password = if login.form.password.is_empty() && profile.credential_id.is_some()
-                {
-                    match credentials::load(&profile) {
-                        Ok(password) => password,
-                        Err(error) => {
-                            login.form.saved_password_unavailable(error);
-                            return;
-                        }
-                    }
-                } else {
-                    login.form.password.clone()
-                };
+                if login.form.password.is_empty() && profile.credential_id.is_some() {
+                    let target = profile.clone();
+                    let unlock = preferences::Job::start(ctx, move || {
+                        credentials::load(&target).map(Zeroizing::new)
+                    });
+                    login.unlock = Some((profile, purpose, unlock));
+                    ctx.request_repaint();
+                    return;
+                }
+                let password = login.form.password.clone();
                 if purpose == LoginPurpose::Connect
                     && login.form.remember
                     && login.form.remember_password
@@ -947,19 +851,7 @@ impl App {
                         Some(Err("Digite uma senha ou desmarque Salvar senha.".into()));
                     return;
                 }
-                let ctx = ctx.clone();
-                login.form.status = None;
-                let session_password = (purpose == LoginPurpose::Connect
-                    && !(login.form.remember && login.form.remember_password))
-                    .then(|| Zeroizing::new(password.clone()));
-                let session =
-                    Session::connect(profile.clone(), password, move || ctx.request_repaint());
-                login.pending = Some(PendingLogin {
-                    session,
-                    profile,
-                    purpose,
-                    session_password,
-                });
+                login.authenticate(ctx, profile, purpose, password);
             }
             None => {}
         }
@@ -1033,7 +925,7 @@ impl App {
         if self
             .connection(Some(id))
             .and_then(|c| c.live.as_ref())
-            .is_none_or(|l| l.loading || l.activity.pending.is_some())
+            .is_none_or(Live::busy)
         {
             let tab = self.tab_mut().unwrap();
             tab.output = Output::Waiting { sql, script: all };
@@ -1056,21 +948,23 @@ impl App {
         else {
             return;
         };
+        let history = (tab.sql_tab() && sql.len() <= 256 * 1024).then(|| sql.clone());
         let command = match &tab.object {
             None if script && live.session.engine == database::Engine::PostgreSql => {
-                Command::GridScript(sql.clone())
+                Command::GridScript(sql)
             }
-            None => Command::GridQuery(sql.clone()),
-            Some(o) if o.all_rows() => Command::GridQuery(sql.clone()),
-            Some(o) if o.data_page() => Command::TableData(sql.clone()),
-            Some(_) => Command::Execute(sql.clone()),
+            None => Command::GridQuery(sql),
+            Some(o) if o.all_rows() => Command::GridQuery(sql),
+            Some(o) if o.data_page() => Command::TableData(sql),
+            Some(_) => Command::Execute(sql),
         };
         if let Err(e) = live.session.send(command) {
             tab.output = Output::Error(e);
             return;
         }
         live.running = Some(tab_id);
-        if tab.sql_tab() && sql.len() <= 256 * 1024 {
+        live.editor_used |= tab.sql_tab();
+        if let Some(sql) = history {
             self.history
                 .insert(0, HistoryEntry::new(conn, live.activity.number, sql));
             self.history.truncate(40);
@@ -1132,6 +1026,26 @@ impl App {
         }
     }
     pub fn refresh(&mut self, id: Id) {
+        // Before the first editor command there can be no local SET/ROLE or
+        // temporary DDL to reconcile. Refresh only expanded branches on F5.
+        if let Some(conn) = self.connections.iter_mut().find(|c| c.id == id)
+            && let Some(live) = &mut conn.live
+            && !live.busy()
+            && !live.editor_used
+            && !live.reader.failed
+            && live.activity.transaction == Transaction::Idle
+            && !self
+                .tabs
+                .iter()
+                .any(|t| t.connection == Some(id) && (t.object.is_some() || t.design.is_some()))
+        {
+            if !live.reader.active() {
+                self.notice = conn.begin_metadata(CatalogScope::Roots, &self.ctx).err();
+            } else {
+                live.reader.refresh_requested = true;
+            }
+            return;
+        }
         if let Some(live) = self
             .connections
             .iter_mut()
@@ -1153,12 +1067,16 @@ impl App {
         }
         let live = self.connection(Some(id)).and_then(|c| c.live.as_ref());
         if let Some(spec) = live.and_then(|l| explorer::ObjectSpec::relation(&l.catalog, oid)) {
-            self.open_object(id, spec, None);
+            self.object_action(
+                &self.ctx.clone(),
+                id,
+                explorer::Action::Inspect { spec, page: None },
+            );
         } else {
-            // A reconnect loads the catalog automatically. A live connection
-            // may still have the snapshot from before the FK was created.
-            let refresh = live.is_some_and(|l| !l.busy());
+            // A partial catalog may simply not contain the referenced schema.
+            let refresh = live.is_some_and(|l| !l.busy() && l.catalog.loaded(&CatalogScope::Names));
             self.pending_relation = Some((id, oid));
+            self.ctx.request_repaint();
             if refresh {
                 self.refresh(id);
             }
@@ -1234,7 +1152,12 @@ impl App {
                 continue;
             }
             let cursor = result.cursor.take().unwrap();
-            match live.session.send(Command::FetchRows(cursor)) {
+            let command = if tab.fetch == Some(Fetch::All) {
+                Command::FetchBulkBatch(cursor)
+            } else {
+                Command::FetchRows(cursor)
+            };
+            match live.session.send(command) {
                 Ok(()) => live.running = Some(tab.id),
                 Err(err) => tab.finish_fetch(Err(err)),
             }
@@ -1242,6 +1165,8 @@ impl App {
     }
 
     pub fn poll(&mut self) {
+        self.poll_preferences();
+        self.poll_script();
         self.poll_cursors();
         let mut failed_login = None;
         let mut designed = Vec::new();
@@ -1250,11 +1175,7 @@ impl App {
                 let session = conn.connecting.take().unwrap();
                 match event {
                     Event::Connected(info) => {
-                        let mut live = Live::new(session, info, &conn.profile);
-                        if let Err(e) = live.refresh() {
-                            self.notice = Some(e);
-                        }
-                        conn.live = Some(live);
+                        conn.live = Some(Live::new(session, info, &conn.profile));
                     }
                     Event::Disconnected(err) | Event::Error(err) => {
                         conn.open = false;
@@ -1268,7 +1189,15 @@ impl App {
                 }
             }
             let Some(live) = &mut conn.live else { continue };
-            while let Some(mut event) = live.session.try_recv() {
+            // Each provider accepts one command at a time. Bound even a chain
+            // of synchronously completed follow-up commands in one UI pass.
+            for i in 0..8 {
+                let Some(mut event) = live.session.try_recv() else {
+                    break;
+                };
+                if i == 7 {
+                    self.ctx.request_repaint();
+                }
                 if let Some(Dialog::Export(export)) = &mut self.dialog
                     && export.receive(live, &mut event)
                 {
@@ -1295,7 +1224,7 @@ impl App {
                         continue;
                     }
                 }
-                live.loading = false;
+                live.loading = live.reader.active();
                 // A failed statement in a shared PostgreSQL transaction can
                 // leave it aborted even if it came from an inspector or DDL.
                 if matches!(event, Event::Error(_)) {
@@ -1340,6 +1269,7 @@ impl App {
                 }
                 match event {
                     Event::Catalog(cat) => {
+                        conn.tree.invalidate_catalog();
                         for tab in self
                             .tabs
                             .iter_mut()
@@ -1453,6 +1383,7 @@ impl App {
                 }
             }
         }
+        self.poll_catalogs();
         self.poll_session_monitors();
         for (conn, tab) in designed {
             self.finish_design(conn, tab);
@@ -1460,12 +1391,22 @@ impl App {
         if let Some((id, oid)) = self.pending_relation {
             let conn = self.connection(Some(id));
             let live = conn.and_then(|c| c.live.as_ref());
-            if !conn.is_some_and(|c| c.connecting.is_some()) && !live.is_some_and(Live::busy) {
+            if !conn.is_some_and(|c| c.connecting.is_some())
+                && !live.is_some_and(|l| {
+                    l.busy()
+                        || l.loading
+                        || (!l.reader.failed && !l.catalog.loaded(&CatalogScope::Names))
+                })
+            {
                 let spec = live.and_then(|l| explorer::ObjectSpec::relation(&l.catalog, oid));
                 let connected = live.is_some();
                 self.pending_relation = None;
                 if let Some(spec) = spec {
-                    self.open_object(id, spec, None);
+                    self.object_action(
+                        &self.ctx.clone(),
+                        id,
+                        explorer::Action::Inspect { spec, page: None },
+                    );
                 } else if connected {
                     self.notice = Some("Tabela indisponível no catálogo desta conexão.".into());
                 }
@@ -1757,6 +1698,14 @@ mod tests {
         credentials::delete(&saved).unwrap();
         app.connections[0].profile = saved.clone();
         app.use_profile(0, ChooseAction::Connect);
+        let start = Instant::now();
+        while app.connections[0].connecting.is_some()
+            || matches!(&app.dialog,Some(Dialog::Login(l)) if l.check.is_some())
+        {
+            app.poll();
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(2));
+        }
         assert!(app.connections[0].connecting.is_none());
         assert!(!app.connections[0].open);
         let Some(Dialog::Login(login)) = &mut app.dialog else {

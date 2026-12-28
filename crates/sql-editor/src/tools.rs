@@ -6,8 +6,8 @@ mod tests;
 
 use crate::{
     SqlEditor,
-    brackets::Brackets,
     edit::Edit,
+    layout::Document,
     search::{Search, selection_bytes},
 };
 use egui::{
@@ -124,7 +124,8 @@ impl SqlEditor {
     }
 
     pub(super) fn text_changed(&mut self) {
-        self.brackets = Brackets::for_engine(self.engine, &self.text);
+        self.dismiss_completion();
+        self.demand = Default::default();
         self.tools.jump_back = None;
         self.tools.original = None;
         // A manual edit invalidates the saved scope. Never silently widen a
@@ -232,6 +233,12 @@ impl SqlEditor {
             let mut undo = state.undoer();
             undo.add_undo(&(self.selection, std::mem::replace(&mut self.text, text)));
             state.set_undoer(undo);
+            Document::sync(
+                &mut self.highlighted,
+                &mut self.brackets,
+                self.engine,
+                &self.text,
+            );
         }
         self.selection = selection;
         self.tools.jump_back = None;
@@ -310,7 +317,6 @@ impl SqlEditor {
                     }
                 } else if let Some((text, selection)) = self.tools.search.replace(&self.text, all) {
                     self.move_to(ctx, selection, Some(text));
-                    self.brackets = Brackets::for_engine(self.engine, &self.text);
                     self.tools.original = self.tools.search.scope.clone();
                     self.tools.jump_back = None;
                     if all || !self.tools_focused(ctx) {

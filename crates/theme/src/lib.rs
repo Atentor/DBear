@@ -76,6 +76,15 @@ pub fn bold(size: f32) -> FontId {
 
 const SCRIPT_FONT: &str = "JetBrains Mono NL";
 
+pub fn performance(ctx: &egui::Context, legacy: bool) {
+    for theme in [egui::Theme::Dark, egui::Theme::Light] {
+        ctx.style_mut_of(theme, |style| {
+            style.animation_time = if legacy { 0. } else { 0.2 };
+            style.visuals.text_cursor.blink = !legacy;
+        });
+    }
+}
+
 pub fn script_font() -> FontId {
     FontId::new(13.0, FontFamily::Name(SCRIPT_FONT.into()))
 }

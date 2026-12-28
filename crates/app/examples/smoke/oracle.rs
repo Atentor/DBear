@@ -101,7 +101,7 @@ impl eframe::App for OracleSmoke {
             || app
                 .connections
                 .iter()
-                .any(|c| c.live.as_ref().is_some_and(|l| l.busy()));
+                .any(|c| c.live.as_ref().is_some_and(|l| l.busy() || l.loading));
         if self.tick >= 11 && (app.connections.is_empty() || busy) {
             return;
         }

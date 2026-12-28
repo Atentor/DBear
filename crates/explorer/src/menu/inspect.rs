@@ -1,7 +1,7 @@
 //! Only describe pages here. The active page is fetched over the tab's own session.
 use super::*;
 use crate::{group, relation};
-use database::{Catalog, Profile};
+use database::{Catalog, CatalogScope, Profile};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -119,24 +119,74 @@ impl ObjectSpec {
             )
     }
 
-    // The tree lists indexes both under their schema and under the indexed table.
-    pub(crate) fn resolve_index(&mut self, catalog: &Catalog) {
-        if let Key::Item(Some(parent), label, name) = &self.key
-            && (label == "Índices" || (self.engine() == Engine::Oracle && label == "Triggers"))
-            && let Some(schema) = catalog.schemas.iter().find(|s| {
-                s.objects
-                    .iter()
-                    .any(|o| o.oid == *parent && readable(o.kind))
-            })
-            && let Some(index) = schema.objects.iter().find(|o| {
-                o.kind
-                    == (if label == "Índices" {
-                        Kind::Index
-                    } else {
-                        Kind::Trigger
-                    })
-                    && o.name == *name
-            })
+    fn parent<'a>(&self, catalog: &'a Catalog) -> Option<(&'a database::Schema, &'a DbObject)> {
+        let (oid, kind) = match &self.key {
+            Key::Object(kind, oid) => (*oid, Some(*kind)),
+            Key::Item(Some(oid), label, _)
+                if label == "Procedimentos" && self.engine() == Engine::Oracle =>
+            {
+                (*oid, Some(Kind::Package))
+            }
+            Key::Column(oid, _) | Key::Item(Some(oid), _, _) => (*oid, None),
+            _ => return None,
+        };
+        catalog.schemas.iter().find_map(|schema| {
+            schema
+                .objects
+                .iter()
+                .find(|o| o.oid == oid && kind.map_or_else(|| readable(o.kind), |k| k == o.kind))
+                .map(|obj| (schema, obj))
+        })
+    }
+
+    fn item_kind(&self) -> Option<Kind> {
+        let Key::Item(Some(_), label, _) = &self.key else {
+            return None;
+        };
+        match label.as_str() {
+            "Índices" => Some(Kind::Index),
+            "Triggers" if self.engine() == Engine::Oracle => Some(Kind::Trigger),
+            _ => None,
+        }
+    }
+
+    /// Resolve a saved OID in stages when opening or restoring a tab. A
+    /// missing OID in a complete name list is a dropped object, not a reason
+    /// to follow another object which happens to have the same name.
+    pub fn scope(&self, catalog: &Catalog) -> CatalogScope {
+        match self.key {
+            Key::Database | Key::Schema(_) => return CatalogScope::Roots,
+            Key::Item(None, ..) => return CatalogScope::Sections,
+            _ => {}
+        }
+        let Some((schema, obj)) = self.parent(catalog) else {
+            return CatalogScope::Names;
+        };
+        if !crate::projection::expandable(obj.kind) {
+            return CatalogScope::Roots;
+        }
+        let details = crate::projection::details(&schema.name, obj);
+        if let Some(kind) = self.item_kind()
+            && catalog.loaded(&details)
+        {
+            return CatalogScope::Group(schema.name.clone(), kind);
+        }
+        details
+    }
+
+    /// The tree lists indexes both under their schema and under the indexed table.
+    pub fn resolve_index(&mut self, catalog: &Catalog) {
+        if let Some(kind) = self.item_kind()
+            && let Key::Item(Some(_), label, name) = &self.key
+            && let Some((schema, parent)) = self.parent(catalog)
+            && parent
+                .sections
+                .get(label)
+                .is_some_and(|items| items.contains(name))
+            && let Some(index) = schema
+                .objects
+                .iter()
+                .find(|o| o.kind == kind && o.name == *name)
         {
             *self = Self::new(catalog.into(), Target::Object(&schema.name, index));
         }
@@ -146,14 +196,7 @@ impl ObjectSpec {
         if self.dialect.engine != catalog.engine {
             return None;
         }
-        let (oid, kind) = match &self.key {
-            Key::Object(kind, oid) => (*oid, Some(*kind)),
-            Key::Item(Some(oid), label, _)
-                if label == "Procedimentos" && self.engine() == Engine::Oracle =>
-            {
-                (*oid, Some(Kind::Package))
-            }
-            Key::Column(oid, _) | Key::Item(Some(oid), _, _) => (*oid, None),
+        match &self.key {
             Key::Database => return Some(Target::Database(&self.title)),
             Key::Schema(name) => {
                 return catalog
@@ -169,14 +212,10 @@ impl ObjectSpec {
                 }
                 return Some(Target::Item(Group::new(label), name));
             }
-        };
-        let (schema, obj) = catalog.schemas.iter().find_map(|schema| {
-            schema
-                .objects
-                .iter()
-                .find(|o| o.oid == oid && kind.map_or_else(|| readable(o.kind), |k| k == o.kind))
-                .map(|obj| (schema.name.as_str(), obj))
-        })?;
+            _ => {}
+        }
+        let (schema, obj) = self.parent(catalog)?;
+        let schema = schema.name.as_str();
         match &self.key {
             Key::Column(_, name) => Some(Target::Column(
                 schema,
@@ -208,6 +247,19 @@ impl ObjectSpec {
 
     pub fn show_menu(&self, ui: &mut Ui, catalog: &Catalog) -> Option<Action> {
         let target = self.target(catalog)?;
+        if let Target::Object(schema, obj) = target
+            && catalog.partial.is_some()
+            && crate::projection::expandable(obj.kind)
+            && !catalog.loaded(&crate::projection::details(schema, obj))
+        {
+            // A schema inspector can select a relation before the tree has
+            // read its columns. Opening it routes through the metadata reader.
+            if ui.button("Abrir objeto…").clicked() {
+                ui.close();
+                return target.open(catalog);
+            }
+            return None;
+        }
         let mut action = None;
         target.show_menu(self.dialect, ui, &mut action);
         action.map(|action| target.route_for(self.dialect, action))
@@ -521,6 +573,9 @@ impl ObjectSpec {
             Target::Schema(schema) => {
                 let objects = &catalog.schemas.iter().find(|s| s.name == schema)?.objects;
                 if page == "Objetos" && self.engine() == Engine::Oracle {
+                    if !catalog.loaded(&CatalogScope::Names) {
+                        return None;
+                    }
                     // A package and its body share a name. Never guess which
                     // one to alter when the grid can only supply the first cell.
                     let mut named = objects.iter().filter(|o| o.name == name);

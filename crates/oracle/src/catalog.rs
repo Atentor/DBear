@@ -1,7 +1,8 @@
 use crate::dictionary::{self, Dictionary, Row};
 use crate::{Operation, Result, sessions};
 use database::{
-    Catalog, Column, ColumnDetails, DbObject, Engine, FieldType, ObjectKind, Schema, TableOptions,
+    Catalog, CatalogScope, Column, ColumnDetails, DbObject, Engine, FieldType, ObjectKind, Schema,
+    TableOptions,
 };
 use oracledb::Connection;
 use std::collections::BTreeMap;
@@ -167,7 +168,7 @@ fn column(row: &Row) -> Result<Column> {
     })
 }
 
-pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
+pub(super) fn load(conn: &Connection, op: &Operation, scope: CatalogScope) -> Result<Catalog> {
     let row = conn.query_row(
         "SELECT sys_context('USERENV','CURRENT_SCHEMA'), sys_context('USERENV','SESSION_USER'),
                 sys_context('USERENV','CON_NAME'), sessiontimezone FROM sys.dual",
@@ -196,13 +197,47 @@ pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
             format!("Fuso horário · {}", row.get::<String>(3)?),
         ],
     );
-    populate(Dictionary::Native(conn), op, &mut catalog)?;
-    sessions::sections(conn, &mut catalog);
+    populate(Dictionary::Native(conn), op, &mut catalog, &scope)?;
+    if matches!(scope, CatalogScope::Full | CatalogScope::Sections) {
+        sessions::sections(conn, &mut catalog);
+    }
     op.check()?;
     Ok(catalog)
 }
 
-pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catalog) -> Result<()> {
+fn oracle_type(kind: ObjectKind) -> &'static str {
+    match kind {
+        ObjectKind::Table => "TABLE",
+        ObjectKind::View => "VIEW",
+        ObjectKind::Index => "INDEX",
+        ObjectKind::MaterializedView => "MATERIALIZED VIEW",
+        ObjectKind::DataType => "TYPE",
+        ObjectKind::Function => "FUNCTION",
+        ObjectKind::Procedure => "PROCEDURE",
+        ObjectKind::Sequence => "SEQUENCE",
+        ObjectKind::Trigger => "TRIGGER",
+        ObjectKind::Synonym => "SYNONYM",
+        ObjectKind::Package => "PACKAGE",
+        ObjectKind::PackageBody => "PACKAGE BODY",
+        _ => "UNSUPPORTED",
+    }
+}
+
+/// Scope the dictionary query before ordering (including the LONG data_default).
+fn by_object<'a>(sql: &'a str, column: &str, name: Option<&str>) -> std::borrow::Cow<'a, str> {
+    if name.is_none() {
+        return sql.into();
+    }
+    let (query, order) = sql.split_at(sql.find("ORDER BY").unwrap_or(sql.len()));
+    format!("{query} AND {column} = :2 {order}").into()
+}
+
+pub(crate) fn populate(
+    conn: Dictionary<'_>,
+    op: &Operation,
+    catalog: &mut Catalog,
+    scope: &CatalogScope,
+) -> Result<()> {
     let major = conn.major()?;
     let app_user = if major >= 12 {
         "oracle_maintained = 'N'"
@@ -213,12 +248,34 @@ pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catal
     let user_sql = format!(
         "SELECT username FROM sys.all_users WHERE ({app_user}) OR username = SYS_CONTEXT('USERENV','CURRENT_SCHEMA')"
     );
-    let owners = conn
-        .query(&user_sql, &[])?
-        .map(|r| r?.get::<String>(0))
-        .collect::<Result<Vec<_>>>()?;
+    let owners = match scope {
+        CatalogScope::Group(owner, _) | CatalogScope::Object(owner, ..) => vec![owner.clone()],
+        CatalogScope::Sections | CatalogScope::Sizes(_) => vec![],
+        _ => conn
+            .query(&user_sql, &[])?
+            .map(|r| r?.get::<String>(0))
+            .collect::<Result<Vec<_>>>()?,
+    };
+    if matches!(scope, CatalogScope::Roots) {
+        catalog.schemas = owners
+            .into_iter()
+            .map(|name| Schema {
+                name,
+                objects: Vec::new(),
+            })
+            .collect();
+        catalog.schemas.sort_by(|a, b| {
+            (a.name != catalog.default_schema, &a.name)
+                .cmp(&(b.name != catalog.default_schema, &b.name))
+        });
+        return Ok(());
+    }
+    let single = match scope {
+        CatalogScope::Object(_, _, _, name) => Some(name.as_str()),
+        _ => None,
+    };
     let columns_sql = dictionary::columns_sql(COLUMNS, major);
-    let connected_user = if major < 12 {
+    let connected_user = if major < 12 && (single.is_some() || *scope == CatalogScope::Full) {
         Some(
             conn.query("SELECT USER FROM sys.dual", &[])?
                 .next()
@@ -271,12 +328,28 @@ pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catal
             .map(|i| format!(":{i}"))
             .collect::<Vec<_>>()
             .join(",");
-        let names = group.iter().map(String::as_str).collect::<Vec<_>>();
-        let objects_sql = OBJECTS.replace("{owners}", &binds);
+        let mut names = group.iter().map(String::as_str).collect::<Vec<_>>();
+        let mut objects_sql = OBJECTS.replace("{owners}", &binds);
+        if let CatalogScope::Group(_, requested) | CatalogScope::Object(_, requested, ..) = scope {
+            objects_sql.push_str(" AND o.object_type = :2");
+            names.push(oracle_type(*requested));
+            if *requested == ObjectKind::Table {
+                objects_sql.push_str(" AND NOT EXISTS (SELECT 1 FROM sys.all_mviews m WHERE m.owner=o.owner AND m.mview_name=o.object_name)");
+            }
+            if let Some(name) = single {
+                objects_sql.push_str(" AND o.object_name = :3");
+                names.push(name);
+            }
+        }
         for row in conn.query(&objects_sql, &names)? {
             op.check()?;
             let row = row?;
             let owner: String = row.get(0)?;
+            if let CatalogScope::Object(_, _, oid, _) = scope
+                && row.get::<u32>(3)? != *oid
+            {
+                continue;
+            }
             let name: String = row.get(1)?;
             let Some(kind) = kind(&row.get::<String>(2)?) else {
                 continue;
@@ -333,10 +406,12 @@ pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catal
         for name in mviews {
             objects.remove(&(ObjectKind::Table, name));
         }
-        if objects.is_empty() {
+        if objects.is_empty() || matches!(scope, CatalogScope::Names | CatalogScope::Group(..)) {
             continue;
         }
         op.check()?;
+        let mut args = vec![owner.as_str()];
+        args.extend(single);
         let own = connected_user.as_ref() == Some(owner);
         if objects.keys().any(|(kind, _)| *kind == ObjectKind::Table) {
             for (sql, is_comment) in [
@@ -357,7 +432,7 @@ pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catal
                     true,
                 ),
             ] {
-                for row in conn.query(sql, &[owner])? {
+                for row in conn.query(&by_object(sql, "table_name", single), &args)? {
                     op.check()?;
                     let row = row?;
                     if let Some(options) = objects
@@ -374,52 +449,76 @@ pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catal
                 }
             }
         }
-        let own_sql;
-        let sql = if own {
-            own_sql = dictionary::columns_sql(OWN_COLUMNS, major);
-            &own_sql
-        } else {
-            &columns_sql
-        };
-        for row in conn.query(sql, &[owner])? {
-            op.check()?;
-            let row = row?;
-            if let Some(obj) = relation(objects, &row.get::<String>(1)?) {
-                obj.columns.push(column(&row)?);
-            }
-        }
-        op.check()?;
-        let constraints = if own {
-            "SELECT table_name, constraint_type, constraint_name, r_owner, r_constraint_name FROM sys.user_constraints WHERE owner = :1 ORDER BY table_name, constraint_name"
-        } else {
-            CONSTRAINTS
-        };
-        for row in conn.query(constraints, &[owner])? {
-            op.check()?;
-            let row = row?;
-            let table: String = row.get(0)?;
-            let name: String = row.get(2)?;
-            let section = match row.get::<String>(1)?.as_str() {
-                "P" | "U" => {
-                    keys.insert((owner.clone(), name.clone()), table.clone());
-                    "Restrições"
-                }
-                "R" => {
-                    if let (Some(schema), Some(key)) =
-                        (row.get::<Option<String>>(3)?, row.get::<Option<String>>(4)?)
-                    {
-                        references.push(((schema, key), format!("{owner}.{table} · {name}")));
-                    }
-                    "Chaves estrangeiras"
-                }
-                _ => "Restrições",
+        let relations = objects.keys().any(|(k, _)| {
+            matches!(
+                k,
+                ObjectKind::Table | ObjectKind::View | ObjectKind::MaterializedView
+            )
+        });
+        if relations {
+            let own_sql;
+            let sql = if own {
+                own_sql = dictionary::columns_sql(OWN_COLUMNS, major);
+                &own_sql
+            } else {
+                &columns_sql
             };
-            if let Some(obj) = relation(objects, &table) {
-                obj.sections.entry(section.into()).or_default().push(name);
+            for row in conn.query(&by_object(sql, "c.table_name", single), &args)? {
+                op.check()?;
+                let row = row?;
+                if let Some(obj) = relation(objects, &row.get::<String>(1)?) {
+                    obj.columns.push(column(&row)?);
+                }
+            }
+            op.check()?;
+            let constraints = if own {
+                "SELECT table_name, constraint_type, constraint_name, r_owner, r_constraint_name FROM sys.user_constraints WHERE owner = :1 ORDER BY table_name, constraint_name"
+            } else {
+                CONSTRAINTS
+            };
+            for row in conn.query(&by_object(constraints, "table_name", single), &args)? {
+                op.check()?;
+                let row = row?;
+                let table: String = row.get(0)?;
+                let name: String = row.get(2)?;
+                let section = match row.get::<String>(1)?.as_str() {
+                    "P" | "U" => {
+                        keys.insert((owner.clone(), name.clone()), table.clone());
+                        "Restrições"
+                    }
+                    "R" => {
+                        if let (Some(schema), Some(key)) =
+                            (row.get::<Option<String>>(3)?, row.get::<Option<String>>(4)?)
+                        {
+                            references.push(((schema, key), format!("{owner}.{table} · {name}")));
+                        }
+                        "Chaves estrangeiras"
+                    }
+                    _ => "Restrições",
+                };
+                if let Some(obj) = relation(objects, &table) {
+                    obj.sections.entry(section.into()).or_default().push(name);
+                }
+            }
+            if let Some(name) = single {
+                // The reverse edge may point into a different schema.
+                for row in conn.query("SELECT c.owner, c.table_name, c.constraint_name FROM sys.all_constraints c
+                JOIN sys.all_constraints p ON p.owner = c.r_owner AND p.constraint_name = c.r_constraint_name
+                WHERE p.owner = :1 AND p.table_name = :2 AND c.constraint_type = 'R'
+                ORDER BY c.owner, c.table_name, c.constraint_name", &args)? {
+                op.check()?;
+                let row = row?;
+                if let Some(obj) = relation(objects, name) {
+                    obj.sections.entry("Referências".into()).or_default().push(format!("{}.{} · {}", row.get::<String>(0)?, row.get::<String>(1)?, row.get::<String>(2)?));
+                }
+            }
+                references.clear();
             }
         }
         for &(kind, section, sql) in SECTIONS {
-            if !objects.keys().any(|(k, _)| *k == kind) {
+            if !objects.keys().any(|(k, _)| *k == kind)
+                && !(relations && kind != ObjectKind::Package)
+            {
                 continue;
             }
             op.check()?;
@@ -428,7 +527,12 @@ pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catal
             } else {
                 sql
             };
-            for row in conn.query(sql, &[owner])? {
+            let column = if kind == ObjectKind::Package {
+                "object_name"
+            } else {
+                "table_name"
+            };
+            for row in conn.query(&by_object(sql, column, single), &args)? {
                 op.check()?;
                 let row = row?;
                 let obj = if kind == ObjectKind::Package {
@@ -466,6 +570,9 @@ pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catal
     catalog
         .schemas
         .sort_by_key(|schema| schema.name != catalog.default_schema);
+    if !matches!(scope, CatalogScope::Full | CatalogScope::Sections) {
+        return Ok(());
+    }
     for (section, sql) in [
         ("Papéis", "SELECT role FROM sys.session_roles ORDER BY role"),
         (

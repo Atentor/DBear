@@ -1,7 +1,10 @@
+-- Parameters: schema, requested kinds, relation oid, include details,
+-- include administration sections, include the designer's type registry.
 WITH schemas AS (
     SELECT oid, nspname FROM pg_catalog.pg_namespace
     WHERE nspname NOT LIKE 'pg!_%' ESCAPE '!' AND nspname <> 'information_schema'
       AND pg_catalog.has_schema_privilege(oid, 'USAGE')
+      AND ($1::text IS NULL OR nspname = $1)
 ), objects AS (
     SELECT c.relnamespace AS namespace, c.oid AS relation,
            c.relname::text AS name, c.relkind::text AS kind, c.oid AS object_oid,
@@ -9,6 +12,8 @@ WITH schemas AS (
            NULL::text AS return_type
       FROM pg_catalog.pg_class c JOIN schemas s ON s.oid = c.relnamespace
      WHERE c.relkind IN ('r','p','v','m','f','S','i','I')
+       AND ($2::text[] IS NULL OR c.relkind::text = ANY($2))
+       AND ($3::oid IS NULL OR c.oid = $3)
     UNION ALL
     SELECT p.pronamespace, NULL::oid,
            pg_catalog.quote_ident(p.proname) || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')',
@@ -36,11 +41,14 @@ WITH schemas AS (
            false, coalesce(agg.aggkind IN ('o', 'h'), false), pg_catalog.format_type(p.prorettype, NULL)
       FROM pg_catalog.pg_proc p JOIN schemas s ON s.oid = p.pronamespace
       LEFT JOIN pg_catalog.pg_aggregate agg ON agg.aggfnoid = p.oid
+     WHERE ($2 IS NULL OR (CASE p.prokind WHEN 'p' THEN 'procedure' WHEN 'a' THEN 'aggregate' ELSE 'function' END) = ANY($2))
+       AND ($3 IS NULL OR p.oid = $3)
     UNION ALL
     SELECT t.typnamespace, NULL::oid, t.typname::text, 'type', t.oid, NULL, NULL, t.typtype = 'd', false, NULL
       FROM pg_catalog.pg_type t JOIN schemas s ON s.oid = t.typnamespace
       LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
      WHERE (t.typrelid = 0 OR c.relkind = 'c') AND t.typisdefined
+       AND ($2 IS NULL OR 'type' = ANY($2)) AND ($3 IS NULL OR t.oid = $3)
        AND NOT (t.typcategory = 'A' AND t.typelem <> 0 AND t.typlen = -1)
 ), details(rel, section, item) AS (
     SELECT conrelid, CASE contype WHEN 'f' THEN 'Chaves estrangeiras' ELSE 'Restrições' END, conname::text
@@ -80,7 +88,7 @@ WITH schemas AS (
     -- One base row per object, including empty tables. Compute sizes only once.
     SELECT s.nspname::text AS schema_name, o.kind, o.name, NULL::text AS item,
            NULL::text AS typ, NULL::boolean AS nullable, NULL::boolean AS pk, NULL::text AS section,
-           CASE WHEN o.kind IN ('r','m','i') THEN pg_catalog.pg_total_relation_size(o.relation) END AS size,
+           CASE WHEN $4::boolean AND o.kind IN ('r','m','i') THEN pg_catalog.pg_total_relation_size(o.relation) END AS size,
            0 AS pos, o.object_oid, o.routine_name, o.routine_args, o.is_domain, o.ordered_set, o.return_type,
            NULL::oid AS type_oid, NULL::text AS identity_kind, NULL::text AS generated_kind,
            NULL::text AS default_sql, NULL::text AS column_comment
@@ -96,14 +104,15 @@ WITH schemas AS (
       FROM objects o JOIN schemas s ON s.oid = o.namespace
       JOIN pg_catalog.pg_attribute a ON a.attrelid = o.relation AND a.attnum > 0 AND NOT a.attisdropped
       LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
-     WHERE o.kind IN ('r','p','v','m','f')
+     WHERE $4 AND o.kind IN ('r','p','v','m','f')
     UNION ALL
     SELECT s.nspname, o.kind, o.name, d.item, NULL, NULL, NULL, d.section, NULL, 10000,
            o.object_oid, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
       FROM objects o JOIN schemas s ON s.oid = o.namespace JOIN details d ON d.rel = o.relation
+     WHERE $4
     UNION ALL
     SELECT NULL, section, item, NULL, NULL, NULL, NULL, NULL, NULL, 0,
-           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM sections
+           NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL FROM sections WHERE $5::boolean
     UNION ALL
     -- The editor includes pg_catalog without adding its objects to the tree.
     -- Explicit composites are useful, implicit per-table row types are not.
@@ -112,7 +121,7 @@ WITH schemas AS (
       FROM pg_catalog.pg_type t
       JOIN pg_catalog.pg_namespace n ON n.oid = t.typnamespace
       LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
-     WHERE t.typisdefined AND t.typtype <> 'p' AND (t.typrelid = 0 OR c.relkind = 'c')
+     WHERE $6::boolean AND t.typisdefined AND t.typtype <> 'p' AND (t.typrelid = 0 OR c.relkind = 'c')
        AND pg_catalog.has_type_privilege(t.oid, 'USAGE')
        AND NOT EXISTS (SELECT FROM pg_catalog.pg_type e WHERE e.oid = t.typelem AND e.typarray = t.oid)
        AND (t.typnamespace IN (SELECT oid FROM schemas)

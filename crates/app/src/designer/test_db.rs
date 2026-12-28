@@ -135,6 +135,9 @@ fn table_drop_rechecks_oid_and_preserves_the_user_transaction() {
             || {},
         ));
         wait(&mut app);
+        // The designer needs column identities, unlike an editor-only login.
+        app.connections[0].live.as_mut().unwrap().refresh().unwrap();
+        wait(&mut app);
         let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
         let spec = explorer::ObjectSpec::created(catalog, "TABLE", "public", &name).unwrap();
         let col = spec.selected_item(catalog, "Colunas", "id").unwrap();

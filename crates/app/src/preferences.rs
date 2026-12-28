@@ -1,0 +1,362 @@
+//! Serialize settings writes. A queued preference change only needs the latest
+//! snapshot. Profile replacement is different: its vault commit is indivisible.
+use super::*;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+pub(super) struct Job<T>(Receiver<Result<T, String>>);
+
+impl<T: Send + 'static> Job<T> {
+    pub(super) fn start(
+        ctx: &egui::Context,
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel(1);
+        let ctx = ctx.clone();
+        let wake = ctx.clone();
+        if std::thread::Builder::new()
+            .name("dbear-preferences".into())
+            .spawn(move || {
+                if tx.send(f()).is_ok() {
+                    wake.request_repaint();
+                }
+            })
+            .is_err()
+        {
+            ctx.request_repaint();
+        }
+        Self(rx)
+    }
+    pub(super) fn poll(&self) -> Option<Result<T, String>> {
+        match self.0.try_recv() {
+            Ok(r) => Some(r),
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                Some(Err("Falha na tarefa de configurações.".into()))
+            }
+        }
+    }
+}
+
+pub(super) struct Commit {
+    session: Session,
+    info: ServerInfo,
+    done: Job<(Profile, Option<String>)>,
+}
+
+#[derive(Default)]
+pub(super) struct Writes {
+    pub(super) running: Option<Job<()>>,
+    dirty: bool,
+    forgetting: Option<(Id, bool, Job<()>)>,
+}
+
+impl App {
+    pub(crate) fn writing_preferences(&self) -> bool {
+        self.writes.running.is_some()
+            || self.writes.forgetting.is_some()
+            || matches!(&self.dialog,Some(Dialog::Login(l)) if l.commit.is_some())
+    }
+
+    fn snapshot(&self, replace: Option<Id>) -> (Settings, usize) {
+        let mut profiles = Vec::new();
+        let mut slot = None;
+        for c in &self.connections {
+            if Some(c.id) == replace {
+                slot = Some(profiles.len());
+            } else if c.saved {
+                profiles.push(c.profile.clone());
+            }
+        }
+        let pos = slot.unwrap_or(profiles.len());
+        (
+            Settings {
+                performance: self.performance,
+                dark: self.dark,
+                profiles,
+                postgres_bin: self.postgres_bin.clone(),
+            },
+            pos,
+        )
+    }
+
+    pub fn persist(&mut self) {
+        if self.writing_preferences() {
+            self.writes.dirty = true;
+            return;
+        }
+        let Some(write) = self.settings_writer else {
+            self.notice = Some("As configurações estão indisponíveis.".into());
+            return;
+        };
+        let (settings, _) = self.snapshot(None);
+        self.writes.running = Some(Job::start(&self.ctx, move || {
+            write(&settings).map_err(|e| format!("Não foi possível salvar as configurações. {e}"))
+        }));
+    }
+
+    pub(crate) fn begin_forget(&mut self, id: Id, remove: bool) {
+        let Some(conn) = self.connection(Some(id)) else {
+            return;
+        };
+        let profile = conn.profile.clone();
+        let job = Job::start(&self.ctx, move || {
+            if profile.credential_id.is_some() {
+                credentials::delete(&profile)?;
+            }
+            Ok(())
+        });
+        self.writes.forgetting = Some((id, remove, job));
+        self.dialog = Some(Dialog::Forgetting);
+        self.ctx.request_repaint();
+    }
+
+    fn finish_forget(&mut self, id: Id, remove: bool) {
+        if remove {
+            self.connections.retain(|c| c.id != id);
+            self.tabs.retain(|t| {
+                t.connection != Some(id) || (t.object.is_none() && t.sessions.is_none())
+            });
+            if self.tab().is_none() {
+                self.active = None;
+            }
+            if self.selected == Some(id) {
+                self.selected = match self.connections.as_slice() {
+                    [only] => Some(only.id),
+                    _ => None,
+                };
+            }
+            for tab in &mut self.tabs {
+                if tab.connection == Some(id) {
+                    tab.editor.dismiss_completion();
+                    tab.connection = None;
+                    // Old result rows must never be saved through the next profile.
+                    if let Output::Finished(result) = &mut tab.output {
+                        result.grid = Some(Err(
+                            "Perfil removido. Execute a consulta de novo na conexão desejada."
+                                .into(),
+                        ));
+                        tab.grid = Default::default();
+                    }
+                }
+            }
+            self.history.retain(|entry| entry.connection != Some(id));
+        } else if let Some(conn) = self.connections.iter_mut().find(|c| c.id == id) {
+            conn.profile.credential_id = None;
+        }
+        self.persist();
+    }
+
+    pub(super) fn poll_preferences(&mut self) {
+        if let Some(result) = self
+            .writes
+            .forgetting
+            .as_ref()
+            .and_then(|(_, _, job)| job.poll())
+        {
+            let (id, remove, _) = self.writes.forgetting.take().unwrap();
+            self.dialog = None;
+            match result {
+                Ok(()) => self.finish_forget(id, remove),
+                Err(e) => self.notice = Some(e),
+            }
+        }
+        if let Some(result) = self.writes.running.as_ref().and_then(Job::poll) {
+            self.writes.running = None;
+            if let Err(e) = result {
+                self.notice = Some(e);
+            }
+        }
+        if !self.writing_preferences() && std::mem::take(&mut self.writes.dirty) {
+            self.persist();
+        }
+        if let Some(Dialog::Login(login)) = &mut self.dialog
+            && let Some(result) = login.check.as_ref().and_then(Job::poll)
+        {
+            login.check = None;
+            if let Err(error) = result {
+                login.form.saved_password_unavailable(error);
+            }
+        }
+    }
+
+    pub(super) fn save_login(&mut self, mut profile: Profile, session: Session, info: ServerInfo) {
+        let Some(Dialog::Login(login)) = &self.dialog else {
+            return;
+        };
+        let existing = login.existing;
+        let previous = self
+            .connection(existing)
+            .filter(|c| c.saved)
+            .map(|c| c.profile.clone());
+        let saved = login.form.remember;
+        let mut form = ConnectionForm::new(profile.clone(), saved);
+        form.remember_password = login.form.remember_password;
+        if saved && form.remember_password {
+            form.password.clone_from(&login.form.password);
+        }
+        let (mut settings, slot) = self.snapshot(existing);
+        let write = self.settings_writer;
+        let done = Job::start(&self.ctx, move || {
+            let warning = commit_profile(previous.as_ref(), &mut profile, &form, |p| {
+                if saved {
+                    settings.profiles.insert(slot, p.clone());
+                }
+                write.ok_or(
+                    "As configurações estão indisponíveis. Desmarque Salvar perfil para conectar.",
+                )?(&settings)
+                .map_err(|e| format!("Não foi possível salvar as configurações. {e}"))
+            })?;
+            Ok((profile, warning))
+        });
+        let Some(Dialog::Login(login)) = &mut self.dialog else {
+            unreachable!()
+        };
+        login.commit = Some(Commit {
+            session,
+            info,
+            done,
+        });
+        self.ctx.request_repaint();
+    }
+
+    pub(super) fn complete_login(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::Login(login)) = &mut self.dialog else {
+            return;
+        };
+        let Some(result) = login.commit.as_ref().and_then(|c| c.done.poll()) else {
+            ui::dialog(ctx, egui::Id::unique("saving-login"), 320., |ui| {
+                ui.horizontal(|ui| {
+                    ui::busy(ui);
+                    ui.label("Aplicando configurações da conexão…");
+                });
+            });
+            return;
+        };
+        let Commit { session, info, .. } = login.commit.take().unwrap();
+        let (profile, warning) = match result {
+            Ok(ok) => ok,
+            Err(error) => {
+                login.form.status = Some(Err(format!(
+                    "O servidor aceitou a conexão, mas o perfil não foi atualizado. {error}"
+                )));
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let existing = login.existing;
+        let saved = login.form.remember;
+        self.dialog = None;
+        let mut live = Live::new(session, info, &profile);
+        if profile.credential_id.is_some() {
+            live.session_password = None;
+        }
+        self.notice = warning;
+        ctx.request_repaint();
+        let id = existing.unwrap_or_else(|| self.id());
+        let mut entry = Connection {
+            id,
+            profile,
+            saved,
+            connecting: None,
+            live: Some(live),
+            open: true,
+            tree: Tree::default(),
+        };
+        if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
+            if !same_target(&c.profile, &entry.profile) {
+                self.history.retain(|entry| entry.connection != Some(id));
+            } else {
+                entry.tree.restore_expansion(c.tree.expansion().clone());
+            }
+            *c = entry;
+        } else {
+            self.connections.push(entry);
+        }
+        self.selected = Some(id);
+        self.filter.clear();
+        self.sidebar = true;
+        if self.tab().is_some_and(|t| t.connection.is_none()) {
+            self.tab_mut().unwrap().connection = Some(id);
+        } else if self.tab().and_then(|t| t.connection) != Some(id) {
+            let existing_tab = self
+                .tabs
+                .iter()
+                .find(|t| t.connection == Some(id))
+                .map(|t| t.id);
+            if let Some(tab) = existing_tab {
+                self.activate(Some(tab));
+            } else {
+                self.new_tab(None, String::new(), Some(id));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use settings::Performance;
+
+    fn finish(app: &mut App) {
+        let start = Instant::now();
+        while app.writing_preferences() {
+            app.poll_preferences();
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn successive_writes_keep_the_latest_mode_and_run_off_the_ui_thread() {
+        static WRITES: std::sync::Mutex<Vec<(Performance, std::thread::ThreadId)>> =
+            std::sync::Mutex::new(Vec::new());
+        let mut app = App::new(&egui::Context::default(), Ok(Settings::default()));
+        app.settings_writer = Some(|s| {
+            WRITES
+                .lock()
+                .unwrap()
+                .push((s.performance, std::thread::current().id()));
+            Ok(())
+        });
+        for mode in [
+            Performance::Automatic,
+            Performance::High,
+            Performance::Legacy,
+        ] {
+            app.performance = mode;
+            app.persist();
+        }
+        assert!(!app.request_exit());
+        finish(&mut app);
+        let writes = std::mem::take(&mut *WRITES.lock().unwrap());
+        assert_eq!(writes.len(), 2);
+        assert_eq!(writes[1].0, Performance::Legacy);
+        assert!(
+            writes
+                .iter()
+                .all(|(_, id)| *id != std::thread::current().id())
+        );
+    }
+
+    #[test]
+    fn forgetting_detaches_the_sql_tab_only_after_completion() {
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(Settings {
+                profiles: vec![Profile::default()],
+                ..Default::default()
+            }),
+        );
+        app.settings_writer = Some(|s| {
+            assert!(s.profiles.is_empty());
+            Ok(())
+        });
+        app.new_tab(None, "select 1".into(), Some(0));
+        app.begin_forget(0, true);
+        assert_eq!(app.tab().unwrap().connection, Some(0));
+        finish(&mut app);
+        assert!(app.connections.is_empty() && app.dialog.is_none() && app.notice.is_none());
+        assert!(app.tab().unwrap().connection.is_none());
+        assert_eq!(app.tab().unwrap().editor.text, "select 1");
+    }
+}

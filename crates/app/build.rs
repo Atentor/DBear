@@ -11,6 +11,19 @@ use winresource::{VersionInfo, WindowsResource};
 mod version;
 
 fn main() -> Result<(), Box<dyn Error>> {
+    // A workstation-only instruction set can silently break portable releases.
+    // Runtime-dispatched crypto/graphics implementations remain available.
+    if env::var("TARGET")? == "x86_64-pc-windows-msvc" && env::var("PROFILE")? == "release" {
+        let flags = env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default();
+        let features = env::var("CARGO_CFG_TARGET_FEATURE")?;
+        if flags.contains("target-cpu=native")
+            || features
+                .split(',')
+                .any(|f| f.starts_with("avx") || matches!(f, "fma" | "bmi1" | "bmi2" | "sha"))
+        {
+            return Err("DBear portátil requer x86-64 genérico. Remova target-cpu=native e extensões de CPU obrigatórias.".into());
+        }
+    }
     const LOGO: &str = "../../assets/Logo.png";
     println!("cargo:rerun-if-changed={LOGO}");
     println!("cargo:rerun-if-changed=src/update/version.rs");

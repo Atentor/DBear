@@ -53,6 +53,32 @@ pub(super) fn catalog() -> Catalog {
     }
 }
 
+#[test]
+#[ignore = "reproducible CPU benchmark for large catalogs"]
+fn large_catalog() {
+    let mut cat = catalog();
+    cat.schemas.truncate(1);
+    cat.schemas[0].objects = (0..50_000)
+        .map(|n| table(&format!("orders_{n}"), &[]))
+        .collect();
+    for (prefix, expected) in [("", 50_001), ("orders_404", 111), ("dummy", 0)] {
+        let sql = format!("select * from {prefix}");
+        let mut samples = Vec::new();
+        for _ in 0..20 {
+            let t = std::time::Instant::now();
+            let list = Completion::suggest(&sql, sql.len(), Some(&cat), true);
+            assert_eq!(list.as_ref().map_or(0, |c| c.items.len()), expected);
+            drop(list);
+            samples.push(t.elapsed().as_secs_f64() * 1000.);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "50k tables, {expected} matches, p50 {:.3} ms p95 {:.3} ms",
+            samples[10], samples[19]
+        );
+    }
+}
+
 // The marker is the caret, not necessarily at the end of the statement.
 fn options(marked: &str, manual: bool) -> Vec<String> {
     let cursor = marked.find('|').unwrap();

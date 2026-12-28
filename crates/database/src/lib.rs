@@ -1,5 +1,7 @@
 //! Contracts shared by the desktop and the database providers.
 mod engine;
+mod metadata;
+pub use metadata::{CatalogScope, RelationSizes};
 mod read_budget;
 pub use read_budget::ReadBudget;
 pub mod oracle_sql;
@@ -11,6 +13,9 @@ pub use oracle_sql::oracle_statements;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
+/// Interactive SQL queries, including each subsequent scroll in the editor.
+pub const QUERY_BATCH_SIZE: usize = 100;
+/// Retain the larger limit for unpaged results and explicit bulk reads.
 pub const MAX_ROWS: usize = 1000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -87,6 +92,11 @@ pub struct ServerInfo {
 
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
+    /// None is a complete snapshot. Empty groups are tracked independently
+    /// from groups for which no request has been made yet.
+    pub partial: Option<std::collections::HashSet<CatalogScope>>,
+    /// Only allocated for PostgreSQL snapshots that request size labels.
+    pub relation_sizes: Option<Box<RelationSizes>>,
     pub engine: Engine,
     /// Generate SQL usable by 10g/11g for an Instant Client profile.
     pub oracle_legacy: bool,
@@ -371,6 +381,7 @@ impl SessionActivity {
 
 pub enum Command {
     LoadCatalog,
+    LoadMetadata(CatalogScope),
     /// Check the user's transaction without disturbing a paginated result.
     CheckTransaction,
     ListDatabases,
@@ -392,6 +403,8 @@ pub enum Command {
     /// PostgreSQL: execute the whole editor script once, without an implicit cursor.
     GridScript(String),
     FetchRows(GridCursor),
+    /// One larger batch from the same cursor for Show all or CSV export.
+    FetchBulkBatch(GridCursor),
     /// A table browser query, already paginated using the provider's dialect.
     TableData(String),
     SaveGrid(GridBatch),

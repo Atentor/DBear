@@ -608,7 +608,7 @@ impl ConnectionForm {
                     });
             if busy {
                 ui.horizontal(|ui| {
-                    ui.spinner();
+                    crate::busy(ui);
                     ui.label(format!("Conectando ao {}…", self.profile.engine));
                 });
             } else if let Some(status) = &self.status {

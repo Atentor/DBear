@@ -40,6 +40,20 @@ use std::{
 // temporary Windows credential even when an assertion fails.
 static PROFILE: Mutex<Option<database::Profile>> = Mutex::new(None);
 
+// Fixture cleanup is synchronous so that the next assertion can read the vault.
+impl App {
+    fn forget_password(&mut self, id: model::Id) -> Result<(), String> {
+        let profile = &mut self
+            .connections
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap()
+            .profile;
+        settings::credentials::delete(profile)?;
+        profile.credential_id = None;
+        Ok(())
+    }
+}
 fn test_app(ctx: &Context) -> App {
     let profiles = PROFILE.lock().unwrap().clone().into_iter().collect();
     let mut app = App::new(
