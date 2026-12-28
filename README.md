@@ -10,17 +10,17 @@ IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultanea
 
 ## Executar no Windows
 
-**Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e abra `DBear.exe`. O PostgreSQL e o modo **Oracle nativo** dispensam a instalação de drivers. Apenas o modo [Oracle legado (10g e 11g)](docs/oracle-legado.md) usa o Instant Client de 64 bits instalado pelo usuário. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+**Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abrir `DBear.exe`. O PostgreSQL e o modo **Oracle nativo** dispensam a instalação de drivers. Apenas o modo [Oracle legado (10g e 11g)](docs/oracle-legado.md) usa o Instant Client de 64 bits instalado pelo usuário. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
 
 ### Atualizações automáticas
 
-O DBear verifica as versões estáveis do GitHub ao abrir e a cada quatro horas. Clique na versão exibida na barra inferior para verificar novamente. Se a consulta ou a instalação falhar, passe o mouse sobre **Verificar atualização** para ver o motivo. O DBear tenta de novo após 30 minutos.
+**Se você usa o ZIP manual da `v0.1.3`**, baixe e [valide uma versão estável assinada](docs/distribuicao-windows.md#primeira-instalação-assinada) uma vez. As atualizações seguintes são automáticas nas versões oficiais compiladas a partir de uma tag estável com a chave pública do projeto. Pacotes manuais, compilações sem essa chave e pré-releases ficam fora desse processo.
 
-O download ocorre em segundo plano. O DBear confere o tamanho e o SHA-256 do ZIP com os dados do GitHub e o arquivo `.sha256`. Antes da troca, verifica o nome e a versão do produto, a assinatura Authenticode e o certificado do editor autorizado. Se o Windows não confirmar a confiança no executável, a atualização é recusada. Só o `DBear.exe` é substituído. A cópia anterior fica em `DBear.exe.bak`. Suas consultas e conexões continuam abertas. **A versão nova entra em uso na próxima abertura.**
+Mantenha o nome `DBear.exe` e a permissão de gravação na pasta. O DBear verifica as versões estáveis do GitHub ao abrir e a cada quatro horas. Clique na versão exibida na barra inferior para verificar novamente. Se a consulta ou a instalação falhar, passe o mouse sobre **Verificar atualização** para ver o motivo. O DBear tenta de novo após 30 minutos.
 
-Mantenha o nome `DBear.exe` e a permissão de gravação na pasta. Ao sair de uma versão sem verificação de autoria, [valide a primeira instalação assinada](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abri-la. Builds locais sem certificado configurado ficam fora da atualização automática. O atualizador ignora publicações marcadas como pré-release.
+O download ocorre em segundo plano. O DBear confere o tamanho e o SHA-256 do ZIP com os dados do GitHub e o arquivo `.sha256`. Antes da troca, verifica o nome e a versão do produto e valida a assinatura Ed25519 do executável com a chave pública incorporada. Só o `DBear.exe` é substituído. A cópia anterior fica em `DBear.exe.bak`. Suas consultas e conexões continuam abertas. **A versão nova entra em uso na próxima abertura.**
 
-Para voltar a uma versão anterior assinada, feche o DBear e execute `.\DBear.exe --rollback` no PowerShell, na pasta do programa. A restauração exige uma cópia válida em `DBear.exe.bak` e pausa as atualizações. [Confira como reativá-las](docs/distribuicao-windows.md#reversão).
+Para voltar à versão anterior, feche o DBear e execute `.\DBear.exe --rollback` no PowerShell, na pasta do programa. O arquivo `DBear.exe.bak` precisa conter uma versão anterior assinada com a mesma chave. A restauração pausa as atualizações. [Confira como reativá-las](docs/distribuicao-windows.md#reversão).
 
 ### Desempenho
 
@@ -47,16 +47,18 @@ A compilação gera os ícones do Windows e as imagens da interface a partir de 
 
 ### Publicar uma versão para Windows x64
 
-Antes de enviar uma tag, [configure a assinatura e o piloto](docs/distribuicao-windows.md). Crie a tag no commit que contém o [workflow de release](.github/workflows/release-windows.yml) e o código da versão. Por exemplo, para iniciar o piloto de `v0.1.0`, execute os comandos abaixo.
+[Configure as chaves do projeto e a aprovação do ambiente](docs/distribuicao-windows.md#configuração-do-repositório) antes do primeiro envio. Crie uma tag nova no commit revisado que contém o [workflow de release](.github/workflows/release-windows.yml) e o código da versão. No exemplo, a próxima versão é `v0.2.0`.
 
 ```powershell
-git tag v0.1.0
-git push origin v0.1.0
+git tag v0.2.0
+git push origin v0.2.0
 ```
 
-O GitHub Actions exige os testes do Windows e as integrações com PostgreSQL e Oracle antes de assinar o executável. O pacote verificado e o arquivo `DBear-portable.zip.sha256` entram em [Releases](https://github.com/Atentor/DBear/releases) como **pré-release**. Use uma versão crescente no formato `vX.Y.Z` ou `X.Y.Z`, com cada número entre 0 e 65535. A tag define a versão do executável, sem precisar editar o `Cargo.toml`. Use uma única tag por versão.
+Use uma versão crescente no formato `vX.Y.Z` ou `X.Y.Z`, com cada número entre 0 e 65535. A tag define a versão do executável, sem precisar editar o `Cargo.toml`. Use uma única tag por versão.
 
-Após o piloto, promova a mesma publicação para estável. Essa ação libera o pacote para atualização automática. Mantenha tags como `v0.2.0-rc.1` em pré-release. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
+Depois dos testes do Windows, PostgreSQL e Oracle, confira o commit da tag e aprove uma vez o ambiente `windows-signing` em **Actions → Review deployments**. O workflow assina `DBear.exe` com Ed25519, verifica o pacote e publica `DBear-portable.zip` e `DBear-portable.zip.sha256` em [Releases](https://github.com/Atentor/DBear/releases). **Uma tag sem sufixo já publica a versão como estável** e a disponibiliza ao atualizador.
+
+Para homologar antes da distribuição automática, envie uma tag com sufixo, como `v0.2.0-rc.1`. O workflow publica uma pré-release que o atualizador ignora. Para [gerar somente um ZIP manual de uma tag existente](docs/distribuicao-windows.md#gerar-o-zip-manual-de-uma-tag-existente), execute **Run workflow** em `main`. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
 
 ## Continuar de onde parou
 

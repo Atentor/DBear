@@ -1,7 +1,12 @@
 DBear para Windows x64
 
-Extraia o ZIP e abra DBear.exe. PostgreSQL e Oracle nativo já estão
-incluídos. Para Oracle 10g ou 11g, consulte o modo legado abaixo.
+Extraia o ZIP em uma pasta onde você possa gravar arquivos. Antes de abrir
+DBear.exe pela primeira vez, confira a origem do pacote e siga as instruções
+de verificação da versão oficial em
+https://github.com/Atentor/DBear/blob/main/docs/distribuicao-windows.md
+
+PostgreSQL e Oracle nativo já estão incluídos. Para Oracle 10g ou 11g,
+consulte o modo legado abaixo.
 
 Desempenho
 
@@ -14,17 +19,25 @@ recusar essa sessão, use F5 após o aviso para carregar o catálogo.
 
 Atualizações automáticas
 
-As versões estáveis consultam o GitHub ao abrir e a cada quatro horas.
-Mantenha o nome DBear.exe e extraia o pacote em uma pasta onde você possa
-gravar arquivos. Clique na versão na barra inferior para verificar agora.
-O download e a instalação ocorrem em segundo plano, sem fechar suas abas.
-O DBear verifica a assinatura digital e o certificado do editor antes da troca.
+Se você usa o ZIP manual da v0.1.3, baixe e verifique uma versão estável
+assinada uma vez para começar a receber atualizações automáticas.
+Pacotes manuais e pré-releases não recebem essas atualizações.
+
+Mantenha o nome DBear.exe. A versão oficial estável consulta o GitHub ao
+abrir e a cada quatro horas. Clique na versão na barra inferior para
+verificar agora. O download e a instalação ocorrem em segundo plano,
+sem fechar suas abas.
+
+O DBear confere o SHA-256 do ZIP e verifica a assinatura Ed25519 do novo
+executável com a chave pública do projeto incorporada ao programa.
+Essa verificação dispensa certificado de assinatura do Windows.
 A nova versão entra em uso quando você reabrir o DBear. A cópia anterior
 fica na mesma pasta com o nome DBear.exe.bak.
 
 Para reverter uma atualização, feche o DBear e execute no PowerShell, na pasta
-do programa, o comando .\DBear.exe --rollback. Confirme a restauração de uma
-versão anterior assinada. As atualizações ficarão pausadas nessa pasta.
+do programa, o comando .\DBear.exe --rollback. Confirme a restauração.
+A cópia anterior precisa estar assinada com a mesma chave do projeto.
+As atualizações ficarão pausadas nessa pasta.
 Quando for seguro reativá-las, remova o arquivo DBear.exe.updates-paused
 e abra o programa novamente.
 

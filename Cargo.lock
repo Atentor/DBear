@@ -700,6 +700,7 @@ dependencies = [
  "image",
  "restgo-postgres",
  "rfd",
+ "ring",
  "semver",
  "serde",
  "serde_json",

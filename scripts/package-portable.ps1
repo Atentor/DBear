@@ -7,13 +7,15 @@ Push-Location $root
 try {
     if ($SignedBinary) {
         $binary = (Resolve-Path -LiteralPath $SignedBinary).Path
-        $signature = Get-AuthenticodeSignature -LiteralPath $binary
-        if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
-            -not $signature.TimeStamperCertificate -or
-            $signature.SignerCertificate.GetCertHashString('SHA256') -ne ($env:DBEAR_PUBLISHER_SHA256 -split ',')[0]) {
-            throw 'The package requires a timestamped Authenticode signature from the expected publisher.'
+        if ((Get-Item -LiteralPath $binary).VersionInfo.ProductName -cne 'DBear') {
+            throw 'Expected the DBear executable.'
         }
+        node ./scripts/update-signature.mjs verify $binary
+        if ($LASTEXITCODE -ne 0) { throw 'Invalid DBear update signature.' }
     } else {
+        if ($env:DBEAR_UPDATE_PUBLIC_KEY) {
+            throw 'Manual builds must not set DBEAR_UPDATE_PUBLIC_KEY.'
+        }
         if (-not (rustc -vV | Select-String '^host: x86_64-pc-windows-msvc$')) {
             throw 'Use the Windows x64 MSVC toolchain.'
         }

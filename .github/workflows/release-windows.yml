@@ -5,14 +5,67 @@ on:
     tags:
       - '**'
       - '!postgresql-tools-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag existente para gerar somente o ZIP manual, sem assinatura ou publicação'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Conferir a tag e a configuração de distribuição
+    if: github.event.created || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.plan.outputs.tag }}
+      commit: ${{ steps.plan.outputs.commit }}
+      mode: ${{ steps.plan.outputs.mode }}
+    steps:
+      - name: Selecionar o commit e o tipo de pacote
+        id: plan
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          DBEAR_UPDATE_PUBLIC_KEY: ${{ vars.DBEAR_UPDATE_PUBLIC_KEY }}
+        run: |
+          $manual = $env:GITHUB_EVENT_NAME -eq 'workflow_dispatch'
+          $tag = if ($manual) { $env:INPUT_TAG } else { $env:GITHUB_REF_NAME }
+          $part = '(0|[1-9][0-9]{0,4})'
+          if ($tag -cnotmatch "\Av?$part\.$part\.$part(?:-[a-zA-Z0-9.-]+)?\z" -or
+              [int]$Matches[1] -gt 65535 -or [int]$Matches[2] -gt 65535 -or [int]$Matches[3] -gt 65535) {
+            throw 'Use uma tag vX.Y.Z com cada número entre 0 e 65535.'
+          }
+          $commit = $env:GITHUB_SHA
+          $mode = 'manual'
+          if ($manual) {
+            if ($env:GITHUB_REF -cne "refs/heads/$env:DEFAULT_BRANCH") {
+              throw 'Execute o workflow manual a partir da branch padrão.'
+            }
+            $uri = "$env:GITHUB_API_URL/repos/$env:GITHUB_REPOSITORY/commits/refs/tags/$tag"
+            $commit = (Invoke-RestMethod -Uri $uri -Headers @{ Authorization = "Bearer $env:GH_TOKEN" }).sha
+          } else {
+            if ($env:DBEAR_UPDATE_PUBLIC_KEY -cnotmatch '\A[0-9a-f]{64}\z') {
+              throw 'Configure a chave pública Ed25519 do projeto em DBEAR_UPDATE_PUBLIC_KEY.'
+            }
+            $mode = 'signed'
+          }
+          if ($commit -notmatch '\A[0-9a-f]{40}\z') { throw 'Commit de origem inválido.' }
+          if ($mode -eq 'manual') {
+            Write-Output '::warning::Somente ZIP para instalação manual, sem assinatura, publicação ou atualização automática.'
+          }
+          "tag=$tag", "commit=$commit", "mode=$mode" >> $env:GITHUB_OUTPUT
+          "DBear $tag · $commit · $mode" >> $env:GITHUB_STEP_SUMMARY
+
   integration:
     name: PostgreSQL 18 e Oracle Free
-    if: github.event.created
+    needs: prepare
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -21,6 +74,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - name: Preparar a compilação para testes
         run: |
@@ -34,16 +88,18 @@ jobs:
 
   build:
     name: Testar e compilar para Windows x64
-    if: github.event.created
+    needs: prepare
     runs-on: windows-2025
     timeout-minutes: 75
     outputs:
-      publishers: ${{ steps.binary.outputs.publishers }}
+      public_key: ${{ steps.binary.outputs.public_key }}
+      sha256: ${{ steps.binary.outputs.sha256 }}
     env:
       RUSTUP_TOOLCHAIN: stable-x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - name: Preparar o Rust
         run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt,clippy --no-self-update
@@ -55,23 +111,45 @@ jobs:
         run: cargo test --workspace --locked
       - name: Testar a assinatura, a instalação e a reversão
         run: ./scripts/test-windows-update.ps1
-      - name: Compilar com a identidade de atualização incorporada
+      - name: Compilar e conferir a versão do executável
         id: binary
         env:
-          DBEAR_RELEASE_TAG: ${{ github.ref_name }}
-          DBEAR_PUBLISHER_SHA256: ${{ vars.DBEAR_PUBLISHER_SHA256 }}
+          DBEAR_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          PACKAGE_MODE: ${{ needs.prepare.outputs.mode }}
+          DBEAR_UPDATE_PUBLIC_KEY: ${{ vars.DBEAR_UPDATE_PUBLIC_KEY }}
         run: |
-          if ($env:DBEAR_PUBLISHER_SHA256 -notmatch '\A[0-9a-f]{64}(,[0-9a-f]{64})*\z') {
-            throw 'Configure DBEAR_PUBLISHER_SHA256 before publishing.'
+          if ($env:PACKAGE_MODE -eq 'manual') {
+            Remove-Item Env:DBEAR_UPDATE_PUBLIC_KEY -ErrorAction SilentlyContinue
+            ./scripts/package-portable.ps1
+            $name = "DBear-$env:DBEAR_RELEASE_TAG-manual.zip"
+            $zip = "target/release/$name"
+            Rename-Item -LiteralPath target/release/DBear-portable.zip -NewName $name
+            $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+            Set-Content -LiteralPath "$zip.sha256" -Encoding ascii -Value "$hash  $name"
+          } elseif ($env:PACKAGE_MODE -eq 'signed' -and $env:DBEAR_UPDATE_PUBLIC_KEY -cmatch '\A[0-9a-f]{64}\z') {
+            cargo build --locked --release --bin DBear
+            if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+            "public_key=$env:DBEAR_UPDATE_PUBLIC_KEY" >> $env:GITHUB_OUTPUT
+            "sha256=$((Get-FileHash -LiteralPath target/release/DBear.exe -Algorithm SHA256).Hash)" >> $env:GITHUB_OUTPUT
+          } else {
+            throw 'Configuração de assinatura inválida.'
           }
-          cargo build --locked --release --bin DBear
-          if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
           $version = (Get-Item -LiteralPath target/release/DBear.exe).VersionInfo.ProductVersion
           if ($env:DBEAR_RELEASE_TAG -cmatch '^v?([0-9]+\.[0-9]+\.[0-9]+)$' -and $Matches[1] -cne $version) {
             throw 'Tag and product version do not match.'
           }
-          "publishers=$env:DBEAR_PUBLISHER_SHA256" >> $env:GITHUB_OUTPUT
+      - name: Disponibilizar o ZIP manual e seu SHA-256 no Actions
+        if: needs.prepare.outputs.mode == 'manual'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dbear-windows-x64-manual-${{ needs.prepare.outputs.tag }}
+          path: |
+            target/release/DBear-${{ needs.prepare.outputs.tag }}-manual.zip
+            target/release/DBear-${{ needs.prepare.outputs.tag }}-manual.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: needs.prepare.outputs.mode == 'signed'
         with:
           name: dbear-build
           path: target/release/DBear.exe
@@ -80,27 +158,36 @@ jobs:
 
   sign:
     name: Assinar e verificar o pacote portátil
-    needs: [build, integration]
+    needs: [prepare, build, integration]
+    if: github.event_name == 'push' && needs.prepare.outputs.mode == 'signed'
     environment: windows-signing
-    runs-on: ${{ vars.DBEAR_SIGNING_RUNNER || 'windows-2025' }}
+    runs-on: windows-2025
     timeout-minutes: 20
     env:
-      DBEAR_PUBLISHER_SHA256: ${{ needs.build.outputs.publishers }}
+      DBEAR_UPDATE_PUBLIC_KEY: ${{ needs.build.outputs.public_key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.prepare.outputs.commit }}
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dbear-build
           path: package
-      - name: Assinar com Authenticode e carimbo de tempo
+      - name: Confirmar o executável recebido da compilação
         env:
-          DBEAR_SIGNING_PFX: ${{ secrets.DBEAR_SIGNING_PFX }}
-          DBEAR_SIGNING_PASSWORD: ${{ secrets.DBEAR_SIGNING_PASSWORD }}
-          DBEAR_TIMESTAMP_URL: ${{ vars.DBEAR_TIMESTAMP_URL }}
-        run: ./scripts/sign-windows.ps1 -Binary package/DBear.exe
-      - name: Verificar editor, assinatura e conteúdo do ZIP
+          BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $exe = Get-Item -LiteralPath package/DBear.exe
+          if ($exe.VersionInfo.ProductName -cne 'DBear' -or
+              (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash -ne $env:BUILD_SHA256) {
+            throw 'O executável recebido não corresponde à compilação do DBear.'
+          }
+      - name: Assinar o executável com a chave Ed25519 do DBear
+        env:
+          DBEAR_UPDATE_PRIVATE_KEY: ${{ secrets.DBEAR_UPDATE_PRIVATE_KEY }}
+        run: node scripts/update-signature.mjs sign package/DBear.exe
+      - name: Verificar assinatura e conteúdo do ZIP
         run: ./scripts/package-portable.ps1 -SignedBinary package/DBear.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -110,7 +197,7 @@ jobs:
           compression-level: 0
 
   publish:
-    name: Publicar para o piloto no GitHub Releases
+    name: Publicar no GitHub Releases
     needs: sign
     runs-on: ubuntu-latest
     permissions:
@@ -119,12 +206,21 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dbear-windows-x64
-      - name: Publicar a pré-release com o ZIP e o SHA-256
+      - name: Publicar versões estáveis e separar as pré-releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha256sum DBear-portable.zip > DBear-portable.zip.sha256
+          test "$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)" = "$GITHUB_SHA" || {
+            echo "::error::A tag não aponta mais para o commit testado."
+            exit 1
+          }
+          checksum=$(sha256sum --binary DBear-portable.zip)
+          printf '%s  DBear-portable.zip\n' "${checksum%% *}" > DBear-portable.zip.sha256
+          options=(--latest)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            options=(--prerelease --latest=false)
+          fi
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "DBear $GITHUB_REF_NAME" --generate-notes --prerelease --latest=false \
+            --title "DBear $GITHUB_REF_NAME" --generate-notes "${options[@]}" \
             --notes 'Windows x64 — Extraia o arquivo DBear-portable.zip e abra DBear.exe.' \
             -- "$GITHUB_REF_NAME" DBear-portable.zip DBear-portable.zip.sha256

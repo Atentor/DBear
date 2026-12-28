@@ -34,13 +34,17 @@ pub(crate) struct Updater {
     open: Arc<Mutex<bool>>,
 }
 
+fn release_version() -> Option<Version> {
+    if cfg!(any(test, debug_assertions)) {
+        return None;
+    }
+    trust::public_key()?;
+    Version::parse(option_env!("DBEAR_RELEASE_VERSION")?).ok()
+}
+
 impl Updater {
     pub(crate) fn for_release() -> Option<Self> {
-        if cfg!(any(test, debug_assertions)) {
-            return None;
-        }
-        let current = Version::parse(option_env!("DBEAR_RELEASE_VERSION")?).ok()?;
-        trust::publishers()?;
+        let current = release_version()?;
         let target = std::env::current_exe().ok()?;
         if !target
             .file_name()?
@@ -202,9 +206,9 @@ pub(crate) fn rollback() {
         return;
     }
     let restore = || {
-        let current = option_env!("DBEAR_RELEASE_VERSION")
-            .and_then(|s| Version::parse(s).ok())
-            .ok_or("A restauração requer uma versão estável do DBear.")?;
+        let current = release_version().ok_or(
+            "A restauração requer uma versão estável do DBear com a chave de atualização.",
+        )?;
         let target = std::env::current_exe().map_err(|e| e.to_string())?;
         install::rollback(&target, &current, trust::verify)
     };

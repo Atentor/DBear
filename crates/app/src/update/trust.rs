@@ -1,51 +1,50 @@
-//! Authenticode establishes trust in the file. Pin the actual signer chosen by
-//! Windows, never a name from the EXE resources or from the release feed.
+//! The release signing key is pinned at compile time. Each executable carries
+//! its own signature so a backup can be authenticated offline as well.
+use super::download::MAX_EXE;
+use ring::signature;
+use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    io::Read,
+    os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-use windows_sys::Win32::{
-    Foundation::{HANDLE, INVALID_HANDLE_VALUE},
-    Security::WinTrust::*,
-    Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
 };
 
-fn pins(value: Option<&str>) -> Option<&str> {
-    value.filter(|list| {
-        list.split(',')
-            .all(|pin| pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()))
-    })
+const MAGIC: &[u8; 8] = b"DBEARS01";
+const TRAILER: usize = MAGIC.len() + 64;
+const CONTEXT: &[u8] = b"DBear Windows x64 update v1\0";
+
+fn parse_key(value: Option<&str>) -> Option<[u8; 32]> {
+    let value = value?;
+    if value.len() != 64
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    let mut key = [0; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&value[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    (key != [0; 32]).then_some(key)
 }
 
-pub(super) fn publishers() -> Option<&'static str> {
-    pins(option_env!("DBEAR_PUBLISHER_SHA256"))
+pub(super) fn public_key() -> Option<[u8; 32]> {
+    parse_key(option_env!("DBEAR_UPDATE_PUBLIC_KEY"))
 }
 
 /// Refuse writes and renames during verification, until ReplaceFileW needs
 /// exclusive access. Only the path backed by this handle can be installed.
 pub(super) struct Verified {
-    handle: File,
+    _lock: File,
     path: PathBuf,
 }
 
 impl Verified {
-    fn lock(path: &Path) -> Result<Self, String> {
-        let handle = File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-            .map_err(|e| format!("Não foi possível reservar o executável. {e}"))?;
-        if !handle.metadata().is_ok_and(|info| info.is_file()) {
-            return Err("Executável de atualização inválido.".into());
-        }
-        Ok(Self {
-            handle,
-            path: path.to_owned(),
-        })
-    }
-
     pub(super) fn path(&self) -> &Path {
         &self.path
     }
@@ -53,131 +52,128 @@ impl Verified {
     pub(super) fn release(self) -> PathBuf {
         self.path
     }
-
-    #[cfg(test)]
-    pub(super) fn unsigned_fixture(path: &Path) -> Result<Self, String> {
-        Self::lock(path)
-    }
 }
 
 pub(super) fn verify(path: &Path) -> Result<Verified, String> {
-    let publishers =
-        publishers().ok_or("Esta compilação não tem editor de confiança configurado.")?;
-    check(path, publishers)
+    let key = public_key().ok_or("Chave de atualização do DBear ausente ou inválida.")?;
+    check(path, &key)
 }
 
-fn check(path: &Path, publishers: &str) -> Result<Verified, String> {
-    let file = Verified::lock(path)?;
-    let actual = fingerprint(&file)?;
-    if !publishers
-        .split(',')
-        .any(|pin| actual.eq_ignore_ascii_case(pin))
+fn check(path: &Path, key: &[u8; 32]) -> Result<Verified, String> {
+    let mut file = File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .map_err(|e| format!("Não foi possível reservar o executável. {e}"))?;
+    let read_error = |e| format!("Não foi possível ler o executável do DBear. {e}");
+    let info = file.metadata().map_err(read_error)?;
+    if !info.is_file()
+        || info.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        || info.len() > MAX_EXE
     {
-        return Err("O certificado que assinou o executável não pertence aos editores autorizados do DBear.".into());
+        return Err("Executável de atualização inválido.".into());
     }
-    Ok(file)
-}
+    let missing = "O executável não contém a assinatura de atualização do DBear.";
+    if info.len() <= TRAILER as u64 {
+        return Err(missing.into());
+    }
 
-fn fingerprint(file: &Verified) -> Result<String, String> {
-    let path: Vec<_> = file.path.as_os_str().encode_wide().chain([0]).collect();
-    let mut info = WINTRUST_FILE_INFO {
-        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
-        pcwszFilePath: path.as_ptr(),
-        hFile: file.handle.as_raw_handle(),
-        ..Default::default()
-    };
-    let mut data = WINTRUST_DATA {
-        cbStruct: size_of::<WINTRUST_DATA>() as u32,
-        dwUIChoice: WTD_UI_NONE,
-        fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
-        dwUnionChoice: WTD_CHOICE_FILE,
-        Anonymous: WINTRUST_DATA_0 { pFile: &mut info },
-        dwStateAction: WTD_STATEACTION_VERIFY,
-        dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_DISABLE_MD2_MD4,
-        ..Default::default()
-    };
-    let mut policy = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    let raw = (&raw mut data).cast();
-    // SAFETY: handle, NUL-terminated path and backing structures remain valid
-    // until CLOSE. Every VERIFY is paired with CLOSE, including failed checks.
-    unsafe {
-        let status = WinVerifyTrust(INVALID_HANDLE_VALUE, &mut policy, raw);
-        let result = if status == 0 {
-            signer(data.hWVTStateData)
-                .ok_or_else(|| "Não foi possível identificar o editor da assinatura.".into())
-        } else {
-            Err(format!(
-                "O Windows não validou a assinatura digital do executável (0x{status:08X})."
-            ))
-        };
-        data.dwStateAction = WTD_STATEACTION_CLOSE;
-        WinVerifyTrust(INVALID_HANDLE_VALUE, &mut policy, (&raw mut data).cast());
-        result
+    // Hash exactly the bytes preceding the marker and signature. Keep memory
+    // bounded and use the same locked handle for the metadata and all reads.
+    let mut remaining = info.len() - TRAILER as u64;
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 64 * 1024];
+    while remaining > 0 {
+        let n = remaining.min(buffer.len() as u64) as usize;
+        file.read_exact(&mut buffer[..n]).map_err(read_error)?;
+        digest.update(&buffer[..n]);
+        remaining -= n as u64;
     }
-}
-
-/// Safety: state must come from a successful WinVerifyTrust VERIFY and stay
-/// open until we finish reading the provider's certificate chain.
-unsafe fn signer(state: HANDLE) -> Option<String> {
-    if state.is_null() {
-        return None;
-    }
-    // SAFETY: null pointers are rejected at each step. Index zero identifies
-    // the primary signer and leaf, not the timestamping authority.
-    unsafe {
-        let provider = WTHelperProvDataFromStateData(state);
-        if provider.is_null() {
-            return None;
-        }
-        let signer = WTHelperGetProvSignerFromChain(provider, 0, 0, 0);
-        if signer.is_null() {
-            return None;
-        }
-        let leaf = WTHelperGetProvCertFromChain(signer, 0).as_ref()?;
-        let cert = leaf.pCert.as_ref()?;
-        if leaf.dwError != 0 || cert.pbCertEncoded.is_null() || cert.cbCertEncoded == 0 {
-            return None;
-        }
-        let der = std::slice::from_raw_parts(cert.pbCertEncoded, cert.cbCertEncoded as usize);
-        Some(super::download::sha256(der))
-    }
+    let mut trailer = [0; TRAILER];
+    file.read_exact(&mut trailer).map_err(read_error)?;
+    let signature = trailer.strip_prefix(MAGIC).ok_or(missing)?;
+    let mut message = [0; CONTEXT.len() + 32];
+    message[..CONTEXT.len()].copy_from_slice(CONTEXT);
+    message[CONTEXT.len()..].copy_from_slice(&digest.finalize());
+    signature::UnparsedPublicKey::new(&signature::ED25519, key)
+        .verify(&message, signature)
+        .map_err(|_| "A assinatura de atualização do DBear é inválida.")?;
+    Ok(Verified {
+        _lock: file,
+        path: path.to_owned(),
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    use std::fs;
 
     #[test]
-    fn publisher_missing_malformed_or_unsigned_is_rejected() {
-        let pin = "a".repeat(64);
-        let pair = format!("{pin},{}", "B".repeat(64));
-        assert!(pins(Some(&pair)).is_some());
+    fn requires_one_lowercase_hex_public_key() {
+        let key = "ab".repeat(32);
+        assert_eq!(parse_key(Some(&key)), Some([0xab; 32]));
         for invalid in [
             None,
             Some(""),
-            Some("abc"),
-            Some(&format!("{pin},")),
+            Some(&key[..63]),
+            Some(&format!("{key}\n")),
+            Some(&format!("{key},{key}")),
+            Some(&key.to_uppercase()),
             Some(&"z".repeat(64)),
+            Some(&"é".repeat(32)),
+            Some(&"0".repeat(64)),
         ] {
-            assert!(pins(invalid).is_none());
+            assert!(parse_key(invalid).is_none());
         }
-        let dir = tempfile::tempdir().unwrap();
-        let exe = dir.path().join("DBear.exe");
-        std::fs::write(&exe, b"unsigned").unwrap();
-        assert!(matches!(check(&exe, &pin), Err(e) if e.contains("assinatura")));
-        std::fs::remove_file(exe).unwrap();
+    }
+
+    fn signed(payload: &[u8], context: &[u8], pair: &Ed25519KeyPair) -> Vec<u8> {
+        let mut message = context.to_vec();
+        message.extend_from_slice(&Sha256::digest(payload));
+        let mut result = payload.to_vec();
+        result.extend_from_slice(b"DBEARS01");
+        result.extend_from_slice(pair.sign(&message).as_ref());
+        result
     }
 
     #[test]
-    #[ignore = "Requires an Authenticode-signed Windows file and its certificate SHA-256"]
-    fn verifies_windows_signature_and_rejects_another_publisher() {
-        let path = PathBuf::from(std::env::var_os("DBEAR_TEST_TRUSTED_FILE").unwrap());
-        let pin = std::env::var("DBEAR_TEST_TRUSTED_SHA256").unwrap();
-        let file = check(&path, &pin).unwrap();
-        assert_eq!(file.path(), path);
-        drop(file);
-        let wrong = "0".repeat(64);
-        assert!(matches!(check(&path, &wrong), Err(e) if e.contains("editores autorizados")));
-        check(&path, &format!("{wrong},{pin}")).unwrap();
+    fn verifies_the_entire_image_and_keeps_the_file_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("DBear.exe");
+        let pair = Ed25519KeyPair::from_seed_unchecked(&[1; 32]).unwrap();
+        let key = pair.public_key().as_ref().try_into().unwrap();
+        let other = Ed25519KeyPair::from_seed_unchecked(&[2; 32]).unwrap();
+        let payload = vec![0x55; 2 * 64 * 1024 + 11];
+        let mut bytes = signed(&payload, b"DBear Windows x64 update v1\0", &pair);
+        fs::write(&exe, &bytes).unwrap();
+        let verified = check(&exe, key).unwrap();
+        assert_eq!(verified.path(), exe);
+        assert!(File::options().write(true).open(&exe).is_err());
+        assert!(fs::rename(&exe, dir.path().join("new.exe")).is_err());
+        assert_eq!(verified.release(), exe);
+        assert!(check(&exe, other.public_key().as_ref().try_into().unwrap()).is_err());
+
+        for i in [0, 65_536, payload.len() - 1, payload.len(), bytes.len() - 1] {
+            bytes[i] ^= 1;
+            fs::write(&exe, &bytes).unwrap();
+            assert!(check(&exe, key).is_err());
+            bytes[i] ^= 1;
+        }
+        for invalid in [&bytes[..bytes.len() - 1], &payload[..], b"unsigned"] {
+            fs::write(&exe, invalid).unwrap();
+            assert!(check(&exe, key).is_err());
+        }
+        bytes.push(0);
+        fs::write(&exe, &bytes).unwrap();
+        assert!(check(&exe, key).is_err());
+        fs::write(
+            &exe,
+            signed(&payload, b"DBear Windows x64 update v1", &pair),
+        )
+        .unwrap();
+        assert!(check(&exe, key).is_err());
     }
 }

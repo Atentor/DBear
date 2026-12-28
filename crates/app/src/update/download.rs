@@ -50,7 +50,7 @@ pub(super) fn check(
     open: &Mutex<bool>,
     downloading: impl FnOnce(Version),
 ) -> Result<Option<Version>, String> {
-    update_with(current, target, open, downloading, get, trust::verify)
+    update_with(current, target, open, downloading, get)
 }
 
 fn update_with(
@@ -59,7 +59,6 @@ fn update_with(
     open: &Mutex<bool>,
     downloading: impl FnOnce(Version),
     fetch: impl Fn(&str, u64) -> Result<Vec<u8>, String>,
-    verify: impl FnOnce(&Path) -> Result<trust::Verified, String>,
 ) -> Result<Option<Version>, String> {
     let releases = fetch(RELEASES, 4 * 1024 * 1024)?;
     let Some(release) = feed::select(&releases, current)? else {
@@ -79,9 +78,10 @@ fn update_with(
     }
     let folder = target.parent().ok_or("Pasta do DBear indisponível.")?;
     let staged = unpack(&package, folder)?;
-    // Windows may consult revocation servers. Closing the app must not wait
-    // for this network call. Hold the exit lock only during replacement.
-    let verified = verify(&staged)?;
+    drop(package);
+    // Closing can abandon a download or verification. Only replacement
+    // needs the exit lock.
+    let verified = trust::verify(&staged)?;
     let open = open.lock().map_err(|_| "Atualização interrompida.")?;
     if !*open {
         return Ok(None);
@@ -123,15 +123,14 @@ mod tests {
     use serde_json::json;
     use std::{fs, io::Write};
 
-    // Simulate the three GitHub responses. The Windows swap tests use local
-    // unsigned fixtures after independently asserting their rejection.
+    // Only the three GitHub responses are simulated. The same verification
+    // and installation path is used in the Windows package test and in DBear.
     fn simulate(
         target: &Path,
         package: &[u8],
         digest: &str,
         checksum: &str,
         open: bool,
-        verify: impl FnOnce(&Path) -> Result<trust::Verified, String>,
     ) -> Result<Option<Version>, String> {
         let releases = json!([{
             "tag_name": "v0.1.1", "draft": false, "prerelease": false,
@@ -160,7 +159,6 @@ mod tests {
                 assert!(bytes.len() as u64 <= limit);
                 Ok(bytes)
             },
-            verify,
         )
     }
 
@@ -172,13 +170,13 @@ mod tests {
         let package = b"corrupt";
         let digest = sha256(package);
         let wrong = "a".repeat(64);
-        let err = simulate(&target, package, &digest, &wrong, true, trust::verify).unwrap_err();
+        let err = simulate(&target, package, &digest, &wrong, true).unwrap_err();
         assert!(err.contains("SHA-256"));
-        let err = simulate(&target, package, &wrong, &wrong, true, trust::verify).unwrap_err();
+        let err = simulate(&target, package, &wrong, &wrong, true).unwrap_err();
         assert!(err.contains("alterado"));
-        assert!(simulate(&target, package, &digest, &digest, true, trust::verify).is_err());
+        assert!(simulate(&target, package, &digest, &digest, true).is_err());
         assert!(
-            simulate(&target, package, &digest, &digest, false, trust::verify)
+            simulate(&target, package, &digest, &digest, false)
                 .unwrap()
                 .is_none()
         );
@@ -210,7 +208,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "DBEAR_TEST_PACKAGES contains DBear.exe 0.1.0 and DBear-portable.zip 0.1.1"]
+    #[ignore = "Requires the signed Windows fixtures and test key from scripts/test-windows-update.ps1"]
     fn two_release_packages() {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
@@ -220,22 +218,29 @@ mod tests {
         let target = dir.path().join("DBear.exe");
         let backup = dir.path().join("DBear.exe.bak");
         let package = fs::read(source.join("DBear-portable.zip")).unwrap();
-        let old = fs::read(source.join("DBear.exe")).unwrap();
+        let mut old = fs::read(source.join("DBear.exe")).unwrap();
         let digest = sha256(&package);
         fs::write(&target, &old).unwrap();
-        assert!(simulate(&target, &package, &digest, &digest, true, trust::verify).is_err());
+        drop(trust::verify(&target).unwrap());
+        // Even a matching GitHub digest and checksum cannot authorize a
+        // replacement if someone changed the executable in the ZIP.
+        {
+            let mut altered = fs::read(unpack(&package, dir.path()).unwrap()).unwrap();
+            *altered.last_mut().unwrap() ^= 1;
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            zip.start_file("DBear.exe", options).unwrap();
+            zip.write_all(&altered).unwrap();
+            drop(altered);
+            let changed = zip.finish().unwrap().into_inner();
+            let hash = sha256(&changed);
+            let err = simulate(&target, &changed, &hash, &hash, true).unwrap_err();
+            assert!(err.contains("assinatura"), "{err}");
+        }
         assert_eq!(fs::read(&target).unwrap(), old);
         assert!(!backup.exists());
-        let run = || {
-            simulate(
-                &target,
-                &package,
-                &digest,
-                &digest,
-                true,
-                trust::Verified::unsigned_fixture,
-            )
-        };
+        let run = || simulate(&target, &package, &digest, &digest, true);
         fs::write(&backup, b"unrelated").unwrap();
         assert!(run().is_err());
         assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
@@ -253,13 +258,20 @@ mod tests {
         assert_eq!(fs::read(&backup).unwrap(), old);
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
         let next = Version::new(0, 1, 1);
-        // An unsigned local build must fail the actual release trust policy.
-        assert!(install::rollback(&target, &next, trust::verify).is_err());
-        assert_eq!(fs::read(&backup).unwrap(), old);
-        assert!(!install::paused(&target));
         let newer = fs::read(&target).unwrap();
+        // Keep valid Windows version resources but corrupt the signature.
+        *old.last_mut().unwrap() ^= 1;
+        fs::write(&backup, &old).unwrap();
+        let err = install::rollback(&target, &next, trust::verify).unwrap_err();
+        assert!(err.contains("assinatura"), "{err}");
+        assert_eq!(fs::read(&backup).unwrap(), old);
+        assert_eq!(fs::read(&target).unwrap(), newer);
+        assert!(!install::paused(&target));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
+        *old.last_mut().unwrap() ^= 1;
+        fs::write(&backup, &old).unwrap();
         assert_eq!(
-            install::rollback(&target, &next, trust::Verified::unsigned_fixture).unwrap(),
+            install::rollback(&target, &next, trust::verify).unwrap(),
             Version::new(0, 1, 0)
         );
         assert_eq!(fs::read(&target).unwrap(), old);

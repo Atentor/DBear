@@ -4,7 +4,7 @@
 
 Execute o [roteiro de desempenho](desempenho.md#como-repetir) em release. Registre as medições na mesma máquina e compare com a versão anterior. Inclua o teste com o catálogo bloqueado e a verificação em hardware legado antes de comunicar compatibilidade ou metas de fluidez.
 
-## O que verificar antes do piloto
+## O que verificar antes da versão estável
 
 Use uma cópia dos dados e perfis de teste. Guarde o número da versão, o SHA-256 do pacote, o sistema operacional, a versão do servidor e o driver usado. Anote o resultado de cada etapa sem copiar comandos com dados privados para chamados ou relatórios.
 
@@ -27,8 +27,17 @@ Como referência para repetir a validação local, o teste `postgres_editor_csv_
 
 Repita com largura de linha, tamanho de catálogo, latência de rede e número de consultas simultâneas representativos do uso real. Defina com os usuários o tempo aceitável para a primeira página, o cancelamento e a exportação. Meça o pico de memória do processo e observe a resposta da interface enquanto outras abas estão ocupadas. A contagem das linhas da grade cobre apenas parte desse consumo.
 
+## Atualização e reversão no Windows
+
+1. No Windows com Node.js e o ambiente de compilação do DBear, execute `.\scripts\test-windows-update.ps1` sem credenciais de produção. O teste cria um par temporário de chaves Ed25519, assina duas versões de teste e exercita a instalação e a reversão.
+2. Para testar uma versão candidata, envie uma tag com sufixo, como `v0.2.0-rc.1`. Confira o commit e os testes do Windows, PostgreSQL e Oracle antes de aprovar o ambiente `windows-signing`. Confirme que a publicação aparece como pré-release e que o atualizador de uma instalação estável a ignora.
+3. Verifique o SHA-256 do ZIP e a assinatura do `DBear.exe` extraído conforme o [guia de distribuição](distribuicao-windows.md#primeira-instalação-assinada). Confira a chave pública por um canal de confiança independente do download. Teste em uma pasta separada.
+4. Use uma instalação de teste que já recebeu uma atualização estável. Confira se `DBear.exe.bak` contém uma versão anterior assinada com a mesma chave. Feche o DBear, execute `.\DBear.exe --rollback` e confirme. Ao reabrir, confira a versão restaurada e a pausa das atualizações. [Reative as atualizações](distribuicao-windows.md#reversão) somente quando a versão disponível estiver liberada para uso.
+
 ## Critério de liberação
 
 Comece com uma conta de leitura e um grupo pequeno. Libere escrita somente após validar as permissões do perfil, os cenários de concorrência, o backup e a restauração em uma base separada. Em caso de gravação incerta, interrompa novas tentativas e confira a operação diretamente no banco. Registre qual sessão, horário e tabela precisam de conferência.
 
-Valide cada conjunto de servidor, driver e transporte usado pela equipe. A homologação com Oracle Free e o driver nativo não cobre o [cliente OCI legado](oracle-legado.md). Antes da promoção, confirme a assinatura do pacote, ensaie a reversão e registre a decisão do responsável pelo piloto conforme o [guia de distribuição](distribuicao-windows.md).
+Valide cada conjunto de servidor, driver e transporte usado pela equipe. A homologação com Oracle Free e o driver nativo não cobre o [cliente OCI legado](oracle-legado.md).
+
+Registre os resultados e a decisão do responsável antes da distribuição. Para publicar a versão estável, envie uma nova tag sem sufixo no formato `vX.Y.Z` ou `X.Y.Z`. Após os testes, confira o commit e aprove uma vez o ambiente `windows-signing`. A [publicação automática](distribuicao-windows.md#testes-e-publicação) já disponibiliza a versão aos clientes elegíveis. Confira o ZIP e seu SHA-256 na publicação estável.
