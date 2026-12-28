@@ -264,6 +264,31 @@ fn frame(
 }
 
 #[test]
+fn indexed_completion_preserves_offsets_and_dialect_boundaries() {
+    let ctx = super::test_context();
+    let mut editor = SqlEditor::default();
+    editor.request_focus();
+    frame(&ctx, &mut editor, vec![]);
+    let prefix = "select '🐻;';\ncreate function f() returns int language sql begin atomic\nselect case when true then 1 end;\n";
+    let sql = format!("{prefix}select * from tb");
+    frame(&ctx, &mut editor, vec![Event::Text(sql.clone())]);
+    let start = editor.brackets.completion_start(editor.engine, sql.len());
+    assert_eq!(&sql[..start], "select '🐻;';");
+    assert_eq!(
+        editor.completion.as_ref().unwrap().replace,
+        sql.len() - 2..sql.len()
+    );
+    frame(&ctx, &mut editor, vec![key(Key::Tab, Modifiers::NONE)]);
+    assert_eq!(editor.text, format!("{prefix}select * from tbvideos a"));
+    assert_eq!(
+        editor
+            .brackets
+            .completion_start(database::Engine::Oracle, sql.len()),
+        0
+    );
+}
+
+#[test]
 fn popup_selection_dismissal_shortcuts_and_undo_in_the_real_editor() {
     let ctx = super::test_context();
     let mut editor = SqlEditor::default();

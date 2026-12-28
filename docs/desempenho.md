@@ -1,6 +1,6 @@
 # Desempenho do DBear
 
-Relatório local de 28/12/2026. A referência de código é `d968de0`. A meta de 16,7 ms por quadro durante interações continua em aberto no Core i3-2100, com 4 GB e vídeo integrado. As medições abaixo foram feitas em Windows x64, Ryzen 7 8700F com 16 processadores lógicos, 31,38 GiB utilizáveis e GeForce RTX 3060. O Windows informou 179 Hz. O computador de teste tem mais recursos que o alvo.
+Relatório local de 28/12/2026. A revisão de digitação e movimento do mouse usa `3c6707b` como referência. As comparações anteriores usam `d968de0`. A meta de 16,7 ms por quadro durante interações continua em aberto no Core i3-2100, com 4 GB e vídeo integrado. As medições abaixo foram feitas em Windows x64, Ryzen 7 8700F com 16 processadores lógicos, 31,38 GiB utilizáveis e GeForce RTX 3060. O Windows informou 179 Hz. O computador de teste tem mais recursos que o alvo.
 
 ## Como escolher o modo
 
@@ -14,7 +14,49 @@ Abra o velocímetro na barra inferior. A preferência fica salva no perfil de co
 
 A heurística não identifica a GPU nem mede a qualidade do driver. Para isolar um problema gráfico, inicie com `DBear.exe --glow` ou `DBear.exe --wgpu`. O parâmetro só altera a primeira tentativa gráfica nessa execução. O DBear preserva a sincronização vertical padrão do eframe e não força um adaptador por software. Se a inicialização devolver erro antes de criar a aplicação, tenta o outro renderizador uma vez. Não há repetição da área de trabalho ou de comandos após a inicialização. Uma falha fatal do driver, a ausência de ambos os backends e um travamento do processo ficam fora dessa recuperação.
 
-## O que custava tempo e como foi corrigido
+## Digitação com a árvore e os resultados abertos
+
+Em todos os modos, a janela agrupa movimentos sem botões pressionados sobre a árvore. Dentro da mesma linha, conserva a última posição por até 100 ms. Ao cruzar linhas, a aplicação amostra a posição até 60 vezes por segundo. O cursor do sistema continua livre. A aplicação entrega a posição pendente antes de processar um clique, a roda do mouse ou uma tecla. Arrastar, editar e usar menus ficam fora desse agrupamento. Com WGPU, o DBear solicita uma fila de apresentação de um quadro e mantém a sincronização vertical.
+
+O editor reaproveita as métricas das linhas que não mudaram e usa o índice de caracteres para localizar a edição em UTF-8. No PostgreSQL, as sugestões podem começar no último limite seguro de instrução. No Oracle, a análise mantém o contexto completo dos blocos PL/SQL. Em quadros sem edição, o editor pode reaproveitar a geometria da seleção e pintar apenas as linhas visíveis. A árvore e a grade compartilham o recorte de textos que cabem em suas células.
+
+### Medições da interface completa
+
+O teste `typing_and_hover` usa 1366 × 768, modo Hardware legado, 50 mil tabelas sintéticas com tamanho e uma grade de 100 linhas × 8 colunas. Em cada rodada há 12 quadros de aquecimento, 240 movimentos sobre a árvore e 95 entradas de texto no fim do script. A tabela mostra a mediana dos p50 e p95 em cinco comparações alternadas em release. O tempo inclui o processamento de eventos da sessão simulada, a interface e a tesselação em CPU. Cada evento produz um quadro no teste, sem o agrupamento da janela nativa, a GPU ou a espera pelo monitor.
+
+| Linhas SQL | Digitação antes, p50 / p95 (ms) | Digitação depois | Mouse antes, p50 / p95 (ms) | Mouse depois | Lotes de desenho antes → depois |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 0,399 / 0,566 | 0,378 / 0,528 | 0,317 / 0,425 | 0,320 / 0,429 | 209 → 34 |
+| 1.000 | 0,631 / 0,862 | 0,402 / 0,554 | 0,284 / 0,381 | 0,229 / 0,291 | 210 → 35 |
+| 10.000 | 2,824 / 3,361 | 1,496 / 1,801 | 0,540 / 0,731 | 0,325 / 0,391 | 210 → 35 |
+
+Com dez linhas, o custo de CPU de cada quadro do mouse ficou praticamente igual. O ganho nesse caso depende da redução de lotes e da frequência de redesenho. No teste isolado do editor com 10 mil instruções já selecionadas, mover o ponteiro sobre a margem passou de 15,996 para 0,103 ms por quadro na mediana. Criar a seleção, copiar e desfazer ainda passam pelo editor nativo. O primeiro quadro do editor isolado passou de 6,630 para 6,817 ms.
+
+Para repetir os cenários de CPU, execute na raiz do projeto.
+
+```powershell
+cargo test --locked --release -p dbear --bin DBear typing_and_hover -- --ignored --nocapture
+cargo test --locked --release -p sql-editor --test performance -- --ignored --nocapture --test-threads=1
+cargo test --locked --release -p explorer --test navigation hover_and_tessellate -- --ignored --nocapture
+```
+
+### Movimento na janela nativa
+
+Em um ensaio separado no Windows, uma janela de teste do DBear em release exibiu o cenário de 10 mil linhas com os efeitos do modo Hardware legado. Foram enviados 125 movimentos por segundo à janela durante três segundos em cada percurso. O ensaio manteve o mouse físico fora da janela e suprimiu os eventos de saída gerados por essa condição apenas no executável de medição. A CPU corresponde ao tempo de processador consumido pelo processo dividido pelo tempo decorrido, com 100% equivalente a um processador lógico.
+
+| Percurso na árvore | CPU com WGPU antes → depois | Passagens do egui por segundo antes → depois |
+| --- | ---: | ---: |
+| Dentro da mesma linha | 34,97% → 3,65% | 180 → 30 |
+| Avanço de 3 px por movimento | 34,98% → 10,44% | 180 → 57 |
+| Avanço de 19 px por movimento | 37,06% → 12,00% | 180 → 58 |
+
+Os valores de WGPU são de uma comparação por percurso. As passagens são contagens de um segundo no meio de cada percurso e podem incluir vários redesenhos para uma única posição do mouse. Com Glow, a versão nova também ficou perto de 30 passagens por segundo na mesma linha e 60 no percurso rápido. A taxa de referência com Glow variou entre execuções. Esses ensaios medem o processamento da interface, sem medir a apresentação física dos quadros ou o tempo entre a tecla e a exibição do caractere.
+
+### Verificação em hardware legado
+
+Abra o mesmo script e a mesma grade em cada versão. Mova o mouse dentro de uma linha, depois atravesse várias linhas lentamente e por fim rapidamente. Repita com o script inteiro selecionado. Registre a CPU do processo, a taxa do monitor, a escala, o renderizador, os quadros apresentados e o tempo até a tecla aparecer. Clique com o botão direito durante o movimento, confira o objeto do menu e teste a roda do mouse, seleção de texto, digitação e desfazer. Faça a comparação com os mesmos dados e a mesma resolução.
+
+## Primeira rodada de otimizações
 
 | Área | Custo encontrado | Mudança |
 | --- | --- | --- |

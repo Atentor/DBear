@@ -330,6 +330,8 @@ pub enum Dialog {
 
 pub struct App {
     pub(crate) ctx: egui::Context,
+    /// Visible tree row and scroll area, in window pixels, for native pointer events.
+    pub(crate) tree_hover: std::rc::Rc<std::cell::Cell<Option<TreeHover>>>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) updater: Option<update::Updater>,
     pub(crate) logo: crate::brand::Logo,
@@ -358,6 +360,22 @@ pub struct App {
     pub(crate) settings_writer: Option<fn(&Settings) -> std::io::Result<()>>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TreeHover {
+    pub row: egui::Rect,
+    pub area: egui::Rect,
+}
+
+impl TreeHover {
+    pub fn in_pixels(self, scale: f32) -> Self {
+        let pixels = |r: egui::Rect| egui::Rect::from_min_max(r.min * scale, r.max * scale);
+        Self {
+            row: pixels(self.row),
+            area: pixels(self.area),
+        }
+    }
+}
+
 impl App {
     pub fn new(ctx: &egui::Context, settings: std::io::Result<Settings>) -> Self {
         let notice = settings
@@ -384,6 +402,7 @@ impl App {
             .collect();
         Self {
             ctx: ctx.clone(),
+            tree_hover: Default::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             updater: update::Updater::for_release(),
             logo: crate::brand::Logo::new(ctx),

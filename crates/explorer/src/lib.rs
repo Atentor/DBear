@@ -2,7 +2,7 @@
 
 use database::{Catalog, CatalogScope, Engine, ObjectKind};
 use egui::Id;
-use egui::{Align2, FontId, Rect, Response, Sense, Ui, vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Response, Sense, Ui, vec2};
 use std::collections::HashSet;
 use std::time::Duration;
 use theme::Icon;
@@ -38,6 +38,7 @@ pub struct Tree {
     dialect: Dialect,
     toggled: HashSet<u64>,
     selected: Option<Id>,
+    hovered_row: Option<Rect>,
     action: Option<Action>,
     scope: u64,
     projection: Option<Projection>,
@@ -111,56 +112,102 @@ fn group(kind: ObjectKind) -> (&'static str, Icon) {
     }
 }
 
-fn row(
-    ui: &mut Ui,
-    depth: usize,
-    expanded: Option<bool>,
-    icon: Icon,
-    label: &str,
-    suffix: &str,
-) -> Response {
-    let p = palette(ui);
-    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-    if !ui.is_rect_visible(r) {
-        return resp;
-    }
-    if resp.hovered() || resp.has_focus() {
-        ui.painter().rect_filled(r, 5, p.hover);
-    }
-    let at = r.left_center() + vec2(9. + depth as f32 * 13., 0.);
-    if let Some(open) = expanded {
-        glyph(
-            ui,
-            at,
-            if open {
-                Icon::ChevronDown
-            } else {
-                Icon::ChevronRight
-            },
-            13.,
-            p.muted,
-        );
-    }
-    let c = match icon {
-        Icon::KeyRound => p.warning,
-        Icon::Database | Icon::Layers | Icon::Table2 | Icon::Eye | Icon::SquareFunction => p.accent,
-        _ => p.muted,
-    };
-    glyph(ui, at + vec2(16., 0.), icon, 14., c);
-    let max_width = if suffix.is_empty() {
-        0.
+// A distinct scissor per label/suffix breaks batching, even if no pixels
+// would be clipped. Keep the scroll area's clip for text that already fits.
+fn row_text(
+    ui: &Ui,
+    clip: Rect,
+    pos: Pos2,
+    anchor: Align2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+) -> Rect {
+    let galley = ui.painter().layout_no_wrap(text.into(), font, color);
+    let rect = anchor.anchor_size(pos, galley.size());
+    if clip.contains_rect(galley.mesh_bounds.translate(rect.min.to_vec2())) {
+        ui.painter().galley(rect.min, galley, color);
     } else {
-        r.width() * 0.28
-    };
-    let suffix_width = if suffix.is_empty() {
-        0.
-    } else {
-        ui.painter()
-            .with_clip_rect(ui.clip_rect().intersect(Rect::from_min_max(
-                r.right_top() - vec2(max_width, 0.),
-                r.right_bottom(),
-            )))
-            .text(
+        ui.painter_at(clip).galley(rect.min, galley, color);
+    }
+    rect
+}
+
+fn tooltip_ready(ui: &Ui, resp: &Response) -> bool {
+    if !resp.hovered() {
+        return false;
+    }
+    // egui normally asks for consecutive frames to check pointer velocity.
+    // Our hints contain only text, so wake once at the tooltip deadline.
+    let style = &ui.style().interaction;
+    if style.show_tooltips_only_when_still
+        && ui.input(|i| i.pointer.is_moving())
+        && !resp.is_tooltip_open()
+    {
+        ui.ctx().request_repaint_after_secs(style.tooltip_delay);
+        return false;
+    }
+    true
+}
+
+impl Tree {
+    fn row(
+        &mut self,
+        ui: &mut Ui,
+        depth: usize,
+        expanded: Option<bool>,
+        icon: Icon,
+        label: &str,
+        suffix: &str,
+    ) -> Response {
+        let p = palette(ui);
+        let (r, resp) =
+            ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+        if !ui.is_rect_visible(r) {
+            return resp;
+        }
+        if let Some(pos) = resp.hover_pos() {
+            let visible = r.intersect(ui.clip_rect());
+            if visible.contains(pos) {
+                self.hovered_row = Some(visible);
+            }
+        }
+        if resp.hovered() || resp.has_focus() {
+            ui.painter().rect_filled(r, 5, p.hover);
+        }
+        let at = r.left_center() + vec2(9. + depth as f32 * 13., 0.);
+        if let Some(open) = expanded {
+            glyph(
+                ui,
+                at,
+                if open {
+                    Icon::ChevronDown
+                } else {
+                    Icon::ChevronRight
+                },
+                13.,
+                p.muted,
+            );
+        }
+        let c = match icon {
+            Icon::KeyRound => p.warning,
+            Icon::Database | Icon::Layers | Icon::Table2 | Icon::Eye | Icon::SquareFunction => {
+                p.accent
+            }
+            _ => p.muted,
+        };
+        glyph(ui, at + vec2(16., 0.), icon, 14., c);
+        let max_width = if suffix.is_empty() {
+            0.
+        } else {
+            r.width() * 0.28
+        };
+        let suffix_width = if suffix.is_empty() {
+            0.
+        } else {
+            row_text(
+                ui,
+                Rect::from_min_max(r.right_top() - vec2(max_width, 0.), r.right_bottom()),
                 r.right_center() - vec2(6., 0.),
                 Align2::RIGHT_CENTER,
                 suffix,
@@ -168,15 +215,11 @@ fn row(
                 p.muted,
             )
             .width()
-    };
-    let right = r.right() - (suffix_width + 12.).min(max_width + 4.);
-    let label_rect = ui
-        .painter()
-        .with_clip_rect(
-            ui.clip_rect()
-                .intersect(Rect::from_min_max(r.min, egui::pos2(right, r.max.y))),
-        )
-        .text(
+        };
+        let right = r.right() - (suffix_width + 12.).min(max_width + 4.);
+        let label_rect = row_text(
+            ui,
+            Rect::from_min_max(r.min, egui::pos2(right, r.max.y)),
             at + vec2(28., 0.),
             Align2::LEFT_CENTER,
             label,
@@ -187,16 +230,21 @@ fn row(
             },
             p.text,
         );
-    if label_rect.right() > right || suffix_width > max_width {
-        resp.on_hover_ui(|ui| {
-            ui.label(format!("{label}  {suffix}"));
-        })
-    } else {
-        resp
+        if (label_rect.right() > right || suffix_width > max_width) && tooltip_ready(ui, &resp) {
+            resp.on_hover_ui(|ui| {
+                ui.label(format!("{label}  {suffix}"));
+            })
+        } else {
+            resp
+        }
     }
-}
 
-impl Tree {
+    /// Visible bounds of the highlighted row under the pointer in the latest
+    /// `show` pass. Keyboard focus alone doesn't mark a row as hovered.
+    pub fn hovered_row(&self) -> Option<Rect> {
+        self.hovered_row
+    }
+
     /// Only explicit changes to the default expansion survive a restart.
     /// Search results can temporarily open other branches.
     pub fn expansion(&self) -> &HashSet<u64> {
@@ -223,6 +271,7 @@ impl Tree {
     /// Call after merging, replacing or dropping the connection's catalog.
     /// Expanded IDs and the active search survive a refresh.
     pub fn invalidate_catalog(&mut self) {
+        self.hovered_row = None;
         self.projection = None;
         self.menu_request = None;
         self.visible_request = None;
@@ -298,6 +347,7 @@ impl Tree {
         catalog: &Catalog,
         filter: &str,
     ) -> Option<Action> {
+        self.hovered_row = None;
         self.dialect = catalog.into();
         self.scope = ui.scope_id().value();
         let previous_menu = self.menu_request.take();
@@ -362,7 +412,7 @@ impl Tree {
             Row::Database { open, multiple } => {
                 let db = view.database.as_str();
                 let key = Id::unique("server").with(("db", db));
-                let resp = row(
+                let resp = self.row(
                     ui,
                     2,
                     Some(open),
@@ -377,16 +427,18 @@ impl Tree {
             }
             Row::Other(i) => {
                 let name = &catalog.databases[i];
-                let resp = row(ui, 2, None, Icon::Database, name, "Abrir")
-                    .on_hover_text("Abrir uma conexão com este banco de dados");
+                let resp = self.row(ui, 2, None, Icon::Database, name, "Abrir");
                 if resp.clicked() {
                     self.action = Some(Action::OpenDatabase(name.clone()));
+                }
+                if tooltip_ready(ui, &resp) {
+                    resp.on_hover_text("Abrir uma conexão com este banco de dados");
                 }
             }
             Row::Schema(i, open) => {
                 let name = &catalog.schemas[i].name;
                 let key = projection::schema_key(name);
-                let resp = row(ui, 4, Some(open), Icon::Layers, name, "");
+                let resp = self.row(ui, 4, Some(open), Icon::Layers, name, "");
                 self.context(&resp, key, Target::Schema(name), catalog);
                 if resp.clicked() && !resp.double_clicked() && !searching {
                     self.toggle(key);
@@ -403,7 +455,7 @@ impl Tree {
                 } else {
                     Icon::Folder
                 };
-                let resp = row(ui, folder.depth, Some(folder.open), icon, group.label, "");
+                let resp = self.row(ui, folder.depth, Some(folder.open), icon, group.label, "");
                 self.context(&resp, folder.key, Target::Folder(group), catalog);
                 if resp.clicked() && !resp.double_clicked() {
                     let chevron_right = resp.rect.left() + 18. + folder.depth as f32 * 13.;
@@ -417,7 +469,7 @@ impl Tree {
                         self.toggle(folder.key);
                     }
                 }
-                if sessions {
+                if sessions && tooltip_ready(ui, &resp) {
                     resp.on_hover_text("Abrir o gerenciador de sessões.");
                 }
             }
@@ -430,14 +482,16 @@ impl Tree {
                 } else {
                     Icon::Braces
                 };
-                let resp = row(ui, folder.depth + 1, None, icon, item, "");
+                let resp = self.row(ui, folder.depth + 1, None, icon, item, "");
                 self.context(
                     &resp,
                     folder.key.with(item),
                     Target::Item(group, item),
                     catalog,
                 );
-                resp.on_hover_text("Duplo clique para abrir  ·  Ctrl+C para copiar");
+                if tooltip_ready(ui, &resp) {
+                    resp.on_hover_text("Duplo clique para abrir  ·  Ctrl+C para copiar");
+                }
             }
             Row::Object(at, open) => {
                 let (schema, obj) = at.get(catalog);
@@ -450,7 +504,7 @@ impl Tree {
                     );
                     ui.painter().rect_filled(r, 3, palette(ui).tint);
                 }
-                let resp = row(
+                let resp = self.row(
                     ui,
                     6,
                     expandable.then_some(open),
@@ -462,7 +516,9 @@ impl Tree {
                 if expandable && resp.clicked() && !resp.double_clicked() {
                     self.toggle(key);
                 }
-                resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
+                if tooltip_ready(ui, &resp) {
+                    resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
+                }
             }
             Row::Column(at, index) => {
                 let (schema, obj) = at.get(catalog);
@@ -473,16 +529,18 @@ impl Tree {
                 } else {
                     Icon::Columns2
                 };
-                let resp = row(ui, 8, None, icon, &col.name, &col.data_type);
+                let resp = self.row(ui, 8, None, icon, &col.name, &col.data_type);
                 self.context(&resp, key, Target::Column(schema, obj, col), catalog);
-                resp.on_hover_ui(|ui| {
-                    ui.label(format!(
-                        "{}  ·  {}{}\nDuplo clique para abrir a coluna",
-                        col.data_type,
-                        if col.nullable { "NULL" } else { "NOT NULL" },
-                        if col.primary_key { "  ·  PK" } else { "" }
-                    ));
-                });
+                if tooltip_ready(ui, &resp) {
+                    resp.on_hover_ui(|ui| {
+                        ui.label(format!(
+                            "{}  ·  {}{}\nDuplo clique para abrir a coluna",
+                            col.data_type,
+                            if col.nullable { "NULL" } else { "NOT NULL" },
+                            if col.primary_key { "  ·  PK" } else { "" }
+                        ));
+                    });
+                }
             }
             Row::Loading(_)
             | Row::PendingSection(_)
@@ -493,7 +551,7 @@ impl Tree {
                     Row::PendingGroup(..) => 6,
                     _ => 7,
                 };
-                row(
+                self.row(
                     ui,
                     depth,
                     None,
@@ -504,7 +562,7 @@ impl Tree {
             }
             Row::Empty(depth, kind) => {
                 let icon = kind.map_or(Icon::ListOrdered, |k| group(k).1);
-                row(ui, depth, None, icon, "Nenhum item", "");
+                self.row(ui, depth, None, icon, "Nenhum item", "");
             }
             Row::NoMatches => {
                 ui.colored_label(palette(ui).muted, "Nenhum objeto encontrado");

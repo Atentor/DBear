@@ -366,17 +366,26 @@ impl DataGrid {
                     if popup_open || cell.secondary_clicked() {
                         cell.context_menu(|ui| self.cell_menu(ui, set, target));
                     }
-                    let painter = ui.painter_at(clipped);
                     let changed = self.changes.changed(set, source, col);
                     let in_range = self.in_range(row, col);
-                    if deleted {
-                        painter.rect_filled(rect, 0, p.danger.gamma_multiply(0.14));
+                    let fill = if deleted {
+                        Some(p.danger.gamma_multiply(0.14))
                     } else if changed && !added {
-                        painter.rect_filled(rect, 0, p.warning.gamma_multiply(0.15));
+                        Some(p.warning.gamma_multiply(0.15))
                     } else if added || in_range {
-                        painter.rect_filled(rect, 0, p.tint);
+                        Some(p.tint)
                     } else if cell.hovered() {
-                        painter.rect_filled(rect, 0, p.hover);
+                        Some(p.hover)
+                    } else {
+                        None
+                    };
+                    // A different clip per cell prevents batching the visible rows.
+                    // Keep exact edges for decorations and the column behind the gutter.
+                    let local = (fill.is_some() || rect.left() < content.left())
+                        .then(|| ui.painter_at(clipped));
+                    let painter = local.as_ref().unwrap_or(&painter);
+                    if let Some(fill) = fill {
+                        painter.rect_filled(rect, 0, fill);
                     }
                     if in_range && (changed || added || deleted) {
                         painter.rect_filled(rect, 0, p.accent.gamma_multiply(0.14));
@@ -400,7 +409,7 @@ impl DataGrid {
                         continue;
                     }
                     if self.changes.default_value(source, col) {
-                        draw_text(&painter, rect, "DEFAULT", FontId::monospace(11.), p.muted);
+                        draw_text(painter, rect, "DEFAULT", FontId::monospace(11.), p.muted);
                     } else if boolean && matches!(value, Some("t" | "f" | "true" | "false")) {
                         let checked = matches!(value, Some("t" | "true"));
                         let at = rect.left_center() + vec2(15., 0.);
@@ -416,14 +425,14 @@ impl DataGrid {
                             if checked { p.accent } else { p.muted },
                         );
                         draw_text(
-                            &painter,
+                            painter,
                             rect.with_min_x(rect.left() + 19.),
                             if checked { "true" } else { "false" },
                             FontId::proportional(13.),
                             p.text,
                         );
                     } else if let Some(text) = value {
-                        draw_text(&painter, rect, text, FontId::proportional(13.0), p.text);
+                        draw_text(painter, rect, text, FontId::proportional(13.0), p.text);
                     } else {
                         let label =
                             painter.layout_no_wrap("NULL".into(), FontId::monospace(11.0), p.muted);
@@ -825,11 +834,17 @@ fn draw_text(painter: &Painter, rect: Rect, text: &str, font: FontId, color: Col
     // egui's GalleyCache keys on the preview, wrapping, font and scale.
     // Keeping a second persistent galley would bypass font-atlas invalidation.
     let galley = painter.layout_job(job);
-    painter.galley(
-        rect.left_center() + vec2(padding, -galley.size().y / 2.0),
-        galley,
-        color,
-    );
+    let pos = rect.left_center() + vec2(padding, -galley.size().y / 2.0);
+    // Fallback glyphs can exceed their line box. Include pixel snapping.
+    let ink = galley
+        .mesh_bounds
+        .translate(pos.to_vec2())
+        .expand(0.5 / galley.pixels_per_point);
+    if rect.contains_rect(ink) {
+        painter.galley(pos, galley, color);
+    } else {
+        painter.with_clip_rect(rect).galley(pos, galley, color);
+    }
 }
 
 fn type_icon(ty: &str) -> Icon {
@@ -1143,6 +1158,62 @@ mod tests {
         assert_eq!(grid.selected, Some((1, 0)));
         let commands = frame(&ctx, &mut grid, &set, vec![Event::Copy]);
         assert!(commands.contains(&OutputCommand::CopyText("NULL".into())));
+    }
+
+    #[test]
+    fn visible_cells_batch_but_scrolling_preserves_the_gutter_clip() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let set = ResultSet {
+            columns: (0..8).map(|i| format!("col{i}")).collect(),
+            rows: vec![vec![Some("célula".into()); 8]; 100],
+            ..Default::default()
+        };
+        let mut grid = DataGrid::default();
+        let render = |grid: &mut DataGrid| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(400., 240.))),
+                    ..Default::default()
+                },
+                |ui| grid.show(ui, &set),
+            )
+        };
+        frame(&ctx, &mut grid, &set, vec![]);
+        let mut before = render(&mut grid);
+        let cells = before
+            .shapes
+            .iter()
+            .filter(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "célula"))
+            .count();
+        let meshes = ctx.tessellate(std::mem::take(&mut before.shapes), before.pixels_per_point);
+        assert!(cells >= 30 && meshes.len() < cells / 2);
+        before.drop_without_applying_deltas();
+        frame(
+            &ctx,
+            &mut grid,
+            &set,
+            vec![
+                Event::PointerMoved(pos2(200., 200.)),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(-25., 0.),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..8 {
+            frame(&ctx, &mut grid, &set, vec![]);
+        }
+        let after = render(&mut grid);
+        let first = after.shapes.iter().find(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "célula" && t.pos.x < GUTTER)
+        }).expect("partly hidden first column");
+        assert_eq!(first.clip_rect.left(), GUTTER);
+        assert!(first.clip_rect.top() >= HEADER);
+        after.drop_without_applying_deltas();
     }
 
     #[test]

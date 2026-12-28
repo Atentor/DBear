@@ -91,6 +91,173 @@ fn scroll_and_search() {
     }
 }
 
+#[test]
+#[ignore = "release benchmark using a synthetic catalog"]
+fn hover_and_tessellate() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut tree = Tree::default();
+    let mut catalog = catalog(50_000);
+    for obj in &mut catalog.schemas[0].objects {
+        obj.size = Some("16 MB".into());
+    }
+    let mut samples = Vec::new();
+    let mut primitives = 0;
+    for i in 0..520 {
+        let input = RawInput {
+            time: Some(i as f64 / 120.),
+            screen_rect: Some(Rect::from_min_size(Default::default(), vec2(340., 800.))),
+            events: vec![Event::PointerMoved(egui::pos2(
+                150.,
+                20. + (i * 9 % 750) as f32,
+            ))],
+            ..Default::default()
+        };
+        let start = Instant::now();
+        let mut output = ctx.run_ui(input, |ui| {
+            ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .vertical_scroll_offset(450_000.)
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.push_id(1, |ui| {
+                        assert!(tree.show(ui, "db", &catalog, "").is_none());
+                    });
+                });
+        });
+        let meshes = ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
+        let ms = start.elapsed().as_secs_f64() * 1000.;
+        if i >= 20 {
+            samples.push(ms);
+            primitives += meshes.len();
+        }
+        output.drop_without_applying_deltas();
+    }
+    samples.sort_by(f64::total_cmp);
+    println!(
+        "50k tables, mouse movement + tessellation, n=500 p50={:.3} ms p95={:.3} ms primitives/frame={:.1}",
+        samples[249],
+        samples[474],
+        primitives as f64 / samples.len() as f64
+    );
+}
+
+#[test]
+fn hover_batches_rows_and_keeps_clipped_names_readable() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut catalog = catalog(100);
+    for object in &mut catalog.schemas[0].objects {
+        object.size = Some("16 MB".into());
+    }
+    let long = "pedidos_com_um_nome_extremamente_longo_que_nao_cabe";
+    catalog.schemas[0].objects[0].name = long.into();
+    let mut tree = Tree::default();
+    let mut render = |time, events| {
+        ctx.run_ui(
+            RawInput {
+                time: Some(time),
+                events,
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(340., 600.))),
+                ..Default::default()
+            },
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                assert!(tree.show(ui, "db", &catalog, "").is_none());
+            },
+        )
+    };
+    let mut initial = render(0., vec![]);
+    let find = |name: &str| {
+        initial
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let egui::Shape::Text(t) = &shape.shape
+                    && t.galley.text() == name
+                {
+                    return Some((shape.clip_rect, t.pos));
+                }
+                None
+            })
+            .unwrap()
+    };
+    let (clip, pos) = find(long);
+    let (suffix_clip, suffix) = find("16 MB");
+    assert!(clip.right() < suffix.x);
+    assert_eq!(find("pedidos_00002").0, suffix_clip);
+    // Only the long name needs its own clip, even with 20+ sizes on screen.
+    let meshes = ctx.tessellate(
+        std::mem::take(&mut initial.shapes),
+        initial.pixels_per_point,
+    );
+    assert!(meshes.len() <= 4);
+    initial.drop_without_applying_deltas();
+
+    for i in 0..5 {
+        let pointer = pos + vec2(20. + i as f32 * 3., 6.);
+        render(0.01 * (i + 1) as f64, vec![Event::PointerMoved(pointer)])
+            .drop_without_applying_deltas();
+    }
+    // After egui's input passes, the tooltip timer should let the UI sleep.
+    render(0.06, vec![]).drop_without_applying_deltas();
+    let waiting = render(0.07, vec![]);
+    let delay = waiting.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+    assert!(!delay.is_zero() && delay.as_secs_f64() <= 0.5, "{delay:?}");
+    waiting.drop_without_applying_deltas();
+    render(0.65, vec![]).drop_without_applying_deltas();
+    let hovered = render(0.66, vec![]);
+    for expected in [
+        &format!("{long}  16 MB")[..],
+        "Duplo clique para abrir o objeto  ·  F4 para propriedades",
+    ] {
+        assert!(
+            hovered.shapes.iter().any(|shape| matches!(
+                &shape.shape, egui::Shape::Text(t) if t.galley.text() == expected
+            )),
+            "{expected}"
+        );
+    }
+    hovered.drop_without_applying_deltas();
+    assert!(tree.expansion().is_empty());
+    assert!(tree.request().is_none());
+}
+
+#[test]
+fn hovered_row_is_clipped_and_cleared_on_exit_or_refresh() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let catalog = catalog(5);
+    let mut tree = Tree::default();
+    let clip = Rect::from_min_size(egui::pos2(16., 8.), vec2(240., 200.));
+    let draw = |tree: &mut Tree, event| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(340., 600.))),
+                events: vec![event],
+                ..Default::default()
+            },
+            |ui| {
+                ui.set_clip_rect(clip);
+                ui.spacing_mut().item_spacing.y = 0.;
+                tree.show(ui, "db", &catalog, "");
+            },
+        )
+        .drop_without_applying_deltas();
+        tree.hovered_row()
+    };
+    let first = egui::pos2(90., 15.);
+    draw(&mut tree, Event::PointerMoved(first));
+    let hovered = draw(&mut tree, Event::PointerMoved(first)).unwrap();
+    assert_eq!(hovered, Rect::from_min_size(clip.min, vec2(240., 12.)));
+    assert_eq!(draw(&mut tree, Event::PointerGone), None);
+    let second = egui::pos2(90., 33.);
+    let hovered = draw(&mut tree, Event::PointerMoved(second)).unwrap();
+    assert!(hovered.contains(second) && !hovered.contains(first));
+    tree.invalidate_catalog();
+    assert_eq!(tree.hovered_row(), None);
+}
+
 struct Frame {
     text: Vec<(String, Pos2)>,
     height: f32,

@@ -53,6 +53,41 @@ fn records(rows: std::ops::Range<usize>) -> Vec<Vec<Option<String>>> {
 }
 
 #[test]
+#[ignore = "release CPU benchmark including tessellation, excludes GPU and database"]
+fn grid_mouse_outside() {
+    let set = ResultSet {
+        columns: (0..8).map(|i| format!("campo_{i}")).collect(),
+        rows: records(0..100),
+        ..Default::default()
+    };
+    let mut grid = DataGrid::default();
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let mut frame = |i| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(1038., 300.))),
+            events: vec![Event::PointerMoved(pos2(-140., (i % 300) as f32))],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| grid.show(ui, &set));
+        let meshes = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+        out.drop_without_applying_deltas();
+        black_box(meshes.len())
+    };
+    for i in 0..10 {
+        frame(i);
+    }
+    println!("meshes/frame={}", frame(10));
+    measure(
+        |i| {
+            frame(i);
+        },
+        500,
+        "pointer outside grid",
+    );
+}
+
+#[test]
 #[ignore = "release CPU benchmark with egui, excludes GPU and database"]
 fn grid_workload() {
     let mut set = ResultSet {

@@ -309,6 +309,27 @@ pub fn execution_warning(engine: Engine, sql: &str) -> Option<&'static str> {
 
 const UNFILTERED: &str = "O SQL contém um UPDATE ou DELETE sem WHERE. Isso pode alterar ou excluir todas as linhas da tabela.";
 
+/// SQL-standard routine bodies can contain semicolons without dollar quoting.
+/// CASE ... END also occurs within these bodies.
+#[derive(Default)]
+pub(super) struct AtomicBlock {
+    pub depth: usize,
+    begin: bool,
+}
+
+impl AtomicBlock {
+    pub fn consume(&mut self, token: &str) {
+        if (self.begin && token.eq_ignore_ascii_case("atomic"))
+            || (self.depth > 0 && token.eq_ignore_ascii_case("case"))
+        {
+            self.depth += 1;
+        } else if token.eq_ignore_ascii_case("end") {
+            self.depth = self.depth.saturating_sub(1);
+        }
+        self.begin = token.eq_ignore_ascii_case("begin");
+    }
+}
+
 /// Untrimmed byte range of the cursor's command, shared by execution and completion.
 pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Range<usize> {
     if engine == Engine::Oracle {
@@ -317,15 +338,14 @@ pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Rang
     let mut start = 0;
     let mut end = 0;
     let mut parens = 0_usize;
-    let mut block_depth = 0_usize;
-    let mut begin = false;
+    let mut block = AtomicBlock::default();
     let mut statement = Statement::Start;
     for (kind, token) in postgres_tokens(sql) {
         let offset = end;
         end += token.len();
         if kind == Kind::Space
             && parens == 0
-            && block_depth == 0
+            && block.depth == 0
             && let Some((before, after)) = blank_lines(token)
             && !statement.continues(&sql[end..])
         {
@@ -336,30 +356,21 @@ pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Rang
                 return cursor..cursor;
             }
             start = offset + after;
-            begin = false;
+            block = AtomicBlock::default();
             statement = Statement::Start;
             continue;
         }
         if matches!(kind, Kind::Space | Kind::Comment) {
             continue;
         }
-        if parens == 0 && block_depth == 0 {
+        if parens == 0 && block.depth == 0 {
             statement.consume(token);
         }
-        // SQL-standard routine bodies can contain semicolons without
-        // dollar quoting. CASE ... END also occurs within these bodies.
-        if (begin && token.eq_ignore_ascii_case("atomic"))
-            || (block_depth > 0 && token.eq_ignore_ascii_case("case"))
-        {
-            block_depth += 1;
-        } else if token.eq_ignore_ascii_case("end") {
-            block_depth = block_depth.saturating_sub(1);
-        }
-        begin = token.eq_ignore_ascii_case("begin");
+        block.consume(token);
         match token {
             "(" => parens += 1,
             ")" => parens = parens.saturating_sub(1),
-            ";" if parens == 0 && block_depth == 0 => {
+            ";" if parens == 0 && block.depth == 0 => {
                 let after = &sql[end..];
                 if cursor < end
                     || (cursor == end && after.starts_with(char::is_whitespace))

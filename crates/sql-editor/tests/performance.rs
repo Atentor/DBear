@@ -1,15 +1,27 @@
-//! Run with cargo test -p sql-editor --release --test performance -- --ignored --nocapture
-use egui::{Context, Event, RawInput, Rect, vec2};
+//! Run with cargo test -p sql-editor --release --test performance -- --ignored --nocapture --test-threads=1
+use egui::{Context, Event, RawInput, Rect, pos2, vec2};
 use sql_editor::SqlEditor;
 use std::{fmt::Write, time::Instant};
 
 #[test]
 #[ignore = "reproducible CPU benchmark, no graphics driver"]
 fn long_script() {
+    script_frames(10_000);
+}
+
+#[test]
+#[ignore = "reproducible CPU benchmark, no graphics driver"]
+fn regular_scripts() {
+    for lines in [10, 1000] {
+        script_frames(lines);
+    }
+}
+
+fn script_frames(lines: usize) {
     let ctx = Context::default();
     theme::install(&ctx);
     let mut script = String::new();
-    for i in 0..10_000 {
+    for i in 0..lines {
         writeln!(
             script,
             "select a.id, 'ação' from orders a where a.id = {i};"
@@ -40,6 +52,13 @@ fn long_script() {
         frame(&mut editor, vec![]);
     }
     let mut warm: Vec<_> = (0..30).map(|_| frame(&mut editor, vec![])).collect();
+    let move_pointer = |editor: &mut SqlEditor, i: usize| {
+        frame(
+            editor,
+            vec![Event::PointerMoved(pos2(6., 10. + 12. * i as f32))],
+        )
+    };
+    let mut pointer: Vec<_> = (0..30).map(|i| move_pointer(&mut editor, i)).collect();
     let mut typing: Vec<_> = "select 1234567890;"
         .chars()
         .map(|c| frame(&mut editor, vec![Event::Text(c.to_string())]))
@@ -56,12 +75,19 @@ fn long_script() {
             jump.push(frame(&mut editor, vec![]));
         }
     }
-    println!("SQL {bytes} bytes, 10k statements, first {first:.3} ms");
+    editor.restore_selection([0, end]);
+    for _ in 0..3 {
+        frame(&mut editor, vec![]);
+    }
+    let mut selection: Vec<_> = (0..10).map(|i| move_pointer(&mut editor, i)).collect();
+    println!("SQL {bytes} bytes, {lines} statements, first {first:.3} ms");
     println!("post-typing n=10 maximum {settle:.3} ms");
     for (action, times) in [
         ("warm", &mut warm),
+        ("pointer", &mut pointer),
         ("typing", &mut typing),
         ("jump", &mut jump),
+        ("selection", &mut selection),
     ] {
         times.sort_by(f64::total_cmp);
         println!(

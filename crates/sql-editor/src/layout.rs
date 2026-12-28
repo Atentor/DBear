@@ -5,11 +5,14 @@
 //! the complete original text, including all UTF-8 and line endings.
 use crate::{
     PADDING,
-    brackets::Brackets,
+    brackets::{Brackets, Unchanged},
     syntax::{self, Colors},
 };
 use database::Engine;
-use egui::{Galley, Rect, Ui, text::LayoutJob};
+use egui::{
+    Galley, Rect, TextBuffer, Ui,
+    text::{CharIndex, LayoutJob},
+};
 use std::{
     collections::HashMap,
     ops::Range,
@@ -20,28 +23,48 @@ use std::{
 const EXTRA_ROWS: usize = 6;
 const LARGE_BLOCK: usize = 64 * 1024;
 
+mod passive;
 #[cfg(test)]
 mod tests;
 
 struct Line {
     bytes: Range<usize>,
+    first_char: usize,
     chars: usize,
     tabs: bool,
+    rendered: bool,
+    layout: Option<Arc<Galley>>,
+}
+
+fn scan_lines(text: &str, mut start: usize, mut first_char: usize) -> impl Iterator<Item = Line> {
+    text.split('\n').map(move |line| {
+        let row = Line {
+            bytes: start..start + line.len(),
+            first_char,
+            chars: line.chars().count(),
+            tabs: line.contains('\t'),
+            rendered: false,
+            layout: None,
+        };
+        start = row.bytes.end + 1;
+        first_char += row.chars + 1;
+        row
+    })
 }
 
 struct Cached {
-    /// egui drops this tiny layout on atlas, font or DPI changes. Checking
-    /// it also protects tabs that weren't visible during a font reset.
-    probe: Arc<Galley>,
     galley: Arc<Galley>,
     rows: Range<usize>,
     dark: bool,
     colored: bool,
+    passive: Option<passive::Passive>,
 }
 
 pub(super) struct Document {
     job: Arc<LayoutJob>,
     lines: Vec<Line>,
+    /// egui drops this tiny layout on atlas, font or DPI changes.
+    probe: Option<Arc<Galley>>,
     cache: Option<Cached>,
     analysis: Option<Analysis>,
 }
@@ -53,34 +76,84 @@ impl Document {
         engine: Engine,
         text: &str,
     ) -> bool {
-        if cache.as_ref().is_some_and(|doc| doc.job.text == text) {
-            return false;
-        }
-        if cache.is_none() {
+        if let Some(doc) = cache {
+            if doc.job.text == text {
+                return false;
+            }
+            let unchanged = index.update(engine, &doc.job.text, text);
+            doc.update_lines(text, unchanged);
+            doc.job = Arc::new(syntax::plain(text.to_owned(), false));
+            doc.analysis = None;
+            doc.cache = None;
+        } else {
             *index = Brackets::default();
+            index.update(engine, "", text);
+            *cache = Some(Self {
+                job: Arc::new(syntax::plain(text.to_owned(), false)),
+                lines: scan_lines(text, 0, 0).collect(),
+                probe: None,
+                cache: None,
+                analysis: None,
+            });
         }
-        let old = cache.as_ref().map_or("", |doc| doc.job.text.as_str());
-        index.update(engine, old, text);
-        let mut start = 0;
-        let lines = text
-            .split('\n')
-            .map(|line| {
-                let bytes = start..start + line.len();
-                start = bytes.end + 1;
-                Line {
-                    bytes,
-                    chars: line.chars().count(),
-                    tabs: line.contains('\t'),
-                }
-            })
-            .collect();
-        *cache = Some(Self {
-            job: Arc::new(syntax::plain(text.to_owned(), false)),
-            lines,
-            cache: None,
-            analysis: None,
-        });
         true
+    }
+
+    /// Rescan complete edited lines, retaining the metrics of the others.
+    fn update_lines(&mut self, text: &str, unchanged: Unchanged) {
+        let old_len = self.job.text.len();
+        let first = self
+            .lines
+            .partition_point(|l| l.bytes.end < unchanged.prefix);
+        let stop = self
+            .lines
+            .partition_point(|l| l.bytes.start <= old_len - unchanged.suffix);
+        let tail = self.lines.len() - stop;
+        let start = self.lines[first].bytes.start;
+        let first_char = self.lines[first].first_char;
+        let last = &self.lines[stop - 1];
+        let old_chars = last.first_char + last.chars;
+        let end = text.len() - (old_len - last.bytes.end);
+        self.lines.splice(
+            first..stop,
+            scan_lines(&text[start..end], start, first_char),
+        );
+        let next = self.lines.len() - tail;
+        let last = &self.lines[next - 1];
+        let chars = last.first_char + last.chars;
+        for line in &mut self.lines[next..] {
+            line.bytes.start = text.len() - (old_len - line.bytes.start);
+            line.bytes.end = text.len() - (old_len - line.bytes.end);
+            line.first_char = line.first_char - old_chars + chars;
+        }
+    }
+
+    fn line_at(&self, character: usize) -> &Line {
+        let row = self.lines.partition_point(|l| l.first_char <= character) - 1;
+        &self.lines[row]
+    }
+
+    pub(super) fn matches(&self, text: &str) -> bool {
+        self.job.text == text
+    }
+
+    pub(super) fn cursor_byte(&self, character: usize) -> usize {
+        let line = self.line_at(character);
+        let column = character - line.first_char;
+        if column >= line.chars {
+            return line.bytes.end;
+        }
+        let text = &self.job.text[line.bytes.clone()];
+        line.bytes.start + text.byte_index_from_char_index(CharIndex(column)).0
+    }
+
+    pub(super) fn buffer(&self, text: String, caret: usize) -> Buffer {
+        let line = self.line_at(caret);
+        Buffer {
+            text,
+            byte: line.bytes.start,
+            character: line.first_char,
+        }
     }
 
     pub(super) fn count(&self) -> usize {
@@ -96,6 +169,19 @@ impl Document {
     ) -> Arc<Galley> {
         let dark = ui.visuals().dark_mode;
         let probe = ui.fonts_mut(|f| f.layout_job(syntax::plain(" ".into(), dark)));
+        if self
+            .probe
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(old, &probe))
+        {
+            if self.probe.is_some() {
+                for line in &mut self.lines {
+                    line.layout = None;
+                }
+            }
+            self.probe = Some(Arc::clone(&probe));
+            self.cache = None;
+        }
         let pixels = ui.pixels_per_point();
         let height = (probe.size().y * pixels).round() / pixels;
         let len = self.lines.len();
@@ -115,7 +201,6 @@ impl Document {
         let large = scope.len() > LARGE_BLOCK;
         let ready = !large || Analysis::poll(&mut self.analysis, ui, engine, &self.job, &scope);
         if let Some(c) = &self.cache
-            && Arc::ptr_eq(&c.probe, &probe)
             && c.dark == dark
             && c.colored == ready
             && c.rows.start <= visible.start
@@ -131,7 +216,7 @@ impl Document {
         let mut blank = HashMap::new();
         let galleys: Vec<_> = ui.fonts_mut(|fonts| {
             self.lines
-                .iter()
+                .iter_mut()
                 .enumerate()
                 .map(|(row, line)| {
                     if rows.contains(&row) {
@@ -142,31 +227,110 @@ impl Document {
                         } else {
                             syntax::plain(self.job.text[line.bytes.clone()].into(), dark)
                         };
-                        fonts.layout_job(job)
-                    } else if line.tabs {
-                        // Tab stops must retain their original columns.
-                        let spaces = self.job.text[line.bytes.clone()]
-                            .chars()
-                            .map(|c| if c == '\t' { c } else { ' ' })
-                            .collect();
-                        fonts.layout_job(syntax::plain(spaces, dark))
-                    } else {
-                        Arc::clone(blank.entry(line.chars).or_insert_with(|| {
-                            fonts.layout_job(syntax::plain(" ".repeat(line.chars), dark))
-                        }))
+                        // The font cache can evict a line between keystrokes.
+                        // Compare complete jobs: changing an alias or opening
+                        // a quote can recolor lines with unchanged text.
+                        if line.layout.as_ref().is_none_or(|g| *g.job != job) {
+                            line.layout = Some(fonts.layout_job(job));
+                        }
+                        line.rendered = true;
+                    } else if line.rendered || line.layout.is_none() {
+                        let metrics = if line.tabs {
+                            // Tab stops must retain their original columns.
+                            let spaces = self.job.text[line.bytes.clone()]
+                                .chars()
+                                .map(|c| if c == '\t' { c } else { ' ' })
+                                .collect();
+                            fonts.layout_job(syntax::plain(spaces, dark))
+                        } else {
+                            Arc::clone(blank.entry(line.chars).or_insert_with(|| {
+                                fonts.layout_job(syntax::plain(" ".repeat(line.chars), dark))
+                            }))
+                        };
+                        line.layout = Some(metrics);
+                        line.rendered = false;
                     }
+                    Arc::clone(line.layout.as_ref().unwrap())
                 })
                 .collect()
         });
         let galley = Arc::new(Galley::concat(Arc::clone(&self.job), &galleys, pixels));
         self.cache = Some(Cached {
-            probe,
             galley: Arc::clone(&galley),
             dark,
             rows,
             colored: ready,
+            passive: None,
         });
         galley
+    }
+}
+
+/// egui's String buffer scans from byte zero for both ends of a deletion
+/// (even an empty selection) and again for the insertion. Start at the
+/// caret's line instead and follow consecutive mutations within one pass.
+pub(super) struct Buffer {
+    pub text: String,
+    byte: usize,
+    character: usize,
+}
+
+impl Buffer {
+    fn byte_at(&self, at: CharIndex) -> usize {
+        if at.0 >= self.character {
+            self.byte
+                + (&self.text[self.byte..])
+                    .byte_index_from_char_index(CharIndex(at.0 - self.character))
+                    .0
+        } else if at.0 < self.character / 2 {
+            self.text.byte_index_from_char_index(at).0
+        } else {
+            self.text[..self.byte]
+                .char_indices()
+                .rev()
+                .nth(self.character - at.0 - 1)
+                .unwrap()
+                .0
+        }
+    }
+}
+
+impl TextBuffer for Buffer {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn insert_text(&mut self, text: &str, at: CharIndex) -> usize {
+        let byte = self.byte_at(at);
+        let count = text.chars().count();
+        self.text.insert_str(byte, text);
+        self.byte = byte + text.len();
+        self.character = at.0 + count;
+        count
+    }
+
+    fn delete_char_range(&mut self, range: Range<CharIndex>) {
+        if range.is_empty() {
+            return;
+        }
+        let start = self.byte_at(range.start);
+        let end = self.byte_at(range.end);
+        self.text.replace_range(start..end, "");
+        self.byte = start;
+        self.character = range.start.0;
+    }
+
+    fn replace_with(&mut self, text: &str) {
+        text.clone_into(&mut self.text);
+        self.byte = 0;
+        self.character = 0;
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
     }
 }
 

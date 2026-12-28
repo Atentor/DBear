@@ -138,15 +138,7 @@ impl SqlEditor {
             refresh = true;
         }
         if refresh {
-            self.completion = Completion::suggest_with(
-                self.engine,
-                self.oracle_legacy,
-                &self.text,
-                self.cursor_byte(),
-                catalog,
-                keys.manual || keys.resumed.unwrap_or(false),
-                &mut self.demand,
-            );
+            self.completion = self.suggest(catalog, keys.manual || keys.resumed.unwrap_or(false));
         }
         let Some(list) = &mut self.completion else {
             return;
@@ -176,6 +168,30 @@ impl SqlEditor {
         }
     }
 
+    fn suggest(&mut self, catalog: Option<&Catalog>, manual: bool) -> Option<Completion> {
+        // A middle-click paste can update the text after the last layout.
+        let (start, cursor) = if let Some(doc) = &self.highlighted
+            && doc.matches(&self.text)
+        {
+            let cursor = doc.cursor_byte(self.selection.primary.index.0);
+            (self.brackets.completion_start(self.engine, cursor), cursor)
+        } else {
+            (0, self.cursor_byte())
+        };
+        let mut list = Completion::suggest_with(
+            self.engine,
+            self.oracle_legacy,
+            &self.text[start..],
+            cursor - start,
+            catalog,
+            manual,
+            &mut self.demand,
+        )?;
+        list.replace.start += start;
+        list.replace.end += start;
+        Some(list)
+    }
+
     fn accept(&mut self, ui: &Ui, out: TextEditOutput, catalog: Option<&Catalog>) {
         let list = self.completion.take().unwrap();
         self.demand.dismiss_completion();
@@ -199,15 +215,7 @@ impl SqlEditor {
         state.store(ui.ctx(), self.id);
         self.reveal_cursor = true;
         if item.insert.ends_with('.') {
-            self.completion = Completion::suggest_with(
-                self.engine,
-                self.oracle_legacy,
-                &self.text,
-                end,
-                catalog,
-                false,
-                &mut self.demand,
-            );
+            self.completion = self.suggest(catalog, false);
         }
         ui.ctx().request_discard("layout after SQL completion");
     }

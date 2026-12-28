@@ -221,13 +221,24 @@ impl SqlEditor {
             .auto_shrink([false, false])
             .animated(false)
             .show_viewport(&mut child, |ui, viewport| {
-                let galley = self.highlighted.as_mut().unwrap().layout(
-                    ui,
-                    self.engine,
-                    &self.brackets,
-                    viewport,
+                let doc = self.highlighted.as_mut().unwrap();
+                let galley = doc.layout(ui, self.engine, &self.brackets, viewport);
+                if !input.scroll
+                    && let Some(out) = doc.passive_view(ui, self.id, viewport, self.selection)
+                {
+                    return out;
+                }
+                let width = viewport.width().max(galley.size().x + 2.0 * PADDING as f32);
+                let mut initial = Some(galley);
+                let mut buffer = self.highlighted.as_ref().unwrap().buffer(
+                    std::mem::take(&mut self.text),
+                    self.selection.primary.index.0,
                 );
                 let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, _: f32| {
+                    // The first layout precedes event processing.
+                    if let Some(galley) = initial.take() {
+                        return galley;
+                    }
                     // TextEdit can apply multiple mutations in one pass,
                     // even returning to its initial text after an undo.
                     Document::sync(
@@ -243,8 +254,7 @@ impl SqlEditor {
                         viewport,
                     )
                 };
-                let width = viewport.width().max(galley.size().x + 2.0 * PADDING as f32);
-                let out = TextEdit::multiline(&mut self.text)
+                let out = TextEdit::multiline(&mut buffer)
                     .id(self.id)
                     .code_editor()
                     .font(theme::script_font())
@@ -255,6 +265,11 @@ impl SqlEditor {
                     .min_size(vec2(width, viewport.height()))
                     .layouter(&mut layouter)
                     .show(ui);
+                self.text = buffer.text;
+                self.highlighted
+                    .as_mut()
+                    .unwrap()
+                    .remember_view(ui, viewport, &out);
                 if input.scroll {
                     ui.scroll_to_rect(popup::anchor(&out, self.selection), None);
                 }

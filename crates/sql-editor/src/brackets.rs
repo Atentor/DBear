@@ -16,13 +16,48 @@ pub(super) struct Brackets(Vec<Bracket>, Vec<Boundary>);
 
 /// Immediately after a top-level semicolon, the lexer has no pending
 /// string, comment, escape continuation, parenthesis or bracket stack.
-/// These are coloring boundaries only. Execution uses its own dialect rules.
+/// PostgreSQL also excludes BEGIN ATOMIC blocks, allowing completion to start
+/// from a known boundary. Execution always uses its own dialect rules.
 #[derive(Default, Clone, Copy)]
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct Boundary {
     byte: usize,
     character: usize,
     entries: usize,
+}
+
+/// Unchanged bytes at either end of an edit. Compare whole blocks before
+/// looking for the first unequal byte. The split may be inside a UTF-8 code
+/// point, so callers must round outwards to a line or lexer boundary.
+pub(super) struct Unchanged {
+    pub prefix: usize,
+    pub suffix: usize,
+}
+
+impl Unchanged {
+    fn between(old: &str, new: &str) -> Self {
+        const BLOCK: usize = 1024;
+        let (a, b) = (old.as_bytes(), new.as_bytes());
+        let common = a.len().min(b.len());
+        let mut prefix = 0;
+        while prefix + BLOCK <= common && a[prefix..prefix + BLOCK] == b[prefix..prefix + BLOCK] {
+            prefix += BLOCK;
+        }
+        while prefix < common && a[prefix] == b[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix + BLOCK <= common - prefix
+            && a[a.len() - suffix - BLOCK..a.len() - suffix]
+                == b[b.len() - suffix - BLOCK..b.len() - suffix]
+        {
+            suffix += BLOCK;
+        }
+        while suffix < common - prefix && a[a.len() - suffix - 1] == b[b.len() - suffix - 1] {
+            suffix += 1;
+        }
+        Self { prefix, suffix }
+    }
 }
 
 impl Brackets {
@@ -43,30 +78,35 @@ impl Brackets {
         self.1[..first].last().map_or(0, |b| b.byte)..self.1.get(last).map_or(len, |b| b.byte)
     }
 
-    pub(super) fn update(&mut self, engine: database::Engine, old: &str, text: &str) {
-        let prefix = old
-            .bytes()
-            .zip(text.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suffix = old.as_bytes()[prefix..]
-            .iter()
-            .rev()
-            .zip(text.as_bytes()[prefix..].iter().rev())
-            .take_while(|(a, b)| a == b)
-            .count();
+    pub(super) fn completion_start(&self, engine: database::Engine, cursor: usize) -> usize {
+        // PL/SQL blocks can contain ordinary semicolons up to an isolated slash.
+        if engine == database::Engine::Oracle {
+            return 0;
+        }
+        let first = self.1.partition_point(|b| b.byte < cursor);
+        self.1[..first].last().map_or(0, |b| b.byte)
+    }
+
+    pub(super) fn update(&mut self, engine: database::Engine, old: &str, text: &str) -> Unchanged {
+        let Unchanged { prefix, suffix } = Unchanged::between(old, text);
         let first = self.1.partition_point(|b| b.byte <= prefix);
         let start = self.1[..first].last().copied().unwrap_or_default();
         let mut entries: Vec<Bracket> = Vec::new();
         let mut boundaries = Vec::new();
         let mut stack = Vec::new();
         let mut depth = 0usize;
+        let mut block = sql::AtomicBlock::default();
         let mut current = start;
         let mut resume = None;
         for (kind, token) in sql::tokens(engine, &text[start.byte..]) {
             let at = current.character;
             current.byte += token.len();
             current.character += token.chars().count();
+            if engine == database::Engine::PostgreSql
+                && !matches!(kind, Kind::Comment | Kind::Space)
+            {
+                block.consume(token);
+            }
             if kind != Kind::Symbol {
                 continue;
             }
@@ -87,7 +127,7 @@ impl Brackets {
                 }
                 ";" => {
                     stack.clear();
-                    if depth == 0 {
+                    if depth == 0 && block.depth == 0 {
                         current.entries = start.entries + entries.len();
                         boundaries.push(current);
                         // Reuse a suffix only when both lexers agree at its
@@ -128,6 +168,7 @@ impl Brackets {
         };
         self.0.splice(start.entries..end, entries);
         self.1.splice(first..stop, boundaries);
+        Unchanged { prefix, suffix }
     }
 
     pub(super) fn adjacent(&self, cursor: usize) -> Option<(usize, Option<usize>)> {

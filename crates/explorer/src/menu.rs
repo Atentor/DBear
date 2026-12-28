@@ -1188,8 +1188,13 @@ impl Tree {
             self.action = Some(Action::Select);
             resp.request_focus();
         }
+        // Both pointer buttons select the row before opening its menu.
+        // Only that row can own a popup or receive keyboard commands.
+        if self.selected != Some(key) {
+            return;
+        }
         let popup = egui::Popup::context_menu(resp).id(Id::unique((self.scope, key)));
-        if resp.has_focus() && self.selected == Some(key) && !popup.is_open() {
+        if resp.has_focus() && !popup.is_open() {
             let shortcut = resp.ctx.input(|i| {
                 if i.key_pressed(Key::F4) {
                     Some("F4")

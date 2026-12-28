@@ -288,6 +288,7 @@ impl App {
     }
 
     pub fn shell(&mut self, ui: &mut Ui) {
+        self.tree_hover.set(None);
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         Panel::bottom("status")
@@ -388,6 +389,14 @@ impl App {
             });
         self.grid_request();
         self.dialogs(ui.ctx());
+        if self.tree_hover.get().is_some()
+            && (self.dialog.is_some()
+                || egui::Popup::is_any_open(ui.ctx())
+                || ui.memory(|m| m.top_modal_layer().is_some())
+                || ui.input(|i| i.pointer.any_down() || i.smooth_scroll_delta != egui::Vec2::ZERO))
+        {
+            self.tree_hover.set(None);
+        }
     }
 
     fn status(&mut self, ui: &mut Ui) {
@@ -821,15 +830,24 @@ impl App {
                             }
                         });
                         ui.push_id(id, |ui| {
-                            if live.catalog.loaded(&database::CatalogScope::Roots)
-                                && let Some(action) = conn.tree.show(
-                                    ui,
-                                    &live.info.database,
-                                    &live.catalog,
-                                    &self.filter,
-                                )
+                            if !live.catalog.loaded(&database::CatalogScope::Roots) {
+                                return;
+                            }
+                            let top = ui.next_widget_position().y;
+                            if let Some(action) =
+                                conn.tree
+                                    .show(ui, &live.info.database, &live.catalog, &self.filter)
                             {
                                 nav = Some(Nav::Object(id, action));
+                            } else if let Some(row) = conn.tree.hovered_row() {
+                                let area = egui::Rect::from_x_y_ranges(
+                                    row.x_range(),
+                                    top..=ui.next_widget_position().y,
+                                )
+                                .intersect(ui.clip_rect());
+                                self.tree_hover.set(Some(
+                                    TreeHover { row, area }.in_pixels(ui.pixels_per_point()),
+                                ));
                             }
                         });
                     }

@@ -6,7 +6,10 @@ mod designer;
 mod desktop;
 mod diagram;
 mod home;
+#[cfg(test)]
+mod interaction_tests;
 mod model;
+mod native;
 mod object;
 mod provider;
 mod session_monitor;
@@ -37,12 +40,17 @@ fn main() -> eframe::Result {
     };
     let workspace = settings::WorkspaceFile::local().and_then(model::recovery::Workspace::open);
     let layout = workspace.as_ref().map(|w| w.layout()).unwrap_or_default();
-    // eframe's run-and-return loop can be reused after a graphics setup error.
+    // Reuse the same event loop after a graphics setup error.
     // Once an App has been created, never reopen or replay its workspace.
     let startup = std::cell::RefCell::new(Some((preferences, workspace)));
-    let run = |renderer| {
+    let mut events = winit::event_loop::EventLoop::with_user_event().build()?;
+    let mut run = |renderer| {
         let options = eframe::NativeOptions {
             renderer,
+            wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+                surface: eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY,
+                ..Default::default()
+            },
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size(layout.size)
                 .with_min_inner_size([800., 550.])
@@ -52,17 +60,12 @@ fn main() -> eframe::Result {
             persist_window: false,
             ..Default::default()
         };
-        eframe::run_native(
-            "DBear",
-            options,
-            Box::new(|cc| {
-                let (preferences, workspace) =
-                    startup.take().expect("one workspace per application");
-                let mut app = model::App::new(&cc.egui_ctx, preferences);
-                app.resume_workspace(workspace);
-                Ok(Box::new(app))
-            }),
-        )
+        native::run(&mut events, options, |cc| {
+            let (preferences, workspace) = startup.take().expect("one workspace per application");
+            let mut app = model::App::new(&cc.egui_ctx, preferences);
+            app.resume_workspace(workspace);
+            app
+        })
     };
     let result = run(primary);
     if result.is_err() && startup.borrow().is_some() {

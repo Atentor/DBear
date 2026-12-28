@@ -713,6 +713,7 @@ dependencies = [
  "ui",
  "ureq",
  "windows-sys 0.61.2",
+ "winit",
  "winresource",
  "zeroize",
  "zip",
