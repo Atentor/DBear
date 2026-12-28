@@ -63,10 +63,30 @@ enum State {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ArgumentMode {
+    #[default]
+    Literal,
+    Expression,
+    Default,
+    Null,
+}
+
 #[derive(Default)]
 struct Argument {
     value: String,
-    null: bool,
+    mode: ArgumentMode,
+}
+
+impl Argument {
+    fn launch_value(&self) -> ArgumentValue {
+        match self.mode {
+            ArgumentMode::Literal => ArgumentValue::Literal(self.value.clone()),
+            ArgumentMode::Expression => ArgumentValue::Expression(self.value.clone()),
+            ArgumentMode::Default => ArgumentValue::Default,
+            ArgumentMode::Null => ArgumentValue::Null,
+        }
+    }
 }
 
 impl Drop for Argument {
@@ -156,7 +176,14 @@ impl Debugger {
                 .parameters
                 .iter()
                 .filter(|p| p.input)
-                .map(|_| Argument::default())
+                .map(|p| Argument {
+                    mode: if self.engine == Engine::Oracle && p.defaulted {
+                        ArgumentMode::Default
+                    } else {
+                        ArgumentMode::Literal
+                    },
+                    value: String::new(),
+                })
                 .collect();
         }
         self.rollback = true;
@@ -273,12 +300,9 @@ impl Debugger {
             arguments: if self.attach {
                 vec![]
             } else {
-                self.arguments
-                    .iter()
-                    .map(|v| (!v.null).then(|| v.value.clone()))
-                    .collect()
+                self.arguments.iter().map(Argument::launch_value).collect()
             },
-            rollback: !self.attach && self.rollback,
+            rollback: !self.attach && (self.engine == Engine::Oracle || self.rollback),
             attach: self.attach,
             session_id: external_oracle.then(|| self.session_id.trim().to_owned()),
             invocation: if custom && !self.attach {

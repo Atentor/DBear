@@ -62,7 +62,7 @@ Para homologar antes da distribuição automática, envie uma tag com sufixo, co
 
 ## Continuar de onde parou
 
-O DBear verifica a cada cinco segundos se a área de trabalho mudou e salva novamente ao sair, se necessário. Ao reabrir, você volta à aba ativa, inclusive **Início**, com as outras abas na mesma ordem. A janela recupera o tamanho e o estado maximizado. O Explorador lembra o perfil selecionado, o filtro, as pastas expandidas e a largura. O painel de resultados mantém a altura e o estado recolhido de cada aba.
+O DBear verifica a cada cinco segundos se a área de trabalho mudou e salva novamente ao sair, se necessário. Ao reabrir, você volta à aba ativa ou à tela de **Início** se nenhuma aba estava ativa. As abas abertas mantêm a mesma ordem. A janela recupera o tamanho e o estado maximizado. O Explorador lembra o perfil selecionado, o filtro, as pastas expandidas e a largura. O painel de resultados mantém a altura e o estado recolhido de cada aba.
 
 - **Consultas SQL** recuperam o texto, o cursor, a seleção e o caminho do arquivo. Um rascunho continua marcado como alterado. Para gravá-lo no arquivo, pressione **Ctrl + S**. Se o arquivo mudou ou ficou indisponível, use **Ctrl + Shift + S** para guardar uma cópia. Fechar a aba e confirmar **Descartar** remove o rascunho da próxima sessão.
 - **Objetos e Sessões** voltam desconectados. Use **Reconectar** ou **F5** para consultar o servidor. As abas de objetos conferem a identidade no catálogo e recuperam a seção selecionada. Depois de **Exibir todos**, a aba **Dados** volta a carregar em lotes. O gerenciador de sessões lembra a ordenação e o filtro de conexões ociosas.

@@ -55,12 +55,47 @@ impl Worker {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn slow_oracle_cleanup_keeps_ownership_and_blocks_relaunch() {
+    let (commands, mut inbox) = channel();
+    let (tx, events) = mpsc::channel();
+    let ctx = Context::default();
+    let mut debug = Debugger::new(
+        Target {
+            oid: 1,
+            schema: "DBEAR".into(),
+            name: "P".into(),
+            kind: database::ObjectKind::Procedure,
+        },
+        &Profile {
+            engine: Engine::Oracle,
+            ..Default::default()
+        },
+    );
+    debug.worker = Some(Worker { commands, events });
+    debug.state = State::Running;
+    debug.stop();
+    assert!(matches!(inbox.try_recv(), Ok(Command::Stop)));
+    debug.stop_requested = Some(Instant::now() - Duration::from_secs(16));
+    debug.poll(None, &ctx);
+    assert!(debug.worker.is_some() && debug.active());
+    debug.primary();
+    assert_eq!(debug.state, State::Stopping);
+    assert!(inbox.try_recv().is_err());
+    tx.send(Reply::Closed(Ok(()))).unwrap();
+    debug.poll(None, &ctx);
+    assert!(debug.worker.is_none() && !debug.active());
+    assert_eq!(debug.state, State::Finished);
+}
+
 impl Debugger {
     fn active(&self) -> bool {
-        matches!(
-            self.state,
-            State::Running | State::Paused | State::Busy | State::Stopping
-        )
+        self.stop_requested.is_some()
+            || matches!(
+                self.state,
+                State::Running | State::Paused | State::Busy | State::Stopping
+            )
     }
 
     fn poll(&mut self, conn: Option<&Connection>, ctx: &Context) {
@@ -119,9 +154,10 @@ impl Debugger {
         }
         if let Some(at) = self.stop_requested {
             if at.elapsed() > Duration::from_secs(15) {
-                self.worker = None;
-                self.stop_requested = None;
-                self.fail("Não foi possível confirmar a interrupção. Verifique as sessões no banco antes de executar novamente.".into());
+                const WAIT: &str = "Aguardando o banco liberar a sessão de depuração. Você pode usar as outras abas.";
+                if !self.disconnected && !self.messages.iter().any(|s| s == WAIT) {
+                    self.message(WAIT.into());
+                }
             } else {
                 ctx.request_repaint_after(Duration::from_millis(120));
             }

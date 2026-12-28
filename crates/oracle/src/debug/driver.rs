@@ -1,11 +1,10 @@
 use crate::{ClientConfig, Result, dictionary::Dictionary, legacy};
 use database::Profile;
-use oracle::sql_type::{OracleType, ToSql};
-use oracledb::{DB_TYPE_VARCHAR, ToDbValue};
+use oracle::sql_type::{FromSql, OracleType, ToSql};
+use oracledb::{DB_TYPE_NUMBER, DB_TYPE_VARCHAR, FromDbValue, ToDbValue};
 use std::{sync::Arc, time::Duration};
 
-// All PL/SQL blocks use their input binds first and their OUT VARCHAR2s last.
-// User names, watches, parameter values and debugger ids never become SQL.
+// Protocol blocks order input binds before their outputs on both drivers.
 pub(super) enum Db {
     Native(oracledb::Connection),
     Oci(Arc<oracle::Connection>),
@@ -61,7 +60,30 @@ impl Db {
         params: &[Option<&str>],
         out: usize,
     ) -> Result<Vec<Option<String>>> {
-        self.execute(sql, params, out, &DB_TYPE_VARCHAR)
+        // ODPI sizes VARCHAR2 in characters. On a multibyte client a
+        // 32767-character bind exceeds its 32767-byte limit and becomes a CLOB.
+        self.execute(
+            sql,
+            params,
+            out,
+            &DB_TYPE_VARCHAR,
+            &OracleType::Varchar2(4000),
+        )
+    }
+
+    pub fn call_numbers(
+        &self,
+        sql: &str,
+        params: &[Option<&str>],
+        out: usize,
+    ) -> Result<Vec<Option<i32>>> {
+        self.execute(
+            sql,
+            params,
+            out,
+            &DB_TYPE_NUMBER,
+            &OracleType::Number(10, 0),
+        )
     }
 
     // The native driver's default OUT VARCHAR2 buffer is 4000 bytes.
@@ -72,16 +94,26 @@ impl Db {
         params: &[Option<&str>],
         out: usize,
     ) -> Result<Vec<Option<String>>> {
-        self.execute(sql, params, out, &" ".repeat(32767))
+        self.execute(
+            sql,
+            params,
+            out,
+            &" ".repeat(32767),
+            &OracleType::Varchar2(32767),
+        )
     }
 
-    fn execute(
+    fn execute<T>(
         &self,
         sql: &str,
         params: &[Option<&str>],
         out: usize,
         output: &dyn ToDbValue,
-    ) -> Result<Vec<Option<String>>> {
+        oci_output: &OracleType,
+    ) -> Result<Vec<T>>
+    where
+        T: for<'a> FromDbValue<'a> + FromSql,
+    {
         match self {
             Self::Native(c) => {
                 let mut args = params
@@ -94,7 +126,7 @@ impl Db {
             }
             Self::Oci(c) => {
                 let mut args = params.iter().map(|p| p as &dyn ToSql).collect::<Vec<_>>();
-                args.resize(params.len() + out, &OracleType::Varchar2(32767));
+                args.resize(params.len() + out, oci_output);
                 let data = c.execute(sql, &args)?;
                 (1..=out)
                     .map(|i| Ok(data.bind_value(params.len() + i)?))
@@ -103,12 +135,66 @@ impl Db {
         }
     }
 
-    pub fn finish(&self, rollback: bool) -> Result<()> {
+    pub fn call_invocation(
+        &self,
+        sql: &str,
+        binds: &[super::invocation::Bind],
+        out: usize,
+    ) -> Result<Vec<Option<String>>> {
+        use super::invocation::Bind;
         match self {
-            Self::Native(c) if rollback => c.rollback()?,
-            Self::Native(c) => c.commit()?,
-            Self::Oci(c) if rollback => c.rollback()?,
-            Self::Oci(c) => c.commit()?,
+            Self::Native(c) => {
+                let mut args: Vec<&dyn ToDbValue> = binds
+                    .iter()
+                    .map(|b| -> &dyn ToDbValue {
+                        match b {
+                            Bind::Integer(n) => n,
+                            Bind::Float(n) => n,
+                            Bind::Double(n) => n,
+                            Bind::Timestamp(t) => t,
+                            Bind::Text(s) => s,
+                        }
+                    })
+                    .collect();
+                let buffer = " ".repeat(32767);
+                args.resize(binds.len() + out, &buffer);
+                let data = c.execute(sql, &args)?.out_bind_data();
+                (0..out).map(|i| Ok(data.get(i)?)).collect()
+            }
+            Self::Oci(c) => {
+                let mut params = Vec::<Box<dyn ToSql + '_>>::with_capacity(binds.len());
+                for bind in binds {
+                    let param: Box<dyn ToSql + '_> = match bind {
+                        Bind::Integer(n) => Box::new(*n),
+                        Bind::Float(n) => Box::new((n, &OracleType::BinaryFloat)),
+                        Bind::Double(n) => Box::new((n, &OracleType::BinaryDouble)),
+                        Bind::Text(s) => Box::new(s.as_str()),
+                        Bind::Timestamp(t) => Box::new(oracle::sql_type::Timestamp::new(
+                            t.year().into(),
+                            t.month().into(),
+                            t.day().into(),
+                            t.hour().into(),
+                            t.minute().into(),
+                            t.second().into(),
+                            t.nanoseconds(),
+                        )?),
+                    };
+                    params.push(param);
+                }
+                let mut args: Vec<_> = params.iter().map(|p| p.as_ref()).collect();
+                args.resize(binds.len() + out, &OracleType::Varchar2(32767));
+                let stmt = c.execute(sql, &args)?;
+                (1..=out)
+                    .map(|i| Ok(stmt.bind_value(binds.len() + i)?))
+                    .collect()
+            }
+        }
+    }
+
+    pub fn rollback(&self) -> Result<()> {
+        match self {
+            Self::Native(c) => c.rollback()?,
+            Self::Oci(c) => c.rollback()?,
         }
         Ok(())
     }

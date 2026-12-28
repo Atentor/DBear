@@ -227,7 +227,9 @@ fn native_graphics_fallback_creates_one_workspace() {
         .unwrap();
     let mut options = eframe::NativeOptions {
         renderer: Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default().with_active(false),
+        viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
+            .with_active(false),
         persist_window: false,
         ..Default::default()
     };

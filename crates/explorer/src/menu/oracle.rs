@@ -212,7 +212,9 @@ fn object(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject) {
             "",
             Action::Editor {
                 title: format!("Compilar · {}", obj.name),
-                sql: format!("{compile} PLSQL_CODE_TYPE=INTERPRETED REUSE SETTINGS"),
+                sql: format!(
+                    "{compile} PLSQL_CODE_TYPE=INTERPRETED PLSQL_OPTIMIZE_LEVEL=1 REUSE SETTINGS"
+                ),
                 ddl: true,
             },
         );

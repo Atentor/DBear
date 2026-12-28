@@ -1,11 +1,12 @@
 use crate::{Result, catalog::oracle_type, dictionary::Dictionary};
 use database::{
     ObjectKind,
-    debug::{Launch, Parameter, Routine, Source, Target},
-    oracle_sql::{self, Kind},
+    debug::{Parameter, Routine, Source, Target},
 };
 
-fn identifier(raw: &str) -> String {
+use super::invocation::declaration;
+
+pub(super) fn identifier(raw: &str) -> String {
     format!("\"{}\"", raw.replace('"', "\"\""))
 }
 
@@ -36,12 +37,18 @@ pub(super) fn source(
         return Err(format!("Compile {title} com DEBUG em modo INTERPRETED e confira o status VALID. O DBear não recompila objetos automaticamente.").into());
     }
     let mut text = String::new();
-    for row in db.query(
-        "SELECT text FROM sys.all_source WHERE owner=:1 AND name=:2 AND type=:3 ORDER BY line",
+    for (i, row) in db.query(
+        "SELECT line,text FROM sys.all_source WHERE owner=:1 AND name=:2 AND type=:3 ORDER BY line",
         key,
-    )? {
-        let line = row?.get::<Option<String>>(0)?.unwrap_or_default();
-        text.push_str(line.trim_end_matches(['\r', '\n']));
+    )?.enumerate() {
+        let row = row?;
+        let number = row.get::<u32>(0)? as usize;
+        let line = row.get::<Option<String>>(1)?.unwrap_or_default();
+        let line = line.trim_end_matches(['\r', '\n']);
+        if number != i + 1 || line.contains('\n') {
+            return Err(format!("Numeração inconsistente em ALL_SOURCE para {title}, linha {number}.").into());
+        }
+        text.push_str(line);
         text.push('\n');
         if text.len() > 8 * 1024 * 1024 {
             return Err("O código da rotina excede 8 MiB.".into());
@@ -75,10 +82,18 @@ pub(super) fn inspect(db: Dictionary<'_>, target: &Target) -> Result<Routine> {
     let mut parameters = Vec::new();
     let mut custom = matches!(target.kind, PackageBody | Trigger);
     if !custom {
+        let defaulted = if db.major()? >= 11 {
+            "defaulted"
+        } else {
+            "'N'"
+        };
         for row in db.query(
-            "SELECT position,argument_name,data_type,in_out
+            &format!(
+                "SELECT position,argument_name,data_type,in_out,{defaulted}
             FROM sys.all_arguments WHERE owner=:1 AND object_id=TO_NUMBER(:2)
-            AND data_level=0 AND package_name IS NULL ORDER BY position",
+            AND data_level=0 AND package_name IS NULL
+            AND (argument_name IS NOT NULL OR data_type IS NOT NULL) ORDER BY position"
+            ),
             &[&target.schema, &target.oid.to_string()],
         )? {
             let row = row?;
@@ -101,6 +116,7 @@ pub(super) fn inspect(db: Dictionary<'_>, target: &Target) -> Result<Routine> {
                 name,
                 data_type,
                 input: mode.starts_with("IN"),
+                defaulted: mode == "IN" && row.get::<Option<String>>(4)?.as_deref() == Some("Y"),
                 mode,
             });
         }
@@ -127,111 +143,4 @@ pub(super) fn inspect(db: Dictionary<'_>, target: &Target) -> Result<Routine> {
         diagnostic,
         can_attach: true,
     })
-}
-
-// Never interpolate a type name from the catalogue. Complex arguments can
-// still be supplied through the explicit, user-reviewed PL/SQL block.
-fn declaration(ty: &str) -> Option<&'static str> {
-    Some(match ty {
-        "NUMBER" | "INTEGER" | "PLS_INTEGER" | "BINARY_INTEGER" | "FLOAT" => "NUMBER",
-        "BINARY_DOUBLE" => "BINARY_DOUBLE",
-        "BINARY_FLOAT" => "BINARY_FLOAT",
-        "VARCHAR2" | "CHAR" => "VARCHAR2(32767)",
-        "NVARCHAR2" | "NCHAR" => "NVARCHAR2(16383)",
-        "RAW" => "RAW(32767)",
-        "DATE" => "DATE",
-        "TIMESTAMP" => "TIMESTAMP(9)",
-        "BOOLEAN" | "PL/SQL BOOLEAN" => "BOOLEAN",
-        _ => return None,
-    })
-}
-
-pub(super) struct Call {
-    pub sql: String,
-    pub columns: Vec<String>,
-}
-
-pub(super) fn call(target: &Target, routine: &Routine, launch: &Launch) -> Result<Call> {
-    if launch.attach {
-        return Err("A depuração externa não aceita uma chamada local.".into());
-    }
-    if routine.parameters.iter().filter(|p| p.input).count() != launch.arguments.len() {
-        return Err("Confira os valores dos parâmetros da rotina.".into());
-    }
-    if routine.invocation.as_deref() != Some("") {
-        let statements = oracle_sql::checked_statements(&launch.invocation)?;
-        let [block] = statements.as_slice() else {
-            return Err("Informe um único bloco PL/SQL.".into());
-        };
-        let first =
-            oracle_sql::tokens(block).find(|(k, _)| !matches!(k, Kind::Space | Kind::Comment));
-        if !matches!(first,Some((Kind::Word,w)) if w.eq_ignore_ascii_case("BEGIN")||w.eq_ignore_ascii_case("DECLARE"))
-        {
-            return Err("Use um bloco PL/SQL iniciado por BEGIN ou DECLARE.".into());
-        }
-        return Ok(Call {
-            sql: block.to_string(),
-            columns: Vec::new(),
-        });
-    }
-    let mut columns = Vec::new();
-    let mut sql = String::new();
-    let mut result = String::new();
-    let mut out = String::new();
-    let mut args = Vec::new();
-    let mut inputs = launch.arguments.iter();
-    for (i, param) in routine.parameters.iter().enumerate() {
-        let var = format!("v{i}");
-        let datatype = declaration(&param.data_type).ok_or("Tipo Oracle não suportado.")?;
-        sql.push_str(&format!("  {var} {datatype}"));
-        let bind = format!(":arg{i}");
-        if param.input {
-            let value = inputs.next().and_then(|s| s.as_deref());
-            let assign = match datatype {
-                "DATE" => format!("TO_DATE({bind},'YYYY-MM-DD HH24:MI:SS')"),
-                "TIMESTAMP(9)" => format!("TO_TIMESTAMP({bind},'YYYY-MM-DD HH24:MI:SS.FF')"),
-                "BOOLEAN" => {
-                    if value.is_some_and(|s| {
-                        !s.eq_ignore_ascii_case("true") && !s.eq_ignore_ascii_case("false")
-                    }) {
-                        return Err(format!("Use TRUE ou FALSE para {}.", param.name).into());
-                    }
-                    format!("UPPER({bind})='TRUE'")
-                }
-                "RAW(32767)" => format!("HEXTORAW({bind})"),
-                _ => bind,
-            };
-            sql.push_str(&format!(" := {assign}"));
-        }
-        sql.push_str(";\n");
-        if param.mode == "RETURN" {
-            result = format!("{var} := ");
-        } else {
-            args.push(var.clone())
-        }
-        if param.mode != "IN" {
-            columns.push(param.name.clone());
-            let value = match datatype {
-                "BOOLEAN" => format!("CASE WHEN {var} THEN 'TRUE' WHEN NOT {var} THEN 'FALSE' END"),
-                "DATE" => format!("TO_CHAR({var},'YYYY-MM-DD HH24:MI:SS')"),
-                "TIMESTAMP(9)" => format!("TO_CHAR({var},'YYYY-MM-DD HH24:MI:SS.FF9')"),
-                "RAW(32767)" => format!("RAWTOHEX({var})"),
-                _ => var,
-            };
-            out.push_str(&format!("  :out{i} := {value};\n"));
-        }
-    }
-    let name = format!(
-        "{}.{}",
-        identifier(&target.schema),
-        identifier(&target.name)
-    );
-    if !sql.is_empty() {
-        sql.insert_str(0, "DECLARE\n");
-    }
-    sql.push_str(&format!(
-        "BEGIN\n  {result}{name}({});\n{out}END;",
-        args.join(",")
-    ));
-    Ok(Call { sql, columns })
 }

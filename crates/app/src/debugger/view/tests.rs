@@ -33,6 +33,7 @@ fn fixture(engine: Engine) -> (Debugger, dbg::Inbox) {
             mode: "IN".into(),
             data_type: "integer".into(),
             input: true,
+            defaulted: false,
         }],
         invocation: Some(String::new()),
         can_attach: engine == Engine::PostgreSql,
@@ -191,7 +192,7 @@ fn launch_dialog_requires_an_explicit_click_and_preserves_null() {
     render(&ctx, &mut d, 950., vec![]);
     let frame = render(&ctx, &mut d, 950., vec![]);
     render(&ctx, &mut d, 950., click(position(&frame, "NULL")));
-    assert!(d.arguments[0].null);
+    assert_eq!(d.arguments[0].mode, super::super::ArgumentMode::Null);
     render(&ctx, &mut d, 950., click(position(&frame, "Depurar")));
     assert!(d.confirm && commands.try_recv().is_err());
     let frame = render(&ctx, &mut d, 950., vec![]);
@@ -201,9 +202,45 @@ fn launch_dialog_requires_an_explicit_click_and_preserves_null() {
     let Command::Start(launch) = commands.try_recv().unwrap() else {
         panic!()
     };
-    assert_eq!(launch.arguments, vec![None]);
+    assert_eq!(launch.arguments, vec![dbg::ArgumentValue::Null]);
     assert!(launch.rollback);
     assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn optional_oracle_input_switches_from_default_to_expression() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let (mut d, mut commands) = fixture(Engine::Oracle);
+    let mut routine = d.routine.clone().unwrap();
+    routine.parameters[0].defaulted = true;
+    routine.parameters[0].data_type = "DATE".into();
+    d.prepare(routine);
+    render(&ctx, &mut d, 1050., vec![]);
+    let frame = render(&ctx, &mut d, 1050., vec![]);
+    render(&ctx, &mut d, 1050., click(position(&frame, "Padrão")));
+    let frame = render(&ctx, &mut d, 1050., vec![]);
+    render(&ctx, &mut d, 1050., click(position(&frame, "Expressão")));
+    let frame = render(&ctx, &mut d, 1050., vec![]);
+    render(
+        &ctx,
+        &mut d,
+        1050.,
+        click(position(&frame, "Expressão SQL ou PL/SQL")),
+    );
+    let frame = render(&ctx, &mut d, 1050., vec![Event::Text("SYSDATE".into())]);
+    render(&ctx, &mut d, 1050., click(position(&frame, "Depurar")));
+    assert!(d.confirm);
+    let frame = render(&ctx, &mut d, 1050., vec![]);
+    render(&ctx, &mut d, 1050., click(position(&frame, "Depurar")));
+    let Command::Start(launch) = commands.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        launch.arguments,
+        vec![dbg::ArgumentValue::Expression("SYSDATE".into())]
+    );
+    assert!(launch.rollback && commands.try_recv().is_err());
 }
 
 #[test]

@@ -7,6 +7,9 @@ use egui::{
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
+#[path = "title_bar.rs"]
+mod title_bar;
+
 const HEADER_HEIGHT: f32 = 42.;
 const STATUS_HEIGHT: f32 = 32.;
 
@@ -208,22 +211,12 @@ impl eframe::App for App {
         } else if pressed(ctrl, Key::B) {
             self.sidebar = !self.sidebar;
         } else if pressed(Modifiers::NONE, Key::F5) {
-            if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
-                self.refresh_sessions();
-            } else if self.tab().is_some_and(|tab| tab.object.is_some()) {
-                self.reload_object();
-            } else if let Some(id) = self.selected {
-                self.refresh(id);
-            } else {
-                self.choose(ChooseAction::Refresh);
-            }
+            self.refresh_current_view();
         }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        if matches!(self.dialog, Some(Dialog::SavingWorkspace(_))) {
-            self.dialogs(ui.ctx());
-        } else if !self.exit {
-            self.shell(ui);
+        if !self.exit {
+            self.window_ui(ui);
         }
     }
     fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
@@ -247,6 +240,32 @@ enum Nav {
 }
 
 impl App {
+    pub(crate) fn workspace_ui(&mut self, ui: &mut Ui) {
+        if matches!(self.dialog, Some(Dialog::SavingWorkspace(_))) {
+            self.dialogs(ui.ctx());
+        } else if !self.exit {
+            self.shell(ui);
+        }
+    }
+
+    fn refresh_current_view(&mut self) {
+        if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
+            self.refresh_sessions();
+        } else if self.tab().is_some_and(|tab| tab.object.is_some()) {
+            self.reload_object();
+        } else if let Some(id) = self.selected {
+            self.refresh(id);
+        } else {
+            self.choose(ChooseAction::Refresh);
+        }
+    }
+
+    fn toggle_theme(&mut self, ctx: &egui::Context) {
+        self.dark = !self.dark;
+        theme::apply(ctx, self.dark);
+        self.persist();
+    }
+
     pub(crate) fn request_exit(&mut self) -> bool {
         if self.writing_preferences() {
             self.notice = Some("Aguarde a gravação das configurações antes de sair.".into());
@@ -458,33 +477,8 @@ impl App {
                         widget.corner_radius = egui::CornerRadius::ZERO;
                         widget.bg_stroke = egui::Stroke::NONE;
                     }
-                    let width = ui.available_width();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if tool(
-                            ui,
-                            if self.dark { Icon::Sun } else { Icon::Moon },
-                            "Alternar tema",
-                        ) {
-                            self.dark = !self.dark;
-                            theme::apply(ui.ctx(), self.dark);
-                            self.persist();
-                        }
-                        if tool(ui, Icon::Keyboard, "Atalhos de teclado") {
-                            self.dialog = Some(Dialog::Shortcuts);
-                        }
-                        ui::spacer(ui);
                         ui.spacing_mut().item_spacing.x = 0.;
-                        if action(
-                            ui,
-                            Icon::DatabasePlus,
-                            if width < 900. { "" } else { "Nova conexão" },
-                            Kind::Plain,
-                        )
-                        .on_hover_text("Nova conexão  ·  Ctrl+Shift+N")
-                        .clicked()
-                        {
-                            self.login(None);
-                        }
                         if self.tabs.len() > 1 {
                             self.open_tabs_menu(ui);
                         }
@@ -1249,16 +1243,23 @@ impl App {
                 return;
             }
             Dialog::SavingWorkspace(_) => {
-                ui::dialog(ctx, egui::Id::unique("workspace-close"), 310., |ui| {
+                let stopping = self.tabs.iter().any(Tab::debug_active);
+                let modal = ui::dialog(ctx, egui::Id::unique("workspace-close"), 310., |ui| {
                     ui.horizontal(|ui| {
                         ui::busy(ui);
-                        ui.label(if self.tabs.iter().any(Tab::debug_active) {
+                        ui.label(if stopping {
                             "Encerrando a depuração…"
                         } else {
                             "Salvando a área de trabalho…"
                         });
                     });
+                    if stopping && action(ui, Icon::X, "Voltar à IDE", Kind::Plain).clicked() {
+                        ui.close();
+                    }
                 });
+                if stopping && modal.should_close() {
+                    self.dialog = None;
+                }
                 return;
             }
             Dialog::CheckingExit(_) => {
@@ -1689,7 +1690,7 @@ mod tests {
     }
 
     #[test]
-    fn tab_menu_meets_new_connection_without_outlines() {
+    fn tab_menu_opens_without_button_outline() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, Ok(settings::Settings::default()));
         for _ in 0..2 {
@@ -1720,10 +1721,9 @@ mod tests {
                 .unwrap()
         };
         let arrow = icon_center(Icon::ChevronDown);
-        let database = icon_center(Icon::DatabasePlus);
         for s in &out.shapes {
             if let Shape::Rect(r) = &s.shape
-                && (r.rect.contains(arrow) || r.rect.contains(database))
+                && r.rect.contains(arrow)
                 && r.rect.height() <= HEADER_HEIGHT
                 && r.rect.width() < 160.
             {
@@ -1731,12 +1731,10 @@ mod tests {
             }
         }
         out.drop_without_applying_deltas();
-        // Click one point to the left of the connection button's leading edge.
-        let pos = database - vec2(14., 0.);
-        let mut events = vec![Event::PointerMoved(pos)];
+        let mut events = vec![Event::PointerMoved(arrow)];
         for pressed in [true, false] {
             events.push(Event::PointerButton {
-                pos,
+                pos: arrow,
                 button: PointerButton::Primary,
                 pressed,
                 modifiers: Modifiers::NONE,
@@ -1747,35 +1745,33 @@ mod tests {
     }
 
     #[test]
-    fn home_underline_meets_the_workspace_corner() {
+    fn home_appears_without_a_tab_when_the_workspace_is_empty() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, Ok(settings::Settings::default()));
-        let colors = theme::Palette::new(app.dark);
-        for width in [1280., 800., 1100.] {
+        let check = |app: &mut App, home_visible: bool| {
             let frame = ctx.run_ui(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(width, 600.))),
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1100., 600.))),
                     ..Default::default()
                 },
                 |ui| app.shell(ui),
             );
-            let rects = || {
-                frame.shapes.iter().filter_map(|s| match &s.shape {
-                    Shape::Rect(r) => Some(r),
-                    _ => None,
-                })
+            let visible = |label: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
             };
-            let line = rects()
-                .find(|r| r.fill == colors.accent && r.rect.height() == 2.)
-                .unwrap();
-            let workspace = rects()
-                .find(|r| {
-                    r.fill == colors.surface && r.rect.height() > 400. && r.rect.left() > 100.
-                })
-                .unwrap();
-            assert_eq!(line.rect.left_bottom(), workspace.rect.left_top());
+            assert!(!visible("Início"));
+            assert_eq!(visible("Conectar banco"), home_visible);
+            assert_eq!(visible("Consulta aberta"), !home_visible);
             frame.drop_without_applying_deltas();
-        }
+        };
+        check(&mut app, true);
+        app.new_tab(Some("Consulta aberta".into()), String::new(), None);
+        check(&mut app, false);
+        app.close_tab(app.active.unwrap(), false);
+        check(&mut app, true);
     }
 
     #[test]

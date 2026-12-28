@@ -606,19 +606,18 @@ impl App {
         }
     }
     pub fn cycle_tabs(&mut self, backwards: bool) {
-        let count = self.tabs.len() + 1;
-        let current = self
-            .tabs
-            .iter()
-            .position(|t| Some(t.id) == self.active)
-            .map_or(0, |i| i + 1);
-        let index = if backwards {
-            current + count - 1
-        } else {
-            current + 1
-        } % count;
-        let next = index.checked_sub(1).map(|i| self.tabs[i].id);
-        self.activate(next);
+        let count = self.tabs.len();
+        if count == 0 {
+            return;
+        }
+        let current = self.tabs.iter().position(|t| Some(t.id) == self.active);
+        let next = match (current, backwards) {
+            (Some(index), true) => (index + count - 1) % count,
+            (Some(index), false) => (index + 1) % count,
+            (None, true) => count - 1,
+            (None, false) => 0,
+        };
+        self.activate(Some(self.tabs[next].id));
     }
     pub fn close_tab(&mut self, id: Id, force: bool) {
         if self
@@ -1944,12 +1943,14 @@ mod tests {
         app.new_tab(None, "SELECT 1;".into(), Some(0));
         let first = app.active;
         app.new_tab(None, "SELECT 2;".into(), Some(1));
+        let second = app.active;
         assert_eq!(app.selected, Some(1));
         app.cycle_tabs(false);
-        assert_eq!(app.active, None);
+        assert_eq!(app.active, first);
         app.cycle_tabs(true);
-        assert_eq!(app.selected, Some(1));
-        app.cycle_tabs(true);
+        assert_eq!(app.active, second);
+        app.activate(None);
+        app.cycle_tabs(false);
         assert_eq!(app.active, first);
         assert_eq!(app.selected, Some(0));
         app.execute(true);

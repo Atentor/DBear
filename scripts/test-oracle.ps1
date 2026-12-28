@@ -98,11 +98,12 @@ exit
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the disposable database.' }
     if ($LegacyClient) {
         Invoke-DbearCargo test --locked -p dbear-oracle --lib --test legacy '--' --include-ignored --test-threads=1 --show-output
+        Invoke-DbearCargo test --locked -p dbear-oracle --test debugger '--' --ignored --test-threads=1
         Invoke-DbearCargo test --locked -p dbear-oracle --test admin export_and_restore_schema '--' --ignored
     } else {
         Invoke-DbearCargo test --locked -p dbear-oracle --lib --test admin --test native --test debugger '--' --include-ignored --test-threads=1
-        Invoke-DbearCargo test --locked -p dbear --bin DBear oracle_debugger_desktop_roundtrip '--' --ignored
     }
+    Invoke-DbearCargo test --locked -p dbear --bin DBear oracle_debugger_desktop_roundtrip '--' --ignored
     Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --include-ignored 'designer::oracle::' 'model::provider_tests::' --test-threads=1
     Invoke-DbearCargo test --locked -p dbear --bin DBear oracle_reader_roundtrip '--' --ignored --test-threads=1 --show-output
     if ($ReleaseChecks) {

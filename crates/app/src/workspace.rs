@@ -58,18 +58,16 @@ fn tab_width(available: f32, count: usize) -> (f32, bool) {
 
 fn tab_button(
     ui: &mut Ui,
-    tab: Option<&Tab>,
+    tab: &Tab,
     active: bool,
     height: f32,
     limit: f32,
     fixed: bool,
 ) -> egui::Response {
     let p = palette(ui);
-    let compact_home = tab.is_none() && limit < 60.;
-    let label = tab.map_or("Início", |tab| tab.name.as_str());
     let color = if active { p.text } else { p.muted };
-    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), bold(13.), color);
-    let padding = if tab.is_some() { 62. } else { 42. };
+    let mut job = egui::text::LayoutJob::simple_singleline(tab.name.clone(), bold(13.), color);
+    let padding = 62.;
     job.wrap = egui::text::TextWrapping::truncate_at_width((limit - padding).max(1.));
     let title = ui.painter().layout_job(job);
     let w = if fixed {
@@ -88,27 +86,19 @@ fn tab_button(
     let at = rect.left_center();
     glyph(
         ui,
-        if compact_home {
-            rect.center()
-        } else {
-            at + vec2(15., 0.)
-        },
-        tab.map_or(Icon::House, |t| {
-            t.object
-                .as_ref()
-                .map(|o| o.spec.icon)
-                .or_else(|| t.design.as_ref().map(|d| d.icon()))
-                .or_else(|| t.sessions.as_ref().map(|_| Icon::Activity))
-                .or_else(|| t.debugger.as_ref().map(|_| Icon::Bug))
-                .unwrap_or(Icon::FileCode)
-        }),
+        at + vec2(15., 0.),
+        tab.object
+            .as_ref()
+            .map(|o| o.spec.icon)
+            .or_else(|| tab.design.as_ref().map(|d| d.icon()))
+            .or_else(|| tab.sessions.as_ref().map(|_| Icon::Activity))
+            .or_else(|| tab.debugger.as_ref().map(|_| Icon::Bug))
+            .unwrap_or(Icon::FileCode),
         14.,
         if active { p.accent } else { p.muted },
     );
-    if !compact_home {
-        ui.painter()
-            .galley(at + vec2(27., -title.size().y * 0.5), title, color);
-    }
+    ui.painter()
+        .galley(at + vec2(27., -title.size().y * 0.5), title, color);
     ui::rule(
         ui,
         rect.right_top() + vec2(0., 11.),
@@ -123,19 +113,12 @@ impl App {
         let mut activate = None;
         let mut close = None;
         let mut add = false;
-        // The header lays out its right-hand tools first. Use only the remaining
-        // rectangle and switch back to left-to-right for the tabs.
+        // The open-tabs menu is placed first on the right. Lay out the tabs
+        // from left to right in the remaining space.
         bar(ui, ui.available_height(), 0., p.bg, |ui| {
             let height = ui.available_height();
             ui.spacing_mut().item_spacing.x = 0.;
-            let list = self.tabs.len() > 1;
-            let area = ui.available_width() - 32.;
-            let home_width = if list && area < 360. { 36. } else { 78. };
-            let home = tab_button(ui, None, self.active.is_none(), height, home_width, true);
-            if home.on_hover_text("Início").clicked() {
-                activate = Some(None);
-            }
-            let width = (area - home_width).max(1.);
+            let width = (ui.available_width() - 32.).max(1.);
             let (limit, overflow) = tab_width(width, self.tabs.len());
             let width_id = ui.make_persistent_id("tab-strip-width");
             let resized = ui.data_mut(|data| {
@@ -181,12 +164,12 @@ impl App {
                         }
                         for tab in &self.tabs[visible.clone()] {
                             let active = Some(tab.id) == self.active;
-                            let resp = tab_button(ui, Some(tab), active, height, limit, overflow);
+                            let resp = tab_button(ui, tab, active, height, limit, overflow);
                             if active && reveal && !overflow {
                                 resp.scroll_to_me(None);
                             }
                             if resp.clicked() {
-                                activate = Some(Some(tab.id));
+                                activate = Some(tab.id);
                             }
                             let rect = resp.rect;
                             let at = rect.right_center() - vec2(14., 0.);
@@ -235,7 +218,7 @@ impl App {
             add = tool(ui, Icon::Plus, "Nova consulta  ·  Ctrl+N");
         });
         if let Some(id) = activate {
-            self.activate(id);
+            self.activate(Some(id));
         }
         if let Some(id) = close {
             self.close_tab(id, false);
@@ -251,13 +234,6 @@ impl App {
         ui.menu_button(theme::icon(Icon::ChevronDown, 15., p.muted), |ui| {
             ui.set_style(ui.ctx().global_style());
             ui.set_width(290.);
-            if ui
-                .selectable_label(self.active.is_none(), "Início")
-                .clicked()
-            {
-                activate = Some(None);
-                ui.close();
-            }
             let row_height = ui.spacing().interact_size.y;
             ScrollArea::vertical()
                 .id_salt("entries")
@@ -272,7 +248,7 @@ impl App {
                             .selectable_label(self.active == Some(tab.id), entry)
                             .clicked()
                         {
-                            activate = Some(Some(tab.id));
+                            activate = Some(tab.id);
                             ui.close();
                         }
                     }
@@ -281,7 +257,7 @@ impl App {
         .response
         .on_hover_text("Abas abertas  ·  Ctrl+Tab");
         if let Some(id) = activate {
-            self.activate(id);
+            self.activate(Some(id));
         }
     }
 

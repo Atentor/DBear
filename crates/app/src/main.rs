@@ -29,6 +29,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
+            .with_decorations(false)
             .with_inner_size(layout.size)
             .with_min_inner_size([800., 550.])
             .with_maximized(layout.maximized)

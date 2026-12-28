@@ -5,7 +5,7 @@ use crate::grid_save::{Param, quote};
 use bytes::BytesMut;
 use database::{
     ObjectKind,
-    debug::{Parameter, Routine, Source},
+    debug::{ArgumentValue, Parameter, Routine, Source},
 };
 use futures_util::TryStreamExt;
 use tokio_postgres::types::{FromSql, IsNull, ToSql, Type, to_sql_checked};
@@ -171,6 +171,7 @@ pub(super) async fn inspect(client: &Client, target: &Target) -> Result<Plan, St
             mode: mode.to_owned(),
             data_type: arg.get(2),
             input,
+            defaulted: false,
         });
         let cast: &str = arg.get(3);
         if input {
@@ -279,8 +280,12 @@ pub(super) async fn execute(
     let params: Vec<_> = launch
         .arguments
         .iter()
-        .map(|v| Param(v.as_deref()))
-        .collect();
+        .map(|v| match v {
+            ArgumentValue::Literal(value) => Ok(Param(Some(value.as_str()))),
+            ArgumentValue::Null => Ok(Param(None)),
+            _ => Err("Informe um valor literal ou NULL para o PostgreSQL."),
+        })
+        .collect::<Result<_, _>>()?;
     let stream = client
         .query_raw(stmt, params.iter())
         .await

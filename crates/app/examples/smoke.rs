@@ -293,7 +293,7 @@ impl eframe::App for Smoke {
     fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         self.app.logic(ctx, frame);
     }
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         assert!(
             self.start.elapsed().as_secs()
@@ -1107,7 +1107,8 @@ impl eframe::App for Smoke {
             }
             _ => {}
         }
-        self.app.ui(ui, frame);
+        // Scripted coordinates are relative to the workspace content.
+        self.app.workspace_ui(ui);
         match self.tick {
             141 if self.check_vault => self.click_next = Some(editor_label(&ctx, "Loja local")),
             302 => self.click_next = Some(editor_label(&ctx, "Contar linhas")),

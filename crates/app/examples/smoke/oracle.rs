@@ -67,7 +67,7 @@ impl eframe::App for OracleSmoke {
         self.app.logic(ctx, frame);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let app = &mut self.app;
         let legacy = self.client_dir.is_some();
@@ -82,7 +82,7 @@ impl eframe::App for OracleSmoke {
                 self.client_dir.as_deref().unwrap_or_default()
             );
         };
-        app.ui(ui, frame);
+        app.workspace_ui(ui);
         ctx.request_repaint_after_secs(0.04);
         assert!(
             self.start.elapsed().as_secs() < 120,

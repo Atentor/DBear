@@ -5,8 +5,8 @@ Use um banco de desenvolvimento ou uma cópia de homologação. **Uma pausa mant
 ## Primeira execução
 
 1. No Explorador, clique com o botão direito na função ou procedure e selecione **Depurar…**. Confira o destino e a assinatura. Em caso de falha, veja **Mensagens** e use **Recarregar** após corrigir a configuração.
-2. Em **Parâmetros**, informe um valor para cada entrada, sem aspas de literal SQL. Para passar um nulo, marque **NULL**. Um campo vazio não omite o argumento nem aciona o valor padrão. O Oracle trata texto vazio como nulo.
-3. Mantenha **Rollback ao final** marcado no primeiro teste. Clique na margem de uma instrução executável para marcar um ponto de parada. Comentários, linhas em branco e partes de uma instrução multilinha podem nunca receber o controle.
+2. Em **Parâmetros**, informe as entradas. No PostgreSQL, marque **NULL** para passar um nulo. No Oracle, escolha **Literal**, **Expressão**, **NULL** ou, para entradas opcionais, **Padrão**.
+3. No PostgreSQL, mantenha **Rollback ao final** marcado no primeiro teste. No Oracle, a depuração direta reverte a transação pendente ao encerrar. Clique na margem de uma instrução executável para marcar um ponto de parada. Comentários, linhas em branco e partes de uma instrução multilinha podem nunca receber o controle.
 4. Use **F5**. A primeira pausa permite conferir parâmetros e marcar outros pontos. A seta indica a instrução que será executada. Pressione **F10** para verificar o efeito dela em **Variáveis**.
 5. Em **Monitorar**, adicione nomes de variáveis ou use o ícone de olho em **Variáveis**. Ao mudar de nível na **Pilha de chamadas**, os valores correspondem ao nível selecionado. O painel inferior é redimensionável. Em janelas estreitas, a pilha fica em uma aba.
 6. Use **F5** para continuar. Veja **Resultado** e **Mensagens**. Ao terminar, **Recarregar** consulta a definição atual sem repetir a execução.
@@ -98,6 +98,17 @@ O DBear usa [SYS.DBMS_DEBUG](https://docs.oracle.com/en/database/oracle/oracle-d
 
 No menu da rotina, **Ferramentas → Preparar compilação com DEBUG** abre o comando no editor. Revise o destino e execute quando puder recompilar o objeto. A compilação é DDL e pode confirmar alterações pendentes. O depurador exige código visível, válido, interpretado e compilado com informações de depuração. Para entrar em uma rotina interna, prepare também o código dela.
 
+### Entradas e valores padrão
+
+| Escolha | Exemplo | O que o Oracle recebe |
+| --- | --- | --- |
+| Padrão | `PDATA_REF IN DATE DEFAULT SYSDATE` | O argumento é omitido. O Oracle avalia o padrão da rotina ao fazer a chamada. |
+| Literal | `COLOMBO`, `123.45`, `2026-03-12 13:14:15` | Um valor do tipo da entrada. Use ponto decimal e data em formato ISO. Texto é informado sem aspas. |
+| Expressão | `SYSDATE - 1`, `DATE '2026-03-12'` | O Oracle avalia a expressão na sessão de execução, com os privilégios do perfil. |
+| NULL | `PDATA_REF` em **NULL** | Um nulo explícito, inclusive quando há um valor padrão. |
+
+As entradas opcionais começam em **Padrão**. Para depurar uma rotina em que as sete entradas tenham valores padrão, basta conferir o destino e iniciar. Para substituir apenas uma delas, mude seu modo e informe o valor. O DBear usa os nomes dos argumentos na chamada. O Oracle trata um literal de texto vazio como nulo. Para `BOOLEAN`, use `TRUE`, `FALSE` ou **NULL**. **Resultado** mostra os valores finais dos parâmetros `OUT` e `IN OUT` e o retorno de functions.
+
 ### Exemplo de procedure
 
 ```sql
@@ -107,14 +118,16 @@ BEGIN
     total := total + 2;
 END;
 /
-ALTER PROCEDURE dbear_calcular COMPILE DEBUG PLSQL_CODE_TYPE=INTERPRETED REUSE SETTINGS;
+ALTER PROCEDURE dbear_calcular COMPILE DEBUG PLSQL_CODE_TYPE=INTERPRETED PLSQL_OPTIMIZE_LEVEL=1 REUSE SETTINGS;
 ```
 
 Informe `12` e marque a linha que soma 2. O valor antes da soma é `36` e o parâmetro de saída retorna `38`. Confira `DBMS_OUTPUT` em **Mensagens**. Para um **Package Body**, um **Trigger** ou parâmetros complexos, informe um único bloco `BEGIN … END;` ou `DECLARE … BEGIN … END;` em **Parâmetros**, sem barra final. O bloco deve chamar a rotina ou produzir o evento do trigger.
 
-O rollback se aplica à transação pendente. DDL, commits internos, transações autônomas e efeitos externos podem persistir. O Oracle pode exigir privilégios adicionais para interromper uma instrução longa. Se a interrupção não for confirmada, confira o estado no servidor. Uma pausa de 270 segundos encerra a depuração.
+**F10** exibe a linha que o interpretador sinaliza ao concluir o passo. Ao voltar de uma chamada, essa linha pode variar com a versão do Oracle. Para conferir o estado antes de uma instrução específica, marque um breakpoint nessa linha. O DBear mostra se o Oracle o aceitou.
 
-A pilha exibe até 32 níveis recentes. O DBear identifica até 96 declarações escalares no fonte e consulta o Oracle para confirmar quais estão no escopo. Use **Monitorar** para consultar até 100 nomes, inclusive campos de registros. A prévia de uma variável tem até 4.000 bytes. A saída de `DBMS_OUTPUT` tem limite de 1.000 linhas ou 16.000 bytes.
+O rollback se aplica à transação pendente. DDL, commits internos, transações autônomas e efeitos externos podem persistir. No 11g via OCI, **Continuar** percorre os eventos PL/SQL em lotes para permitir que **Parar** interrompa a chamada em uma pausa do interpretador. Uma instrução SQL longa pode adiar essa pausa. Enquanto a sessão encerra, você pode usar as outras abas. Uma pausa interativa de 270 segundos encerra a depuração.
+
+A pilha exibe até 32 níveis recentes. O DBear identifica até 96 declarações escalares no fonte e consulta o Oracle para confirmar quais estão no escopo. Use **Monitorar** para consultar parâmetros, variáveis e campos de registros no nível selecionado. Para calcular, por exemplo, `(TOTAL - 0.5) * 2`, use operandos numéricos, parênteses e os operadores `+`, `-`, `*` e `/`. O cálculo usa uma cópia dos valores na conexão de controle. Chamadas de functions ficam fora desse modo de leitura. O limite é de 100 itens monitorados e 4.000 bytes por prévia de variável. A saída de `DBMS_OUTPUT` tem limite de 1.000 linhas ou 16.000 bytes.
 
 ### Depurar uma chamada Oracle de outro cliente
 
@@ -158,3 +171,5 @@ Na chamada externa, **Parar** solicita a liberação da execução. Confira a co
 ## Repetir a validação local
 
 No repositório, com Docker Desktop em modo Linux e as ferramentas de compilação instaladas, execute `./scripts/test-postgres-debugger.ps1` para PostgreSQL 18 em Linux x64 ou `./scripts/test-oracle.ps1` para Oracle Free e os testes de coexistência. Os scripts usam bancos descartáveis em loopback. O teste PostgreSQL baixa o pacote de depuração do repositório PGDG e confere o SHA-256 antes de instalar no contêiner.
+
+Para Oracle XE 11gR2, passe `-LegacyClient 'C:\Oracle\instantclient_19_33'` a `test-oracle.ps1`, ajustando o caminho da instalação OCI. O roteiro inclui a suíte do depurador e o teste da interface. Consulte o [relatório de diagnóstico, validação e reprodução em 19c](auditoria-depurador-oracle.md).

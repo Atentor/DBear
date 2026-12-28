@@ -140,14 +140,14 @@ fn save(conn: &impl Writer, batch: &GridBatch, op: &Operation) -> Result<Vec<Sav
     Ok(rows)
 }
 
-fn timestamp(value: &str) -> Result<OracleTimestamp> {
+pub(crate) fn timestamp(value: &str) -> Result<OracleTimestamp> {
     const INVALID: &str = "Data inválida. Use AAAA-MM-DD ou AAAA-MM-DDTHH:MM:SS.";
     let (value, utc) = value
         .strip_suffix('Z')
         .map_or((value, false), |s| (s, true));
     let (date, time) = value.split_once(['T', ' ']).unwrap_or((value, "00:00:00"));
-    let (y, rest) = date.split_once('-').ok_or(INVALID)?;
-    let (month, day) = rest.split_once('-').ok_or(INVALID)?;
+    let (rest, day) = date.rsplit_once('-').ok_or(INVALID)?;
+    let (y, month) = rest.rsplit_once('-').ok_or(INVALID)?;
     let (hour, rest) = time.split_once(':').ok_or(INVALID)?;
     let (minute, seconds) = rest.split_once(':').ok_or(INVALID)?;
     let (second, fraction) = seconds.split_once('.').unwrap_or((seconds, ""));

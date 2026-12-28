@@ -1,0 +1,263 @@
+use crate::model::{App, Dialog};
+use egui::menu::{MenuBar, MenuButton};
+use egui::{
+    Align, Button, Color32, CursorIcon, Frame, Layout, Margin, Panel, PointerButton, Rect,
+    ResizeDirection, RichText, Role, Sense, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
+};
+use theme::{Icon, bold};
+use ui::{bar, glyph, palette};
+
+const HEIGHT: f32 = 32.;
+const FRAME_INSET: i8 = 4;
+
+impl App {
+    pub(super) fn window_ui(&mut self, ui: &mut Ui) {
+        let (maximized, fullscreen) = ui.input(|i| {
+            (
+                i.viewport().maximized == Some(true),
+                i.viewport().fullscreen == Some(true),
+            )
+        });
+        let inset = if maximized || fullscreen {
+            0
+        } else {
+            FRAME_INSET
+        };
+        let border = palette(ui).bg;
+        if inset > 0 {
+            resize_handles(ui, ui.available_rect_before_wrap());
+        }
+        Frame::new()
+            .fill(border)
+            .inner_margin(Margin::same(inset))
+            .show(ui, |ui| {
+                self.title_bar(ui, maximized);
+                self.workspace_ui(ui);
+            });
+    }
+
+    fn title_bar(&mut self, ui: &mut Ui, maximized: bool) {
+        let p = palette(ui);
+        Panel::top("title-bar")
+            .exact_size(HEIGHT)
+            .frame(Frame::NONE.fill(p.bg))
+            .show_separator_line(true)
+            .show(ui, |ui| {
+                bar(ui, HEIGHT, 0., p.bg, |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        caption_button(ui, Icon::X, "Fechar", ViewportCommand::Close);
+                        let (icon, label) = if maximized {
+                            (Icon::Copy, "Restaurar")
+                        } else {
+                            (Icon::Square, "Maximizar")
+                        };
+                        caption_button(ui, icon, label, ViewportCommand::Maximized(!maximized));
+                        caption_button(
+                            ui,
+                            Icon::Minus,
+                            "Minimizar",
+                            ViewportCommand::Minimized(true),
+                        );
+
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add_space(8.);
+                            let (logo, _) =
+                                ui.allocate_exact_size(vec2(20., HEIGHT), Sense::hover());
+                            self.logo.paint(ui, logo.center(), 20.);
+                            ui.add_space(6.);
+                            ui.label(RichText::new("DBear").font(bold(13.)));
+                            ui.add_space(15.);
+                            self.title_menus(ui, maximized);
+                        });
+                    });
+                });
+            });
+    }
+
+    fn title_menus(&mut self, ui: &mut Ui, maximized: bool) {
+        ui.spacing_mut().interact_size.y = HEIGHT;
+        MenuBar::new()
+            .style(|style: &mut egui::Style| {
+                egui::menu::menu_style(style);
+                style.spacing.button_padding.x = 8.;
+                style.spacing.item_spacing.x = 0.;
+            })
+            .config(
+                egui::menu::MenuConfig::new().style(|style: &mut egui::Style| {
+                    egui::menu::menu_style(style);
+                    style.spacing.interact_size.y = 26.;
+                    style.spacing.button_padding = vec2(8., 4.);
+                }),
+            )
+            .ui(ui, |ui| {
+                MenuButton::new("Arquivo").ui(ui, |ui| self.file_menu(ui));
+                MenuButton::new("Exibir").ui(ui, |ui| self.view_menu(ui));
+                MenuButton::new("Consulta").ui(ui, |ui| self.query_menu(ui));
+                MenuButton::new("Ajuda").ui(ui, |ui| {
+                    if item(ui, "Atalhos de teclado", "", true) {
+                        self.dialog = Some(Dialog::Shortcuts);
+                    }
+                });
+                let drag = ui.interact(
+                    ui.available_rect_before_wrap(),
+                    ui.scope_id().with("drag-window"),
+                    Sense::click_and_drag() - Sense::FOCUSABLE,
+                );
+                if drag.double_clicked() {
+                    ui.ctx()
+                        .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
+                } else if drag.drag_started_by(PointerButton::Primary) {
+                    ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+                }
+            });
+    }
+
+    fn file_menu(&mut self, ui: &mut Ui) {
+        if item(ui, "Nova conexão", "Ctrl+Shift+N", true) {
+            self.login(None);
+        }
+        if item(ui, "Nova consulta", "Ctrl+N", true) {
+            self.new_tab(None, String::new(), self.selected);
+        }
+        if item(ui, "Abrir arquivo SQL…", "Ctrl+O", !self.script_pending()) {
+            self.open_file();
+        }
+        ui.separator();
+        let tab = self.tab();
+        let can_save = tab.is_some_and(|t| {
+            t.sql_tab() || t.grid.dirty() || t.design.as_ref().is_some_and(|f| f.shortcut_save())
+        });
+        let can_save_as = tab.is_some_and(|t| t.sql_tab()) && !self.script_pending();
+        if item(ui, "Salvar", "Ctrl+S", can_save) {
+            self.save_active();
+        }
+        if item(ui, "Salvar script como…", "Ctrl+Shift+S", can_save_as) {
+            self.save_file(true);
+        }
+        if item(ui, "Fechar aba", "Ctrl+W", self.active.is_some())
+            && let Some(id) = self.active
+        {
+            self.close_tab(id, false);
+        }
+        ui.separator();
+        if item(ui, "Sair", "Alt+F4", true) {
+            ui.ctx().send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+
+    fn view_menu(&mut self, ui: &mut Ui) {
+        if item(ui, "Início", "", self.active.is_some()) {
+            self.activate(None);
+        }
+        let explorer = if self.sidebar {
+            "Ocultar explorador"
+        } else {
+            "Mostrar explorador"
+        };
+        if item(ui, explorer, "Ctrl+B", true) {
+            self.sidebar = !self.sidebar;
+        }
+        if item(ui, "Próxima aba", "Ctrl+Tab", !self.tabs.is_empty()) {
+            self.cycle_tabs(false);
+        }
+        if item(ui, "Atualizar seção ou catálogo", "F5", true) {
+            self.refresh_current_view();
+        }
+        ui.separator();
+        if item(
+            ui,
+            if self.dark {
+                "Tema claro"
+            } else {
+                "Tema escuro"
+            },
+            "",
+            true,
+        ) {
+            self.toggle_theme(ui.ctx());
+        }
+    }
+
+    fn query_menu(&mut self, ui: &mut Ui) {
+        let can_run = self.tab().is_some_and(|t| t.sql_tab() && !t.running());
+        if item(ui, "Executar comando ou seleção", "Ctrl+Enter", can_run) {
+            self.execute(false);
+        }
+        if item(ui, "Executar script completo", "Ctrl+Shift+Enter", can_run) {
+            self.execute(true);
+        }
+        let can_cancel = self.tab().is_some_and(|t| t.running() || t.debug_active());
+        if item(ui, "Cancelar operação", "Ctrl+.", can_cancel) {
+            self.cancel();
+        }
+    }
+}
+
+fn item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
+    let button = Button::new(label).shortcut_text(shortcut);
+    if ui.add_enabled(enabled, button).clicked() {
+        ui.close();
+        true
+    } else {
+        false
+    }
+}
+
+fn caption_button(ui: &mut Ui, icon: Icon, label: &str, command: ViewportCommand) {
+    let p = palette(ui);
+    let response = ui.add(Button::new("").frame(false).min_size(vec2(44., HEIGHT)));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+    let hovered = response.hovered() || response.has_focus();
+    let close = matches!(command, ViewportCommand::Close);
+    let fill = if close {
+        Color32::from_rgb(191, 43, 45)
+    } else {
+        p.hover
+    };
+    if hovered {
+        ui.painter().rect_filled(response.rect, 0., fill);
+    }
+    let ink = if close && hovered {
+        Color32::WHITE
+    } else {
+        p.text
+    };
+    glyph(ui, response.rect.center(), icon, 14., ink);
+    if response.on_hover_text(label).clicked() {
+        ui.ctx().send_viewport_cmd(command);
+    }
+}
+
+fn resize_handles(ui: &Ui, rect: Rect) {
+    use CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
+    use ResizeDirection::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
+
+    let inner = rect.shrink(f32::from(FRAME_INSET));
+    let x = [rect.left(), inner.left(), inner.right(), rect.right()];
+    let y = [rect.top(), inner.top(), inner.bottom(), rect.bottom()];
+    for (col, row, direction, cursor) in [
+        (0, 0, NorthWest, ResizeNwSe),
+        (1, 0, North, ResizeVertical),
+        (2, 0, NorthEast, ResizeNeSw),
+        (0, 1, West, ResizeHorizontal),
+        (2, 1, East, ResizeHorizontal),
+        (0, 2, SouthWest, ResizeNeSw),
+        (1, 2, South, ResizeVertical),
+        (2, 2, SouthEast, ResizeNwSe),
+    ] {
+        let handle = Rect::from_min_max(pos2(x[col], y[row]), pos2(x[col + 1], y[row + 1]));
+        let response = ui.interact(
+            handle,
+            ui.scope_id().with(("resize-window", col, row)),
+            Sense::drag() - Sense::FOCUSABLE,
+        );
+        if response
+            .on_hover_and_drag_cursor(cursor)
+            .drag_started_by(PointerButton::Primary)
+        {
+            ui.ctx()
+                .send_viewport_cmd(ViewportCommand::BeginResize(direction));
+        }
+    }
+}

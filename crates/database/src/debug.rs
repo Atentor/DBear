@@ -31,6 +31,16 @@ pub struct Parameter {
     pub data_type: String,
     pub mode: String,
     pub input: bool,
+    /// The adapter can omit this argument and let the server evaluate its default.
+    pub defaulted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArgumentValue {
+    Literal(String),
+    Expression(String),
+    Null,
+    Default,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -52,8 +62,8 @@ pub struct Breakpoint {
 
 #[derive(Clone)]
 pub struct Launch {
-    /// Input parameters only, in declaration order. None is SQL NULL.
-    pub arguments: Vec<Option<String>>,
+    /// Input parameters only, in declaration order.
+    pub arguments: Vec<ArgumentValue>,
     pub rollback: bool,
     pub attach: bool,
     /// Only for a cooperating Oracle session. Never persisted.

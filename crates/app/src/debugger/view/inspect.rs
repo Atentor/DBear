@@ -111,7 +111,7 @@ impl Debugger {
         let enabled = self.editable();
         bar(ui, 37., 8., p.surface, |ui| {
             let hint = if self.engine == Engine::Oracle {
-                "Nome ou campo do registro"
+                "Nome, campo ou expressão numérica"
             } else {
                 "Nome da variável"
             };
@@ -124,9 +124,10 @@ impl Debugger {
                     .char_limit(256)
                     .hint_text(hint),
             );
+            let raw = self.view.watch.trim();
             let name = match self.engine {
-                Engine::Oracle => self.view.watch.trim().to_uppercase(),
-                Engine::PostgreSql => self.view.watch.trim().to_owned(),
+                Engine::Oracle if !raw.contains(['\'', '"']) => raw.to_uppercase(),
+                _ => raw.to_owned(),
             };
             let valid = enabled
                 && !name.is_empty()
@@ -161,7 +162,11 @@ impl Debugger {
         if watch && self.watches.is_empty() {
             note(
                 ui,
-                "Informe o nome da variável ou clique no ícone de olho em Variáveis.",
+                if self.engine == Engine::Oracle {
+                    "Informe um nome, campo de registro ou uma expressão numérica como TOTAL * 2."
+                } else {
+                    "Informe o nome da variável ou clique no ícone de olho em Variáveis."
+                },
             );
             return;
         }
@@ -228,7 +233,9 @@ impl Debugger {
                                     if let Some(var) = variable {
                                         cell(ui, var.value.as_deref());
                                     } else {
-                                        let text = if self.paused.is_some() {
+                                        let text = if self.paused.is_some() && self.engine == Engine::Oracle && name.contains('(') {
+                                            "Índice indisponível. O monitor aceita nomes e expressões aritméticas."
+                                        } else if self.paused.is_some() {
                                             "Fora do escopo"
                                         } else {
                                             "Aguardando pausa"
@@ -325,7 +332,7 @@ fn cell(ui: &mut Ui, value: Option<&str>) {
             .truncate(),
     );
     if let Some(text) = value {
-        response.context_menu(|ui| {
+        response.on_hover_text(text).context_menu(|ui| {
             if ui.button("Copiar valor").clicked() {
                 ui.ctx().copy_text(text.to_owned());
                 ui.close();

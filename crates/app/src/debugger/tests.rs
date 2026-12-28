@@ -80,6 +80,61 @@ fn external_oracle_needs_a_private_id_and_never_sends_the_direct_block() {
 }
 
 #[test]
+fn oracle_sends_each_input_mode_and_leaves_output_parameters_to_the_adapter() {
+    let mut d = Debugger::new(
+        target(),
+        &Profile {
+            engine: Engine::Oracle,
+            ..Default::default()
+        },
+    );
+    let (worker, mut commands) = worker::Worker::fixture();
+    d.worker = Some(worker);
+    let mut metadata = routine();
+    metadata.parameters = [
+        ("EMPRESA", true, true),
+        ("TOTAL", false, false),
+        ("FILIAL", true, true),
+        ("DATA_REF", true, true),
+        ("UF", true, false),
+    ]
+    .map(|(name, input, defaulted)| Parameter {
+        name: name.into(),
+        input,
+        defaulted,
+        ..Default::default()
+    })
+    .into();
+    d.prepare(metadata);
+    assert_eq!(d.arguments.len(), 4);
+    assert_eq!(d.arguments[0].mode, ArgumentMode::Default);
+    assert_eq!(d.arguments[3].mode, ArgumentMode::Literal);
+    d.arguments[1].mode = ArgumentMode::Null;
+    d.arguments[2].mode = ArgumentMode::Expression;
+    d.arguments[2].value = "SYSDATE".into();
+    d.arguments[3].value = "PR".into();
+    d.primary();
+    assert!(d.confirm);
+    d.start();
+    let Command::Start(launch) = commands.try_recv().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        launch.arguments,
+        [
+            ArgumentValue::Default,
+            ArgumentValue::Null,
+            ArgumentValue::Expression("SYSDATE".into()),
+            ArgumentValue::Literal("PR".into()),
+        ]
+    );
+    assert!(launch.rollback);
+    d.primary();
+    d.start();
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
 fn production_external_and_committing_calls_require_confirmation_and_never_repeat() {
     for (production, attach, rollback) in [
         (true, false, true),
@@ -97,7 +152,7 @@ fn production_external_and_committing_calls_require_confirmation_and_never_repea
         d.worker = Some(worker);
         d.receive(Event::Ready(routine()));
         d.arguments[0].value = "10".into();
-        d.arguments[0].null = true;
+        d.arguments[0].mode = ArgumentMode::Null;
         d.attach = attach;
         d.rollback = rollback;
         d.toggle_breakpoint(2);
@@ -109,7 +164,14 @@ fn production_external_and_committing_calls_require_confirmation_and_never_repea
         let Command::Start(launch) = commands.try_recv().unwrap() else {
             panic!()
         };
-        assert_eq!(launch.arguments, if attach { vec![] } else { vec![None] });
+        assert_eq!(
+            launch.arguments,
+            if attach {
+                vec![]
+            } else {
+                vec![ArgumentValue::Null]
+            }
+        );
         assert_eq!(launch.rollback, !attach && rollback);
         assert_eq!(launch.attach, attach);
         assert_eq!(launch.breakpoints.len(), 1);
@@ -399,6 +461,7 @@ fn oracle_debugger_desktop_roundtrip() {
     let var = |name| env::var(name).unwrap();
     assert_eq!(var("ORACLE_HOST"), "127.0.0.1");
     assert_eq!(var("ORACLE_USER"), "DBEAR");
+    let client = env::var("DBEAR_TEST_OCI").ok();
     let profile = Profile {
         engine: Engine::Oracle,
         host: var("ORACLE_HOST"),
@@ -406,6 +469,8 @@ fn oracle_debugger_desktop_roundtrip() {
         name: "Homologação".into(),
         database: var("ORACLE_SERVICE"),
         user: var("ORACLE_USER"),
+        oracle_legacy: client.is_some(),
+        oracle_client_dir: client.unwrap_or_default(),
         tls: TlsMode::Disable,
         ..Default::default()
     };
@@ -425,7 +490,9 @@ END;"
     );
     sql(
         &mut app,
-        format!("ALTER PROCEDURE {name} COMPILE DEBUG PLSQL_CODE_TYPE=INTERPRETED REUSE SETTINGS"),
+        format!(
+            "ALTER PROCEDURE {name} COMPILE DEBUG PLSQL_CODE_TYPE=INTERPRETED PLSQL_OPTIMIZE_LEVEL=1 REUSE SETTINGS"
+        ),
     );
     let oid = sql(
         &mut app,

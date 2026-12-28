@@ -64,7 +64,7 @@ fn debug_menu_uses_routine_identity_and_only_stages_compilation() {
             ""
         };
         let ddl = format!(
-            "ALTER {sql} \"Loja\".\"t'este\" COMPILE DEBUG{body} PLSQL_CODE_TYPE=INTERPRETED REUSE SETTINGS"
+            "ALTER {sql} \"Loja\".\"t'este\" COMPILE DEBUG{body} PLSQL_CODE_TYPE=INTERPRETED PLSQL_OPTIMIZE_LEVEL=1 REUSE SETTINGS"
         );
         assert!(
             choices

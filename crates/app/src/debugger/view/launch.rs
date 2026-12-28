@@ -1,4 +1,6 @@
+use super::super::{Argument, ArgumentMode};
 use super::*;
+use database::debug::Parameter;
 use egui::TextEdit;
 
 impl Debugger {
@@ -37,7 +39,10 @@ impl Debugger {
                                 ui.radio_value(&mut self.attach, true, "Aguardar chamada externa");
                             });
                         }
-                        if !self.attach && routine.invocation.is_some() {
+                        if self.engine == Engine::PostgreSql
+                            && !self.attach
+                            && routine.invocation.is_some()
+                        {
                             ui.add_enabled_ui(ready, |ui| {
                                 ui.checkbox(&mut self.rollback, "Rollback ao final");
                             });
@@ -119,23 +124,11 @@ impl Debugger {
                                 if param.input
                                     && let Some(arg) = inputs.next()
                                 {
-                                    let w = (ui.available_width() - 88.).clamp(64., 590.);
-                                    ui.add_enabled(
-                                        ready && !arg.null,
-                                        TextEdit::singleline(&mut arg.value)
-                                            .id_salt(("debug-arg", self.target.oid, i))
-                                            .font(theme::script_font())
-                                            .hint_text(if arg.null {
-                                                "NULL"
-                                            } else {
-                                                "Valor sem aspas SQL"
-                                            })
-                                            .desired_width(w),
-                                    );
-                                    ui.add_enabled(
-                                        ready,
-                                        egui::Checkbox::new(&mut arg.null, "NULL"),
-                                    );
+                                    ui.push_id(("debug-arg", self.target.oid, i), |ui| {
+                                        ui.add_enabled_ui(ready, |ui| {
+                                            input(ui, self.engine, param, arg);
+                                        });
+                                    });
                                 } else {
                                     ui.colored_label(p.muted, "Saída");
                                 }
@@ -198,6 +191,58 @@ impl Debugger {
             self.start();
         } else if response.should_close() {
             self.confirm = false;
+        }
+    }
+}
+
+fn input(ui: &mut Ui, engine: Engine, param: &Parameter, arg: &mut Argument) {
+    use ArgumentMode::*;
+    let oracle = engine == Engine::Oracle;
+    if oracle {
+        let label = |mode| match mode {
+            Literal => "Literal",
+            Expression => "Expressão",
+            Null => "NULL",
+            Default => "Padrão",
+        };
+        egui::ComboBox::from_id_salt("modo")
+            .selected_text(label(arg.mode))
+            .width(100.)
+            .show_ui(ui, |ui| {
+                for mode in [Literal, Expression, Null, Default] {
+                    if mode != Default || param.defaulted {
+                        ui.selectable_value(&mut arg.mode, mode, label(mode));
+                    }
+                }
+            });
+        if arg.mode == Default {
+            ui.weak("Definido pela rotina");
+            return;
+        }
+        if arg.mode == Null {
+            return;
+        }
+    }
+    let hint = match (arg.mode, param.data_type.as_str()) {
+        (Null, _) => "NULL",
+        (Expression, _) => "Expressão SQL ou PL/SQL",
+        (_, "DATE") if oracle => "AAAA-MM-DD ou AAAA-MM-DD HH:MM:SS",
+        (_, ty) if oracle && ty.starts_with("TIMESTAMP") => "AAAA-MM-DD HH:MM:SS[.fração]",
+        (_, "BOOLEAN" | "PL/SQL BOOLEAN") if oracle => "TRUE ou FALSE",
+        _ => "Valor sem aspas SQL",
+    };
+    let width = ui.available_width() - if oracle { 0. } else { 88. };
+    ui.add_enabled(
+        arg.mode != Null,
+        TextEdit::singleline(&mut arg.value)
+            .font(theme::script_font())
+            .hint_text(hint)
+            .desired_width(width.clamp(64., 590.)),
+    );
+    if !oracle {
+        let mut null = arg.mode == Null;
+        if ui.checkbox(&mut null, "NULL").changed() {
+            arg.mode = if null { Null } else { Literal };
         }
     }
 }

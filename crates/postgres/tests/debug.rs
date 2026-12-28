@@ -199,7 +199,7 @@ $$;"#,
         line: 8,
     };
     d.send(Command::Start(Launch {
-        arguments: vec![Some("10".into())],
+        arguments: vec![ArgumentValue::Literal("10".into())],
         rollback: true,
         breakpoints: [bp].into_iter().collect(),
         ..Default::default()
@@ -270,7 +270,7 @@ $$;"#,
         assert!(!routine.parameters[2].input);
         d.send(Command::Start(Launch {
             rollback,
-            arguments: vec![Some(input.into()), None],
+            arguments: vec![ArgumentValue::Literal(input.into()), ArgumentValue::Null],
             ..Default::default()
         }));
         assert_eq!(d.paused().line, 3);

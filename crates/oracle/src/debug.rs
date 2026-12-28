@@ -2,8 +2,10 @@
 //! profile. There is no workstation listener, reverse TCP route or automatic
 //! recompilation/privilege change. Releases without DBMS_DEBUG fail closed.
 mod driver;
+mod invocation;
 mod probe;
 mod routine;
+mod watch;
 
 use crate::{ClientConfig, Operation, Result};
 use database::{
@@ -11,7 +13,7 @@ use database::{
     debug::{Breakpoint, Command, Event, Inbox, Launch, Output, Pause, Target},
 };
 use driver::Db;
-use probe::{Probe, State};
+use probe::{Action, Probe, State};
 use std::{
     thread,
     time::{Duration, Instant},
@@ -71,10 +73,11 @@ pub fn run(
                 watches: launch.watches.clone(),
                 paused: false,
                 started: false,
+                cooperative: false,
             };
-            return controller.external(&ctrl, session_id, &launch, target.oid);
+            return controller.external(&ctrl, session_id, &launch, &target);
         }
-        let call = routine::call(&target, &initial, &launch)?;
+        let call = invocation::call(&target, &initial, &launch)?;
         let exec = Db::login(&profile, &password)?;
         if ctrl.instance()? != exec.instance()? {
             return Err("As sessões Oracle de execução e controle devem usar a mesma instância. Confira o serviço selecionado no perfil.".into());
@@ -86,6 +89,7 @@ pub fn run(
         {
             return Err("A rotina mudou. Reabra a depuração antes de executar.".into());
         }
+        let cooperative = matches!(exec, Db::Oci(_)) && exec.dictionary().major()? <= 11;
         let cancel = match &exec {
             Db::Native(c) => Some(crate::Target {
                 config: ClientConfig::new(&profile, &password)?,
@@ -106,7 +110,12 @@ pub fn run(
         if stopped(&mut commands) {
             return Ok(());
         }
-        let sql = format!("BEGIN\n{}\nSYS.DBMS_DEBUG.DEBUG_OFF;\nEND;", call.sql);
+        // Keep cleanup in this same round trip. A later anonymous block on
+        // a target still in debug mode could wait for a detached controller.
+        let sql = format!(
+            "BEGIN\n{}\nSYS.DBMS_DEBUG.DEBUG_OFF;\nEXCEPTION WHEN OTHERS THEN\n  SYS.DBMS_DEBUG.DEBUG_OFF;\n  RAISE;\nEND;",
+            call.sql
+        );
         let mut controller = Controller {
             probe: Probe::new(&ctrl, &target, &initial),
             commands: &mut commands,
@@ -114,13 +123,10 @@ pub fn run(
             watches: launch.watches.clone(),
             paused: false,
             started: false,
+            cooperative,
         };
         let (outcome, exec, values) = thread::scope(|scope| -> Result<_> {
-            let args = launch
-                .arguments
-                .iter()
-                .map(Option::as_deref)
-                .collect::<Vec<_>>();
+            let binds = &call.binds;
             let oci = match &exec {
                 Db::Oci(c) => Some(c.clone()),
                 _ => None,
@@ -132,18 +138,26 @@ pub fn run(
                     // Only this call can span several interactive pauses.
                     let values = exec
                         .timeout(1800)
-                        .and_then(|()| exec.call_text(&sql, &args, count));
+                        .and_then(|()| exec.call_invocation(&sql, binds, count));
                     (exec, values)
                 })
                 .map_err(|e| e.to_string())?;
-            let outcome = controller.control(&ctrl, &launch, target.oid, || worker.is_finished());
+            let outcome = controller.control(&ctrl, &launch, &target, || worker.is_finished());
+            if let Err(e) = &outcome {
+                (emit)(Event::Message(format!(
+                    "Falha no controle da depuração. {e}"
+                )));
+            }
             if !matches!(outcome, Ok(Outcome::Complete | Outcome::NotReached))
                 && !worker.is_finished()
             {
                 let cancel_result = if controller.paused {
-                    probe::advance(&ctrl, Some(probe::ABORT)).map(|_| ())
+                    probe::advance(&ctrl, Some(Action::Abort)).map(|_| ())
                 } else if let Some(ref native) = cancel {
                     Operation::default().interrupt(native)
+                } else if cooperative {
+                    emit(Event::Message("Aguardando o Oracle concluir a instrução em execução para interromper na próxima pausa.".into()));
+                    Ok(())
                 } else if let Some(c) = oci {
                     c.break_execution().map_err(Into::into)
                 } else {
@@ -160,8 +174,8 @@ pub fn run(
                 while !worker.is_finished() {
                     match probe::advance(&ctrl, None) {
                         Ok(State::Running) => {}
-                        Ok(State::Paused(_)) => {
-                            let _ = probe::advance(&ctrl, Some(probe::ABORT));
+                        Ok(State::Paused(_) | State::Checkpoint | State::IncompletePause) => {
+                            let _ = probe::advance(&ctrl, Some(Action::Abort));
                             break;
                         }
                         _ => break,
@@ -174,30 +188,33 @@ pub fn run(
             Ok((outcome, exec, values))
         })?;
         drop(attachment);
-        exec.timeout(15)?;
         let stop = matches!(outcome, Ok(Outcome::Stopped)) || stopped(&mut commands);
-        if !matches!(outcome, Ok(Outcome::Complete)) || values.is_err() || stop {
-            exec.finish(true).map_err(|e| {
-                format!("O Oracle não confirmou o rollback. Confira a transação. {e}")
-            })?;
-            outcome?;
-            if stop {
-                emit(Event::Message(
-                    "Depuração interrompida. Transação pendente revertida.".into(),
-                ));
-                return Ok(());
-            }
-            values?;
-            return Err("A chamada não parou na rotina selecionada. Confira o bloco, o objeto e o privilégio DEBUG. Transação pendente revertida.".into());
+        if let Err(e) = exec.timeout(15).and_then(|()| exec.rollback()) {
+            let primary = outcome.as_ref().err().or_else(|| values.as_ref().err());
+            let detail = primary.map(|cause| format!(" {cause}")).unwrap_or_default();
+            return Err(format!(
+                "O Oracle não confirmou o rollback. Confira a transação antes de repetir. {e}{detail}"
+            ).into());
         }
-        let values = values?;
-        exec.finish(launch.rollback).map_err(|e| format!(
-            "O Oracle não confirmou o término da transação. Confira o resultado antes de repetir. {e}"
-        ))?;
-        if let Err(e) = output(&exec, &emit) {
+        let outcome = outcome?;
+        if stop {
+            emit(Event::Message(
+                "Depuração interrompida. Transação pendente revertida.".into(),
+            ));
+            return Ok(());
+        }
+        // A reached call runs DEBUG_OFF in its exception handler as well. Read
+        // its messages before returning the exception to the IDE.
+        if matches!(outcome, Outcome::Complete)
+            && let Err(e) = output(&exec, &emit)
+        {
             emit(Event::Message(format!(
                 "Não foi possível ler o DBMS_OUTPUT. {e}"
             )));
+        }
+        let values = values.map_err(|e| format!("Falha no bloco de chamada da rotina. {e}"))?;
+        if matches!(outcome, Outcome::NotReached) {
+            return Err("A chamada não parou na rotina selecionada. Confira o bloco, o objeto e o privilégio DEBUG. Transação pendente revertida.".into());
         }
         emit(Event::Finished(Output {
             columns: call.columns,
@@ -206,14 +223,7 @@ pub fn run(
             } else {
                 vec![values]
             },
-            summary: format!(
-                "Oracle · depuração concluída. {} da transação pendente.",
-                if launch.rollback {
-                    "Rollback"
-                } else {
-                    "Commit"
-                }
-            ),
+            summary: "Oracle · depuração concluída. Rollback da transação pendente.".into(),
         }));
         Ok(())
     };
@@ -273,6 +283,7 @@ struct Controller<'a, 'db> {
     watches: Vec<String>,
     paused: bool,
     started: bool,
+    cooperative: bool,
 }
 
 impl Controller<'_, '_> {
@@ -281,7 +292,7 @@ impl Controller<'_, '_> {
         ctrl: &Db,
         id: Option<Zeroizing<String>>,
         launch: &Launch,
-        oid: u32,
+        target: &Target,
     ) -> Result<()> {
         let id = id.ok_or("Informe o identificador Oracle da sessão de teste.")?;
         if id.trim().is_empty() || id.len() > 32767 || id.chars().any(char::is_control) {
@@ -295,7 +306,7 @@ impl Controller<'_, '_> {
         (self.emit)(Event::Message(
             "Aguardando a chamada da sessão Oracle de teste por até 90 s.".into(),
         ));
-        let outcome = self.control(ctrl, launch, oid, || false);
+        let outcome = self.control(ctrl, launch, target, || false);
         if matches!(outcome, Err(_) | Ok(Outcome::Stopped)) {
             self.probe.release(self.paused, self.started)?;
         }
@@ -328,26 +339,26 @@ impl Controller<'_, '_> {
         &mut self,
         ctrl: &Db,
         launch: &Launch,
-        oid: u32,
+        target: &Target,
         finished: impl Fn() -> bool,
     ) -> Result<Outcome> {
         let mut flags = None;
         let mut last_event = Instant::now();
         let mut entering = true;
+        let mut root_level = 0;
         let mut n = 0;
         while !finished() {
             self.paused = false;
-            let state = probe::advance(ctrl, flags.take()).map_err(|e| {
-                if launch.attach {
-                    crate::Failure::from(
-                        "Falha ao sincronizar com a sessão externa. Confira o cliente de teste.",
-                    )
-                } else {
-                    e
-                }
-            })?;
+            let action = flags.take();
+            let state = probe::advance(ctrl, action)?;
             match state {
                 State::Running => {
+                    if matches!(
+                        action,
+                        Some(Action::RunToBreakpoint(_) | Action::AwaitBreakpoint(_))
+                    ) {
+                        flags = Some(Action::AwaitBreakpoint(root_level));
+                    }
                     if stopped(self.commands) {
                         return Ok(Outcome::Stopped);
                     }
@@ -359,7 +370,20 @@ impl Controller<'_, '_> {
                     }
                 }
                 State::Complete => break,
-                State::Paused(depth) => {
+                State::IncompletePause => {
+                    self.paused = true;
+                    return Err(
+                        "O Oracle não confirmou a profundidade da pilha durante Continuar.".into(),
+                    );
+                }
+                State::Checkpoint => {
+                    self.paused = true;
+                    if stopped(self.commands) {
+                        return Ok(Outcome::Stopped);
+                    }
+                    flags = Some(Action::RunToBreakpoint(root_level));
+                }
+                State::Paused(reason) => {
                     self.paused = true;
                     if stopped(self.commands) {
                         return Ok(Outcome::Stopped);
@@ -370,11 +394,11 @@ impl Controller<'_, '_> {
                         for bp in &launch.breakpoints {
                             self.breakpoint(*bp, true)
                         }
-                        flags = Some(probe::INTO);
+                        flags = Some(Action::StepInto);
                         continue;
                     }
-                    let stack = self.probe.stack(depth)?;
-                    if entering && !stack.first().is_some_and(|f| f.oid == oid) {
+                    let stack = self.probe.stack(reason)?;
+                    if entering && !stack.first().is_some_and(|f| f.oid == target.oid) {
                         n += 1;
                         if n > 2000 {
                             return Err(
@@ -382,13 +406,31 @@ impl Controller<'_, '_> {
                                     .into(),
                             );
                         }
-                        flags = Some(probe::INTO);
+                        flags = Some(Action::StepInto);
                         continue;
                     }
                     let Some(active) = stack.first() else {
-                        flags = Some(probe::CONTINUE);
+                        flags = Some(Action::Continue);
                         continue;
                     };
+                    if entering {
+                        root_level = active.level;
+                        // The source may have changed after preflight while
+                        // an external client was waiting to make its call.
+                        let source = routine::source(
+                            ctrl.dictionary(),
+                            &target.schema,
+                            &target.name,
+                            crate::catalog::oracle_type(target.kind),
+                            true,
+                        )?;
+                        if source != *self.probe.source(target.oid) {
+                            return Err(
+                                "A rotina mudou antes da primeira pausa. Reabra a depuração."
+                                    .into(),
+                            );
+                        }
+                    }
                     entering = false;
                     let mut selected = active.level;
                     let since = Instant::now();
@@ -423,9 +465,15 @@ impl Controller<'_, '_> {
                             Ok(Command::Stop) | Err(TryRecvError::Disconnected) => {
                                 return Ok(Outcome::Stopped);
                             }
-                            Ok(Command::StepInto) => break probe::INTO,
-                            Ok(Command::StepOver) => break probe::OVER,
-                            Ok(Command::Continue) => break probe::CONTINUE,
+                            Ok(Command::StepInto) => break Action::StepInto,
+                            Ok(Command::StepOver) => break Action::StepOver,
+                            Ok(Command::Continue) => {
+                                break if self.cooperative {
+                                    Action::RunToBreakpoint(root_level)
+                                } else {
+                                    Action::Continue
+                                };
+                            }
                             Ok(Command::SelectFrame(level)) => {
                                 selected = level;
                                 refresh = true;
