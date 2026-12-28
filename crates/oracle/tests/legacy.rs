@@ -154,6 +154,85 @@ fn read_only_account_needs_no_monitor_privileges() {
 }
 
 mod common;
+#[path = "legacy/metrics.rs"]
+mod metrics;
+
+#[test]
+#[ignore = "Disposable XE with DBEAR_TEST_OCI"]
+fn buffered_output_preserves_long_empty_and_unicode_lines() {
+    let db = Db::login(profile(), false);
+    let text = db.sql(
+        "BEGIN DBMS_OUTPUT.PUT_LINE('olá'); DBMS_OUTPUT.NEW_LINE;
+             DBMS_OUTPUT.PUT_LINE(RPAD('x', 32767, 'x')); END;
+         /
+         BEGIN DBMS_OUTPUT.PUT_LINE('fim 🐻'); END;",
+    );
+    assert_eq!(
+        text.notices,
+        format!("olá\n\n{}\nfim 🐻\n", "x".repeat(32767))
+    );
+    let large = db.sql("BEGIN FOR i IN 1..1010 LOOP DBMS_OUTPUT.PUT_LINE(i); END LOOP; END;");
+    assert_eq!(large.notices.lines().nth(999), Some("1000"));
+    assert_eq!(large.notices.lines().count(), 1001);
+    assert!(large.notices.contains("limitada a 1.000 linhas"));
+    let unlimited = db.sql(
+        "BEGIN DBMS_OUTPUT.ENABLE(NULL);
+         FOR i IN 1..300 LOOP DBMS_OUTPUT.PUT_LINE(RPAD('x', 30000, 'x')); END LOOP; END;",
+    );
+    assert!(unlimited.notices.contains("limitada a 1.000 linhas"));
+    assert_eq!(unlimited.notices.lines().count(), 36);
+    assert!(db.sql("BEGIN NULL; END;").notices.is_empty());
+    assert_eq!(
+        db.sql("BEGIN DBMS_OUTPUT.PUT_LINE('ok'); END;").notices,
+        "ok\n"
+    );
+}
+
+#[test]
+#[ignore = "Disposable XE with DBEAR_TEST_OCI"]
+fn lob_prefetch_keeps_full_values_and_nulls() {
+    let db = Db::login(profile(), false);
+    let result = db.sql(
+        "SELECT TO_CLOB(RPAD('x', 4000, 'x')) || RPAD('x', 4000, 'x') || RPAD('x', 4000, 'x') || 'ação 🐻',
+                TO_NCLOB('ação 🐻'), TO_BLOB(HEXTORAW('00AAFF')), EMPTY_CLOB(), EMPTY_BLOB(),
+                TO_CLOB(NULL) FROM dual",
+    );
+    let row = &result.sets[0].rows[0];
+    assert_eq!(row[0], Some(format!("{}ação 🐻", "x".repeat(12000))));
+    assert_eq!(row[1].as_deref(), Some("ação 🐻"));
+    assert_eq!(row[2].as_deref(), Some("00AAFF"));
+    assert_eq!(row[3].as_deref(), Some(""));
+    assert_eq!(row[4].as_deref(), Some(""));
+    assert_eq!(row[5], None);
+}
+
+#[test]
+#[ignore = "Disposable XE with DBEAR_TEST_OCI"]
+fn grid_metadata_respects_projection_constraints_and_ddl() {
+    let db = Db::login(profile(), false);
+    let name = format!("DBEAR_KEYS_{}", std::process::id());
+    db.sql(&format!(
+        "CREATE TABLE {name} (a NUMBER, b NUMBER, c NUMBER UNIQUE NOT NULL, d NUMBER UNIQUE,
+        x NUMBER, y NUMBER, PRIMARY KEY(a,b), FOREIGN KEY (x,y) REFERENCES {name}(a,b))"
+    ));
+    let query = format!("SELECT b, a AS a1, y, x FROM DBEAR.{name}");
+    let result = db.sql(&query);
+    let target = result.grid.unwrap().unwrap();
+    let keys = &result.sets[0].column_keys;
+    assert!(keys[0].primary && keys[1].primary);
+    assert_eq!(keys[2].references[0].column, "B");
+    assert_eq!(keys[3].references[0].column, "A");
+    assert_eq!(keys[3].references[0].oid, target.oid);
+    let partial = db.sql(&format!("SELECT b, d FROM {name}"));
+    assert!(partial.grid.unwrap().is_err());
+    let fallback = db.sql(&format!("SELECT b, c FROM {name}"));
+    let columns = fallback.grid.unwrap().unwrap().columns;
+    assert!(!columns[0].key && columns[1].key);
+    assert!(fallback.sets[0].column_keys[0].primary);
+    db.sql(&format!("ALTER TABLE {name} DROP PRIMARY KEY CASCADE"));
+    assert!(db.sql(&query).grid.unwrap().is_err());
+    db.sql(&format!("DROP TABLE {name} PURGE"));
+}
 
 #[test]
 #[ignore = "Disposable XE with DBEAR_TEST_OCI"]

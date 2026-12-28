@@ -2,6 +2,7 @@
 pub mod backup;
 mod catalog;
 mod cursor;
+pub mod debug;
 mod grid_save;
 mod grid_source;
 mod query;

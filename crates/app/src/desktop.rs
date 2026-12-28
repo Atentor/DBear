@@ -166,6 +166,11 @@ impl eframe::App for App {
         if self.dialog.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
             return;
         }
+        if let Some(debug) = self.tab_mut().and_then(|t| t.debugger.as_mut())
+            && debug.shortcut(ctx)
+        {
+            return;
+        }
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
         let ctrl = Modifiers::COMMAND;
         let shift = ctrl | Modifiers::SHIFT;
@@ -337,14 +342,16 @@ impl App {
             )));
             return false;
         }
-        if self
-            .tabs
+        if self.tabs.iter().any(|t| {
+            t.design.is_some()
+                || t.grid.dirty()
+                || t.running()
+                || t.controlling_session()
+                || t.debug_active()
+        }) || self
+            .connections
             .iter()
-            .any(|t| t.design.is_some() || t.grid.dirty() || t.running() || t.controlling_session())
-            || self
-                .connections
-                .iter()
-                .any(|c| c.live.as_ref().is_some_and(Live::busy))
+            .any(|c| c.live.as_ref().is_some_and(Live::busy))
         {
             self.dialog = Some(Dialog::Exit);
             return false;
@@ -394,6 +401,14 @@ impl App {
     fn save_before_exit(&mut self) -> bool {
         let started = matches!(self.dialog, Some(Dialog::SavingWorkspace(true)));
         self.dialog = Some(Dialog::SavingWorkspace(started));
+        match self.stop_debuggers_for_exit() {
+            Ok(true) => {}
+            Ok(false) => return false,
+            Err(error) => {
+                self.dialog = Some(Dialog::ExitTransaction(error));
+                return false;
+            }
+        }
         match self.save_for_exit(started) {
             Ok(done) => self.exit = done,
             Err(error) => {
@@ -536,6 +551,17 @@ impl App {
             if production {
                 ui.label(RichText::new("PRODUÇÃO").size(12.).color(p.danger).strong());
                 ui::spacer(ui);
+            }
+            if let Some(debugger) = self.tab().and_then(|tab| tab.debugger.as_ref()) {
+                ui.label(theme::icon(Icon::Bug, 14., p.accent));
+                label(ui, "Depuração");
+                ui::spacer(ui);
+                ui.add(
+                    egui::Label::new(RichText::new(debugger.destination.as_str()).size(12.))
+                        .truncate(),
+                )
+                .on_hover_text("Conexões independentes da sessão SQL e de sua transação.");
+                return;
             }
             if let Some(c) = conn {
                 let mut enabled = c.profile.autocommit;
@@ -1047,7 +1073,8 @@ impl App {
                             && (t.design.is_some()
                                 || t.grid.dirty()
                                 || t.running()
-                                || t.controlling_session())
+                                || t.controlling_session()
+                                || t.debug_active())
                     }) {
                         self.notice=Some("Conclua as operações e salve ou reverta as alterações antes de remover o perfil.".into());
                     } else {
@@ -1068,6 +1095,7 @@ impl App {
         match action {
             Action::Select => {}
             Action::Sessions(pid) => self.open_sessions(Some(id), pid),
+            Action::Debug(target) => self.open_debugger(id, target),
             Action::OpenDatabase(name) => self.open_database(id, &name),
             Action::Design(spec) => self.start_design(id, *spec),
             Action::Change(change) => self.start_change(id, change),
@@ -1200,7 +1228,11 @@ impl App {
                 ui::dialog(ctx, egui::Id::unique("workspace-close"), 310., |ui| {
                     ui.horizontal(|ui| {
                         ui::busy(ui);
-                        ui.label("Salvando a área de trabalho…");
+                        ui.label(if self.tabs.iter().any(Tab::debug_active) {
+                            "Encerrando a depuração…"
+                        } else {
+                            "Salvando a área de trabalho…"
+                        });
                     });
                 });
                 return;
@@ -1362,9 +1394,14 @@ impl App {
                 "As alterações não salvas nesta aba serão perdidas.",
                 "Descartar",
             ),
+            Dialog::StopDebug(_) => (
+                "Encerrar a depuração?",
+                "O DBear vai interromper a depuração e fechar a aba. Uma chamada externa pertence à aplicação que a iniciou. Alterações já confirmadas serão mantidas.",
+                "Parar e fechar",
+            ),
             Dialog::Disconnect(_) => (
                 "Desconectar do banco?",
-                "As transações abertas nesta conexão serão revertidas. Os scripts permanecerão abertos.",
+                "As transações abertas nesta conexão serão revertidas e as depurações serão interrompidas. Os scripts permanecerão abertos.",
                 "Desconectar",
             ),
             Dialog::Forgetting => {
@@ -1444,7 +1481,7 @@ impl App {
         });
         if accept {
             match self.dialog.take().unwrap() {
-                Dialog::Discard(id) => self.close_tab(id, true),
+                Dialog::Discard(id) | Dialog::StopDebug(id) => self.close_tab(id, true),
                 Dialog::Disconnect(id) => {
                     if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
                         c.disconnect(&mut self.tabs);

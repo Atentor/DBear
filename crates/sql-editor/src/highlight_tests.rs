@@ -1,6 +1,25 @@
 use crate::highlight;
 use egui::Color32;
 
+#[test]
+fn sql_colors_remain_legible_on_both_editor_surfaces() {
+    fn luminance(color: Color32) -> f32 {
+        let [r, g, b, _] = egui::Rgba::from(color).to_array();
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    let sql =
+        "-- nota\nSELECT p.nome, sum(((p.valor + 12)::numeric)), $1, true, 'texto' FROM pedidos p";
+    for dark in [false, true] {
+        let bg = luminance(theme::Palette::new(dark).surface);
+        for section in highlight(sql, dark).sections {
+            let fg = luminance(section.format.color);
+            let ratio = (fg.max(bg) + 0.05) / (fg.min(bg) + 0.05);
+            assert!(ratio >= 4.5, "{:?}: {ratio}", section.format.color);
+        }
+    }
+}
+
 // Look up the color at the first byte of a distinctive snippet. The layout
 // may split or coalesce runs of the same color without changing the result.
 fn colors(sql: &str, dark: bool) -> impl Fn(&str) -> Color32 + '_ {

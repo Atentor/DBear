@@ -19,6 +19,7 @@ mod syntax;
 mod tools;
 mod undo;
 
+pub use layout::ReadOnlyLayout;
 pub use metadata::CatalogRequest;
 pub use navigation::ObjectLink;
 pub use sql::{execution_warning, has_unfiltered_write};
@@ -274,7 +275,7 @@ impl SqlEditor {
                 let out = TextEdit::multiline(&mut buffer)
                     .id(self.id)
                     .code_editor()
-                    .font(theme::script_font())
+                    .font(theme::editor_font())
                     .frame(Frame::NONE.inner_margin(PADDING))
                     .cursor_at_end(false)
                     .align(Align2::LEFT_TOP)
@@ -391,7 +392,7 @@ impl SqlEditor {
                 pos2(body.left() - 9.0, bounds.center().y),
                 Align2::RIGHT_CENTER,
                 (index + 1).to_string(),
-                theme::script_font(),
+                theme::editor_font(),
                 if active {
                     palette.accent
                 } else {
@@ -597,8 +598,9 @@ mod tests {
             assert!(
                 job.sections
                     .iter()
-                    .all(|s| s.format.font_id == theme::script_font()
-                        && s.format.font_id.size == 13.0)
+                    .all(|s| s.format.font_id == theme::editor_font()
+                        && s.format.font_id.size == 13.0
+                        && s.format.line_height == Some(20.0))
             );
         }
         assert_ne!(

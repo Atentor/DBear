@@ -12,6 +12,21 @@ fn provider(engine: Engine) -> &'static dyn DatabaseProvider {
     }
 }
 
+pub(crate) fn debug(
+    profile: Profile,
+    password: zeroize::Zeroizing<String>,
+    target: database::debug::Target,
+    commands: database::debug::Inbox,
+    emit: impl Fn(database::debug::Event) + Send + Sync + 'static,
+) -> Result<(), String> {
+    match profile.engine {
+        Engine::PostgreSql => {
+            restgo_postgres::debug::run(profile, password, target, commands, emit)
+        }
+        Engine::Oracle => dbear_oracle::debug::run(profile, password, target, commands, emit),
+    }
+}
+
 pub(crate) fn title(query: QuickQuery) -> &'static str {
     match query {
         QuickQuery::Tables => "Listar tabelas",

@@ -75,6 +75,11 @@ pub fn bold(size: f32) -> FontId {
 }
 
 const SCRIPT_FONT: &str = "JetBrains Mono NL";
+const EDITOR_FONT: &str = "JetBrains Mono";
+
+pub fn editor_font() -> FontId {
+    FontId::new(13.0, FontFamily::Name(EDITOR_FONT.into()))
+}
 
 pub fn script_font() -> FontId {
     FontId::new(13.0, FontFamily::Name(SCRIPT_FONT.into()))
@@ -128,7 +133,22 @@ pub fn install(ctx: &egui::Context) {
     );
     let mut scripts = fonts.families[&FontFamily::Monospace].clone();
     scripts.insert(0, SCRIPT_FONT.into());
-    fonts.families.insert(script_font().family, scripts);
+    fonts.families.insert(script_font().family, scripts.clone());
+    // WebRad Monaco: @fontsource/jetbrains-mono 5.3.1, Latin 300 normal.
+    // The TTF omits GSUB to match fontLigatures: false. Keep NL for other scripts.
+    fonts.font_data.insert(
+        EDITOR_FONT.into(),
+        FontData::from_static(include_bytes!(
+            "../../../assets/fonts/JetBrainsMono-Light-Latin.ttf"
+        ))
+        .tweak(egui::epaint::text::FontTweak {
+            hinting: Some(false),
+            ..Default::default()
+        })
+        .into(),
+    );
+    scripts.insert(0, EDITOR_FONT.into());
+    fonts.families.insert(editor_font().family, scripts);
     ctx.set_fonts(fonts);
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         let p = Palette::new(theme == egui::Theme::Dark);

@@ -57,6 +57,14 @@ Primeira conexão
    Windows e não acompanham o executável.
 5. Marque Produção para destacar o perfil e confirmar o SQL antes de enviá-lo.
 
+Depuração de funções e procedures
+
+Use o botão direito no Explorador e escolha Depurar. Marque um ponto
+de parada na margem do código. F5 inicia ou continua, F9 alterna o ponto,
+F10 avança, F11 entra em uma chamada e Shift + F5 para a depuração.
+Confira os requisitos do servidor e os exemplos em depuracao.md.
+A rotina roda no banco. Mesmo com rollback, alguns efeitos podem persistir.
+
 Continuar de onde parou
 
 O DBear salva a área de trabalho automaticamente e ao sair. Ao reabrir,

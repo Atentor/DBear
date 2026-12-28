@@ -2,7 +2,7 @@
 
 IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultaneamente, explore esquemas, execute SQL, edite registros e inspecione objetos. Cada aba mantém o perfil de origem. O DBear continua compatível com o PostgreSQL 18 do RestGo e com servidores independentes.
 
-[Conectar ao Oracle](#conectar-ao-oracle) · [Conectar ao PostgreSQL](#conectar-ao-postgresql) · [Testar os provedores](#verificação)
+[Conectar ao Oracle](#conectar-ao-oracle) · [Conectar ao PostgreSQL](#conectar-ao-postgresql) · [Depurar rotinas](docs/depuracao.md) · [Testar os provedores](#verificação)
 
 ![Editor do DBear no Windows com dados fictícios de um PostgreSQL local](docs/consulta.png)
 
@@ -37,11 +37,11 @@ cargo build --release --locked
 .\target\release\DBear.exe
 ```
 
-Para gerar o pacote portátil, execute `./scripts/package-portable.ps1` no PowerShell. O script recompila o DBear, cria `target\release\DBear-portable.zip`, verifica cada arquivo com SHA-256 e mostra os hashes do executável e do ZIP. O pacote inclui o [guia de uso](docs/LEIA-ME.txt), o [guia do Oracle legado](docs/oracle-legado.md) e os avisos de terceiros.
+Para gerar o pacote portátil, execute `./scripts/package-portable.ps1` no PowerShell. O script recompila o DBear, cria `target\release\DBear-portable.zip`, verifica cada arquivo com SHA-256 e mostra os hashes do executável e do ZIP. O pacote inclui o [guia de uso](docs/LEIA-ME.txt), os guias de [depuração](docs/depuracao.md) e [Oracle legado](docs/oracle-legado.md) e os avisos de terceiros.
 
 O [backup do PostgreSQL](#reindexar-gerar-e-restaurar-backups) usa `pg_dump` e `pg_restore`. Para as versões disponíveis no [manifesto](crates/app/src/pg_tools.json), o DBear pode baixar e verificar os utilitários automaticamente no Windows x64. Sem acesso à rede, aponte para uma pasta `bin` compatível. O Data Pump do Oracle roda no servidor.
 
-Os scripts SQL usam JetBrains Mono NL Light a 13 px (peso 300), incorporada ao executável. Essa variante mantém separados os caracteres de operadores como `<=` e `!=`. As demais áreas usam Segoe UI e Consolas quando disponíveis.
+O editor de scripts SQL usa JetBrains Mono Light a 13 px (peso 300), com linhas de 20 px e sem ligaduras, como o Monaco do WebRad. O executável inclui a fonte e usa JetBrains Mono NL Light para caracteres fora do conjunto latino.
 
 A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de terceiros](THIRD_PARTY_NOTICES.md).
 
@@ -78,7 +78,7 @@ Se abrir mais de uma instância, cada uma reserva um arquivo separado, como `wor
 
 Marque **Produção** no formulário de conexão para destacar o perfil no Explorador e na barra inferior. A opção pede confirmação do destino e do SQL do editor antes de cada envio, inclusive consultas. Os perfis antigos continuam com a opção desmarcada. Defina as permissões no próprio banco de dados.
 
-**Autocommit vem ligado por padrão**, inclusive em perfis antigos sem essa preferência. Você pode alterá-lo no formulário de conexão ou na barra inferior. A opção vale para todas as abas do mesmo perfil. Se o perfil estiver salvo, o DBear lembra a escolha na próxima abertura.
+**Autocommit vem ligado por padrão**, inclusive em perfis antigos sem essa preferência. Você pode alterá-lo no formulário de conexão ou na barra inferior. A opção vale para as abas que usam a sessão SQL do perfil. O depurador usa sessões independentes. Se o perfil estiver salvo, o DBear lembra a escolha na próxima abertura.
 
 Para revisar alterações antes de gravá-las, desmarque **Autocommit**. Execute o SQL ou salve as edições da grade. Na barra inferior, use **Commit** para confirmar ou **Rollback** para reverter a transação inteira. Confira a conexão e as abas indicadas antes de prosseguir. Edições da grade ainda não enviadas ficam fora da transação. Depois de reverter, recarregue os dados e atualize o catálogo. O modo manual continua ativo até você ligar o autocommit novamente.
 
@@ -181,7 +181,7 @@ Clique com o botão direito no objeto. As ações são vinculadas ao perfil dess
 | Esquema e pastas | Listar objetos, buscar e criar objetos pela aba correspondente |
 | Tabela | Prévia de 200 linhas, contagem, colunas, scripts de leitura e escrita, análise e reindexação |
 | Coluna | Prévia de valores, valores distintos, contagem de nulos, edição, criação de índice e ajuste de obrigatoriedade quando aplicável |
-| View, índice, função e procedure | Propriedades e definição SQL. Views materializadas permitem atualizar os dados |
+| View, índice, função e procedure | Propriedades e definição SQL. Views materializadas permitem atualizar os dados. Funções e procedures PL/pgSQL oferecem **Depurar…** |
 | Sequência, tipo e agregado | Consultar valor, atributos ou definição conforme o objeto |
 | Restrições, triggers, políticas e regras | Propriedades e comandos de alteração vinculados à tabela |
 
@@ -299,6 +299,14 @@ O serviço que atende a porta do PostgreSQL apresentou um certificado marcado co
 1. No servidor, confira o primeiro certificado de `server.crt`. Ele precisa ser um certificado de servidor (`CA:FALSE`) válido para o DNS ou IP do campo **Host** no `subjectAltName` e corresponder à chave privada. Coloque os certificados intermediários depois dele, conforme a [documentação do PostgreSQL 18](https://www.postgresql.org/docs/18/ssl-tcp.html).
 2. No Compose do RestGo, confira `RESTGO_POSTGRES_TLS_CERT_SOURCE` e `RESTGO_POSTGRES_TLS_KEY_SOURCE`. Após corrigir os arquivos, recrie o serviço preservando o volume de dados. O RestGo copia o par ao iniciar. A opção de regerar o certificado do AWP atua em outro serviço.
 3. Na IDE, clique em **Testar**. Se aparecer `UnknownIssuer`, confira se o servidor envia a cadeia intermediária completa. Para uma CA privada ausente no sistema, selecione o certificado público da CA em **Certificado CA opcional**. A chave privada fica no servidor.
+
+## Depurar funções e procedures
+
+No **Explorador**, clique na rotina com o botão direito e escolha **Depurar…**. Informe os valores em **Parâmetros**, marque uma linha pela margem e pressione **F5**. Use **F10** para avançar, **F11** para entrar em uma chamada, **F9** para alternar o breakpoint e **Shift + F5** para parar. Selecione um nível na pilha para ver o código e as variáveis daquela chamada.
+
+O depurador executa código real em sessões dedicadas. **Rollback ao final** começa marcado na execução direta. Confirme antes os efeitos que a rotina pode produzir. O [guia de depuração](docs/depuracao.md) traz os requisitos de servidor, exemplos para PostgreSQL e Oracle, limites e orientações para triggers.
+
+![Depurador do DBear com rotina e dados de demonstração](docs/depuracao.png)
 
 ## Trabalhar com SQL
 
@@ -431,11 +439,11 @@ Se o Oracle recusar a interrupção, a interface informa a falha e aguarda o res
 
 | Crate | Responsabilidade |
 | --- | --- |
-| `app` | Janela, abas, atalhos, histórico e controle de sessões |
+| `app` | Janela, abas, atalhos, histórico, depurador e controle de sessões |
 | `ui`, `theme` | Componentes de interface, conexão, temas e Lucide |
 | `database` | Mecanismos disponíveis, capacidades, contrato de sessão, modelos, comandos, eventos e divisão de scripts Oracle |
-| `postgres` | Provedor PostgreSQL com Tokio, TLS, catálogo, cursores, gravação, monitor e backup |
-| `oracle` | Driver Oracle nativo com TCPS e integração OCI opcional para 10g/11g, catálogo, cursores, gravação, monitor e Data Pump |
+| `postgres` | Provedor PostgreSQL com Tokio, TLS, catálogo, cursores, gravação, monitor, pldbgapi e backup |
+| `oracle` | Driver Oracle nativo com TCPS e integração OCI opcional para 10g/11g, catálogo, cursores, gravação, monitor, DBMS_DEBUG e Data Pump |
 | `explorer` | Navegação, filtro e geração de prévias SQL |
 | `sql-editor` | Edição, realce, sugestões do catálogo e identificação de comandos |
 | `data-grid` | Visualização virtualizada, edição, filtros, seleção, cópia e exportação |

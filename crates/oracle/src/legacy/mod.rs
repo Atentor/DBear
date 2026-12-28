@@ -108,12 +108,19 @@ pub(super) fn serve(
     emit: &impl Fn(Event),
 ) -> Result<()> {
     let started = Instant::now();
-    let conn = Arc::new(connect(profile, &password, monitor)?);
+    let mut conn = connect(profile, &password, monitor)?;
     drop(password);
     let (version, _) = conn.server_version()?;
+    let client = Version::client()?.major();
+    // Prefetch small LOBs with their locators where supported. Older
+    // clients and servers can still read them on demand.
+    if !monitor && version.major() >= 11 && client >= 11 {
+        let _ = conn.set_oci_attr::<oracle::oci_attr::DefaultLobPrefetchSize>(&8192);
+    }
+    let conn = Arc::new(conn);
     // OCI_ATTR_CALL_TIMEOUT appeared in Oracle Client 18. Older clients use
     // OCIBreak via the same cancellation path, without an unsupported attribute.
-    let call_timeout = Version::client()?.major() >= 18;
+    let call_timeout = client >= 18;
     if call_timeout {
         conn.set_call_timeout(Some(super::interrupt::timeout()))?;
     }

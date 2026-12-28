@@ -14,6 +14,7 @@ pub enum Action {
     Select,
     OpenDatabase(String),
     Sessions(Option<i32>),
+    Debug(database::debug::Target),
     Design(Box<Design>),
     Maintenance {
         title: &'static str,
@@ -497,12 +498,29 @@ fn allowed_children(kind: Kind) -> &'static [&'static str] {
     }
 }
 
+fn debug_action(menu: &mut Menu, schema: &str, obj: &DbObject) {
+    menu.add(
+        Icon::Bug,
+        "Depurar…",
+        "",
+        Action::Debug(database::debug::Target {
+            oid: obj.oid,
+            schema: schema.into(),
+            name: obj.routine_name.as_ref().unwrap_or(&obj.name).clone(),
+            kind: obj.kind,
+        }),
+    );
+}
+
 fn object_menu(menu: &mut Menu, schema: &str, obj: &DbObject) {
     let oid = obj.oid;
     let name = obj.routine_name.as_deref().unwrap_or(&obj.name);
     let q = qualified(schema, name);
     let kind = object_kind(obj);
     let group = Group::table("", schema, obj);
+    if matches!(obj.kind, Kind::Function | Kind::Procedure) {
+        debug_action(menu, schema, obj);
+    }
     if readable(obj.kind) {
         menu.add(
             Icon::Rows3,

@@ -34,22 +34,22 @@ impl Role {
         };
         match self {
             Self::Text => palette.text,
-            Self::Comment => palette.muted,
-            Self::Keyword => tone(0x5743bf, 0xb89dfa),
-            Self::Function => tone(0x0070a8, 0x61c4f2),
-            Self::String => tone(0x007e61, 0x4dd2ab),
-            Self::Number => tone(0xb15115, 0xf8b372),
-            Self::Constant => tone(0xac4118, 0xff9966),
-            Self::Parameter => tone(0x916000, 0xffc34e),
-            Self::Operator => tone(0xb02d66, 0xfa8cb8),
-            Self::DataType => tone(0x00757c, 0x53d5d9),
-            Self::Table => tone(0x215dbe, 0x8bbcff),
-            Self::Column => tone(0x695321, 0xeadba5),
-            Self::Alias => tone(0x8c389c, 0xdfa2f3),
+            Self::Comment => tone(0x606e7d, 0x909eaf),
+            Self::Keyword => tone(0x174bc4, 0x80acff),
+            Self::Function => tone(0x7526ac, 0xc99aff),
+            Self::String => tone(0x266b26, 0x9eda83),
+            Self::Number => tone(0xb34307, 0xffa568),
+            Self::Constant => tone(0xb01f3c, 0xff8088),
+            Self::Parameter => tone(0xa21978, 0xff93d7),
+            Self::Operator => tone(0x48476d, 0xbdbedb),
+            Self::DataType => tone(0x006788, 0x64d4f5),
+            Self::Table => tone(0x00635b, 0x4edcc0),
+            Self::Column => tone(0x243349, 0xe1e8f2),
+            Self::Alias => tone(0x815800, 0xeaca74),
             Self::Parenthesis(depth) => match depth {
-                0 => tone(0x936000, 0xf1c556),
-                1 => tone(0x943d9c, 0xe89fea),
-                _ => tone(0x006c98, 0x67d0fa),
+                0 => tone(0x455b76, 0xa5b8d4),
+                1 => tone(0x90387f, 0xec9ed2),
+                _ => tone(0x00716b, 0x62d6ca),
             },
         }
     }
@@ -306,7 +306,7 @@ pub fn highlight_for(engine: Engine, text: &str, dark: bool) -> LayoutJob {
 
 fn format(palette: &Palette) -> TextFormat {
     TextFormat {
-        font_id: theme::script_font(),
+        font_id: theme::editor_font(),
         line_height: Some(20.0),
         color: palette.text,
         ..Default::default()

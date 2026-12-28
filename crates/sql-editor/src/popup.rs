@@ -304,7 +304,7 @@ impl Completion {
                             main.left_center(),
                             Align2::LEFT_CENTER,
                             &item.insert,
-                            theme::script_font(),
+                            theme::editor_font(),
                             p.text,
                         );
                         if title.width() > main.width() || label.width() > detail.width() {

@@ -411,7 +411,7 @@ fn build<'a>(
 
 /// Let PostgreSQL infer each parameter type from its destination column.
 /// Bind in text format so its input function parses the value, never SQL.
-struct Param<'a>(Option<&'a str>);
+pub(super) struct Param<'a>(pub(super) Option<&'a str>);
 
 impl fmt::Debug for Param<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

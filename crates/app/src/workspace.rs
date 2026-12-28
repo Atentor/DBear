@@ -99,6 +99,7 @@ fn tab_button(
                 .map(|o| o.spec.icon)
                 .or_else(|| t.design.as_ref().map(|d| d.icon()))
                 .or_else(|| t.sessions.as_ref().map(|_| Icon::Activity))
+                .or_else(|| t.debugger.as_ref().map(|_| Icon::Bug))
                 .unwrap_or(Icon::FileCode)
         }),
         14.,
@@ -197,11 +198,18 @@ impl App {
                             if hit.hovered() {
                                 ui.painter().rect_filled(hit.rect, 0, p.hover);
                             }
-                            if tab.running() || (!hit.hovered() && tab.dirty_indicator(active)) {
+                            if tab.running()
+                                || (!hit.hovered()
+                                    && (tab.dirty_indicator(active) || tab.debug_active()))
+                            {
                                 ui.painter().circle_filled(
                                     at,
                                     3.5,
-                                    if tab.running() { p.accent } else { p.muted },
+                                    if tab.running() || tab.debug_active() {
+                                        p.accent
+                                    } else {
+                                        p.muted
+                                    },
                                 );
                             } else {
                                 glyph(ui, at, Icon::X, 14., p.muted);
@@ -278,6 +286,12 @@ impl App {
     }
 
     pub fn workspace(&mut self, ui: &mut Ui) {
+        if let Some(tab) = self.tab_mut()
+            && let Some(debugger) = &mut tab.debugger
+        {
+            ui.push_id(("debugger", tab.id), |ui| debugger.show(ui));
+            return;
+        }
         if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
             self.sessions_workspace(ui);
             return;

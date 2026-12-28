@@ -84,13 +84,19 @@ impl Snapshot {
             .profiles
             .into_iter()
             .map(|profile| {
-                self.profiles
+                if let Some(index) = self
+                    .profiles
                     .iter()
                     .position(|p| p.target == profile.target)
-                    .unwrap_or_else(|| {
-                        self.profiles.push(profile);
-                        self.profiles.len() - 1
-                    })
+                {
+                    for saved in profile.breakpoints {
+                        saved.merge_into(&mut self.profiles[index].breakpoints);
+                    }
+                    index
+                } else {
+                    self.profiles.push(profile);
+                    self.profiles.len() - 1
+                }
             })
             .collect();
         for mut tab in other.tabs {

@@ -4,7 +4,10 @@ use crate::{Failure, Result, autocommit::SqlCommit};
 use database::{
     Event, GridCursor, MAX_ROWS, QueryResult, ResultSet, oracle_sql::checked_statements,
 };
-use oracle::{Connection, Row, StatementType, sql_type::OracleType};
+use oracle::{
+    Connection, Row, StatementType,
+    sql_type::{Clob, Lob, OracleType},
+};
 use std::{
     mem::size_of_val,
     sync::atomic::{AtomicU64, Ordering},
@@ -121,6 +124,20 @@ pub(super) fn fetch(
 }
 
 fn output(conn: &Connection, op: &Operation, text: &mut String) -> Result<()> {
+    let limited = match buffered_output(conn, op, text) {
+        // Some legacy accounts lack access to SYS.DBMS_LOB. ORA-06550 means
+        // the reader did not compile, so no output has been consumed yet.
+        Err(Failure::Oci(error)) if error.oci_code() == Some(6550) => line_output(conn, op, text)?,
+        result => result?,
+    };
+    if limited {
+        text.push_str("Saída DBMS_OUTPUT limitada a 1.000 linhas ou 1 MiB.\n");
+        conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[])?;
+    }
+    Ok(())
+}
+
+fn line_output(conn: &Connection, op: &Operation, text: &mut String) -> Result<bool> {
     let mut stmt = conn
         .statement("BEGIN SYS.DBMS_OUTPUT.GET_LINE(:line,:status); END;")
         .build()?;
@@ -128,7 +145,7 @@ fn output(conn: &Connection, op: &Operation, text: &mut String) -> Result<()> {
         op.check()?;
         stmt.execute(&[&OracleType::Varchar2(32767), &OracleType::Number(1, 0)])?;
         if stmt.bind_value::<_, i32>(2)? != 0 {
-            return Ok(());
+            return Ok(false);
         }
         if let Some(line) = stmt.bind_value::<_, Option<String>>(1)? {
             text.push_str(&line);
@@ -138,9 +155,51 @@ fn output(conn: &Connection, op: &Operation, text: &mut String) -> Result<()> {
             break;
         }
     }
-    text.push_str("Saída DBMS_OUTPUT limitada a 1.000 linhas ou 1 MiB.\n");
-    conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[])?;
-    Ok(())
+    Ok(true)
+}
+
+fn buffered_output(conn: &Connection, op: &Operation, text: &mut String) -> Result<bool> {
+    // One server call to drain the buffer, including blank lines. A VARCHAR2
+    // OUT bind per line would turn large binds into individual temporary LOBs.
+    const OUTPUT: &str = r#"
+        DECLARE
+            lines SYS.DBMS_OUTPUT.CHARARR;
+            n PLS_INTEGER := 1000;
+            units PLS_INTEGER := 0;
+            buf CLOB;
+        BEGIN
+            SYS.DBMS_OUTPUT.GET_LINES(lines, n);
+            IF n > 0 THEN
+                SYS.DBMS_LOB.CREATETEMPORARY(buf, TRUE, SYS.DBMS_LOB.CALL);
+                FOR i IN 1..n LOOP
+                    IF lines(i) IS NOT NULL THEN
+                        SYS.DBMS_LOB.WRITEAPPEND(buf, LENGTH2(lines(i)), lines(i));
+                        units := units + LENGTH2(lines(i));
+                    END IF;
+                    SYS.DBMS_LOB.WRITEAPPEND(buf, 1, CHR(10));
+                    units := units + 1;
+                    -- Bound the transfer even if the block enabled unlimited output.
+                    -- The client also checks the actual UTF-8 byte count.
+                    EXIT WHEN units >= 1048576;
+                END LOOP;
+            END IF;
+            :buf := buf;
+            :n := n;
+        END;"#;
+    op.check()?;
+    let mut stmt = conn.statement(OUTPUT).lob_locator().build()?;
+    stmt.execute(&[&OracleType::CLOB, &OracleType::Number(4, 0)])?;
+    let count = stmt.bind_value::<_, i32>(2)?;
+    if let Some(buf) = stmt.bind_value::<_, Option<Clob>>(1)? {
+        let lines = values::clob(buf.size()?, buf)?;
+        for line in lines.split_inclusive('\n') {
+            text.push_str(line);
+            if text.len() >= 1024 * 1024 {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(count >= 1000)
 }
 
 fn compilation(conn: &Connection, sql: &str) -> Result<()> {
@@ -218,6 +277,7 @@ fn execute(
         if err.disconnected() {
             return Err(err);
         }
+        let _ = conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[]);
         result.notices.push_str(&format!(
             "Bloco executado. Falha ao ler DBMS_OUTPUT. {err}\n"
         ));
@@ -247,6 +307,7 @@ pub(super) fn run(
         op.check()?;
         let stmt = conn
             .statement(sql)
+            .prefetch_rows(database::QUERY_BATCH_SIZE as u32)
             .lob_locator()
             .exclude_from_cache()
             .build()?;

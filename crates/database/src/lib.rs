@@ -1,4 +1,5 @@
 //! Contracts shared by the desktop and the database providers.
+pub mod debug;
 mod engine;
 mod metadata;
 pub use metadata::{CatalogScope, RelationSizes};

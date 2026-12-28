@@ -196,6 +196,27 @@ fn object(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject) {
     let target = Target::Object(schema, obj);
     let kind = object_kind(obj);
     let mut tools = Menu::default();
+    if matches!(
+        obj.kind,
+        Kind::Function | Kind::Procedure | Kind::PackageBody | Kind::Trigger
+    ) {
+        debug_action(menu, schema, obj);
+        let compile = if obj.kind == Kind::PackageBody {
+            format!("ALTER PACKAGE {q} COMPILE DEBUG BODY")
+        } else {
+            format!("ALTER {kind} {q} COMPILE DEBUG")
+        };
+        tools.add(
+            Icon::Bug,
+            "Preparar compilação com DEBUG",
+            "",
+            Action::Editor {
+                title: format!("Compilar · {}", obj.name),
+                sql: format!("{compile} PLSQL_CODE_TYPE=INTERPRETED REUSE SETTINGS"),
+                ddl: true,
+            },
+        );
+    }
     if readable(obj.kind) {
         inspect(
             dialect,

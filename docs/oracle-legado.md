@@ -29,6 +29,12 @@ O editor cancela a própria execução via OCI. O cancelamento de SQL de outra s
 
 Se aparecer `ORA-03134`, confira a compatibilidade do cliente com o servidor. Para `ORA-12505` ou `ORA-12514`, confirme respectivamente o SID ou o serviço registrado no listener. Para `DPI-1047`, verifique a pasta, a arquitetura x64 e as dependências do cliente.
 
+## Desempenho do editor
+
+O editor solicita ao Instant Client a leitura antecipada de 100 linhas. A rolagem continua no mesmo cursor. Em consultas de uma única tabela, o DBear busca colunas, chaves e referências em uma consulta ao dicionário. Ao salvar, verifica novamente a estrutura da tabela sob bloqueio.
+
+Quando o cliente e o servidor permitem, o DBear antecipa a leitura de LOBs pequenos. Para PL/SQL, lê até 1.000 linhas de `DBMS_OUTPUT` em lote, com limite de 1 MiB de texto. Se a conta não puder compilar o leitor que usa `SYS.DBMS_LOB`, o DBear recupera a saída linha a linha sem repetir o bloco do usuário.
+
 ## Reproduzir os testes
 
 Com Docker Desktop, Rust e um cliente compatível já instalado, execute na raiz do projeto em PowerShell.
@@ -38,3 +44,20 @@ Com Docker Desktop, Rust e um cliente compatível já instalado, execute na raiz
 ```
 
 O script inicia um XE 11g e um PostgreSQL descartáveis. A opção `-Desktop` inclui as telas com Service Name e SID. O teste usa uma pasta temporária de configuração Oracle Net com `DISABLE_OOB=ON` para o encaminhamento de portas do Docker Desktop. Ao terminar, restaura as variáveis originais.
+
+O teste `metrics::editor_round_trips` mostra separadamente a primeira execução e a mediana das sete seguintes. Mede do envio do comando ao recebimento do resultado no provedor, sem incluir a renderização da janela. Uma segunda sessão consulta a estatística `SQL*Net roundtrips to/from client` em `V$SESSTAT` e `V$STATNAME`. Somente a conta de testes do XE descartável precisa dessas permissões para a medição.
+
+### Idas e voltas registradas pelo Oracle
+
+Comparação local com o DBear em modo release, XE 11g R2 e Instant Client 19.33 x64. Os valores são medianas após aquecimento, com a mesma consulta em cada versão. O tempo total depende também do plano de execução, da rede e do volume de dados.
+
+| Cenário | Antes | Depois |
+| --- | ---: | ---: |
+| Primeiras 100 linhas de uma consulta sem grade editável | 2 | 1 |
+| Primeiras 100 linhas de uma tabela com chave primária e referência | 6 | 2 |
+| Todas as 2.105 linhas da mesma tabela | 27 | 23 |
+| 100 CLOBs pequenos | 202 | 2 |
+| Bloco PL/SQL com 200 linhas de saída | 606 | 8 |
+| Script de três consultas de uma linha cada | 3 | 3 |
+
+Cada comando do script continua sendo executado uma vez e na ordem original. A redução mais expressiva ocorre quando a saída ou os valores exigiam chamadas individuais ao servidor.

@@ -71,12 +71,18 @@ try {
     # These privileges exist only inside the disposable database. The DBEAR_PUMP
     # account deliberately has no session monitoring or ALTER SYSTEM rights.
     $setup = if ($LegacyClient) {
-        'alter user DBEAR default tablespace users quota 250m on users;' + "`n" + 'grant execute on sys.dbms_lock to DBEAR;'
+        @'
+alter user DBEAR default tablespace users quota 250m on users;
+grant execute on sys.dbms_lock to DBEAR;
+grant select on sys.v_$sesstat to DBEAR;
+grant select on sys.v_$statname to DBEAR;
+'@
     } else { "alter session set container=$env:ORACLE_SERVICE;" }
     $sql = @"
 whenever sqlerror exit failure
 $setup
 grant create view, create materialized view, create synonym, create type, create sequence, create trigger, create procedure to DBEAR;
+grant debug connect session to DBEAR;
 grant select on sys.v_`$session to DBEAR;
 grant select on sys.v_`$sql to DBEAR;
 grant select on sys.v_`$sql_plan to DBEAR;
@@ -90,10 +96,11 @@ exit
     $sql | docker exec -i $ora sqlplus -s / as sysdba | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the disposable database.' }
     if ($LegacyClient) {
-        Invoke-DbearCargo test --locked -p dbear-oracle --lib --test legacy '--' --include-ignored --test-threads=1
+        Invoke-DbearCargo test --locked -p dbear-oracle --lib --test legacy '--' --include-ignored --test-threads=1 --show-output
         Invoke-DbearCargo test --locked -p dbear-oracle --test admin export_and_restore_schema '--' --ignored
     } else {
-        Invoke-DbearCargo test --locked -p dbear-oracle --lib --test admin --test native '--' --include-ignored --test-threads=1
+        Invoke-DbearCargo test --locked -p dbear-oracle --lib --test admin --test native --test debugger '--' --include-ignored --test-threads=1
+        Invoke-DbearCargo test --locked -p dbear --bin DBear oracle_debugger_desktop_roundtrip '--' --ignored
     }
     Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --include-ignored 'designer::oracle::' 'model::provider_tests::' --test-threads=1
     if ($ReleaseChecks) {

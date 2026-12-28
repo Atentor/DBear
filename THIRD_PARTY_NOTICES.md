@@ -16,7 +16,7 @@ Copyright (c) 2016, 2024, Oracle and/or its affiliates.
 
 ## JetBrains Mono
 
-O DBear incorpora [JetBrains Mono NL Light 2.304](https://github.com/JetBrains/JetBrainsMono/blob/v2.304/fonts/ttf/JetBrainsMonoNL-Light.ttf)
+O DBear incorpora JetBrains Mono Light (subconjunto latino de `@fontsource/jetbrains-mono` 5.3.1, convertido de WOFF para TTF sem a tabela GSUB para desativar ligaduras) e [JetBrains Mono NL Light 2.304](https://github.com/JetBrains/JetBrainsMono/blob/v2.304/fonts/ttf/JetBrainsMonoNL-Light.ttf)
 com a [licença SIL Open Font License 1.1](https://github.com/JetBrains/JetBrainsMono/blob/v2.304/OFL.txt).
 
 ```text

@@ -1,5 +1,6 @@
 //! Oracle does not expose the full origin of a projected column through this
 //! driver. Only unambiguous direct projections of ordinary tables are editable.
+mod oci;
 pub(crate) mod save;
 use crate::dictionary::{self, Dictionary};
 use crate::{Result, projection};
@@ -86,18 +87,54 @@ pub(crate) fn identify_in(
     Ok(target)
 }
 
-fn resolve(
+#[derive(Default)]
+struct Metadata {
+    owner: String,
+    oid: u32,
+    columns: HashMap<String, GridColumn>,
+    primary: HashSet<String>,
+    unique: HashSet<String>,
+    references: HashMap<String, Vec<ForeignReference>>,
+}
+
+// Both dictionary queries use the same column layout and type normalization.
+fn column(row: &dictionary::Row) -> Result<GridColumn> {
+    let identity = row.get::<Option<String>>(8)?;
+    let kind = row.get::<String>(5)?;
+    let data_type = match kind.as_str() {
+        "NUMBER" if let Some(p) = row.get::<Option<i32>>(12)? => format!(
+            "NUMBER({p},{})",
+            row.get::<Option<i32>>(13)?.unwrap_or_default()
+        ),
+        "CHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR2" | "RAW" => {
+            format!("{kind}({})", row.get::<i32>(14)?)
+        }
+        _ => kind,
+    };
+    Ok(GridColumn {
+        name: row.get(3)?,
+        data_type,
+        nullable: row.get::<String>(6)? == "Y",
+        key: false,
+        attnum: row.get(4)?,
+        generated: row.get::<String>(7)? == "YES" || identity.as_deref() == Some("ALWAYS"),
+        defaulted: identity.is_some() || row.get::<Option<u32>>(9)?.is_some(),
+    })
+}
+
+fn describe(
     conn: Dictionary<'_>,
     schema: Option<&str>,
     table: &str,
-    names: &[String],
-    set: Option<&mut ResultSet>,
-) -> Result<GridTarget> {
-    let mut columns = HashMap::new();
-    let mut unique = HashSet::new();
-    let mut primary = 0;
-    let mut owner = String::new();
-    let mut oid = 0;
+    with_references: bool,
+) -> Result<Metadata> {
+    // Saves always re-read the original dictionary query under the table lock.
+    if let Dictionary::Oci(client) = conn
+        && with_references
+    {
+        return oci::describe(client, schema, table);
+    }
+    let mut meta = Metadata::default();
     let current_schema;
     let schema = if let Some(owner) = schema {
         owner
@@ -116,82 +153,74 @@ fn resolve(
     let metadata = dictionary::columns_sql(METADATA, conn.major()?);
     for row in conn.query(&metadata, &[schema, table, schema, table])? {
         let row = row?;
-        owner = row.get(0)?;
-        oid = row.get(2)?;
-        let name: String = row.get(3)?;
-        let identity = row.get::<Option<String>>(8)?;
-        let nullable = row.get::<String>(6)? == "Y";
-        let key = row.get::<Option<i32>>(10)? == Some(1);
-        if key {
-            primary += 1;
+        meta.owner = row.get(0)?;
+        meta.oid = row.get(2)?;
+        let column = column(&row)?;
+        if row.get::<Option<i32>>(10)? == Some(1) {
+            meta.primary.insert(column.name.clone());
         }
-        if !nullable && row.get::<Option<i32>>(11)? == Some(1) {
-            unique.insert(name.clone());
+        if row.get::<Option<i32>>(11)? == Some(1) {
+            meta.unique.insert(column.name.clone());
         }
-        let kind = row.get::<String>(5)?;
-        let data_type = match kind.as_str() {
-            "NUMBER" if let Some(p) = row.get::<Option<i32>>(12)? => format!(
-                "NUMBER({p},{})",
-                row.get::<Option<i32>>(13)?.unwrap_or_default()
-            ),
-            "CHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR2" | "RAW" => {
-                format!("{kind}({})", row.get::<i32>(14)?)
-            }
-            _ => kind.to_string(),
-        };
-        columns.insert(
-            name.clone(),
-            GridColumn {
-                name,
-                data_type,
-                nullable,
-                key,
-                attnum: row.get(4)?,
-                generated: row.get::<String>(7)? == "YES" || identity.as_deref() == Some("ALWAYS"),
-                defaulted: identity.is_some() || row.get::<Option<u32>>(9)?.is_some(),
-            },
-        );
+        meta.columns.insert(column.name.clone(), column);
     }
-    if columns.is_empty() {
-        return Err("A edição exige uma tabela comum acessível, sem sinônimo ou view.".into());
-    }
-    let mut chosen = names
-        .iter()
-        .map(|name| columns.remove(name).ok_or(CHANGED))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if let Some(set) = set {
-        set.column_keys = chosen
-            .iter()
-            .map(|column| ColumnKeys {
-                primary: column.key,
-                references: Vec::new(),
-            })
-            .collect();
-        for row in conn.query(FOREIGN_KEYS, &[&owner, table])? {
+    if with_references && !meta.columns.is_empty() {
+        for row in conn.query(FOREIGN_KEYS, &[&meta.owner, table])? {
             let row = row?;
-            let column = row.get::<String>(0)?;
-            if let Some(i) = names.iter().position(|c| c == &column) {
-                set.column_keys[i].references.push(ForeignReference {
+            meta.references
+                .entry(row.get(0)?)
+                .or_default()
+                .push(ForeignReference {
                     schema: row.get(1)?,
                     table: row.get(2)?,
                     column: row.get(3)?,
                     oid: row.get(4)?,
                 });
-            }
         }
     }
-    if primary == 0 || chosen.iter().filter(|c| c.key).count() != primary {
+    Ok(meta)
+}
+
+fn resolve(
+    conn: Dictionary<'_>,
+    schema: Option<&str>,
+    table: &str,
+    names: &[String],
+    set: Option<&mut ResultSet>,
+) -> Result<GridTarget> {
+    let mut meta = describe(conn, schema, table, set.is_some())?;
+    if meta.columns.is_empty() {
+        return Err("A edição exige uma tabela comum acessível, sem sinônimo ou view.".into());
+    }
+    let mut chosen = names
+        .iter()
+        .map(|name| {
+            let mut column = meta.columns.remove(name).ok_or(CHANGED)?;
+            column.key = meta.primary.contains(name);
+            Ok(column)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    if let Some(set) = set {
+        set.column_keys = chosen
+            .iter()
+            .map(|column| ColumnKeys {
+                primary: column.key,
+                references: meta.references.remove(&column.name).unwrap_or_default(),
+            })
+            .collect();
+    }
+    if meta.primary.is_empty() || chosen.iter().filter(|c| c.key).count() != meta.primary.len() {
         let index = chosen
             .iter()
-            .position(|c| unique.contains(&c.name))
+            .position(|c| !c.nullable && meta.unique.contains(&c.name))
             .ok_or(KEY)?;
         for (i, c) in chosen.iter_mut().enumerate() {
             c.key = i == index;
         }
     }
     Ok(GridTarget {
-        oid,
-        schema: owner,
+        oid: meta.oid,
+        schema: meta.owner,
         table: table.into(),
         columns: chosen,
     })

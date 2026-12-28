@@ -2,6 +2,7 @@
 mod autocommit;
 mod catalog;
 mod connect;
+pub mod debug;
 mod dictionary;
 mod grid;
 mod interrupt;

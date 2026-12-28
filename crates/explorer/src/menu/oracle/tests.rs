@@ -46,6 +46,50 @@ fn table() -> DbObject {
 }
 
 #[test]
+fn debug_menu_uses_routine_identity_and_only_stages_compilation() {
+    let mut obj = table();
+    for (kind, sql) in [
+        (Kind::Function, "FUNCTION"),
+        (Kind::Procedure, "PROCEDURE"),
+        (Kind::PackageBody, "PACKAGE"),
+        (Kind::Trigger, "TRIGGER"),
+    ] {
+        obj.kind = kind;
+        let choices = actions(build(Target::Object("Loja", &obj), MODERN));
+        assert!(choices.iter().any(|a| matches!(a, Action::Debug(t)
+            if t.oid == obj.oid && t.schema == "Loja" && t.name == obj.name && t.kind == kind)));
+        let body = if kind == Kind::PackageBody {
+            " BODY"
+        } else {
+            ""
+        };
+        let ddl = format!(
+            "ALTER {sql} \"Loja\".\"t'este\" COMPILE DEBUG{body} PLSQL_CODE_TYPE=INTERPRETED REUSE SETTINGS"
+        );
+        assert!(
+            choices
+                .iter()
+                .any(|a| matches!(a, Action::Editor { sql, ddl:true, .. } if sql == &ddl))
+        );
+    }
+    obj.kind = Kind::Package;
+    assert!(
+        !actions(build(Target::Object("Loja", &obj), MODERN))
+            .iter()
+            .any(|a| matches!(a, Action::Debug(_)))
+    );
+
+    obj.name = "somar(a integer)".into();
+    obj.routine_name = Some("somar".into());
+    for kind in [Kind::Function, Kind::Procedure] {
+        obj.kind = kind;
+        let options = actions(super::super::build(Target::Object("Loja", &obj)));
+        assert!(options.iter().any(|a| matches!(a, Action::Debug(t)
+            if t.oid == obj.oid && t.name == "somar" && t.kind == kind)));
+    }
+}
+
+#[test]
 fn legacy_pages_and_context_menus_match_the_connected_catalog() {
     let mut object = table();
     let mut extra = object.columns[0].clone();

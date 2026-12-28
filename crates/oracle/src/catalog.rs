@@ -205,7 +205,7 @@ pub(super) fn load(conn: &Connection, op: &Operation, scope: CatalogScope) -> Re
     Ok(catalog)
 }
 
-fn oracle_type(kind: ObjectKind) -> &'static str {
+pub(super) fn oracle_type(kind: ObjectKind) -> &'static str {
     match kind {
         ObjectKind::Table => "TABLE",
         ObjectKind::View => "VIEW",

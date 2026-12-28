@@ -113,7 +113,8 @@ impl App {
         if remove {
             self.connections.retain(|c| c.id != id);
             self.tabs.retain(|t| {
-                t.connection != Some(id) || (t.object.is_none() && t.sessions.is_none())
+                t.connection != Some(id)
+                    || (t.object.is_none() && t.sessions.is_none() && t.debugger.is_none())
             });
             if self.tab().is_none() {
                 self.active = None;
@@ -260,12 +261,14 @@ impl App {
             live: Some(live),
             open: true,
             tree: Tree::default(),
+            points: Default::default(),
         };
         if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
             if !same_target(&c.profile, &entry.profile) {
                 self.history.retain(|entry| entry.connection != Some(id));
             } else {
                 entry.tree.restore_expansion(c.tree.expansion().clone());
+                entry.points = c.points.clone();
             }
             *c = entry;
         } else {

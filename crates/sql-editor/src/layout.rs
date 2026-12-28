@@ -73,6 +73,29 @@ pub(super) struct Document {
     analysis: Option<Analysis>,
 }
 
+/// Selectable source views share the editor's syntax analysis and viewport
+/// cache without creating an editable buffer, caret or undo history.
+#[derive(Default)]
+pub struct ReadOnlyLayout {
+    document: Option<Document>,
+    index: Brackets,
+    engine: Engine,
+}
+
+impl ReadOnlyLayout {
+    pub fn layout(&mut self, ui: &Ui, engine: Engine, text: &str, viewport: Rect) -> Arc<Galley> {
+        if engine != self.engine {
+            self.engine = engine;
+            self.document = None;
+        }
+        Document::sync(&mut self.document, &mut self.index, engine, text);
+        self.document
+            .as_mut()
+            .unwrap()
+            .layout(ui, engine, &self.index, viewport)
+    }
+}
+
 impl Document {
     pub(super) fn release_rows(&mut self) {
         self.lines = Vec::new();

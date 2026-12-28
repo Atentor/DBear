@@ -4,7 +4,7 @@ use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, v
 use theme::{Icon, bold};
 use ui::{Kind, action, glyph, palette, text};
 
-pub const SHORTCUTS: [(&str, &str); 17] = [
+pub const SHORTCUTS: [(&str, &str); 22] = [
     ("Nova conexão", "Ctrl + Shift + N"),
     ("Nova consulta", "Ctrl + N"),
     ("Abrir arquivo SQL", "Ctrl + O"),
@@ -22,6 +22,11 @@ pub const SHORTCUTS: [(&str, &str); 17] = [
     ("Renomear objeto", "F2"),
     ("Excluir objeto", "Del"),
     ("Atualizar seção ou catálogo", "F5"),
+    ("Depurar ou continuar na aba de depuração", "F5"),
+    ("Alternar breakpoint", "F9"),
+    ("Avançar sem entrar", "F10"),
+    ("Entrar na chamada", "F11"),
+    ("Parar depuração", "Shift + F5"),
 ];
 
 const SHORTCUT_CARDS: [(Icon, Option<QuickQuery>, &str); 3] = [

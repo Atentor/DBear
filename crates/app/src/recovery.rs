@@ -80,6 +80,8 @@ struct Snapshot {
 struct SavedProfile {
     target: Profile,
     expansion: HashSet<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    breakpoints: Vec<super::debugger::SavedPoints>,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -148,6 +150,7 @@ impl Snapshot {
             profiles.push(SavedProfile {
                 target,
                 expansion: c.tree.expansion().clone(),
+                breakpoints: c.points.borrow().clone(),
             });
         }
         let index = |id| ids.iter().position(|&saved| Some(saved) == id);
@@ -233,6 +236,7 @@ impl Snapshot {
                         && c.profile.ca_file == p.ca_file
                 })?;
                 c.tree.restore_expansion(saved.expansion.clone());
+                c.points.borrow_mut().clone_from(&saved.breakpoints);
                 Some(c.id)
             })
             .collect();

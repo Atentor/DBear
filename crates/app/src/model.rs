@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 mod activity;
 #[path = "catalog_reader.rs"]
 mod catalog_reader;
+#[path = "debugger/mod.rs"]
+mod debugger;
 #[path = "preferences.rs"]
 mod preferences;
 use database::CatalogScope;
@@ -61,6 +63,7 @@ pub struct Connection {
     pub live: Option<Live>,
     pub open: bool,
     pub tree: Tree,
+    points: debugger::Points,
 }
 
 pub struct Live {
@@ -135,6 +138,9 @@ impl Connection {
         self.open = false;
         for tab in tabs.iter_mut().filter(|t| t.connection == Some(self.id)) {
             tab.editor.dismiss_completion();
+            if let Some(debugger) = tab.debugger.as_mut() {
+                debugger.disconnect();
+            }
         }
     }
 
@@ -194,6 +200,7 @@ pub struct Tab {
     pub connection: Option<Id>,
     pub object: Option<Box<ObjectState>>,
     pub sessions: Option<Box<crate::session_monitor::SessionMonitor>>,
+    pub(crate) debugger: Option<Box<debugger::Debugger>>,
     pub design: Option<Box<crate::designer::Designer>>,
     pub editor: SqlEditor,
     pub path: Option<PathBuf>,
@@ -249,7 +256,10 @@ impl Tab {
     }
 
     pub(crate) fn sql_tab(&self) -> bool {
-        self.object.is_none() && self.design.is_none() && self.sessions.is_none()
+        self.object.is_none()
+            && self.design.is_none()
+            && self.sessions.is_none()
+            && self.debugger.is_none()
     }
     pub fn dirty(&self) -> bool {
         self.design.is_some() || self.original.as_str() != self.editor.text || self.grid.dirty()
@@ -336,6 +346,7 @@ pub enum Dialog {
     Login(Box<Login>),
     Shortcuts,
     Discard(Id),
+    StopDebug(Id),
     Disconnect(Id),
     ForgetPassword(Id),
     Forgetting,
@@ -430,6 +441,7 @@ impl App {
                 live: None,
                 open: false,
                 tree: Tree::default(),
+                points: Default::default(),
             })
             .collect();
         Self {
@@ -529,6 +541,7 @@ impl App {
             name,
             object,
             sessions: None,
+            debugger: None,
             design: None,
             editor,
             original,
@@ -604,6 +617,16 @@ impl App {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
+        if self.tabs[index].debug_active() {
+            if force {
+                let debug = self.tabs[index].debugger.as_mut().unwrap();
+                debug.close_when_stopped = true;
+                debug.stop();
+            } else {
+                self.dialog = Some(Dialog::StopDebug(id));
+            }
+            return;
+        }
         if self.tabs[index].controlling_session() {
             self.notice =
                 Some("Aguarde a resposta do servidor antes de fechar o gerenciador.".into());
@@ -1051,6 +1074,10 @@ impl App {
         self.notice = None;
     }
     pub fn cancel(&mut self) {
+        if let Some(debugger) = self.tab_mut().and_then(|tab| tab.debugger.as_mut()) {
+            debugger.stop();
+            return;
+        }
         if let Some(tab) = self.tab_mut()
             && tab.fetch.is_some()
         {
@@ -1471,6 +1498,7 @@ impl App {
         }
         self.poll_catalogs();
         self.poll_session_monitors();
+        self.poll_debuggers();
         for (conn, tab) in designed {
             self.finish_design(conn, tab);
         }
