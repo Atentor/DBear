@@ -1,0 +1,215 @@
+use super::*;
+use database::{Engine, Profile, TlsMode};
+
+struct OracleSmoke {
+    app: App,
+    tick: u32,
+    start: Instant,
+    name: String,
+    check_vault: bool,
+}
+
+impl Drop for OracleSmoke {
+    fn drop(&mut self) {
+        if let Some(profile) = PROFILE.lock().unwrap().take() {
+            let _ = settings::credentials::delete(&profile);
+        }
+    }
+}
+
+impl eframe::App for OracleSmoke {
+    fn raw_input_hook(&mut self, _: &Context, raw: &mut egui::RawInput) {
+        raw.focused = true;
+        if self.tick == 9 {
+            for pressed in [true, false] {
+                raw.events.push(Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+        }
+    }
+
+    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        self.app.logic(ctx, frame);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let app = &mut self.app;
+        app.ui(ui, frame);
+        ctx.request_repaint_after_secs(0.04);
+        assert!(
+            self.start.elapsed().as_secs() < 120,
+            "smoke tick {}",
+            self.tick
+        );
+        if let Some(Dialog::Login(l)) = &app.dialog
+            && let Some(Err(e)) = &l.form.status
+        {
+            panic!("Oracle login failed: {e}");
+        }
+        if let Some(Output::Error(e)) = app.tab().map(|t| &t.output) {
+            panic!("Oracle smoke failed: {e}");
+        }
+        let busy = app.tab().is_some_and(|t| t.running())
+            || app
+                .connections
+                .iter()
+                .any(|c| c.live.as_ref().is_some_and(|l| l.busy()));
+        if self.tick >= 11 && (app.connections.is_empty() || busy) {
+            return;
+        }
+        match self.tick {
+            2 => {
+                app.login(None);
+                let Some(Dialog::Login(l)) = &mut app.dialog else {
+                    unreachable!()
+                };
+                l.form = ui::ConnectionForm::new(
+                    Profile {
+                        name: "Oracle local".into(),
+                        engine: Engine::Oracle,
+                        host: "127.0.0.1".into(),
+                        port: env::var("ORACLE_PORT").unwrap().parse().unwrap(),
+                        user: env::var("ORACLE_USER").unwrap(),
+                        database: env::var("ORACLE_SERVICE").unwrap(),
+                        tls: TlsMode::Disable,
+                        ..Profile::default()
+                    },
+                    false,
+                );
+                l.form.password = env::var("ORACLE_PASSWORD").unwrap();
+                l.form.remember = self.check_vault;
+                l.form.remember_password = self.check_vault;
+            }
+            7 => screenshot(&ctx, "oracle-profile"),
+            12 => {
+                assert_eq!(app.connections[0].profile.engine, Engine::Oracle);
+                let name = &self.name;
+                app.new_tab(None, format!("CREATE TABLE {name} (id NUMBER PRIMARY KEY, produto VARCHAR2(80), valor NUMBER(10,2));\nINSERT INTO {name} VALUES (1,'Caderno',35.90);\nINSERT INTO {name} VALUES (2,'Caneta',4.70);\nCOMMIT;"),Some(0));
+                app.tab_mut().unwrap().refresh_after_success = true;
+                app.execute(true);
+            }
+            15 => {
+                app.new_tab(Some("Produtos".into()),format!("BEGIN\n    DBMS_OUTPUT.PUT_LINE('Catálogo de produtos');\nEND;\n/\n\nSELECT id, produto, valor\nFROM {}\nORDER BY id;",self.name),Some(0));
+                app.execute(true);
+            }
+            18 => {
+                let Output::Finished(result) = &app.tab().unwrap().output else {
+                    panic!()
+                };
+                assert!(result.notices.contains("Catálogo de produtos"));
+                assert_eq!(result.sets[0].rows.len(), 2);
+                screenshot(&ctx, "oracle-sql");
+            }
+            21 | 27 | 33 => {
+                let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
+                let object = catalog
+                    .schemas
+                    .iter()
+                    .find(|s| s.name == catalog.default_schema)
+                    .unwrap()
+                    .objects
+                    .iter()
+                    .find(|o| o.name == self.name)
+                    .unwrap();
+                let spec = explorer::ObjectSpec::relation(catalog, object.oid).unwrap();
+                app.open_object(
+                    0,
+                    spec,
+                    Some(match self.tick {
+                        21 => "Dados",
+                        27 => "DDL",
+                        _ => "Diagrama",
+                    }),
+                );
+            }
+            24 => {
+                let Output::Finished(result) = &app.tab().unwrap().output else {
+                    panic!()
+                };
+                assert_eq!(result.sets[0].rows.len(), 2);
+                assert!(matches!(result.grid, Some(Ok(_))), "{:?}", result.grid);
+                screenshot(&ctx, "oracle-data");
+            }
+            30 => {
+                let Output::Finished(result) = &app.tab().unwrap().output else {
+                    panic!()
+                };
+                assert!(
+                    result.sets[0].rows[0][0]
+                        .as_deref()
+                        .unwrap()
+                        .contains("CREATE TABLE")
+                );
+                screenshot(&ctx, "oracle-ddl");
+            }
+            36 => screenshot(&ctx, "oracle-diagram"),
+            38 => app.open_backup(0, false),
+            42 => screenshot(&ctx, "oracle-pump"),
+            45 => {
+                app.dialog = None;
+                app.new_tab(None, format!("DROP TABLE {} PURGE", self.name), Some(0));
+                app.execute(true);
+            }
+            48 if PENDING_SCREENSHOTS.load(Ordering::Relaxed) > 0 => return,
+            48 if self.check_vault => {
+                *app = test_app(&ctx);
+                let profile = &app.connections[0].profile;
+                assert_eq!(profile.engine, Engine::Oracle);
+                assert!(profile.credential_id.is_some());
+                settings::credentials::check(profile).unwrap();
+                let mut other = profile.clone();
+                other.engine = Engine::PostgreSql;
+                assert!(settings::credentials::load(&other).is_err());
+                app.new_tab(None, "SELECT 321 FROM dual".into(), Some(0));
+                app.execute(true);
+            }
+            48 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            50 => {
+                let Output::Finished(result) = &app.tab().unwrap().output else {
+                    panic!("Oracle automatic reconnect did not complete");
+                };
+                assert_eq!(result.sets[0].rows[0][0].as_deref(), Some("321"));
+                let old = app.connections[0].profile.clone();
+                app.forget_password(0).unwrap();
+                assert!(settings::credentials::check(&old).is_err());
+                println!("OK Oracle vault, provider isolation, automatic reconnection and removal");
+                ctx.send_viewport_cmd(ViewportCommand::Close);
+            }
+            _ => {}
+        }
+        self.tick += 1;
+    }
+}
+
+pub(super) fn run() -> eframe::Result {
+    assert_eq!(
+        env::var("ORACLE_HOST").as_deref(),
+        Ok("127.0.0.1"),
+        "Use Oracle descartável em loopback"
+    );
+    let small = env::var_os("DBADMIN_SMALL").is_some();
+    eframe::run_native(
+        "DBear · Oracle",
+        eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_active(false)
+                .with_inner_size(if small { [800., 550.] } else { [1260., 790.] }),
+            ..Default::default()
+        },
+        Box::new(|cc| {
+            Ok(Box::new(OracleSmoke {
+                app: test_app(&cc.egui_ctx),
+                tick: 0,
+                start: Instant::now(),
+                check_vault: cfg!(windows) && env::var("DBADMIN_TEST_VAULT").as_deref() == Ok("1"),
+                name: format!("PRODUTOS_{}", std::process::id()),
+            }))
+        }),
+    )
+}

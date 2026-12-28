@@ -1,6 +1,8 @@
 //! Syntax colors from the local scanner. No catalog access or complete SQL required.
+use crate::dialect;
 use crate::relations::{RelationList, alias, at, identifier, name};
 use crate::sql::{self, Kind};
+use database::Engine;
 use egui::{Color32, TextFormat, text::LayoutJob};
 use std::collections::{HashMap, HashSet};
 use theme::Palette;
@@ -51,8 +53,8 @@ impl Role {
         }
     }
 
-    fn word(raw: &str, previous: &str, next: &str) -> Self {
-        if previous == "::" {
+    fn word(engine: Engine, raw: &str, previous: &str, next: &str) -> Self {
+        if engine == Engine::PostgreSql && previous == "::" {
             return Self::DataType;
         }
         if next == "." {
@@ -71,8 +73,18 @@ impl Role {
                 {
                     return Self::DataType;
                 }
-                _ if data_type(word) => return Self::DataType,
-                _ if crate::KEYWORDS.binary_search(&word).is_ok() => return Self::Keyword,
+                _ if engine == Engine::Oracle && dialect::oracle_type(word) => {
+                    return Self::DataType;
+                }
+                "SYSDATE" | "SYSTIMESTAMP" | "ROWNUM" | "CURRENT_DATE" | "CURRENT_TIMESTAMP"
+                    if engine == Engine::Oracle =>
+                {
+                    return Self::Constant;
+                }
+                _ if engine == Engine::PostgreSql && data_type(word) => return Self::DataType,
+                _ if dialect::keywords(engine).binary_search(&word).is_ok() => {
+                    return Self::Keyword;
+                }
                 _ => {}
             }
         }
@@ -114,7 +126,7 @@ struct Query<'a> {
 impl<'a> Query<'a> {
     // Only stand-alone sort/group keys can reference a SELECT output alias.
     // In particular, ORDER BY t.total still denotes an input column.
-    fn output_aliases(&self, roles: &mut [Role]) {
+    fn output_aliases(&self, engine: Engine, roles: &mut [Role]) {
         let mut outputs = HashSet::new();
         let mut selecting = false;
         let mut sorting = false;
@@ -133,16 +145,18 @@ impl<'a> Query<'a> {
                 sorting = next.eq_ignore_ascii_case("by");
             } else if selecting && identifier(word) {
                 let implicit = (matches!(next, "," | ";") || next.eq_ignore_ascii_case("from"))
-                    && (previous == ")" || alias(previous))
+                    && (previous == ")" || alias(engine, previous))
                     && roles[self.indices[i]] == Role::Column;
-                if (previous.eq_ignore_ascii_case("as") && !crate::keyword(word)) || implicit {
-                    outputs.insert(name(word));
+                if (previous.eq_ignore_ascii_case("as") && !dialect::keyword(engine, word))
+                    || implicit
+                {
+                    outputs.insert(name(engine, word));
                     roles[self.indices[i]] = Role::Alias;
                 }
             } else if sorting
                 && (previous == "," || previous.eq_ignore_ascii_case("by"))
                 && !matches!(next, "." | "(")
-                && outputs.contains(&name(word))
+                && outputs.contains(&name(engine, word))
             {
                 roles[self.indices[i]] = Role::Alias;
             }
@@ -150,8 +164,8 @@ impl<'a> Query<'a> {
         }
     }
 
-    fn finish(&mut self, roles: &mut [Role], mut parent: Option<&mut Query<'a>>) {
-        self.output_aliases(roles);
+    fn finish(&mut self, engine: Engine, roles: &mut [Role], mut parent: Option<&mut Query<'a>>) {
+        self.output_aliases(engine, roles);
         let mut list = RelationList::default();
         let mut sources = HashMap::new();
         let words = &self.words;
@@ -162,33 +176,33 @@ impl<'a> Query<'a> {
             if word.eq_ignore_ascii_case("as")
                 && i > 0
                 && at(words, i + 1) == "("
-                && alias(words[i - 1])
+                && alias(engine, words[i - 1])
             {
                 paint(i - 1, Role::Table);
             }
-            let Some(source) = list.source(words, i) else {
+            let Some(source) = list.source(engine, words, i) else {
                 continue;
             };
             let table = at(words, source.table);
             if let Some(schema) = source.schema {
                 paint(schema, Role::Table);
             }
-            if alias(table) && !(source.with_alias && at(words, source.table + 1) == "(") {
+            if alias(engine, table) && !(source.with_alias && at(words, source.table + 1) == "(") {
                 paint(source.table, Role::Table);
             }
             let raw = at(words, source.alias);
-            if alias(raw) && (source.with_alias || word.eq_ignore_ascii_case("into")) {
-                sources.insert(name(raw), Role::Alias);
+            if alias(engine, raw) && (source.with_alias || word.eq_ignore_ascii_case("into")) {
+                sources.insert(name(engine, raw), Role::Alias);
                 paint(source.alias, Role::Alias);
             } else if parent.is_some() && identifier(table) {
-                sources.insert(name(table), Role::Table);
+                sources.insert(name(engine, table), Role::Table);
             }
         }
         // A correlated reference may resolve in an enclosing SELECT. A local
         // table or alias with the same name takes precedence.
         if !sources.is_empty() || parent.is_some() {
             for &(i, raw) in &self.qualifiers {
-                if let Some(role) = sources.get(&name(raw)) {
+                if let Some(role) = sources.get(&name(engine, raw)) {
                     roles[i] = *role;
                 } else if let Some(outer) = &mut parent {
                     outer.qualifiers.push((i, raw));
@@ -201,7 +215,7 @@ impl<'a> Query<'a> {
     }
 }
 
-fn classify(tokens: &[(Kind, &str)]) -> Vec<Role> {
+fn classify(engine: Engine, tokens: &[(Kind, &str)]) -> Vec<Role> {
     use Kind::*;
     let mut roles = vec![Role::Text; tokens.len()];
     let mut query = Query::default();
@@ -210,8 +224,12 @@ fn classify(tokens: &[(Kind, &str)]) -> Vec<Role> {
     let mut previous = "";
     for (i, &(kind, raw)) in tokens.iter().enumerate() {
         if matches!(kind, Space | Comment) {
-            if kind == Space && depth == 0 && sql::blank_lines(raw).is_some() {
-                query.finish(&mut roles, None);
+            if engine == Engine::PostgreSql
+                && kind == Space
+                && depth == 0
+                && sql::blank_lines(raw).is_some()
+            {
+                query.finish(engine, &mut roles, None);
                 previous = "";
             }
             roles[i] = if kind == Comment {
@@ -229,7 +247,7 @@ fn classify(tokens: &[(Kind, &str)]) -> Vec<Role> {
             if depth == query.depth
                 && let Some(mut parent) = parents.pop()
             {
-                query.finish(&mut roles, Some(&mut parent));
+                query.finish(engine, &mut roles, Some(&mut parent));
                 query = parent;
             }
             depth = depth.saturating_sub(1);
@@ -242,7 +260,7 @@ fn classify(tokens: &[(Kind, &str)]) -> Vec<Role> {
             query.qualifiers.push((i, raw));
         }
         roles[i] = match kind {
-            Word | Identifier => Role::word(raw, previous, next),
+            Word | Identifier => Role::word(engine, raw, previous, next),
             Literal => Role::String,
             Number => Role::Number,
             Parameter => Role::Parameter,
@@ -258,23 +276,30 @@ fn classify(tokens: &[(Kind, &str)]) -> Vec<Role> {
                 query.depth = depth;
             }
         } else if raw == ";"
+            || (engine == Engine::Oracle
+                && depth == query.depth
+                && raw.eq_ignore_ascii_case("minus"))
             || (depth == query.depth
                 && ["union", "intersect", "except"]
                     .iter()
                     .any(|k| raw.eq_ignore_ascii_case(k)))
         {
-            query.finish(&mut roles, parents.last_mut());
+            query.finish(engine, &mut roles, parents.last_mut());
         }
     }
     while let Some(mut parent) = parents.pop() {
-        query.finish(&mut roles, Some(&mut parent));
+        query.finish(engine, &mut roles, Some(&mut parent));
         query = parent;
     }
-    query.finish(&mut roles, None);
+    query.finish(engine, &mut roles, None);
     roles
 }
 
 pub fn highlight(text: &str, dark: bool) -> LayoutJob {
+    highlight_for(Engine::PostgreSql, text, dark)
+}
+
+pub fn highlight_for(engine: Engine, text: &str, dark: bool) -> LayoutJob {
     let palette = Palette::new(dark);
     let mut job = LayoutJob {
         keep_trailing_whitespace: true,
@@ -290,8 +315,8 @@ pub fn highlight(text: &str, dark: bool) -> LayoutJob {
         job.append("", 0.0, format);
         return job;
     }
-    let tokens: Vec<_> = sql::tokens(text).collect();
-    let roles = classify(&tokens);
+    let tokens: Vec<_> = sql::tokens(engine, text).collect();
+    let roles = classify(engine, &tokens);
     // egui can merge adjacent runs. Resolve all roles before appending text.
     for ((_, raw), role) in tokens.into_iter().zip(roles) {
         format.color = role.color(dark, &palette);

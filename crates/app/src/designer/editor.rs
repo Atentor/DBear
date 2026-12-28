@@ -25,6 +25,7 @@ impl Designer {
     fn rename_to(&self) -> Option<&str> {
         match &self.form {
             Form::Change(change) => change.new_name.as_deref(),
+            Form::Oracle(form) => form.rename_to(),
             Form::Component(form) => Some(form.name()),
             Form::Table(_) if self.spec.kind == "EDIT COLUMN" => Some(&self.name),
             _ => None,
@@ -70,14 +71,19 @@ impl Designer {
 pub(crate) fn editable(spec: &ObjectSpec, catalog: &Catalog) -> bool {
     spec.edit_table(catalog).is_some()
         || spec.edit_column(catalog, None).is_some()
-        || ComponentForm::new(spec, catalog).is_some()
-        || AlterForm::new(spec, catalog).is_some()
+        || spec.replaceable_definition()
+        || (catalog.engine == Engine::PostgreSql
+            && (ComponentForm::new(spec, catalog).is_some()
+                || AlterForm::new(spec, catalog).is_some()))
 }
 
 impl App {
     pub(crate) fn start_design(&mut self, id: Id, spec: Design) {
+        let Some(engine) = self.connection(Some(id)).map(|c| c.profile.engine) else {
+            return;
+        };
         let instance = self.design_id();
-        self.attach_design(id, Designer::new(spec, instance));
+        self.attach_design(id, Designer::new_for(spec, instance, engine));
     }
 
     pub(crate) fn start_tool(
@@ -126,6 +132,31 @@ impl App {
             .or_else(|| object.edit_column(catalog, None))
         {
             self.start_design(id, spec);
+            return;
+        }
+        if catalog.engine == Engine::Oracle {
+            if object.replaceable_definition() {
+                let ddl = self
+                    .tab()
+                    .filter(|tab| tab.connection == Some(id))
+                    .filter(|tab| {
+                        tab.object
+                            .as_ref()
+                            .is_some_and(|o| o.page_label() == "DDL" && o.spec.same_object(&object))
+                    })
+                    .and_then(|tab| match &tab.output {
+                        Output::Finished(result) => {
+                            result.sets.first()?.rows.first()?.first()?.clone()
+                        }
+                        _ => None,
+                    });
+                if let Some(sql) = ddl {
+                    self.new_tab(Some(format!("Editar {}", object.title)), sql, Some(id));
+                    self.tab_mut().unwrap().refresh_after_success = true;
+                } else {
+                    self.open_object(id, object, Some("DDL"));
+                }
+            }
             return;
         }
         let tab = self.tab().filter(|t| t.connection == Some(id));

@@ -14,7 +14,9 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.poll();
         if !self.exit && ctx.input(|i| i.viewport().close_requested()) {
-            if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running()) {
+            if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running())
+                || matches!(&self.dialog, Some(Dialog::DataPump(form)) if form.running())
+            {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             } else if self
                 .tabs
@@ -202,7 +204,7 @@ impl App {
                 if live.is_some() { p.accent } else { p.muted },
             );
             if let Some(l) = live {
-                label(ui, &format!("PostgreSQL {}", l.info.version));
+                label(ui, &format!("{} {}", l.session.engine, l.info.version));
                 ui::spacer(ui);
                 let db = format!("{} @ {}", l.info.user, l.info.database);
                 label(ui, &short(&db, 34)).on_hover_text(db);
@@ -252,13 +254,13 @@ impl App {
                     time
                 };
                 label(ui, &time).on_hover_text(
-                    "Tempo para conectar ao PostgreSQL, sem o carregamento do catálogo.",
+                    "Tempo para conectar ao servidor, sem o carregamento do catálogo.",
                 );
                 if ui.available_width() > 420. {
                     ui::spacer(ui);
                     if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
                         label(ui, "Monitor de sessões")
-                            .on_hover_text("O monitor usa uma conexão própria com o PostgreSQL.");
+                            .on_hover_text("O monitor usa uma conexão própria com o servidor.");
                     } else {
                         label(ui, "Sessão compartilhada").on_hover_text(
                             "As abas SQL desta conexão compartilham transações, SET e tabelas temporárias.",
@@ -288,7 +290,7 @@ impl App {
                     let (line, col) = tab.editor.cursor();
                     label(ui, &format!("Ln {line}, Col {col}"));
                 } else {
-                    label(ui, "PostgreSQL");
+                    label(ui, conn.map_or("SQL", |c| c.profile.engine.label()));
                     ui.label(theme::icon(Icon::Database, 14., p.muted));
                 }
             });
@@ -425,7 +427,10 @@ impl App {
                         paint.text(
                             name_rect.right_center() + vec2(8., 0.),
                             egui::Align2::LEFT_CENTER,
-                            format!("{}:{}", conn.profile.host, conn.profile.port),
+                            format!(
+                                "{} · {}:{}",
+                                conn.profile.engine, conn.profile.host, conn.profile.port
+                            ),
                             egui::FontId::proportional(12.),
                             p.muted,
                         );
@@ -506,8 +511,9 @@ impl App {
                         }
                     });
                     resp.on_hover_text(format!(
-                        "{}\n{}@{}:{} / {}",
+                        "{} · {}\n{}@{}:{} / {}",
                         conn.profile.name,
+                        conn.profile.engine,
                         conn.profile.user,
                         conn.profile.host,
                         conn.profile.port,
@@ -615,8 +621,8 @@ impl App {
                         TlsMode::Disable => "disable",
                     };
                     ctx.copy_text(format!(
-                        "{}\nHost = {}\nPorta = {}\nBanco = {}\nUsuário = {}\nTLS = {tls}",
-                        p.name, p.host, p.port, p.database, p.user
+                        "{}\nSistema = {}\nHost = {}\nPorta = {}\n{} = {}\nUsuário = {}\nTLS = {tls}",
+                        p.name, p.engine,p.host, p.port, if p.engine == database::Engine::Oracle { "Serviço" } else { "Banco" }, p.database, p.user
                     ));
                 }
             }
@@ -652,8 +658,10 @@ impl App {
                         .show(ui, |ui| {
                             for c in &self.connections {
                                 let p = &c.profile;
-                                let address =
-                                    format!("{}@{}:{} / {}", p.user, p.host, p.port, p.database);
+                                let address = format!(
+                                    "{} · {}@{}:{} / {}",
+                                    p.engine, p.user, p.host, p.port, p.database
+                                );
                                 if ui
                                     .add(
                                         egui::Button::new("")
@@ -680,6 +688,10 @@ impl App {
                 } else if modal.should_close() {
                     self.dialog = None;
                 }
+                return;
+            }
+            Dialog::DataPump(_) => {
+                self.show_pump(ctx);
                 return;
             }
             Dialog::Backup(_) => {

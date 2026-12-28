@@ -42,7 +42,10 @@ pub(super) async fn load(client: &Client, show_all_databases: bool) -> Result<Ca
         )
         .await?;
     tokio::pin!(stream);
-    let mut catalog = Catalog::default();
+    let mut catalog = Catalog {
+        default_schema: "public".into(),
+        ..Catalog::default()
+    };
     while let Some(row) = stream.try_next().await? {
         let Some(schema) = row.try_get::<_, Option<&str>>(0)? else {
             let section = row.try_get::<_, &str>(1)?;

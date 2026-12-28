@@ -6,6 +6,7 @@ pub(crate) mod editor;
 mod fixed_value;
 mod general;
 mod new_table;
+mod oracle;
 mod properties;
 mod relation;
 mod sql;
@@ -18,7 +19,7 @@ mod window;
 use crate::model::{App, Id, Live, Output};
 use alter::AlterForm;
 use alter_component::ComponentForm;
-use database::{Catalog, Command, DbObject, Event};
+use database::{Catalog, Command, DbObject, Engine, Event};
 use explorer::{Design, ObjectSpec};
 use general::GeneralForm;
 use relation::RelationForm;
@@ -27,6 +28,7 @@ use table::TableForm;
 use theme::Icon;
 
 enum Form {
+    Oracle(Box<oracle::OracleForm>),
     Properties(properties::Properties),
     Table(Box<TableForm>),
     Relation(Box<RelationForm>),
@@ -87,8 +89,13 @@ pub(crate) struct Designer {
 
 impl Designer {
     pub(crate) fn new(spec: Design, instance: egui::Id) -> Self {
+        Self::new_for(spec, instance, Engine::PostgreSql)
+    }
+
+    fn new_for(spec: Design, instance: egui::Id, engine: Engine) -> Self {
         let kind = spec.kind;
         let form = match kind {
+            _ if engine == Engine::Oracle => Form::Oracle(Box::new(oracle::OracleForm::new(&spec))),
             "EDIT TABLE" => Form::Properties(properties::Properties::new(
                 spec.options.as_ref().expect("options from table catalog"),
             )),
@@ -105,7 +112,13 @@ impl Designer {
             _ => Form::General(Box::new(GeneralForm::new(kind))),
         };
         Self {
-            schema: spec.schema.clone().unwrap_or_else(|| "public".into()),
+            schema: spec.schema.clone().unwrap_or_else(|| {
+                if engine == Engine::Oracle {
+                    String::new()
+                } else {
+                    "public".into()
+                }
+            }),
             relation: spec.relation.clone().unwrap_or_default(),
             name: if kind == "EDIT TABLE" {
                 spec.relation.clone().unwrap_or_default()
@@ -192,6 +205,19 @@ impl Designer {
         match &self.form {
             Form::Maintenance(sql) => return Ok(sql.clone()),
             Form::Change(change) => return change.sql().map_err(str::to_owned),
+            Form::Oracle(form) if catalog.engine == Engine::Oracle => {
+                return form.sql(
+                    &self.spec,
+                    catalog,
+                    &self.schema,
+                    &self.relation,
+                    &self.name,
+                );
+            }
+            Form::Oracle(_) => return Err("Conecte ao serviço Oracle do rascunho.".into()),
+            _ if catalog.engine != Engine::PostgreSql => {
+                return Err("O rascunho pertence a outro banco.".into());
+            }
             Form::Alter(form) => return form.sql(),
             Form::Component(form) => return form.sql(),
             _ => {}
@@ -249,7 +275,11 @@ impl Designer {
                 form.sql(k, &self.schema, &self.relation, &self.name)?
             }
             Form::General(form) => form.sql(k, &self.schema, &self.relation, &self.name)?,
-            Form::Maintenance(_) | Form::Change(_) | Form::Alter(_) | Form::Component(_) => {
+            Form::Maintenance(_)
+            | Form::Change(_)
+            | Form::Alter(_)
+            | Form::Component(_)
+            | Form::Oracle(_) => {
                 unreachable!()
             }
         };
@@ -312,7 +342,7 @@ impl Designer {
         matches!(self.phase, Phase::Running | Phase::Refreshing)
     }
     fn apply(&mut self, live: &mut Live, tab: Id, sql: String) {
-        match live.session.send(Command::Execute(sql)) {
+        match live.session.send(Command::ApplyDdl(sql)) {
             Ok(()) => {
                 live.designing = Some(tab);
                 self.phase = Phase::Running;

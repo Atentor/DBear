@@ -8,6 +8,7 @@ mod diagram;
 mod home;
 mod model;
 mod object;
+mod provider;
 mod session_monitor;
 mod sessions;
 mod workspace;

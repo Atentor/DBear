@@ -14,11 +14,16 @@ struct Bracket {
 pub(super) struct Brackets(Vec<Bracket>);
 
 impl Brackets {
-    pub(super) fn new(text: &str) -> Self {
+    #[cfg(test)]
+    fn new(text: &str) -> Self {
+        Self::for_engine(database::Engine::PostgreSql, text)
+    }
+
+    pub(super) fn for_engine(engine: database::Engine, text: &str) -> Self {
         let mut entries: Vec<Bracket> = Vec::new();
         let mut stack = Vec::new();
         let mut offset = 0;
-        for (kind, token) in sql::tokens(text) {
+        for (kind, token) in sql::tokens(engine, text) {
             let at = offset;
             offset += token.chars().count();
             if kind != Kind::Symbol {

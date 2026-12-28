@@ -1,0 +1,36 @@
+DBear para Windows x64
+
+Extraia o ZIP e abra DBear.exe. As conexões com PostgreSQL e Oracle já estão
+incluídas. Você pode abrir os dois bancos ao mesmo tempo.
+
+Primeira conexão
+
+1. Clique em Nova conexão e escolha PostgreSQL ou Oracle.
+2. Informe o host, a porta, o usuário e a senha. No PostgreSQL, preencha
+   o banco de dados. No Oracle, use o Service Name fornecido pelo administrador.
+3. Mantenha a verificação de certificado e host. Para Oracle, use a porta do
+   listener TCPS. Se o servidor usar uma CA privada, indique o certificado
+   público da CA em PEM. Confira os dados com o administrador se o teste falhar.
+4. Clique em Testar e depois em Conectar. Salvar senha é opcional e usa o
+   Gerenciador de Credenciais do Windows. Os perfis ficam na conta local do
+   Windows e não acompanham o executável.
+
+Consultas
+
+Ctrl + N abre uma consulta. Confira a conexão selecionada na aba.
+Ctrl + Enter executa a seleção ou a instrução no cursor.
+Ctrl + Shift + Enter executa o script. Separe blocos PL/SQL com uma barra
+sozinha em uma linha. F5 atualiza o catálogo.
+
+As abas da mesma conexão compartilham a transação. No Oracle, execute COMMIT
+ou ROLLBACK antes de usar DDL. Mesmo um DDL que falhe pode confirmar alterações
+anteriores. Confira o SQL gerado e o destino antes de salvar uma alteração.
+
+Backup
+
+O Oracle Data Pump exporta e importa o esquema do usuário conectado. O arquivo
+.dmp e o log ficam no servidor. É preciso ter acesso ao objeto DIRECTORY.
+Para o PostgreSQL, o DBear pode baixar e conferir pg_dump e pg_restore.
+
+O driver Oracle incorporado está em versão beta. Valide seu ambiente em
+homologação antes da adoção em produção.

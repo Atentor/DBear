@@ -290,8 +290,9 @@ impl App {
                     .show_ui(ui, |ui| {
                         for c in &self.connections {
                             let title = format!(
-                                "{}  ·  {}",
+                                "{}  ·  {}  ·  {}",
                                 c.profile.name,
+                                c.profile.engine,
                                 if c.live.is_some() {
                                     "Conectado"
                                 } else if c.connecting.is_some() {
@@ -427,10 +428,13 @@ impl App {
             .iter_mut()
             .find(|t| Some(t.id) == self.active)
             .unwrap();
-        let catalog = self
+        let profile = self
             .connections
             .iter()
-            .find(|c| Some(c.id) == tab.connection)
+            .find(|c| Some(c.id) == tab.connection);
+        tab.editor
+            .set_engine(profile.map(|c| c.profile.engine).unwrap_or_default());
+        let catalog = profile
             .and_then(|c| c.live.as_ref())
             .map(|live| &live.catalog);
         let h = ui.available_height();
@@ -626,7 +630,7 @@ impl Tab {
                         return;
                     }
                     let s = format!(
-                        "{} linhas reportadas pelo PostgreSQL  ·  {} resultado(s)",
+                        "{} linhas reportadas pelo servidor  ·  {} resultado(s)",
                         result.affected,
                         result.sets.len()
                     );
@@ -657,7 +661,7 @@ impl Tab {
 
 fn show_notices(ui: &mut Ui, id: Id, log: &str) {
     ScrollArea::vertical()
-        .id_salt(("postgres-messages", id))
+        .id_salt(("server-messages", id))
         .auto_shrink([false; 2])
         .content_margin(10)
         .show(ui, |ui| {

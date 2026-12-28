@@ -1,6 +1,8 @@
 # DBear
 
-IDE desktop para PostgreSQL, com suporte ao PostgreSQL 18 do RestGo e a servidores independentes. A interface, o editor, a grade e a lógica de conexão são escritos em Rust. A aplicação usa egui e eframe, a fonte de ícones Lucide, Tokio, tokio-postgres e Rustls. A conexão é feita pelo protocolo nativo do PostgreSQL.
+IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultaneamente, explore esquemas, execute SQL, edite registros e inspecione objetos. Cada aba mantém o perfil de origem. O DBear continua compatível com o PostgreSQL 18 do RestGo e com servidores independentes.
+
+[Conectar ao Oracle](#conectar-ao-oracle) · [Conectar ao PostgreSQL](#conectar-ao-postgresql) · [Testar os provedores](#verificação)
 
 ![Editor do DBear no Windows com dados fictícios de um PostgreSQL local](docs/consulta.png)
 
@@ -8,7 +10,9 @@ IDE desktop para PostgreSQL, com suporte ao PostgreSQL 18 do RestGo e a servidor
 
 ## Executar no Windows
 
-Para compilar, use Rust estável 1.95 ou mais recente com o alvo MSVC e as ferramentas de compilação do Visual Studio para Windows. Na raiz deste repositório, execute `cargo run --locked` para desenvolvimento.
+**Para usar o DBear no Windows x64**, copie `target\release\DBear.exe`. O cliente Oracle está incorporado. A estação dispensa Oracle Instant Client, OCI, ODBC, Java, Node.js, Rust e servidor de banco local. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+
+Para compilar, use Rust estável 1.95 ou mais recente com o alvo MSVC, as ferramentas de compilação C++ do Visual Studio para Windows e CMake para as dependências nativas do driver. Na raiz deste repositório, execute `cargo run --locked` para desenvolvimento.
 
 Para gerar o executável local otimizado, use PowerShell.
 
@@ -17,11 +21,56 @@ cargo build --release --locked
 .\target\release\DBear.exe
 ```
 
-**Para executar em outro computador com Windows x64**, copie `target\release\DBear.exe`. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável no alvo `x86_64-pc-windows-msvc`. O aplicativo usa as bibliotecas do próprio Windows e dispensa a instalação do Visual C++ Redistributable e do Rust. Somente [backup e restauração](#reindexar-gerar-e-restaurar-backups) precisam dos utilitários de linha de comando do PostgreSQL.
+Para gerar o pacote portátil, execute `./scripts/package-portable.ps1` no PowerShell. O script recompila o DBear, cria `target\release\DBear-portable.zip`, verifica cada arquivo com SHA-256 e mostra os hashes do executável e do ZIP. O pacote inclui o [guia de uso](docs/LEIA-ME.txt) e os avisos de terceiros.
 
-Os scripts SQL usam JetBrains Mono NL Light a 13 px (peso 300), incorporada ao executável. Essa variante mantém separados os caracteres de operadores como `<=` e `!=`. As demais áreas usam Segoe UI e Consolas quando disponíveis. O aplicativo dispensa Node.js, WebView, Java, AWP e servidor PostgreSQL local. Se a verificação do servidor depender de uma CA privada ausente no sistema, disponibilize também o certificado PEM no computador de destino.
+O [backup do PostgreSQL](#reindexar-gerar-e-restaurar-backups) usa `pg_dump` e `pg_restore`. Para as versões disponíveis no [manifesto](crates/app/src/pg_tools.json), o DBear pode baixar e verificar os utilitários automaticamente no Windows x64. Sem acesso à rede, aponte para uma pasta `bin` compatível. O Data Pump do Oracle roda no servidor.
 
-A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de licença dos ícones e da fonte](THIRD_PARTY_NOTICES.md).
+Os scripts SQL usam JetBrains Mono NL Light a 13 px (peso 300), incorporada ao executável. Essa variante mantém separados os caracteres de operadores como `<=` e `!=`. As demais áreas usam Segoe UI e Consolas quando disponíveis.
+
+A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de terceiros](THIRD_PARTY_NOTICES.md).
+
+## Conectar ao Oracle
+
+1. Em **Nova conexão**, selecione **Oracle** ao lado de **Conexão**. Preencha o host, a porta do listener e o **Service Name**. Para um Oracle Free local, um exemplo de serviço é `FREEPDB1`. O campo recebe o nome do serviço, sem URL, SID ou descritor TNS.
+2. Informe usuário e senha. Para TCPS, use o DNS do certificado e a porta TCPS definida pelo administrador. **Verificar certificado e host** começa selecionado. Uma CA privada pode ser fornecida em PEM, sem chave privada. A porta sugerida, 1521, é comum para TCP. Se o listener só oferecer TCP, **Desativado** permite acesso sem TLS em uma rede confiável. O DBear nunca muda de protocolo automaticamente.
+3. Use **Testar** e depois **Conectar**. O perfil antigo sem identificador de banco continua PostgreSQL. No Windows, **Salvar senha** vincula a credencial ao provedor, servidor, porta, serviço, usuário e política de TLS.
+4. Abra **Serviços → serviço → Esquemas**. O catálogo prioriza o esquema atual e lista objetos de aplicação acessíveis. Abra uma tabela para examinar propriedades, registros, chaves e diagrama. A aba **DDL** consulta o servidor sob demanda. **F5** recarrega o catálogo após alterações externas.
+
+![SQL e PL/SQL em uma conexão local com dados de exemplo](docs/oracle.png)
+
+### Executar SQL e PL/SQL
+
+**Ctrl + Enter** executa a seleção ou o comando no cursor. **Ctrl + Shift + Enter** executa o script. Termine instruções SQL com `;` e separe unidades PL/SQL de outros comandos com uma barra sozinha na linha. Confira a saída de `DBMS_OUTPUT` em **Mensagens**.
+
+```sql
+BEGIN
+    DBMS_OUTPUT.PUT_LINE('Consulta de tabelas do meu esquema');
+END;
+/
+
+SELECT table_name, num_rows
+FROM user_tables
+ORDER BY table_name;
+```
+
+O editor não é um cliente SQL*Plus. Remova diretivas como `SET SERVEROUTPUT`, `SPOOL` e `@` antes de executar. A barra não repete o comando anterior. O script para no primeiro erro. Comandos anteriores podem ter sido aplicados.
+
+As abas do mesmo perfil compartilham a sessão. Depois de editar pelo SQL, execute `COMMIT` ou `ROLLBACK` conforme o resultado desejado. **O DDL manual pode confirmar alterações anteriores**, inclusive se a execução do DDL falhar. O designer recusa aplicar DDL com uma transação aberta. Confira o SQL gerado antes de salvar cada alteração. [Semântica de COMMIT no Oracle](https://docs.oracle.com/en/database/oracle/oracle-database/19/sqlrf/COMMIT.html).
+
+### Editar dados e objetos no Oracle
+
+- A grade permite editar uma projeção direta de tabela com chave primária completa ou uma coluna única obrigatória. Consultas com junções, agregações e expressões podem ser abertas para leitura. Para testar, abra **Dados** de uma tabela com chave. Altere uma célula, pressione **Ctrl + S** e confira o lote. O DBear relê a linha sob bloqueio e rejeita conflitos. Uma transação preexistente fica sob controle do usuário. Na ausência dela, o DBear confirma o lote concluído.
+- A consulta individual do editor busca até 1.000 linhas por lote, com limite de 64 MiB de resultados por consulta. Um cursor ocioso expira em dois minutos. Um script com vários comandos guarda até 100 conjuntos de resultados, 1.000 linhas por consulta e 16 MiB no total. Um LOB de mais de 8 MiB na representação exibida exige uma projeção menor. Use `DBMS_LOB.SUBSTR` para ler um trecho.
+- O menu do objeto oferece as ações aplicáveis. Há formulários para tabelas, colunas, chaves, índices, sequências, views, funções, procedures, packages, tipos, sinônimos e triggers. O designer preserva maiúsculas e minúsculas dos nomes entre aspas. Para trabalhar com nomes sem aspas em SQL Oracle, prefira criá-los em maiúsculas.
+- O monitor usa uma conexão separada e consulta `V$SESSION` e `V$SQL` da instância. O plano usa o cursor existente por `DBMS_XPLAN.DISPLAY_CURSOR`. Essas consultas dependem dos privilégios da conta. Consultas comuns e o catálogo podem ser usados sem permissão para monitorar o servidor. Cancelar uma execução já iniciada pode exigir `ALTER SYSTEM` e uma conexão auxiliar na mesma instância. Sem esse acesso, o cancelamento pode aguardar o fim do comando ou do lote atual.
+
+### Exportar e importar com Oracle Data Pump
+
+No menu do serviço, escolha **Exportar com Data Pump** ou **Importar com Data Pump**. Informe o nome de um objeto `DIRECTORY` autorizado para leitura e gravação e o nome do arquivo `.dmp`. Exemplo de diretório no servidor é `DATA_PUMP_DIR`. Confira o esquema e o serviço em **Revisar**. O DBear abre uma sessão exclusiva para a operação.
+
+O arquivo e o log ficam no servidor Oracle. O escopo é o esquema do usuário conectado. A exportação preserva arquivos existentes. A importação ignora tabelas existentes e pode criar objetos ou executar código. Use somente arquivos confiáveis e prefira um esquema vazio. Em caso de interrupção, consulte o log e **Operações do Data Pump** antes de tentar novamente. [Referência do DBMS_DATAPUMP](https://docs.oracle.com/en/database/oracle/oracle-database/26/arpls/DBMS_DATAPUMP.html).
+
+O driver [Oracle para Rust](https://github.com/oracle/rust-oracledb) está fixado em `26.0.0-beta.7`. Antes de distribuir, valide a versão de servidor, o serviço, os certificados, os privilégios e o volume de dados usados na sua instalação. A configuração de conexão exposta pelo DBear usa usuário, senha e Service Name. Autenticação externa e carteiras com certificado de cliente não estão disponíveis no formulário.
 
 ## Conectar ao PostgreSQL
 
@@ -305,7 +354,9 @@ Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruçõ
 | --- | --- |
 | `app` | Janela, abas, atalhos, histórico e controle de sessões |
 | `ui`, `theme` | Componentes de interface, conexão, temas e Lucide |
-| `database`, `postgres` | Contratos, driver assíncrono, TLS, catálogo e cancelamento |
+| `database` | Mecanismos disponíveis, capacidades, contrato de sessão, modelos, comandos, eventos e divisão de scripts Oracle |
+| `postgres` | Provedor PostgreSQL com Tokio, TLS, catálogo, cursores, gravação, monitor e backup |
+| `oracle` | Provedor Oracle nativo com TCPS, catálogo, cursores, gravação, monitor e Data Pump |
 | `explorer` | Navegação, filtro e geração de prévias SQL |
 | `sql-editor` | Edição, realce, sugestões do catálogo e identificação de comandos |
 | `data-grid` | Visualização virtualizada, edição, filtros, seleção, cópia e exportação |
@@ -319,7 +370,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-O teste de integração é optativo. Use apenas PostgreSQL descartável com permissão para criar schemas e pelo menos duas conexões. No exemplo, o Docker publica uma porta exclusivamente em loopback. O script usa uma senha aleatória temporária e remove somente o contêiner que criou.
+Para testar a integração Oracle e a coexistência dos bancos, use Docker Desktop com contêineres Linux e execute `./scripts/test-oracle.ps1 -Desktop -Tcps` no PowerShell. O script cria servidores descartáveis com portas aleatórias em loopback, testa também uma conta sem privilégios de monitoramento, verifica exportação e restauração, abre o DBear em dois tamanhos e testa TCPS com uma CA temporária. A opção `-Xe` usa o Oracle XE 21c. O script remove os próprios contêineres e restaura as variáveis de ambiente. As imagens ficam no cache local do Docker. Docker e as ferramentas de compilação são usados para os testes de desenvolvimento.
+
+No Windows, defina `$env:DBADMIN_TEST_VAULT = '1'` antes de executar o script com `-Desktop` para incluir a reconexão automática ao Oracle. O teste salva uma credencial temporária, verifica que um perfil PostgreSQL com o mesmo destino não pode usá-la e a remove. Ao concluir, use `Remove-Item Env:DBADMIN_TEST_VAULT`.
+
+Para testar somente o PostgreSQL, use uma instância descartável com permissão para criar schemas e pelo menos duas conexões. No exemplo, o Docker publica uma porta exclusivamente em loopback. O script usa uma senha aleatória temporária e remove somente o contêiner que criou.
 
 ```powershell
 $env:PGHOST = '127.0.0.1'
@@ -359,10 +414,10 @@ Para testar o autocomplete, execute `CREATE TABLE public.tbvideos (id integer, t
 
 Para validar as abas de criação e edição, defina `$env:DBADMIN_TEST_DESIGN = '1'` antes de executar o exemplo `smoke` no contêiner descartável acima. O teste cria a tabela `public.cadastro_formulario`, adiciona uma coluna e um índice, verifica a recuperação após um nome duplicado e cria o banco `banco_formulario`. Também abre a edição por duplo clique, renomeia e exclui a coluna criada. Por fim, busca `int8`, tenta marcar outra chave primária, verifica o bloqueio de **Valor fixo** vazio com **Ctrl + S** e salva a coluna como `bigint` com identidade.
 
-A tabela e o banco permanecem até o descarte da instância. A conta de teste precisa de permissão para criar bancos e objetos no esquema `public`. Para testar o SQL gerado pelos editores, incluindo os tipos e arrays disponíveis no catálogo, execute `cargo test --release --locked -p dbear --bin DBear designer:: -- --include-ignored` com a mesma instância em execução.
+A tabela e o banco permanecem até o descarte da instância. A conta de teste precisa de permissão para criar bancos e objetos no esquema `public`. Para testar o SQL gerado pelos editores PostgreSQL, incluindo os tipos e arrays disponíveis no catálogo, execute `cargo test --release --locked -p dbear --bin DBear designer:: -- --include-ignored --skip designer::oracle:: --test-threads=1` com a mesma instância em execução.
 
 Para validar os menus, a grade e as abas, use `DBADMIN_TEST_MENUS=1` com um banco descartável que tenha uma tabela com colunas em `public` e permissão de criação no esquema. O teste edita, insere e exclui linhas em uma tabela temporária, confirma a gravação e consulta o resultado. Também abre a primeira tabela, alterna entre propriedades, dados, diagrama e DDL, abre uma coluna em outra aba e compara a definição exibida com o texto enviado ao editor por **Abrir SQL**. Use `DBADMIN_SMALL=1` para conferir a janela de 800 × 550. A renomeação confirmada usa uma tabela criada pelo teste em uma transação revertida. Os testes nativos de `explorer` usam esquemas próprios, recriam objetos a partir das DDLs, comparam as definições e revertem as alterações.
 
 Para exercitar a integração com TLS, configure um servidor de teste com certificado apropriado e execute o teste `native` com `PGSSLMODE=verify-full`, `PGHOST` correspondente ao certificado e `PGSSLROOTCERT` apontando para a CA PEM. Opcionalmente, `DBADMIN_TEST_MISMATCH_HOST` indica um segundo endereço do mesmo servidor ausente no certificado para validar a rejeição. Para testar **Exigir criptografia**, use `PGSSLMODE=require` sem configurar `PGSSLROOTCERT`. O teste confere o uso de TLS em `pg_stat_ssl`.
 
-No Windows, `cargo test --release --locked --workspace --lib --bins -- --include-ignored` também executa os testes do cofre com credenciais temporárias. Para validar a interface e o cofre juntos, use uma instância descartável em `127.0.0.1` com uma regra `hostnossl` de rejeição antes de `hostssl` e autenticação por senha. Escolha `verify-full` ou `require` conforme descrito acima, defina `DBADMIN_TEST_VAULT=1` e execute `cargo run --release --locked --example smoke`. Esse teste verifica a recusa sem TLS, a conexão automática pelo Explorador e pelos atalhos, o cancelamento antes do envio, a reconexão após encerrar a própria sessão de teste e a rejeição de senha incorreta. Use apenas credenciais fictícias.
+No Windows, `cargo test --release --locked --workspace --lib --bins vault -- --include-ignored` executa os testes do cofre com credenciais temporárias. Para validar a interface e o cofre juntos no PostgreSQL, use uma instância descartável em `127.0.0.1` com uma regra `hostnossl` de rejeição antes de `hostssl` e autenticação por senha. Escolha `verify-full` ou `require` conforme descrito acima, defina `DBADMIN_TEST_VAULT=1` e execute `cargo run --release --locked --example smoke`. Esse teste verifica a recusa sem TLS, a conexão automática pelo Explorador e pelos atalhos, o cancelamento antes do envio, a reconexão após encerrar a própria sessão de teste e a rejeição de senha incorreta. Use apenas credenciais fictícias.

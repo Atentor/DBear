@@ -1,4 +1,5 @@
 use crate::model::{App, ChooseAction};
+use crate::provider::QuickQuery;
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
 use theme::{Icon, bold};
 use ui::{Kind, action, glyph, palette, text};
@@ -23,29 +24,18 @@ pub const SHORTCUTS: [(&str, &str); 17] = [
     ("Atualizar seção ou catálogo", "F5"),
 ];
 
-const SHORTCUT_CARDS: [(Icon, &str, &str, Option<&str>); 3] = [
+const SHORTCUT_CARDS: [(Icon, Option<QuickQuery>, &str); 3] = [
     (
         Icon::Table2,
-        "Listar tabelas",
-        "Schemas e tabelas disponíveis",
-        Some(
-            "SELECT table_schema, table_name\nFROM information_schema.tables\nWHERE table_type = 'BASE TABLE'\n  AND table_schema NOT IN ('pg_catalog', 'information_schema')\nORDER BY table_schema, table_name;",
-        ),
+        Some(QuickQuery::Tables),
+        "Tabelas acessíveis por esquema",
     ),
     (
         Icon::ChartColumn,
-        "Tamanho das tabelas",
-        "Espaço usado por dados e índices",
-        Some(
-            "SELECT schemaname AS schema, relname AS tabela,\n       pg_size_pretty(pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nORDER BY pg_total_relation_size(relid) DESC;",
-        ),
+        Some(QuickQuery::Sizes),
+        "Espaço usado pelas tabelas",
     ),
-    (
-        Icon::Activity,
-        "Gerenciador de sessões",
-        "Atividade e consultas do servidor",
-        None,
-    ),
+    (Icon::Activity, None, "Atividade e consultas do servidor"),
 ];
 
 impl App {
@@ -79,7 +69,7 @@ impl App {
                     text(
                         ui,
                         left + vec2(20., 26.),
-                        "PostgreSQL 18",
+                        "PostgreSQL  ·  Oracle",
                         bold(13.),
                         p.accent,
                     );
@@ -167,7 +157,9 @@ impl App {
                             let (r, _) = ui.allocate_exact_size(vec2(left, 28.), Sense::hover());
                             text(ui, r.left_center(), "Acesso rápido", bold(16.), p.text);
                             ui.add_space(3.);
-                            for (i, (icon, title, hint, sql)) in SHORTCUT_CARDS.iter().enumerate() {
+                            for (i, (icon, query, hint)) in SHORTCUT_CARDS.iter().enumerate() {
+                                let title =
+                                    query.map_or("Gerenciador de sessões", crate::provider::title);
                                 let (r, response) =
                                     ui.allocate_exact_size(vec2(left, 49.), Sense::click());
                                 if response.hovered() {
@@ -209,20 +201,18 @@ impl App {
                                     15.,
                                     p.muted,
                                 );
-                                let tooltip = if sql.is_some() {
+                                let tooltip = if query.is_some() {
                                     "Abrir SQL em nova aba"
                                 } else {
                                     "Abrir gerenciador de sessões"
                                 };
                                 if response.on_hover_text(tooltip).clicked() {
-                                    if let Some(sql) = sql {
-                                        self.new_tab(
-                                            Some(title.to_string()),
-                                            sql.to_string(),
-                                            self.selected,
-                                        );
+                                    let action =
+                                        query.map_or(ChooseAction::Sessions, ChooseAction::Quick);
+                                    if let Some(id) = self.selected {
+                                        self.use_profile(id, action);
                                     } else {
-                                        self.open_sessions(self.selected, None);
+                                        self.choose(action);
                                     }
                                 }
                             }

@@ -1,8 +1,11 @@
 //! Database tools always use the profile selected in the Explorer, even if
 //! another connection owns the active SQL tab.
+#[path = "data_pump.rs"]
+mod data_pump;
 #[path = "pg_tools.rs"]
 mod pg_tools;
 use crate::model::{App, Connection, Dialog, Id};
+pub(crate) use data_pump::DataPumpDialog;
 use database::{Profile, TlsMode};
 use egui::{Align, Frame, Layout, RichText, ScrollArea, Ui};
 use pg_tools::Installer;
@@ -61,6 +64,14 @@ impl App {
             self.notice = Some(
                 "Salve ou reverta as alterações de objetos e da grade antes de restaurar.".into(),
             );
+            return;
+        }
+        if live.session.engine.capabilities().data_pump {
+            self.dialog = Some(Dialog::DataPump(Box::new(DataPumpDialog::new(id, restore))));
+            return;
+        }
+        if !live.session.engine.capabilities().pg_backup {
+            self.notice = Some("Backup indisponível para esta conexão.".into());
             return;
         }
         let operation = if restore {

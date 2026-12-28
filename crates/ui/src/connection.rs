@@ -1,5 +1,5 @@
 use crate::{ACTION_HEIGHT, Kind, action, dialog, dialog_body_height, glyph, palette, tool};
-use database::{Profile, TlsMode};
+use database::{Engine, Profile, TlsMode};
 use egui::{RichText, TextEdit, Ui, vec2};
 use theme::{Icon, bold};
 use zeroize::Zeroize;
@@ -71,7 +71,8 @@ impl ConnectionForm {
     fn saved_reference(&self) -> Option<&str> {
         let saved = self.saved_profile.as_ref()?;
         let draft = &self.profile;
-        if saved.host == draft.host.trim()
+        if saved.engine == draft.engine
+            && saved.host == draft.host.trim()
             && Some(saved.port) == self.port.trim().parse::<u16>().ok()
             && saved.database == draft.database
             && saved.user == draft.user
@@ -94,6 +95,26 @@ impl ConnectionForm {
         self.status = Some(Err(message));
     }
 
+    fn change_engine(&mut self, engine: Engine) {
+        if self.profile.engine == engine {
+            return;
+        }
+        // Keep the display name only. A password typed for one server must
+        // never be silently submitted to a different provider.
+        self.password.zeroize();
+        self.show_password = false;
+        self.profile = Profile {
+            engine,
+            name: std::mem::take(&mut self.profile.name),
+            port: engine.default_port(),
+            ..Default::default()
+        };
+        self.port = self.profile.port.to_string();
+        self.available_databases = None;
+        self.status = None;
+        self.focus = true;
+    }
+
     fn set_tls(&mut self, mode: TlsMode) {
         if mode != self.profile.tls {
             self.profile.tls = mode;
@@ -112,6 +133,16 @@ impl ConnectionForm {
             .filter(|port| *port > 0)
             .ok_or("Informe uma porta de 1 a 65535.")?;
         p.host = p.host.trim().to_string();
+        if p.engine == Engine::Oracle {
+            p.show_all_databases = false;
+            p.database = p.database.trim().to_owned();
+            if p.database.is_empty() {
+                return Err("Informe o nome do serviço Oracle (Service Name).".into());
+            }
+            if p.tls == TlsMode::Require {
+                return Err("Use TCPS com verificação de certificado e host.".into());
+            }
+        }
         if p.show_all_databases && p.database.trim().is_empty() {
             p.database = "postgres".into();
         }
@@ -144,7 +175,19 @@ impl ConnectionForm {
                 let (r, _) = ui.allocate_exact_size(vec2(32., 32.), egui::Sense::hover());
                 ui.painter().rect_filled(r, 6, p.tint);
                 glyph(ui, r.center(), Icon::Database, 16., p.accent);
-                ui.label(RichText::new("Conexão PostgreSQL").font(bold(20.)));
+                ui.label(RichText::new("Conexão").font(bold(20.)));
+                ui.add_enabled_ui(!busy, |ui| {
+                    let mut engine = self.profile.engine;
+                    egui::ComboBox::from_id_salt("connection-provider")
+                        .selected_text(engine.label())
+                        .width(150.)
+                        .show_ui(ui, |ui| {
+                            for option in Engine::ALL {
+                                ui.selectable_value(&mut engine, option, option.label());
+                            }
+                        });
+                    self.change_engine(engine);
+                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if tool(ui, Icon::X, "Fechar") {
                         act = Some(ConnectAction::Cancel)
@@ -171,6 +214,7 @@ impl ConnectionForm {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
+                            let oracle = self.profile.engine == Engine::Oracle;
                             let mut changed = false;
                             let focus = std::mem::take(&mut self.focus);
                             let edit = !self.profile.host.is_empty();
@@ -202,7 +246,7 @@ impl ConnectionForm {
                                 ui.vertical(|ui| {
                                     ui.set_width(port_width);
                                     changed |=
-                                        field(ui, "Porta", &mut self.port, "5432").changed();
+                                        field(ui, "Porta", &mut self.port, if oracle { "1521" } else { "5432" }).changed();
                                 });
                             });
                             ui.separator();
@@ -213,9 +257,9 @@ impl ConnectionForm {
                                     ui.set_width(width);
                                     changed |= field(
                                         ui,
-                                        "Banco de dados",
+                                        if oracle { "Serviço (Service Name)" } else { "Banco de dados" },
                                         &mut self.profile.database,
-                                        if self.profile.show_all_databases { "Padrão: postgres" } else { "Nome do banco" },
+                                        if oracle { "Ex. FREEPDB1" } else if self.profile.show_all_databases { "Padrão: postgres" } else { "Nome do banco" },
                                     )
                                     .changed();
                                 });
@@ -225,11 +269,12 @@ impl ConnectionForm {
                                         ui,
                                         "Usuário",
                                         &mut self.profile.user,
-                                        "Usuário PostgreSQL",
+                                        if oracle { "Usuário Oracle" } else { "Usuário PostgreSQL" },
                                     )
                                     .changed();
                                 });
                             });
+                            if self.profile.engine.capabilities().list_databases {
                             ui.horizontal_wrapped(|ui| {
                                 if ui.checkbox(&mut self.profile.show_all_databases, "Exibir todos os bancos de dados").changed() {
                                     self.status = None;
@@ -262,12 +307,13 @@ impl ConnectionForm {
                                         });
                                 }
                             }
+                            }
                             let saved = self.using_saved_password();
                             if saved {
                                 self.show_password = false;
                             }
                             let eye = if self.show_password { Icon::EyeOff } else { Icon::Eye };
-                            // The mask is only visual. It is never sent to PostgreSQL or written to the vault.
+                            // The mask is only visual. It is never sent to a server or written to the vault.
                             let hint = if saved {
                                 RichText::new("••••••••••••").color(p.text)
                             } else {
@@ -301,12 +347,12 @@ impl ConnectionForm {
                             }
                             let mut tls = self.profile.tls;
                             ui.separator();
-                            ui.label(RichText::new("Segurança da conexão (TLS)").font(bold(15.)));
+                            ui.label(RichText::new(if oracle { "Segurança da conexão (TCPS)" } else { "Segurança da conexão (TLS)" }).font(bold(15.)));
                             ui.horizontal_wrapped(|ui| {
                                 ui.radio_value(&mut tls, TlsMode::VerifyFull, "Verificar certificado e host")
                                     .on_hover_text("verify-full · Exige TLS e verifica a identidade do servidor.");
-                                ui.radio_value(&mut tls, TlsMode::Require, "Exigir criptografia")
-                                    .on_hover_text("require · Exige TLS sem validar a CA ou o nome do servidor.");
+                                if !oracle { ui.radio_value(&mut tls, TlsMode::Require, "Exigir criptografia")
+                                    .on_hover_text("require · Exige TLS sem validar a CA ou o nome do servidor."); }
                                 ui.radio_value(&mut tls, TlsMode::Disable, "Desativado")
                                     .on_hover_text("disable · Conecta sem TLS.");
                             });
@@ -316,7 +362,7 @@ impl ConnectionForm {
                                     ui,
                                     "Certificado CA opcional",
                                     TextEdit::singleline(&mut self.profile.ca_file)
-                                        .hint_text("Usar certificados do sistema"),
+                                        .hint_text(if oracle { "Usar autoridades públicas do driver" } else { "Usar certificados do sistema" }),
                                     Some((Icon::FolderOpen, "Selecionar arquivo PEM")),
                                 );
                                 changed |= resp.changed();
@@ -361,7 +407,7 @@ impl ConnectionForm {
             if busy {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label("Conectando ao PostgreSQL…");
+                    ui.label(format!("Conectando ao {}…", self.profile.engine));
                 });
             } else if let Some(status) = &self.status {
                 let enable_tls = egui::ScrollArea::vertical()
@@ -484,6 +530,35 @@ fn labeled_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_of_provider_never_reuses_secrets_or_postgres_options() {
+        let mut form = ConnectionForm::new(
+            Profile {
+                database: "prod".into(),
+                host: "db".into(),
+                user: "dev".into(),
+                show_all_databases: true,
+                credential_id: Some("pg-key".into()),
+                ..Profile::default()
+            },
+            true,
+        );
+        assert!(form.using_saved_password());
+        form.password = "typed".into();
+        form.change_engine(Engine::Oracle);
+        assert!(form.password.is_empty() && !form.using_saved_password());
+        assert_eq!(form.port, "1521");
+        assert!(form.validated().is_err());
+        form.profile.host = "db".into();
+        form.profile.database = "prod".into();
+        form.profile.user = "dev".into();
+        form.port = "5432".into();
+        let oracle = form.validated().unwrap();
+        assert_eq!(oracle.engine, Engine::Oracle);
+        assert!(!oracle.show_all_databases && oracle.credential_id.is_none());
+        assert_eq!(oracle.tls, TlsMode::VerifyFull);
+    }
 
     #[test]
     fn small_window_keeps_feedback_and_actions_visible_while_scrolling_the_form() {

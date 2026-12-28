@@ -1,11 +1,16 @@
 //! Source positions in one query block, shared by completion and highlighting.
 //! The caller keeps the opening and closing parentheses but omits their contents.
 
-pub fn name(raw: &str) -> String {
+use database::Engine;
+
+pub fn name(engine: Engine, raw: &str) -> String {
     if let Some(q) = raw.strip_prefix('"') {
         q.strip_suffix('"').unwrap_or(q).replace("\"\"", "\"")
     } else {
-        raw.to_ascii_lowercase()
+        match engine {
+            Engine::PostgreSql => raw.to_ascii_lowercase(),
+            Engine::Oracle => raw.to_uppercase(),
+        }
     }
 }
 
@@ -13,8 +18,8 @@ pub fn identifier(raw: &str) -> bool {
     raw.starts_with(|c: char| matches!(c, '"' | '_') || c.is_ascii_alphabetic() || !c.is_ascii())
 }
 
-pub fn alias(raw: &str) -> bool {
-    identifier(raw) && !crate::keyword(raw)
+pub fn alias(engine: Engine, raw: &str) -> bool {
+    identifier(raw) && !crate::dialect::keyword(engine, raw)
 }
 
 pub fn at<'a>(tokens: &[&'a str], i: usize) -> &'a str {
@@ -35,7 +40,7 @@ pub struct Relation {
 }
 
 impl RelationList {
-    pub fn source(&mut self, tokens: &[&str], i: usize) -> Option<Relation> {
+    pub fn source(&mut self, engine: Engine, tokens: &[&str], i: usize) -> Option<Relation> {
         let token = tokens[i];
         if token != "," && !token.starts_with(|c: char| c.is_ascii_alphabetic()) {
             return None;
@@ -47,7 +52,32 @@ impl RelationList {
                 true
             }
             "," if self.in_from => true,
-            "UPDATE" if i == 0 => true,
+            "UPDATE"
+                if i == 0
+                    || (engine == Engine::Oracle
+                        && i > 0
+                        && tokens[i - 1].eq_ignore_ascii_case("begin")) =>
+            {
+                true
+            }
+            "INTO"
+                if engine == Engine::Oracle
+                    && i > 0
+                    && tokens[i - 1].eq_ignore_ascii_case("merge") =>
+            {
+                true
+            }
+            "INTO"
+                if engine == Engine::Oracle
+                    && !tokens[..i].iter().any(|w| w.eq_ignore_ascii_case("insert")) =>
+            {
+                return None;
+            }
+            "CONNECT" | "START" | "FETCH" if engine == Engine::Oracle => {
+                self.in_from = false;
+                self.in_set = false;
+                return None;
+            }
             "USING" if !self.in_from && at(tokens, i + 1) != "(" => true,
             "INTO" | "TABLE" | "VIEW" | "TRUNCATE" | "REFERENCES" => false,
             "SET" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "WINDOW" | "RETURNING" | "LIMIT"

@@ -23,6 +23,7 @@ sql-editor.workspace = true
 explorer.workspace = true
 data-grid.workspace = true
 restgo-postgres.workspace = true
+dbear-oracle = { path = "../oracle" }
 sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
 rfd = "0.17"
 zeroize = "1"

@@ -134,3 +134,29 @@ fn table_names_before_parentheses_and_type_modifiers_are_not_functions() {
         assert_ne!(color("length"), table);
     }
 }
+
+#[test]
+fn oracle_comments_literals_types_parameters_and_aliases() {
+    let sql = "DECLARE n NUMBER := :arg1; v VARCHAR2(25); BEGIN SELECT nvl(p.nome, q'[a'; :ignore]') INTO v\n\nFROM dados P WHERE p.id = :1; END;";
+    for dark in [true, false] {
+        let job = crate::highlight_for(database::Engine::Oracle, sql, dark);
+        assert_eq!(job.text, sql);
+        let color = |s: &str| {
+            job.format_at_byte(egui::text::ByteIndex(sql.find(s).unwrap()))
+                .color
+        };
+        assert_eq!(color("DECLARE"), color("SELECT"));
+        assert_eq!(color("p.nome"), color("P WHERE"));
+        assert_eq!(color("NUMBER"), color("VARCHAR2"));
+        assert_eq!(color(":arg1"), color(":1"));
+        assert_eq!(color("q'"), color(":ignore"));
+        let groups = [
+            "DECLARE", "NUMBER", ":arg1", "q'", "p.nome", "dados", "nome", "nvl",
+        ];
+        for (i, group) in groups.iter().enumerate() {
+            for other in &groups[..i] {
+                assert_ne!(color(group), color(other), "{group} and {other}");
+            }
+        }
+    }
+}

@@ -171,6 +171,9 @@ fn ca_bundle(profile: &Profile) -> Result<NamedTempFile, String> {
 }
 
 fn command(profile: &Profile, dir: &Path, operation: Operation) -> Result<Command, String> {
+    if profile.engine != database::Engine::PostgreSql {
+        return Err("Os utilitários PostgreSQL exigem um perfil PostgreSQL.".into());
+    }
     let host = profile.host.trim();
     if host.is_empty()
         || host.contains([',', '/', '\\'])

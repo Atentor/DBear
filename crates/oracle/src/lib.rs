@@ -1,0 +1,414 @@
+//! DBear Oracle Database provider. Each session owns a dedicated worker thread.
+mod catalog;
+mod connect;
+mod grid;
+mod projection;
+pub mod pump;
+mod query;
+mod sessions;
+mod values;
+
+use connect::ClientConfig;
+use database::{Command, DatabaseSession, Event, Profile, ServerInfo};
+use oracledb::{Connection, ErrorKind};
+use std::{
+    cell::{Cell, RefCell},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Debug)]
+enum Failure {
+    Message(String),
+    Driver(oracledb::Error),
+    Uncertain(String),
+}
+
+impl From<oracledb::Error> for Failure {
+    fn from(error: oracledb::Error) -> Self {
+        Self::Driver(error)
+    }
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self::Message(message)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(message: &str) -> Self {
+        Self::from(message.to_owned())
+    }
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Message(msg) | Self::Uncertain(msg) => fmt.write_str(msg),
+            Self::Driver(err) => {
+                write!(fmt, "{err}")?;
+                if matches!(
+                    err.kind(),
+                    ErrorKind::StreamOperation | ErrorKind::TlsOperation
+                ) && let Some(cause) = std::error::Error::source(err)
+                {
+                    write!(fmt, ". {cause}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl Failure {
+    fn disconnected(&self) -> bool {
+        matches!(self, Self::Driver(err) if matches!(err.kind(),
+            ErrorKind::DeadConnection | ErrorKind::NotConnected | ErrorKind::StreamOperation
+            | ErrorKind::UnableToRecover | ErrorKind::LockPoisoned | ErrorKind::TlsOperation
+        ) || matches!(err.db_error_code(), Some(28 | 1012 | 1089 | 3113 | 3114 | 3135)))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Connecting,
+    Ready,
+    Running,
+    Closed,
+}
+
+struct Target {
+    config: ClientConfig,
+    sid: i32,
+    serial: i32,
+    instance: usize,
+}
+
+#[derive(Default)]
+struct Operation {
+    cancelled: AtomicBool,
+    // An in-flight ALTER SYSTEM must finish before the worker can publish
+    // completion and accept another command on the same Oracle session.
+    finished: Mutex<bool>,
+    interruptible: bool,
+}
+
+impl Operation {
+    fn check(&self) -> Result<()> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(
+                "Operação cancelada. Comandos anteriores podem ter sido executados.".into(),
+            );
+        }
+        Ok(())
+    }
+
+    fn interrupt(&self, target: &Target) -> Result<()> {
+        if *self.finished.lock().unwrap() {
+            return Ok(());
+        }
+        let timeout = Duration::from_secs(4);
+        let aux = target.config.open(timeout)?;
+        aux.set_call_timeout(Some(timeout))?;
+        // A service can route this new login to another RAC instance.
+        if aux.instance_id()? != target.instance {
+            return Err("A conexão auxiliar pertence a outra instância Oracle.".into());
+        }
+        let finished = self.finished.lock().unwrap();
+        if !*finished {
+            sessions::cancel(&aux, target.sid, target.serial, target.instance as i32)?;
+        }
+        Ok(())
+    }
+}
+
+pub struct Session {
+    requests: mpsc::Sender<(Command, Arc<Operation>)>,
+    events: mpsc::Receiver<Event>,
+    state: Cell<State>,
+    monitor: bool,
+    target: Arc<OnceLock<Target>>,
+    current: RefCell<Option<Arc<Operation>>>,
+}
+
+impl Session {
+    pub fn connect(
+        profile: Profile,
+        password: String,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::start(profile, password, false, wake)
+    }
+
+    pub fn connect_monitor(
+        profile: Profile,
+        password: String,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::start(profile, password, true, wake)
+    }
+
+    fn start(
+        profile: Profile,
+        password: String,
+        monitor: bool,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (requests, inbox) = mpsc::channel();
+        let (sender, events) = mpsc::channel();
+        let target = Arc::new(OnceLock::new());
+        let destination = target.clone();
+        let worker = sender.clone();
+        let password = Zeroizing::new(password);
+        let launched = thread::Builder::new().name("oracle".into()).spawn(move || {
+            let emit = |event| {
+                if worker.send(event).is_ok() {
+                    wake();
+                }
+            };
+            let result = (|| -> Result<()> {
+                let started = Instant::now();
+                let config = ClientConfig::new(&profile, &password)?;
+                drop(password);
+                let conn = config.login(monitor)?;
+                let _ = destination.set(Target {
+                    sid: conn.session_id()? as i32,
+                    serial: conn.serial_num()? as i32,
+                    instance: conn.instance_id()?,
+                    config,
+                });
+                emit(Event::Connected(ServerInfo {
+                    version: conn.version()?.to_string(),
+                    database: profile.database,
+                    user: profile.user,
+                    connect_elapsed: started.elapsed(),
+                }));
+                serve(&conn, inbox, &emit)
+            })();
+            if let Err(err) = result {
+                emit(Event::Disconnected(err.to_string()));
+            }
+        });
+        if let Err(err) = launched {
+            let _ = sender.send(Event::Disconnected(err.to_string()));
+        }
+        Self {
+            requests,
+            events,
+            state: Cell::new(State::Connecting),
+            monitor,
+            target,
+            current: RefCell::default(),
+        }
+    }
+
+    pub fn send(&self, command: Command) -> std::result::Result<(), String> {
+        match self.state.get() {
+            State::Connecting => return Err("A conexão ainda está em andamento.".into()),
+            State::Closed => return Err("A conexão foi encerrada.".into()),
+            State::Running => return Err("Aguarde o término da operação atual.".into()),
+            State::Ready => {}
+        }
+        if self.monitor
+            != matches!(
+                command,
+                Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_)
+            )
+        {
+            return Err("Operação incompatível com o tipo de conexão.".into());
+        }
+        if let Command::Execute(sql)
+        | Command::ApplyDdl(sql)
+        | Command::GridQuery(sql)
+        | Command::TableData(sql) = &command
+            && sql.contains('\0')
+        {
+            return Err("O SQL contém um caractere nulo.".into());
+        }
+        // Saves check cancellation between rows and before commit. Never send a
+        // network break while a rollback or commit is in progress.
+        let op = Arc::new(Operation {
+            interruptible: !matches!(command, Command::SaveGrid(_) | Command::ControlSession(..)),
+            ..Default::default()
+        });
+        self.requests
+            .send((command, op.clone()))
+            .map_err(|_| "A conexão foi encerrada.".to_string())?;
+        self.current.replace(Some(op));
+        self.state.set(State::Running);
+        Ok(())
+    }
+
+    pub fn try_recv(&self) -> Option<Event> {
+        let event = match self.events.try_recv() {
+            Ok(event) => event,
+            Err(mpsc::TryRecvError::Disconnected) if self.state.get() != State::Closed => {
+                Event::Disconnected("A sessão Oracle foi interrompida.".into())
+            }
+            Err(_) => return None,
+        };
+        self.current.take();
+        self.state.set(if matches!(event, Event::Disconnected(_)) {
+            State::Closed
+        } else {
+            State::Ready
+        });
+        Some(event)
+    }
+
+    pub fn cancel(&self) {
+        let Some(op) = self.current.borrow().clone() else {
+            return;
+        };
+        if op.cancelled.swap(true, Ordering::AcqRel) || !op.interruptible {
+            return;
+        }
+        let target = self.target.clone();
+        // Without ALTER SYSTEM privileges cancellation remains cooperative.
+        // The worker still waits for the actual outcome of any DML in flight.
+        let _ = thread::Builder::new()
+            .name("oracle-cancel".into())
+            .spawn(move || {
+                if let Some(target) = target.get() {
+                    let _ = op.interrupt(target);
+                }
+            });
+    }
+}
+
+pub struct Provider;
+
+impl database::DatabaseProvider for Provider {
+    fn open(
+        &self,
+        profile: Profile,
+        password: String,
+        purpose: database::SessionPurpose,
+        wake: database::Wake,
+    ) -> Box<dyn database::DatabaseSession> {
+        Box::new(Session::start(
+            profile,
+            password,
+            purpose == database::SessionPurpose::Monitor,
+            wake,
+        ))
+    }
+
+    fn quick_sql(&self, query: database::QuickQuery) -> &'static str {
+        match query {
+            database::QuickQuery::Tables => {
+                "SELECT owner, table_name\nFROM sys.all_tables\nORDER BY owner, table_name"
+            }
+            database::QuickQuery::Sizes => {
+                "SELECT segment_name, segment_type, ROUND(SUM(bytes) / 1048576, 2) AS tamanho_mb\nFROM sys.user_segments\nWHERE segment_type LIKE 'TABLE%'\nGROUP BY segment_name, segment_type\nORDER BY tamanho_mb DESC"
+            }
+        }
+    }
+}
+
+impl DatabaseSession for Session {
+    fn send(&self, command: Command) -> std::result::Result<(), String> {
+        Session::send(self, command)
+    }
+    fn try_recv(&self) -> Option<Event> {
+        Session::try_recv(self)
+    }
+    fn cancel(&self) {
+        Session::cancel(self)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn serve(
+    conn: &Connection,
+    inbox: mpsc::Receiver<(Command, Arc<Operation>)>,
+    emit: &impl Fn(Event),
+) -> Result<()> {
+    let mut cursor: Option<query::Active> = None;
+    loop {
+        let request = if let Some(c) = &mut cursor {
+            match inbox.recv_timeout(Duration::from_millis(250)) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if c.expired() {
+                        cursor.take();
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(request) = inbox.recv() else { break };
+            request
+        };
+        let (command, op) = request;
+        let internal = !matches!(command, Command::GridQuery(_) | Command::FetchRows(_));
+        if internal {
+            conn.set_call_timeout(Some(Duration::from_secs(60)))?;
+        }
+        let result = op.check().and_then(|_| {
+            if !matches!(command, Command::FetchRows(_)) {
+                cursor.take();
+            }
+            match command {
+                Command::LoadCatalog => catalog::load(conn, &op).map(Event::Catalog),
+                Command::ListDatabases => Err("O Oracle usa o serviço definido no perfil.".into()),
+                Command::ListSessions
+                | Command::ControlSession(..)
+                | Command::ExplainSession(_) => sessions::run(conn, command).map_err(Into::into),
+                Command::Execute(sql) => {
+                    query::run(conn, &sql, query::Mode::Execute, &mut cursor, &op)
+                }
+                Command::ApplyDdl(sql) => {
+                    if grid::transaction_open(conn)? {
+                        return Err("Há uma transação aberta. O DDL Oracle pode confirmar alterações pendentes. Execute COMMIT ou ROLLBACK antes de continuar.".into());
+                    }
+                    query::run(conn, &sql, query::Mode::Designer, &mut cursor, &op)
+                }
+                Command::GridQuery(sql) => {
+                    query::run(conn, &sql, query::Mode::Editor, &mut cursor, &op)
+                }
+                Command::TableData(sql) => {
+                    query::run(conn, &sql, query::Mode::Table, &mut cursor, &op)
+                }
+                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, &op),
+                Command::SaveGrid(batch) => grid::apply(conn, batch, &op).map(Event::GridSaved),
+            }
+        });
+        *op.finished.lock().unwrap() = true;
+        let reset = if internal {
+            conn.set_call_timeout(None)
+        } else {
+            Ok(())
+        };
+        match result {
+            Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {
+                result.notices.push_str("O Oracle concluiu o comando sem confirmar o cancelamento. Confira o resultado antes de repetir.\n");
+                emit(Event::Finished(result));
+            }
+            Ok(event) => emit(event),
+            Err(err) if err.disconnected() => return Err(err),
+            Err(Failure::Uncertain(msg)) => {
+                emit(Event::GridSaveUncertain(msg));
+                return Err("Sessão Oracle encerrada após uma gravação incerta. Confira os dados antes de tentar novamente.".into());
+            }
+            Err(err) => emit(Event::Error(err.to_string())),
+        }
+        reset?;
+    }
+    Ok(())
+}

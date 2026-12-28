@@ -21,6 +21,8 @@ impl Designer {
         }
         let width = ui.available_width();
         let fixed = self.spec.parent.is_some();
+        let oracle = matches!(self.form, Form::Oracle(_));
+        let select_table = k == "INDEX" || (oracle && k == "TRIGGER");
         if fixed {
             ui.horizontal(|ui| {
                 ui.label(theme::icon(Icon::Table2, 14., palette(ui).muted));
@@ -43,9 +45,15 @@ impl Designer {
                             ui.selectable_value(&mut self.schema, s.name.clone(), &s.name);
                         }
                     });
-                if before != self.schema && k == "INDEX" {
+                if before != self.schema && select_table {
                     self.relation.clear();
                 }
+            }
+            if oracle && matches!(k, "EDIT COLUMN" | "EDIT TABLE") {
+                if k == "EDIT COLUMN" {
+                    ui.label(format!("Coluna  ·  {}", self.name));
+                }
+                return;
             }
             ui.label("Nome");
             if k == "EXTENSION"
@@ -91,7 +99,7 @@ impl Designer {
                 }
             }
         });
-        if !fixed && k == "INDEX" {
+        if !fixed && select_table {
             ui.horizontal(|ui| {
                 ui.label("Tabela");
                 let before = self.relation.clone();
@@ -110,18 +118,20 @@ impl Designer {
                             .filter(|s| s.name == self.schema)
                             .flat_map(|s| &s.objects)
                             .filter(|o| {
-                                matches!(
-                                    o.kind,
-                                    database::ObjectKind::Table
-                                        | database::ObjectKind::MaterializedView
-                                )
+                                o.kind == database::ObjectKind::Table
+                                    || (k == "INDEX"
+                                        && o.kind == database::ObjectKind::MaterializedView)
                             })
                         {
                             ui.selectable_value(&mut self.relation, obj.name.clone(), &obj.name);
                         }
                     });
                 if before != self.relation {
-                    self.form = Form::Relation(Box::new(RelationForm::new(k)));
+                    if let Form::Oracle(form) = &mut self.form {
+                        form.reset_selection();
+                    } else {
+                        self.form = Form::Relation(Box::new(RelationForm::new(k)));
+                    }
                 }
             });
         }
@@ -138,7 +148,11 @@ impl Designer {
         };
         let parent = self.parent(catalog);
         let block = primary_block(parent);
+        if catalog.engine == Engine::Oracle {
+            ui.colored_label(palette(ui).warning, "O Oracle pode confirmar transações pendentes ao executar DDL. Confira a prévia antes de salvar.");
+        }
         match &mut self.form {
+            Form::Oracle(form) => form.show(ui, &self.spec, catalog, &self.schema, &self.relation),
             Form::Properties(form) => form.show(ui, catalog),
             Form::Table(table) => {
                 table.pk_block = block;
@@ -278,7 +292,7 @@ impl Designer {
         }
         let previous =
             (self.error.is_some() && self.phase == Phase::Draft).then(|| self.sql(catalog));
-        if k == "TABLE" && !self.preview {
+        if matches!(self.form, Form::Table(_)) && k == "TABLE" && !self.preview {
             self.new_table_ui(&mut content, catalog);
         } else {
             ScrollArea::both()
@@ -432,7 +446,10 @@ impl App {
             let conn = self.connections.iter().find(|c| c.id == id).unwrap();
             let profile = &conn.profile;
             let live = conn.live.as_ref();
-            let empty = Catalog::default();
+            let empty = Catalog {
+                engine: profile.engine,
+                ..Default::default()
+            };
             let catalog = live.map_or(&empty, |l| &l.catalog);
             let tab = self.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
             let ready = live.is_some_and(|l| !l.busy()) && !tab.running();

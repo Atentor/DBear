@@ -790,6 +790,14 @@ fn type_icon(ty: &str) -> Icon {
     }
     // format_type includes modifiers such as numeric(10,2) and timestamp(3).
     match ty.split(['(', ' ']).next().unwrap_or_default() {
+        "NUMBER" | "FLOAT" | "BINARY_DOUBLE" | "BINARY_FLOAT" => Icon::DecimalsArrowRight,
+        "VARCHAR2" | "NVARCHAR2" | "CHAR" | "NCHAR" | "CLOB" | "NCLOB" | "LONG" => Icon::Type,
+        "BLOB" | "RAW" | "BFILE" => Icon::Binary,
+        "DATE" | "TIMESTAMP" => Icon::CalendarClock,
+        "BOOLEAN" => Icon::ToggleRight,
+        "JSON" => Icon::Braces,
+        "INTERVAL" => Icon::Clock,
+        "ROWID" | "UROWID" => Icon::Fingerprint,
         "uuid" => Icon::Fingerprint,
         "text" | "varchar" | "character" | "char" | "bpchar" | "name" | "citext" => Icon::Type,
         "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "oid" => Icon::Hash,

@@ -1,0 +1,272 @@
+mod compile;
+use super::{Operation, Result, grid, values};
+use database::{
+    Event, GridCursor, MAX_ROWS, QueryResult, ResultSet, oracle_sql::checked_statements,
+};
+use oracledb::{Connection, Cursor};
+use std::{
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
+use tokio::sync::oneshot;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+const IDLE: Duration = Duration::from_secs(120);
+const MAX_SETS: usize = 100;
+const MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUERY_BYTES: usize = 64 * 1024 * 1024;
+const QUERY_LIMIT: &str =
+    "Resultado parcial. Limite de 64 MiB. Refine a consulta para obter os dados restantes.\n";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Execute,
+    Designer,
+    Editor,
+    Table,
+}
+
+pub(super) struct Active {
+    cursor: Cursor,
+    id: u64,
+    released: oneshot::Receiver<()>,
+    last_used: Instant,
+    remaining: usize,
+}
+
+impl Active {
+    pub(super) fn expired(&mut self) -> bool {
+        self.last_used.elapsed() >= IDLE
+            || !matches!(
+                self.released.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            )
+    }
+}
+
+fn batch(
+    cursor: &mut Cursor,
+    op: &Operation,
+    limit: usize,
+    remaining: &mut usize,
+) -> Result<(ResultSet, bool)> {
+    let mut set = ResultSet {
+        columns: cursor
+            .columns()
+            .iter()
+            .map(|c| c.name().to_string())
+            .collect(),
+        column_types: cursor.columns().iter().map(|c| c.data_type()).collect(),
+        ..Default::default()
+    };
+    while set.rows.len() < limit {
+        op.check()?;
+        let Some(row) = cursor.next() else {
+            return Ok((set, false));
+        };
+        let cells = values::row(row?)?;
+        let bytes: usize = cells
+            .iter()
+            .map(|cell| size_of::<Option<String>>() + cell.as_ref().map_or(0, String::len))
+            .sum();
+        let bytes = bytes + size_of::<Vec<Option<String>>>();
+        if bytes > *remaining {
+            *remaining = 0;
+            return Ok((set, true));
+        }
+        *remaining -= bytes;
+        set.rows.push(cells);
+    }
+    Ok((set, true))
+}
+
+pub(super) fn fetch(
+    active: &mut Option<Active>,
+    handle: GridCursor,
+    op: &Operation,
+) -> Result<Event> {
+    if handle.lease.is_closed() || active.as_ref().is_none_or(|c| c.id != handle.id) {
+        return Err("Cursor encerrado. Execute a consulta novamente.".into());
+    }
+    let started = Instant::now();
+    let mut c = active.take().unwrap();
+    if c.expired() {
+        return Err("Cursor encerrado. Execute a consulta novamente.".into());
+    }
+    let (set, more) = batch(&mut c.cursor, op, MAX_ROWS, &mut c.remaining)?;
+    let mut result = QueryResult {
+        sets: vec![set],
+        elapsed: started.elapsed(),
+        ..Default::default()
+    };
+    if more && c.remaining == 0 {
+        result.truncated = true;
+        result.notices.push_str(QUERY_LIMIT);
+    } else if more {
+        c.last_used = Instant::now();
+        *active = Some(c);
+        result.cursor = Some(handle);
+    }
+    Ok(Event::Finished(result))
+}
+
+// DBMS_OUTPUT is session-local. Bound both output and server round trips.
+fn output(conn: &Connection, op: &Operation, text: &mut String) -> Result<()> {
+    let buffer = " ".repeat(32767);
+    let mut stmt = conn
+        .statement("BEGIN SYS.DBMS_OUTPUT.GET_LINE(:line, :status); END;")?
+        .build()?;
+    for _ in 0..1000 {
+        op.check()?;
+        let row = stmt.execute(&[&buffer, &0])?.out_bind_data();
+        if row.get::<i32>(1)? != 0 {
+            return Ok(());
+        }
+        text.push_str(row.get::<Option<&str>>(0)?.unwrap_or_default());
+        text.push('\n');
+        if text.len() >= 1024 * 1024 {
+            break;
+        }
+    }
+    text.push_str("Saída DBMS_OUTPUT limitada a 1.000 linhas ou 1 MiB.\n");
+    conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[])?;
+    Ok(())
+}
+
+pub(super) fn run(
+    conn: &Connection,
+    sql: &str,
+    mode: Mode,
+    active: &mut Option<Active>,
+    op: &Operation,
+) -> Result<Event> {
+    let started = Instant::now();
+    let statements = checked_statements(sql)?;
+    if statements.is_empty() {
+        return Err("Informe um comando SQL ou PL/SQL.".into());
+    }
+    let mut result = QueryResult::default();
+    let single = statements.len() == 1;
+    let paged = single && mode == Mode::Editor;
+    let mut remaining = if single {
+        MAX_QUERY_BYTES
+    } else {
+        MAX_SCRIPT_BYTES
+    };
+    let mut dml_pending = false;
+    for (index, &sql) in statements.iter().enumerate() {
+        op.check()?;
+        // Never use ensure_fully_parsed() here. It executes DDL on the server.
+        let mut stmt = conn
+            .statement(sql)?
+            .fetch_lobs()
+            .exclude_from_cache()
+            .build()?;
+        if stmt.is_query() {
+            let mut cursor = stmt.query(&[])?;
+            if result.sets.len() >= MAX_SETS || remaining == 0 {
+                result.truncated = true;
+                continue;
+            }
+            let limit = if mode == Mode::Table {
+                usize::MAX
+            } else {
+                MAX_ROWS
+            };
+            let (mut set, full) = batch(&mut cursor, op, limit, &mut remaining)?;
+            if single && matches!(mode, Mode::Editor | Mode::Table) {
+                result.grid = Some(grid::identify(conn, sql, &mut set));
+                op.check()?;
+            }
+            result.sets.push(set);
+            if full && remaining == 0 {
+                result.truncated = true;
+            } else if full && paged {
+                let (lease, released) = oneshot::channel();
+                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                *active = Some(Active {
+                    cursor,
+                    id,
+                    released,
+                    last_used: Instant::now(),
+                    remaining,
+                });
+                result.cursor = Some(GridCursor { id, lease });
+            } else if full {
+                result.truncated |= cursor.next().transpose()?.is_some()
+                    || result.sets.last().is_some_and(|set| set.rows.len() < limit);
+            }
+        } else {
+            let plsql = stmt.is_plsql();
+            if plsql {
+                conn.execute("BEGIN SYS.DBMS_OUTPUT.ENABLE(1000000); END;", &[])?;
+                op.check()?;
+            }
+            let previous_warning = conn.last_warning()?;
+            let done = match stmt.execute(&[]) {
+                Ok(done) => done,
+                Err(err) => {
+                    if plsql {
+                        let _ = conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[]);
+                    }
+                    let error = crate::Failure::from(err);
+                    if error.disconnected() || single {
+                        return Err(error);
+                    }
+                    return Err(format!("Falha no comando {} de {}. Os comandos anteriores podem ter sido executados. {error}", index+1, statements.len()).into());
+                }
+            };
+            if stmt.is_dml() {
+                result.affected = result.affected.saturating_add(done.rows_affected());
+                dml_pending = true;
+            } else if stmt.is_ddl()
+                || sql.eq_ignore_ascii_case("commit")
+                || sql.eq_ignore_ascii_case("rollback")
+            {
+                dml_pending = false;
+            }
+            let warning = conn.last_warning()?;
+            if stmt.is_ddl()
+                && (mode == Mode::Designer || warning.is_some())
+                && let Some(message) = compile::check(conn, sql)?
+            {
+                return Err(message.into());
+            }
+            if warning != previous_warning
+                && let Some(warning) = warning
+            {
+                if mode == Mode::Designer && warning.contains("compilation") {
+                    return Err(
+                        format!("Confira a compilação do objeto no Oracle. {warning}").into(),
+                    );
+                }
+                result.notices.push_str(&warning);
+                result.notices.push('\n');
+            }
+            if plsql && let Err(err) = output(conn, op, &mut result.notices) {
+                result.notices.push_str(&format!(
+                    "Bloco executado. Falha ao ler DBMS_OUTPUT. {err}\n"
+                ));
+            }
+        }
+    }
+    if dml_pending {
+        result
+            .notices
+            .push_str("Use COMMIT para confirmar as alterações ou ROLLBACK para desfazê-las.\n");
+    }
+    if result.truncated {
+        result.notices.push_str(if single && remaining == 0 {
+            QUERY_LIMIT
+        } else {
+            "Resultado parcial. Scripts guardam até 100 resultados, 1.000 linhas por consulta e 16 MiB. Execute a consulta separadamente no editor para obter mais linhas.\n"
+        });
+    }
+    if mode == Mode::Editor && result.grid.is_none() && !result.sets.is_empty() {
+        result.grid = Some(Err(
+            "Para editar, execute um SELECT de uma tabela por vez.".into()
+        ));
+    }
+    result.elapsed = started.elapsed();
+    Ok(Event::Finished(result))
+}

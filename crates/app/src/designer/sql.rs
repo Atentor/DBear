@@ -1,6 +1,6 @@
 use sqlparser::{
     ast::Statement,
-    dialect::PostgreSqlDialect,
+    dialect::{Dialect, PostgreSqlDialect},
     parser::Parser,
     tokenizer::{Token, Tokenizer, Whitespace},
 };
@@ -25,11 +25,11 @@ pub(super) fn literal(text: &str) -> String {
 
 // Structured fields never accept scripts. Keep the original spelling of
 // user expressions instead of round-tripping PostgreSQL syntax through the AST.
-fn tokens(text: &str) -> Result<Vec<Token>, String> {
+fn tokens(dialect: &dyn Dialect, text: &str) -> Result<Vec<Token>, String> {
     if text.is_empty() || text.contains('\0') || text.len() > 65_536 {
         return Err("Informe uma expressão válida de até 64 KiB.".into());
     }
-    let tokens = Tokenizer::new(&PostgreSqlDialect {}, text)
+    let tokens = Tokenizer::new(dialect, text)
         .tokenize()
         .map_err(|_| "Confira as aspas e os parênteses.")?;
     if tokens.len() > 2048 {
@@ -49,10 +49,13 @@ fn tokens(text: &str) -> Result<Vec<Token>, String> {
     Ok(tokens)
 }
 pub(super) fn expression(text: &str) -> Result<String, String> {
+    expression_for(&PostgreSqlDialect {}, text)
+}
+pub(super) fn expression_for(dialect: &dyn Dialect, text: &str) -> Result<String, String> {
     let text = text.trim();
-    let mut parser = Parser::new(&PostgreSqlDialect {})
+    let mut parser = Parser::new(dialect)
         .with_recursion_limit(20)
-        .with_tokens(tokens(text)?);
+        .with_tokens(tokens(dialect, text)?);
     parser
         .parse_expr()
         .map_err(|_| "Confira a expressão SQL.")?;
@@ -62,10 +65,13 @@ pub(super) fn expression(text: &str) -> Result<String, String> {
     Ok(text.to_owned())
 }
 pub(super) fn view_query(text: &str) -> Result<String, String> {
+    view_query_for(&PostgreSqlDialect {}, text)
+}
+pub(super) fn view_query_for(dialect: &dyn Dialect, text: &str) -> Result<String, String> {
     let text = text.trim().strip_suffix(';').unwrap_or(text.trim()).trim();
-    let statements = Parser::new(&PostgreSqlDialect {})
+    let statements = Parser::new(dialect)
         .with_recursion_limit(20)
-        .with_tokens(tokens(text)?)
+        .with_tokens(tokens(dialect, text)?)
         .parse_statements()
         .map_err(|_| "Confira a consulta da view.")?;
     if !matches!(statements.as_slice(), [Statement::Query(_)]) {

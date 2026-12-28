@@ -75,7 +75,7 @@ pub fn shortcuts() -> impl Iterator<Item = (&'static str, &'static str)> {
 pub(super) struct Tools {
     panel: Option<Panel>,
     pending: Option<Command>,
-    search: Search,
+    pub(super) search: Search,
     original: Option<Range<usize>>,
     line: String,
     jump_back: Option<(usize, usize)>,
@@ -123,7 +123,7 @@ impl SqlEditor {
     }
 
     pub(super) fn text_changed(&mut self) {
-        self.brackets = Brackets::new(&self.text);
+        self.brackets = Brackets::for_engine(self.engine, &self.text);
         self.tools.jump_back = None;
         self.tools.original = None;
         // A manual edit invalidates the saved scope. Never silently widen a
@@ -309,7 +309,7 @@ impl SqlEditor {
                     }
                 } else if let Some((text, selection)) = self.tools.search.replace(&self.text, all) {
                     self.move_to(ctx, selection, Some(text));
-                    self.brackets = Brackets::new(&self.text);
+                    self.brackets = Brackets::for_engine(self.engine, &self.text);
                     self.tools.original = self.tools.search.scope.clone();
                     self.tools.jump_back = None;
                     if all || !self.tools_focused(ctx) {
@@ -355,7 +355,9 @@ impl SqlEditor {
                         }
                     }
                     Command::Edit(edit) => {
-                        if let Some((text, range)) = edit.apply(&self.text, self.selection) {
+                        if let Some((text, range)) =
+                            edit.apply_for(self.engine, &self.text, self.selection)
+                        {
                             self.move_to(ctx, range, Some(text));
                             self.text_changed();
                         }

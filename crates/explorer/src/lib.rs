@@ -1,6 +1,6 @@
-//! PostgreSQL object browser.
+//! Shared navigator. Database-specific object actions and inspectors live in menu.
 
-use database::{Catalog, ObjectKind};
+use database::{Catalog, Engine, ObjectKind};
 use egui::Id;
 use egui::{Align2, FontId, Rect, Response, Sense, Ui, vec2};
 use std::collections::HashSet;
@@ -16,6 +16,7 @@ pub use menu::{Action, Change, Group, ObjectSpec, Target};
 
 #[derive(Default)]
 pub struct Tree {
+    engine: Engine,
     toggled: HashSet<Id>,
     selected: Option<Id>,
     action: Option<Action>,
@@ -38,6 +39,10 @@ fn group(kind: ObjectKind) -> (&'static str, Icon) {
         ObjectKind::DataType => ("Tipos de dados", Icon::Braces),
         ObjectKind::Aggregate => ("Funções agregadas", Icon::SquareFunction),
         ObjectKind::Sequence => ("Sequências", Icon::ListOrdered),
+        ObjectKind::Package => ("Packages", Icon::Folder),
+        ObjectKind::PackageBody => ("Corpos de packages", Icon::Braces),
+        ObjectKind::Synonym => ("Sinônimos", Icon::Copy),
+        ObjectKind::Trigger => ("Triggers", Icon::DatabaseZap),
     }
 }
 
@@ -160,7 +165,7 @@ impl Tree {
             }
         }
         if sessions {
-            resp.on_hover_text("Abrir o gerenciador de sessões. Use a seta para listar os PIDs.");
+            resp.on_hover_text("Abrir o gerenciador de sessões.");
         }
         open
     }
@@ -209,6 +214,8 @@ impl Tree {
         filter: &str,
     ) -> Option<Action> {
         let needle = filter.trim().to_lowercase();
+        self.engine = catalog.engine;
+        let oracle = self.engine == Engine::Oracle;
         let search = !needle.is_empty();
         self.scope = ui.scope_id().value();
         let mut found = false;
@@ -230,7 +237,11 @@ impl Tree {
             ui,
             1,
             root.with("dbs"),
-            Group::new("Bancos de dados"),
+            Group::new(if oracle {
+                "Serviços"
+            } else {
+                "Bancos de dados"
+            }),
             true,
             search,
         ) {
@@ -260,12 +271,17 @@ impl Tree {
                 ) {
                     found |= self.schemas(ui, catalog, &needle);
                 }
-                for name in [
-                    "Triggers de evento",
-                    "Publicações",
-                    "Assinaturas",
-                    "Extensões",
-                ] {
+                let extras: &[&str] = if oracle {
+                    &[]
+                } else {
+                    &[
+                        "Triggers de evento",
+                        "Publicações",
+                        "Assinaturas",
+                        "Extensões",
+                    ]
+                };
+                for &name in extras {
                     found |= self.section(
                         ui,
                         3,
@@ -275,8 +291,12 @@ impl Tree {
                         &needle,
                     );
                 }
-                let storage = ["Espaços de tabelas", "Servidores estrangeiros"];
-                if visible(&storage)
+                let storage: &[&str] = if oracle {
+                    &["Espaços de tabelas"]
+                } else {
+                    &["Espaços de tabelas", "Servidores estrangeiros"]
+                };
+                if visible(storage)
                     && self.folder(
                         ui,
                         3,
@@ -286,7 +306,7 @@ impl Tree {
                         search,
                     )
                 {
-                    for name in storage {
+                    for &name in storage {
                         found |= self.section(
                             ui,
                             4,
@@ -314,7 +334,11 @@ impl Tree {
                     &needle,
                 );
             }
-            for name in &catalog.databases {
+            for name in catalog
+                .databases
+                .iter()
+                .filter(|_| self.engine.capabilities().list_databases)
+            {
                 if name == database || (search && !name.to_lowercase().contains(&needle)) {
                     continue;
                 }
@@ -326,8 +350,12 @@ impl Tree {
                 }
             }
         }
-        let admin = ["Sessões", "Bloqueios"];
-        if visible(&admin)
+        let admin: &[&str] = if oracle && !sections.contains_key("Bloqueios") {
+            &["Sessões"]
+        } else {
+            &["Sessões", "Bloqueios"]
+        };
+        if visible(admin)
             && self.folder(
                 ui,
                 1,
@@ -337,7 +365,7 @@ impl Tree {
                 search,
             )
         {
-            for name in admin {
+            for &name in admin {
                 found |= self.section(
                     ui,
                     2,
@@ -390,7 +418,9 @@ impl Tree {
             found = true;
             let schema_id = Id::unique(("schema", &schema.name));
             let open = searching
-                || ((schema.name == "public" || catalog.schemas.len() == 1)
+                || ((schema.name == catalog.default_schema
+                    || (self.engine == Engine::PostgreSql && schema.name == "public")
+                    || catalog.schemas.len() == 1)
                     ^ self.toggled.contains(&schema_id));
             let resp = row(ui, 4, Some(open), Icon::Layers, &schema.name, "");
             self.context(&resp, schema_id, Target::Schema(&schema.name));
@@ -411,7 +441,30 @@ impl Tree {
                 ObjectKind::Sequence,
                 ObjectKind::DataType,
                 ObjectKind::Aggregate,
+                ObjectKind::Package,
+                ObjectKind::PackageBody,
+                ObjectKind::Synonym,
+                ObjectKind::Trigger,
             ] {
+                match self.engine {
+                    Engine::PostgreSql
+                        if matches!(
+                            kind,
+                            ObjectKind::Package
+                                | ObjectKind::PackageBody
+                                | ObjectKind::Synonym
+                                | ObjectKind::Trigger
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Engine::Oracle
+                        if matches!(kind, ObjectKind::ForeignTable | ObjectKind::Aggregate) =>
+                    {
+                        continue;
+                    }
+                    _ => {}
+                }
                 let (label, icon) = group(kind);
                 let mut objects = schema
                     .objects
@@ -447,6 +500,7 @@ impl Tree {
                             | ObjectKind::View
                             | ObjectKind::MaterializedView
                     );
+                    let package = self.engine == Engine::Oracle && kind == ObjectKind::Package;
                     if self.selected == Some(key) {
                         let r = egui::Rect::from_min_size(
                             ui.next_widget_position(),
@@ -457,17 +511,27 @@ impl Tree {
                     let resp = row(
                         ui,
                         6,
-                        can_read.then_some(open),
+                        (can_read || package).then_some(open),
                         icon,
                         &obj.name,
                         obj.size.as_deref().unwrap_or(""),
                     );
                     self.context(&resp, key, Target::Object(&schema.name, obj));
-                    if can_read && resp.clicked() && !resp.double_clicked() {
+                    if (can_read || package) && resp.clicked() && !resp.double_clicked() {
                         self.toggle(key);
                     }
                     resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
 
+                    if open && package {
+                        self.section(
+                            ui,
+                            7,
+                            key.with("procedures"),
+                            Group::table("Procedimentos", &schema.name, obj),
+                            obj.sections.get("Procedimentos"),
+                            if all { "" } else { needle },
+                        );
+                    }
                     if open && can_read {
                         if (all
                             || obj
@@ -524,6 +588,11 @@ impl Tree {
                             "Políticas",
                             "Regras",
                         ] {
+                            if self.engine == Engine::Oracle
+                                && matches!(name, "Regras" | "Políticas")
+                            {
+                                continue;
+                            }
                             self.section(
                                 ui,
                                 7,

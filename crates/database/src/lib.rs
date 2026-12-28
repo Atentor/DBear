@@ -1,4 +1,10 @@
-//! Types shared by the desktop UI and PostgreSQL worker.
+//! Contracts shared by the desktop and the database providers.
+mod engine;
+pub mod oracle_sql;
+pub use engine::{
+    Capabilities, DatabaseProvider, DatabaseSession, Engine, QuickQuery, SessionPurpose, Wake,
+};
+pub use oracle_sql::oracle_statements;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -16,6 +22,9 @@ pub enum TlsMode {
 /// Only nonsecret connection settings can be persisted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
+    /// Profiles written before multi-engine support are PostgreSQL profiles.
+    #[serde(default)]
+    pub engine: Engine,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -34,6 +43,7 @@ pub struct Profile {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            engine: Engine::default(),
             name: String::new(),
             host: String::new(),
             port: 5432,
@@ -52,12 +62,14 @@ pub struct ServerInfo {
     pub version: String,
     pub database: String,
     pub user: String,
-    /// Time from opening the connection through PostgreSQL startup and authentication.
+    /// Time to open and authenticate the connection before catalog discovery.
     pub connect_elapsed: Duration,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
+    pub engine: Engine,
+    pub default_schema: String,
     pub databases: Vec<String>,
     /// PostgreSQL server_version_num. Zero until the first catalog load.
     pub server_version_num: u32,
@@ -86,7 +98,7 @@ pub struct Schema {
 
 #[derive(Debug, Clone)]
 pub struct DbObject {
-    /// Local to this database and the object's catalog (pg_class, pg_type or pg_proc).
+    /// Native identity scoped to a profile and object kind (PostgreSQL OID or Oracle OBJECT_ID).
     pub oid: u32,
     pub name: String,
     pub kind: ObjectKind,
@@ -126,6 +138,10 @@ pub enum ObjectKind {
     Index,
     DataType,
     Aggregate,
+    Package,
+    PackageBody,
+    Synonym,
+    Trigger,
 }
 
 #[derive(Debug, Clone)]
@@ -174,7 +190,7 @@ pub struct QueryResult {
 #[derive(Debug, Default)]
 pub struct ResultSet {
     pub columns: Vec<String>,
-    /// PostgreSQL type names in projection order, when available.
+    /// Native type names in projection order, when available.
     pub column_types: Vec<String>,
     /// Physical constraints, independent of the key chosen for saving edits.
     pub column_keys: Vec<ColumnKeys>,
@@ -207,6 +223,7 @@ pub struct GridTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GridColumn {
     pub name: String,
+    /// Physical column number (attnum or COLUMN_ID). Never use a projection index here.
     pub attnum: i16,
     pub key: bool,
     pub generated: bool,
@@ -244,6 +261,7 @@ pub struct GridSaved {
 
 #[derive(Clone, Debug, Default)]
 pub struct SessionActivity {
+    pub oracle: Option<OracleSession>,
     pub pid: i32,
     pub is_current: bool,
     pub same_database_and_user: bool,
@@ -271,7 +289,17 @@ pub enum SessionAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleSession {
+    pub instance: i32,
+    pub serial: i32,
+    pub sql_id: Option<String>,
+    pub execution: Option<i64>,
+    pub child: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionTarget {
+    pub oracle: Option<OracleSession>,
     pub pid: i32,
     pub backend_start: String,
     pub query_start: Option<String>,
@@ -288,7 +316,12 @@ impl SessionActivity {
     }
 
     pub fn target(&self, action: SessionAction) -> Option<SessionTarget> {
-        if self.is_current || self.backend_type.as_deref() != Some("client backend") {
+        if self.is_current
+            || !matches!(
+                (&self.oracle, self.backend_type.as_deref()),
+                (None, Some("client backend")) | (Some(_), Some("USER"))
+            )
+        {
             return None;
         }
         let query_start = match action {
@@ -299,6 +332,7 @@ impl SessionActivity {
             SessionAction::Terminate => None,
         };
         Some(SessionTarget {
+            oracle: self.oracle.clone(),
             pid: self.pid,
             backend_start: self.backend_start.clone()?,
             query_start,
@@ -313,9 +347,11 @@ pub enum Command {
     ControlSession(SessionTarget, SessionAction),
     ExplainSession(SessionTarget),
     Execute(String),
+    /// Generated changes must respect the active tab transaction on this profile.
+    ApplyDdl(String),
     GridQuery(String),
     FetchRows(GridCursor),
-    /// Generated table browser query. LIMIT is supplied by the browser.
+    /// A table browser query, already paginated using the provider's dialect.
     TableData(String),
     SaveGrid(GridBatch),
 }

@@ -106,8 +106,13 @@ impl SqlEditor {
         }
         let refresh = keys.manual || (out.response.changed() && keys.typing);
         if refresh {
-            self.completion =
-                Completion::suggest(&self.text, self.cursor_byte(), catalog, keys.manual);
+            self.completion = Completion::suggest_for(
+                self.engine,
+                &self.text,
+                self.cursor_byte(),
+                catalog,
+                keys.manual,
+            );
         } else if out.response.changed() || previous != self.selection {
             self.dismiss_completion();
         }
@@ -154,7 +159,7 @@ impl SqlEditor {
         state.store(ui.ctx(), self.id);
         self.reveal_cursor = true;
         if item.insert.ends_with('.') {
-            self.completion = Completion::suggest(&self.text, end, catalog, false);
+            self.completion = Completion::suggest_for(self.engine, &self.text, end, catalog, false);
         }
         ui.ctx().request_discard("layout after SQL completion");
     }

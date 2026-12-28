@@ -1,4 +1,4 @@
-//! Opt-in desktop check. Use a disposable PostgreSQL server on loopback.
+//! Opt-in desktop check. Use disposable database servers on loopback.
 #[path = "../src/backup.rs"]
 mod backup;
 #[path = "../src/brand.rs"]
@@ -15,6 +15,10 @@ mod home;
 mod model;
 #[path = "../src/object.rs"]
 mod object;
+#[path = "smoke/oracle.rs"]
+mod oracle;
+#[path = "../src/provider.rs"]
+mod provider;
 #[path = "../src/session_monitor.rs"]
 mod session_monitor;
 #[path = "../src/sessions.rs"]
@@ -196,16 +200,11 @@ impl eframe::App for Smoke {
                 });
             }
         }
-        if self.check_vault && matches!(self.tick, 30 | 115 | 142) {
-            let pos = if self.tick == 142 {
-                // Click the saved profile in the explorer.
-                egui::pos2(62., 125.)
-            } else {
-                let dialog = ctx
-                    .memory(|m| m.area_rect(egui::Id::unique("connect")))
-                    .unwrap();
-                dialog.left_bottom() + egui::vec2(48., -26.)
-            };
+        if self.check_vault && matches!(self.tick, 30 | 115) {
+            let dialog = ctx
+                .memory(|m| m.area_rect(egui::Id::unique("connect")))
+                .unwrap();
+            let pos = dialog.left_bottom() + egui::vec2(48., -26.);
             raw.events.push(Event::PointerMoved(pos));
             for pressed in [true, false] {
                 raw.events.push(Event::PointerButton {
@@ -288,7 +287,9 @@ impl eframe::App for Smoke {
                     200
                 } else {
                     25
-                }
+                },
+            "Timeout at smoke step {}",
+            self.tick
         );
         match self.tick {
             5 => screenshot(&ctx, "start"),
@@ -1073,6 +1074,7 @@ impl eframe::App for Smoke {
         }
         self.app.ui(ui, frame);
         match self.tick {
+            141 if self.check_vault => self.click_next = Some(editor_label(&ctx, "Loja local")),
             302 => self.click_next = Some(editor_label(&ctx, "Contar linhas")),
             518 if !self.small => self.click_next = Some(editor_label(&ctx, "DDL")),
             537 => self.click_next = Some(editor_label(&ctx, "Abrir SQL")),
@@ -1139,6 +1141,9 @@ impl eframe::App for Smoke {
     }
 }
 fn main() -> eframe::Result {
+    if env::var("DBEAR_TEST_ORACLE").as_deref() == Ok("1") {
+        return oracle::run();
+    }
     assert_eq!(
         env::var("PGHOST").as_deref(),
         Ok("127.0.0.1"),

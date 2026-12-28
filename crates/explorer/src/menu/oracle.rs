@@ -1,0 +1,556 @@
+//! Actions use the inspected object's Oracle identity, including quoted names.
+//! Only read-only dictionary queries run when opening an inspector.
+use super::*;
+
+mod properties;
+#[cfg(test)]
+mod tests;
+pub(super) use properties::populate;
+
+const SCHEMA: &[&str] = &[
+    "TABLE",
+    "VIEW",
+    "MATERIALIZED VIEW",
+    "INDEX",
+    "SEQUENCE",
+    "FUNCTION",
+    "PROCEDURE",
+    "PACKAGE",
+    "PACKAGE BODY",
+    "TYPE",
+    "SYNONYM",
+    "TRIGGER",
+];
+const TABLE: &[&str] = &["COLUMN", "CONSTRAINT", "FOREIGN KEY", "INDEX", "TRIGGER"];
+
+fn literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn children(parent: Option<&DbObject>) -> &'static [&'static str] {
+    match parent.map(|p| p.kind) {
+        None => SCHEMA,
+        Some(Kind::Table) => TABLE,
+        Some(Kind::MaterializedView) => &["INDEX"],
+        _ => &[],
+    }
+}
+
+pub(super) fn child_kind(page: &str, parent: Option<&DbObject>) -> Option<&'static str> {
+    let kind = match page {
+        "Tabelas" => "TABLE",
+        "Views" => "VIEW",
+        "Views materializadas" => "MATERIALIZED VIEW",
+        "Índices" => "INDEX",
+        "Sequências" => "SEQUENCE",
+        "Funções" => "FUNCTION",
+        "Procedures" => "PROCEDURE",
+        "Packages" => "PACKAGE",
+        "Corpos de packages" => "PACKAGE BODY",
+        "Tipos de dados" => "TYPE",
+        "Sinônimos" => "SYNONYM",
+        "Triggers" => "TRIGGER",
+        "Colunas" => "COLUMN",
+        "Restrições" => "CONSTRAINT",
+        "Chaves estrangeiras" => "FOREIGN KEY",
+        _ => return None,
+    };
+    children(parent).contains(&kind).then_some(kind)
+}
+
+fn inspect(
+    menu: &mut Menu,
+    target: Target<'_>,
+    page: &'static str,
+    title: &'static str,
+    icon: Icon,
+) {
+    if let Some(action) = target.inspect_for(Engine::Oracle, Some(page)) {
+        menu.add(icon, title, if page == "Geral" { "F4" } else { "" }, action);
+    }
+}
+
+fn database_tools(menu: &mut Menu) {
+    let caps = Engine::Oracle.capabilities();
+    if caps.sessions {
+        menu.add(
+            Icon::Users,
+            "Gerenciador de sessões",
+            "",
+            Action::Sessions(None),
+        );
+        menu.query(Icon::KeyRound, "Bloqueios", "SELECT sid, serial#, username, blocking_instance, blocking_session, event, seconds_in_wait FROM v$session WHERE blocking_session IS NOT NULL ORDER BY blocking_session, sid");
+    }
+    menu.query(
+        Icon::ChartColumn,
+        "Tamanho dos segmentos",
+        properties::SIZES,
+    );
+    menu.query(
+        Icon::Settings,
+        "Parâmetros da sessão",
+        "SELECT parameter, value FROM nls_session_parameters ORDER BY parameter",
+    );
+    menu.query(Icon::List, "Objetos inválidos", "SELECT owner, object_name, object_type, last_ddl_time FROM all_objects WHERE status = 'INVALID' ORDER BY owner, object_type, object_name");
+    menu.query(Icon::FileText, "Último plano de execução", properties::PLAN);
+    if caps.data_pump {
+        menu.divider();
+        menu.add(
+            Icon::DatabaseBackup,
+            "Exportar com Data Pump…",
+            "",
+            Action::Backup,
+        );
+        menu.add(
+            Icon::ArchiveRestore,
+            "Importar com Data Pump…",
+            "",
+            Action::Restore,
+        );
+        menu.query(Icon::List, "Operações do Data Pump", "SELECT job_name, operation, job_mode, state, degree, attached_sessions FROM user_datapump_jobs ORDER BY job_name");
+    }
+}
+
+fn relation_scripts(menu: &mut Menu, schema: &str, obj: &DbObject) {
+    let table = qualified(schema, &obj.name);
+    let sql = inspect::select(schema, obj, "*");
+    let mut scripts = Menu::default();
+    scripts.script(
+        Icon::Code,
+        "SELECT",
+        Engine::Oracle.page_sql(&sql, 200, 0),
+        false,
+    );
+    scripts.script(
+        Icon::ChartColumn,
+        "Plano de execução",
+        format!("EXPLAIN PLAN FOR\n{sql};\n\n{}", properties::PLAN),
+        false,
+    );
+    if obj.kind == Kind::Table {
+        let writable: Vec<_> = obj
+            .columns
+            .iter()
+            .filter(|c| c.details.generated.is_empty() && c.details.identity.is_empty())
+            .collect();
+        let names: Vec<_> = writable.iter().map(|c| quote(&c.name)).collect();
+        if !names.is_empty() {
+            scripts.script(
+                Icon::Code,
+                "INSERT",
+                format!(
+                    "INSERT INTO {table} ({})\nVALUES ({})",
+                    names.join(", "),
+                    vec!["DEFAULT"; names.len()].join(", ")
+                ),
+                false,
+            );
+        }
+        // Leave templates inert until the user supplies a row predicate.
+        let assignments: Vec<_> = writable
+            .iter()
+            .filter(|c| !c.primary_key)
+            .map(|c| format!("{} = {}", quote(&c.name), quote(&c.name)))
+            .collect();
+        if !assignments.is_empty() {
+            scripts.script(
+                Icon::Code,
+                "UPDATE",
+                format!(
+                    "UPDATE {table}\nSET {}\nWHERE 1 = 0",
+                    assignments.join(",\n    ")
+                ),
+                false,
+            );
+        }
+        scripts.script(
+            Icon::Code,
+            "DELETE",
+            format!("DELETE FROM {table}\nWHERE 1 = 0"),
+            false,
+        );
+    }
+    menu.sub(Icon::Code, "Gerar SQL", scripts);
+}
+
+fn object(menu: &mut Menu, schema: &str, obj: &DbObject) {
+    let q = qualified(schema, &obj.name);
+    let target = Target::Object(schema, obj);
+    let kind = object_kind(obj);
+    let mut tools = Menu::default();
+    if readable(obj.kind) {
+        inspect(menu, target, "Dados", "Visualizar 200 linhas", Icon::Rows3);
+        inspect(menu, target, "Colunas", "Ver colunas", Icon::Columns2);
+        menu.query(
+            Icon::Hash,
+            "Contar linhas",
+            format!(r#"SELECT COUNT(*) AS "Total" FROM {q}"#),
+        );
+        menu.create(Group::table("", schema, obj), children(Some(obj)));
+        relation_scripts(menu, schema, obj);
+        if obj.kind == Kind::Table {
+            menu.add(
+                Icon::Pencil,
+                "Editar tabela…",
+                "",
+                Action::Design(Box::new(Design::new("EDIT TABLE", Some(schema), Some(obj)))),
+            );
+            tools.script(Icon::Wrench, "Coletar estatísticas", format!("BEGIN\n  DBMS_STATS.GATHER_TABLE_STATS(ownname => {}, tabname => {}, cascade => TRUE);\nEND;", literal(&quote(schema)), literal(&quote(&obj.name))), true);
+            tools.script(
+                Icon::Trash2,
+                "Esvaziar tabela",
+                format!("TRUNCATE TABLE {q}"),
+                true,
+            );
+        }
+    }
+    match obj.kind {
+        Kind::MaterializedView => {
+            tools.script(
+                Icon::RefreshCw,
+                "Atualizar dados",
+                format!("BEGIN\n  DBMS_MVIEW.REFRESH({});\nEND;", literal(&q)),
+                true,
+            );
+        }
+        Kind::Index => {
+            tools.script(
+                Icon::RefreshCw,
+                "Reconstruir índice",
+                format!("ALTER INDEX {q} REBUILD"),
+                true,
+            );
+            tools.script(
+                Icon::Wrench,
+                "Consolidar blocos",
+                format!("ALTER INDEX {q} COALESCE"),
+                true,
+            );
+        }
+        Kind::Sequence => {
+            menu.script(
+                Icon::Hash,
+                "Consultar próximo valor no editor",
+                format!("SELECT {q}.NEXTVAL FROM dual"),
+                false,
+            );
+            menu.script(
+                Icon::Code,
+                "Alterar incremento no editor",
+                format!("ALTER SEQUENCE {q} INCREMENT BY 1"),
+                false,
+            );
+        }
+        Kind::Function
+        | Kind::Procedure
+        | Kind::Package
+        | Kind::PackageBody
+        | Kind::Trigger
+        | Kind::DataType
+        | Kind::View => {
+            let sql = match obj.kind {
+                Kind::PackageBody => format!("ALTER PACKAGE {q} COMPILE BODY"),
+                Kind::DataType => format!("ALTER TYPE {q} COMPILE SPECIFICATION"),
+                _ => format!("ALTER {kind} {q} COMPILE"),
+            };
+            tools.script(Icon::Wrench, "Recompilar", sql, true);
+            if obj.kind == Kind::Trigger {
+                tools.script(
+                    Icon::DatabaseZap,
+                    "Ativar trigger",
+                    format!("ALTER TRIGGER {q} ENABLE"),
+                    true,
+                );
+                tools.script(
+                    Icon::DatabaseZap,
+                    "Desativar trigger",
+                    format!("ALTER TRIGGER {q} DISABLE"),
+                    true,
+                );
+            }
+            if obj.kind == Kind::Procedure {
+                menu.script(
+                    Icon::Code,
+                    "Preparar chamada",
+                    format!("BEGIN\n  {q}();\nEND;"),
+                    false,
+                );
+            } else if obj.kind == Kind::Function {
+                menu.script(
+                    Icon::Code,
+                    "Preparar chamada",
+                    format!("SELECT {q}() FROM dual"),
+                    false,
+                );
+            }
+            inspect(menu, target, "Erros", "Erros de compilação", Icon::FileText);
+        }
+        _ => {}
+    }
+    if let Some(Action::Inspect { spec, .. }) = target.inspect_for(Engine::Oracle, Some("DDL")) {
+        if spec.replaceable_definition() {
+            menu.add(
+                Icon::Pencil,
+                "Ver e editar definição…",
+                "",
+                Action::Edit(spec),
+            );
+        } else {
+            menu.add(
+                Icon::FileCode,
+                "Ver definição",
+                "",
+                Action::Inspect {
+                    spec,
+                    page: Some("DDL"),
+                },
+            );
+        }
+    }
+    menu.sub(Icon::Wrench, "Ferramentas", tools);
+    menu.common(&obj.name, Some(&q), Some(format!("{kind} {q}")));
+    if schema != "PUBLIC" {
+        let rename = matches!(obj.kind, Kind::Table | Kind::Index | Kind::Trigger)
+            .then(|| format!("ALTER {kind} {q} RENAME TO "));
+        menu.change_for(
+            Engine::Oracle,
+            &obj.name,
+            &q,
+            rename,
+            format!("DROP {kind} {q}"),
+            false,
+        );
+    }
+}
+
+fn column(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
+    let q = qualified(schema, &obj.name);
+    let name = quote(&col.name);
+    let full = format!("{q}.{name}");
+    let target = Target::Column(schema, obj, col);
+    inspect(menu, target, "Dados", "Visualizar valores", Icon::Rows3);
+    inspect(
+        menu,
+        target,
+        "DDL",
+        "Ver definição da tabela",
+        Icon::FileCode,
+    );
+    if !matches!(
+        col.data_type.as_str(),
+        "CLOB" | "NCLOB" | "BLOB" | "LONG" | "LONG RAW"
+    ) {
+        menu.query(
+            Icon::List,
+            "Valores distintos",
+            format!("SELECT DISTINCT {name} FROM {q} ORDER BY 1 FETCH FIRST 200 ROWS ONLY"),
+        );
+    }
+    if obj.kind == Kind::Table {
+        for (kind, label) in [
+            ("EDIT COLUMN", "Editar coluna…"),
+            ("INDEX", "Criar índice…"),
+            ("CONSTRAINT", "Criar restrição…"),
+            ("FOREIGN KEY", "Criar chave estrangeira…"),
+        ] {
+            let mut design = Design::new(kind, Some(schema), Some(obj));
+            design.column = Some(col.clone());
+            menu.add(design.icon, label, "", Action::Design(Box::new(design)));
+        }
+        if !col.primary_key && col.details.identity.is_empty() {
+            let mode = if col.nullable { "NOT NULL" } else { "NULL" };
+            menu.script(
+                Icon::Wrench,
+                if col.nullable {
+                    "Definir NOT NULL"
+                } else {
+                    "Permitir NULL"
+                },
+                format!("ALTER TABLE {q} MODIFY ({name} {mode})"),
+                true,
+            );
+        }
+    }
+    menu.common(
+        &col.name,
+        Some(&full),
+        Some(format!("{full} · {}", col.data_type)),
+    );
+    if obj.kind == Kind::Table {
+        menu.change_for(
+            Engine::Oracle,
+            &col.name,
+            &full,
+            Some(format!("ALTER TABLE {q} RENAME COLUMN {name} TO ")),
+            format!("ALTER TABLE {q} DROP COLUMN {name}"),
+            false,
+        );
+    }
+}
+
+fn item(menu: &mut Menu, group: Group<'_>, name: &str) {
+    if matches!(group.label, "Sessões" | "Bloqueios") {
+        menu.add(
+            Icon::Users,
+            "Gerenciador de sessões",
+            "",
+            session_item(name),
+        );
+        return;
+    }
+    menu.common(name, None, None);
+    let (Some(schema), Some(parent)) = (group.schema, group.parent) else {
+        return;
+    };
+    let table = qualified(schema, &parent.name);
+    if group.label == "Procedimentos" {
+        menu.script(
+            Icon::Code,
+            "Preparar chamada",
+            format!("BEGIN\n  {table}.{}();\nEND;", quote(name)),
+            false,
+        );
+        return;
+    }
+    let q = qualified(schema, name);
+    let id = quote(name);
+    let (rename, drop) = match group.label {
+        "Restrições" | "Chaves estrangeiras" => {
+            menu.script(
+                Icon::Wrench,
+                "Ativar e validar",
+                format!("ALTER TABLE {table} ENABLE VALIDATE CONSTRAINT {id}"),
+                true,
+            );
+            menu.script(
+                Icon::Wrench,
+                "Desativar restrição",
+                format!("ALTER TABLE {table} DISABLE CONSTRAINT {id}"),
+                true,
+            );
+            (
+                format!("ALTER TABLE {table} RENAME CONSTRAINT {id} TO "),
+                format!("ALTER TABLE {table} DROP CONSTRAINT {id}"),
+            )
+        }
+        "Índices" => {
+            menu.script(
+                Icon::RefreshCw,
+                "Reconstruir índice",
+                format!("ALTER INDEX {q} REBUILD"),
+                true,
+            );
+            (
+                format!("ALTER INDEX {q} RENAME TO "),
+                format!("DROP INDEX {q}"),
+            )
+        }
+        "Triggers" => {
+            menu.script(
+                Icon::DatabaseZap,
+                "Ativar trigger",
+                format!("ALTER TRIGGER {q} ENABLE"),
+                true,
+            );
+            menu.script(
+                Icon::DatabaseZap,
+                "Desativar trigger",
+                format!("ALTER TRIGGER {q} DISABLE"),
+                true,
+            );
+            (
+                format!("ALTER TRIGGER {q} RENAME TO "),
+                format!("DROP TRIGGER {q}"),
+            )
+        }
+        _ => return,
+    };
+    inspect(
+        menu,
+        Target::Item(group, name),
+        "DDL",
+        "Ver definição",
+        Icon::FileCode,
+    );
+    menu.change_for(
+        Engine::Oracle,
+        name,
+        &format!("{table} · {id}"),
+        Some(rename),
+        drop,
+        false,
+    );
+}
+
+pub(super) fn build(target: Target<'_>) -> Menu {
+    let mut menu = Menu::default();
+    menu.script(Icon::SquareTerminal, "Nova consulta SQL", "", false);
+    if !matches!(target, Target::Folder(_)) {
+        inspect(&mut menu, target, "Geral", "Propriedades", Icon::Info);
+    }
+    match target {
+        Target::Database(name) => {
+            menu.add(Icon::FolderOpen, "Abrir arquivo SQL…", "", Action::OpenFile);
+            let mut tools = Menu::default();
+            database_tools(&mut tools);
+            menu.sub(Icon::Wrench, "Ferramentas", tools);
+            menu.common(name, None, None);
+            menu.add(
+                Icon::FileText,
+                "Copiar informações",
+                "Ctrl+Shift+C",
+                Action::CopyProfile,
+            );
+        }
+        Target::Schema(schema) => {
+            if schema != "PUBLIC" {
+                menu.create(Group::schema("", schema), SCHEMA);
+                menu.script(
+                    Icon::Wrench,
+                    "Coletar estatísticas",
+                    format!(
+                        "BEGIN\n  DBMS_STATS.GATHER_SCHEMA_STATS(ownname => {});\nEND;",
+                        literal(&quote(schema))
+                    ),
+                    true,
+                );
+            }
+            inspect(
+                &mut menu,
+                target,
+                "Objetos",
+                "Listar objetos",
+                Icon::ListTree,
+            );
+            menu.common(schema, Some(&quote(schema)), None);
+        }
+        Target::Object(schema, obj) => object(&mut menu, schema, obj),
+        Target::Column(schema, obj, col) => column(&mut menu, schema, obj, col),
+        Target::Item(group, name) => item(&mut menu, group, name),
+        Target::Folder(group) => {
+            if matches!(group.label, "Administrar" | "Serviços") {
+                database_tools(&mut menu);
+            } else if group.label == "Sessões" {
+                menu.add(
+                    Icon::Users,
+                    "Gerenciador de sessões",
+                    "",
+                    Action::Sessions(None),
+                );
+            } else if let Some(schema) = group.schema
+                && schema != "PUBLIC"
+                && let Some(kind) = child_kind(group.label, group.parent)
+            {
+                let design = Design::new(kind, Some(schema), group.parent);
+                menu.add(Icon::Plus, "Criar…", "", Action::Design(Box::new(design)));
+            }
+            if group.parent.is_some() {
+                inspect(&mut menu, target, "Geral", "Listar detalhes", Icon::List);
+            }
+            menu.common(group.label, None, None);
+        }
+    }
+    menu.divider();
+    menu.add(Icon::RefreshCw, "Atualizar", "F5", Action::Refresh);
+    menu
+}

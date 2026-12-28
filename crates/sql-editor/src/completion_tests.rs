@@ -365,3 +365,136 @@ fn popup_click_keeps_typing_in_the_same_tab() {
     assert_eq!(editor.text, "select * from tbautores a where a.");
     assert_eq!(editor.completion.as_ref().unwrap().items.len(), 2);
 }
+
+fn oracle_catalog() -> Catalog {
+    let mut pkg = table("PKG_VENDAS", &[]);
+    pkg.kind = ObjectKind::Package;
+    pkg.sections.insert(
+        "Procedimentos".into(),
+        vec!["CALCULAR".into(), "InserirVenda".into()],
+    );
+    let mut seq = table("SEQ_PEDIDOS", &[]);
+    seq.kind = ObjectKind::Sequence;
+    Catalog {
+        engine: database::Engine::Oracle,
+        default_schema: "LOJA".into(),
+        schemas: vec![
+            Schema {
+                name: "RH".into(),
+                objects: vec![table("PEDIDOS", &["OUTRO"]), table("Caixa", &["Nº"])],
+            },
+            Schema {
+                name: "LOJA".into(),
+                objects: vec![
+                    table("PEDIDOS", &["ID", "PREÇO#", "ORDER", "Cod", "REF#"]),
+                    pkg,
+                    seq,
+                ],
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+fn oracle_options(marked: &str) -> Vec<String> {
+    let cursor = marked.find('|').unwrap();
+    let sql = marked.replacen('|', "", 1);
+    Completion::suggest(&sql, cursor, Some(&oracle_catalog()), true)
+        .map(|list| list.items.into_iter().map(|i| i.insert).collect())
+        .unwrap_or_default()
+}
+
+#[test]
+fn oracle_defaults_and_quotes_resolve_by_owner_and_alias() {
+    assert_eq!(
+        oracle_options("select * from pe|"),
+        ["PEDIDOS a", "RH.PEDIDOS a"]
+    );
+    assert_eq!(
+        oracle_options("select * from pedidos A join rh.pe|"),
+        ["PEDIDOS b"]
+    );
+    assert_eq!(
+        oracle_options("select p.| from pedidos P"),
+        ["ID", "\"PREÇO#\"", "\"ORDER\"", "\"Cod\"", "REF#"]
+    );
+    assert_eq!(
+        oracle_options("select rh.pedidos.| from rh.pedidos"),
+        ["OUTRO"]
+    );
+    assert_eq!(
+        oracle_options(r#"select "a".| from RH."Caixa" "a""#),
+        ["\"Nº\""]
+    );
+    assert!(oracle_options(r#"select A.| from RH."Caixa" "a""#).is_empty());
+    assert_eq!(
+        oracle_options("select p.| from rh.pedidos p minus select p.id from pedidos p"),
+        ["OUTRO"]
+    );
+    assert_eq!(
+        oracle_options("merge into pedidos p using rh.pedidos r on (p.id = r.|)"),
+        ["OUTRO"]
+    );
+    assert_eq!(
+        oracle_options("select t.| into registro from rh.pedidos t"),
+        ["OUTRO"]
+    );
+    assert!(oracle_options("select :bi|nd from dual").is_empty());
+    assert!(oracle_options("select q'[a'; sel|]' from dual").is_empty());
+}
+
+#[test]
+fn oracle_packages_sequences_and_dialect_keywords() {
+    assert_eq!(
+        oracle_options("BEGIN pkg_vendas.|; END;"),
+        ["CALCULAR", "\"InserirVenda\""]
+    );
+    assert_eq!(oracle_options("CALL loja.pkg_vendas.cal|"), ["CALCULAR"]);
+    assert_eq!(
+        oracle_options("SELECT seq_pedidos.| FROM dual"),
+        ["NEXTVAL", "CURRVAL"]
+    );
+    assert_eq!(
+        oracle_options("SELECT loja.seq_pedidos.cu| FROM dual"),
+        ["CURRVAL"]
+    );
+    let words = oracle_options("SELECT |");
+    for word in [
+        "SYSDATE",
+        "SYSTIMESTAMP",
+        "VARCHAR2",
+        "NUMBER",
+        "DBMS_OUTPUT",
+        "NVL",
+        "LISTAGG",
+    ] {
+        assert!(words.iter().any(|s| s == word), "{word}");
+    }
+    for word in ["ILIKE", "LIMIT", "VACUUM", "STRING_AGG", "NOW"] {
+        assert!(!words.iter().any(|s| s == word), "{word}");
+    }
+}
+
+#[test]
+fn oracle_accepts_package_then_member_without_losing_focus() {
+    let ctx = super::test_context();
+    let mut editor = SqlEditor::default();
+    editor.request_focus();
+    let cat = oracle_catalog();
+    let mut step = |events| {
+        let input = RawInput {
+            events,
+            ..Default::default()
+        };
+        let mut frame = ctx.run_ui(input, |ui| editor.show_with_catalog(ui, Some(&cat)));
+        frame.textures_delta.clear();
+    };
+    step(vec![]);
+    step(vec![Event::Text("BEGIN pkg_".into())]);
+    step(vec![key(Key::Tab, Modifiers::NONE)]);
+    step(vec![key(Key::Tab, Modifiers::NONE)]);
+    assert_eq!(editor.text, "BEGIN PKG_VENDAS.CALCULAR");
+    assert_eq!(editor.engine, database::Engine::Oracle);
+    editor.set_engine(database::Engine::PostgreSql);
+    assert!(editor.completion.is_none() && editor.highlighted.is_none());
+}

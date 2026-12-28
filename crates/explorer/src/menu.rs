@@ -1,11 +1,12 @@
 //! Build the menu only while it is open. SQL is generated from the catalog
 //! identity of the clicked node, never from the active editor's connection.
 use super::{Design, Tree, quote};
-use database::{Column, DbObject, ObjectKind as Kind};
+use database::{Column, DbObject, Engine, ObjectKind as Kind};
 use egui::{Id, Key, Modifiers, Response, Ui};
 use theme::Icon;
 
 mod inspect;
+mod oracle;
 pub use inspect::ObjectSpec;
 
 #[derive(Debug)]
@@ -50,6 +51,7 @@ pub struct Change {
     pub target: String,
     pub new_name: Option<String>,
     pub database: bool,
+    engine: Engine,
     prefix: String,
     original: String,
 }
@@ -61,7 +63,11 @@ impl Change {
             if name.trim().is_empty() || name.contains('\0') {
                 return Err("Informe o novo nome.");
             }
-            if name.len() > 63 {
+            if self.engine == Engine::Oracle {
+                if name.len() > 128 || name.contains('"') {
+                    return Err("Use até 128 bytes sem aspas duplas no identificador Oracle.");
+                }
+            } else if name.len() > 63 {
                 return Err("O nome deve ter até 63 bytes em UTF-8.");
             }
             if name == &self.original {
@@ -69,7 +75,9 @@ impl Change {
             }
             sql.push_str(&quote(name));
         }
-        sql.push(';');
+        if self.engine == Engine::PostgreSql {
+            sql.push(';');
+        }
         Ok(sql)
     }
 }
@@ -227,6 +235,17 @@ impl Menu {
         drop_sql: String,
         database: bool,
     ) {
+        self.change_for(Engine::PostgreSql, name, target, rename, drop_sql, database);
+    }
+    fn change_for(
+        &mut self,
+        engine: Engine,
+        name: &str,
+        target: &str,
+        rename: Option<String>,
+        drop_sql: String,
+        database: bool,
+    ) {
         self.divider();
         if let Some(prefix) = rename {
             self.add(
@@ -234,6 +253,7 @@ impl Menu {
                 "Renomear…",
                 "F2",
                 Action::Change(Change {
+                    engine,
                     object: None,
                     label: "Renomear",
                     target: target.into(),
@@ -249,6 +269,7 @@ impl Menu {
             "Excluir…",
             "Del",
             Action::Change(Change {
+                engine,
                 object: None,
                 label: "Excluir",
                 target: target.into(),
@@ -457,6 +478,10 @@ fn object_kind(o: &DbObject) -> &'static str {
         Kind::DataType if o.is_domain => "DOMAIN",
         Kind::DataType => "TYPE",
         Kind::Aggregate => "AGGREGATE",
+        Kind::Package => "PACKAGE",
+        Kind::PackageBody => "PACKAGE BODY",
+        Kind::Synonym => "SYNONYM",
+        Kind::Trigger => "TRIGGER",
     }
 }
 
@@ -544,7 +569,14 @@ JOIN pg_catalog.pg_am am ON am.oid=c.relam WHERE i.indexrelid={oid};"#
                 true,
             );
         }
-        Kind::View | Kind::Function | Kind::Procedure | Kind::Aggregate => {}
+        Kind::View
+        | Kind::Function
+        | Kind::Procedure
+        | Kind::Aggregate
+        | Kind::Package
+        | Kind::PackageBody
+        | Kind::Synonym
+        | Kind::Trigger => {}
         Kind::Index => {
             tools.script(
                 Icon::Wrench,
@@ -778,6 +810,7 @@ fn column_menu(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
             "Renomear…",
             "F2",
             Action::Change(Change {
+                engine: Engine::PostgreSql,
                 object: None,
                 label: "Renomear",
                 target: full,
@@ -1072,8 +1105,18 @@ impl Menu {
 }
 
 impl Target<'_> {
-    fn show_menu(self, ui: &mut Ui, action: &mut Option<Action>) {
-        build(self).show(ui, action);
+    fn menu(self, engine: Engine) -> Menu {
+        match engine {
+            Engine::PostgreSql => build(self),
+            Engine::Oracle => oracle::build(self),
+        }
+    }
+
+    fn show_menu(self, engine: Engine, ui: &mut Ui, action: &mut Option<Action>) {
+        self.menu(engine).show(ui, action);
+        if engine == Engine::Oracle {
+            return;
+        }
         // Construct the inspector only when clicked. Building a menu is also
         // how ObjectSpec discovers read-only sections for non-relation objects.
         let editable = match self {
@@ -1107,7 +1150,7 @@ impl Target<'_> {
                     "Editar propriedades",
                 ))
                 .clicked()
-            && let Some(Action::Inspect { spec, .. }) = self.inspect(None)
+            && let Some(Action::Inspect { spec, .. }) = self.inspect_for(engine, None)
         {
             *action = Some(Action::Edit(spec));
             ui.close();
@@ -1143,22 +1186,26 @@ impl Tree {
                 }
             });
             if shortcut == Some("F4") {
-                requested = target.inspect(Some("Propriedades"));
+                requested = target.inspect_for(self.engine, Some("Propriedades"));
             } else if shortcut == Some("Open") {
-                requested = target.inspect(None);
+                requested = target.inspect_for(self.engine, None);
             } else if let Some(key) = shortcut
-                && let Some(entry) = build(target).0.into_iter().find(|e| e.shortcut == key)
+                && let Some(entry) = target
+                    .menu(self.engine)
+                    .0
+                    .into_iter()
+                    .find(|e| e.shortcut == key)
                 && let Command::One(cmd) = entry.command
             {
                 requested = Some(cmd);
             }
         }
         if resp.double_clicked() {
-            requested = target.inspect(None);
+            requested = target.inspect_for(self.engine, None);
         }
-        popup.show(|ui| target.show_menu(ui, &mut requested));
+        popup.show(|ui| target.show_menu(self.engine, ui, &mut requested));
         if let Some(action) = requested {
-            self.action = Some(target.route(action));
+            self.action = Some(target.route_for(self.engine, action));
         }
     }
 }

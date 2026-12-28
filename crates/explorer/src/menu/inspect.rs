@@ -15,6 +15,7 @@ enum Key {
 #[derive(Clone, Debug)]
 pub struct ObjectSpec {
     key: Key,
+    pub engine: Engine,
     pub title: String,
     pub path: String,
     pub icon: Icon,
@@ -26,45 +27,91 @@ pub struct ObjectSpec {
 }
 
 impl ObjectSpec {
+    /// The grid and "Abrir SQL" use the same database-specific pagination.
+    pub fn data_sql(&self, page: Option<(usize, usize)>) -> String {
+        let base = self
+            .data
+            .as_deref()
+            .expect("data page without a projection");
+        match page {
+            Some((limit, offset)) => self.engine.page_sql(base, limit, offset),
+            None if self.engine == Engine::PostgreSql => format!("{base};"),
+            None => base.to_owned(),
+        }
+    }
+
     pub fn relation(catalog: &Catalog, oid: u32) -> Option<Box<Self>> {
         catalog.schemas.iter().find_map(|schema| {
             schema
                 .objects
                 .iter()
                 .find(|o| o.oid == oid && readable(o.kind))
-                .map(|obj| Box::new(Self::new(Target::Object(&schema.name, obj))))
+                .map(|obj| Box::new(Self::new(catalog.engine, Target::Object(&schema.name, obj))))
         })
     }
 
     pub fn same_object(&self, other: &Self) -> bool {
-        self.key == other.key
+        self.engine == other.engine && self.key == other.key
     }
 
     pub fn is_database(&self) -> bool {
         matches!(self.key, Key::Database)
     }
 
+    /// DBMS_METADATA provides CREATE OR REPLACE for these Oracle objects.
+    /// Tables and materialized views must never be dropped to emulate a replace.
+    pub fn replaceable_definition(&self) -> bool {
+        self.engine == Engine::Oracle
+            && matches!(
+                self.key,
+                Key::Object(
+                    Kind::Function
+                        | Kind::Procedure
+                        | Kind::Package
+                        | Kind::PackageBody
+                        | Kind::View
+                        | Kind::Synonym
+                        | Kind::Trigger
+                        | Kind::DataType,
+                    _
+                )
+            )
+    }
+
     // The tree lists indexes both under their schema and under the indexed table.
     pub(crate) fn resolve_index(&mut self, catalog: &Catalog) {
         if let Key::Item(Some(parent), label, name) = &self.key
-            && label == "Índices"
+            && (label == "Índices" || (self.engine == Engine::Oracle && label == "Triggers"))
             && let Some(schema) = catalog.schemas.iter().find(|s| {
                 s.objects
                     .iter()
                     .any(|o| o.oid == *parent && readable(o.kind))
             })
-            && let Some(index) = schema
-                .objects
-                .iter()
-                .find(|o| o.kind == Kind::Index && o.name == *name)
+            && let Some(index) = schema.objects.iter().find(|o| {
+                o.kind
+                    == (if label == "Índices" {
+                        Kind::Index
+                    } else {
+                        Kind::Trigger
+                    })
+                    && o.name == *name
+            })
         {
-            *self = Self::new(Target::Object(&schema.name, index));
+            *self = Self::new(catalog.engine, Target::Object(&schema.name, index));
         }
     }
 
     pub fn target<'a>(&'a self, catalog: &'a Catalog) -> Option<Target<'a>> {
+        if self.engine != catalog.engine {
+            return None;
+        }
         let (oid, kind) = match &self.key {
             Key::Object(kind, oid) => (*oid, Some(*kind)),
+            Key::Item(Some(oid), label, _)
+                if label == "Procedimentos" && self.engine == Engine::Oracle =>
+            {
+                (*oid, Some(Kind::Package))
+            }
             Key::Column(oid, _) | Key::Item(Some(oid), _, _) => (*oid, None),
             Key::Database => return Some(Target::Database(&self.title)),
             Key::Schema(name) => {
@@ -110,23 +157,27 @@ impl ObjectSpec {
         let Some(target) = self.target(catalog) else {
             return false;
         };
-        *self = Self::new(target);
+        *self = Self::new(catalog.engine, target);
         true
     }
 
     pub fn show_menu(&self, ui: &mut Ui, catalog: &Catalog) -> Option<Action> {
         let target = self.target(catalog)?;
         let mut action = None;
-        target.show_menu(ui, &mut action);
-        action.map(|action| target.route(action))
+        target.show_menu(self.engine, ui, &mut action);
+        action.map(|action| target.route_for(self.engine, action))
     }
 
-    fn new(target: Target<'_>) -> Self {
+    fn new(engine: Engine, target: Target<'_>) -> Self {
         let (key, title, path, icon) = match target {
             Target::Database(name) => (
                 Key::Database,
                 name,
-                format!("Banco de dados  /  {name}"),
+                if engine == Engine::Oracle {
+                    format!("Serviço  /  {name}")
+                } else {
+                    format!("Banco de dados  /  {name}")
+                },
                 Icon::Database,
             ),
             Target::Schema(name) => (
@@ -174,6 +225,7 @@ impl ObjectSpec {
         };
         let mut spec = Self {
             key,
+            engine,
             title: title.to_owned(),
             path,
             icon,
@@ -183,6 +235,10 @@ impl ObjectSpec {
             diagram: None,
             can_drop: false,
         };
+        if engine == Engine::Oracle {
+            oracle::populate(&mut spec, target);
+            return spec;
+        }
         if let Target::Object(schema, obj) = target
             && readable(obj.kind)
         {
@@ -298,7 +354,7 @@ FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.{catalog}'::regclass AND o
     }
 }
 
-fn select(schema: &str, obj: &DbObject, projection: &str) -> String {
+pub(super) fn select(schema: &str, obj: &DbObject, projection: &str) -> String {
     let mut sql = format!("SELECT {projection}\nFROM {}", qualified(schema, &obj.name));
     let keys: Vec<_> = obj
         .columns
@@ -313,7 +369,12 @@ fn select(schema: &str, obj: &DbObject, projection: &str) -> String {
 }
 
 impl Target<'_> {
+    #[cfg(test)]
     pub(super) fn inspect(self, page: Option<&'static str>) -> Option<Action> {
+        self.inspect_for(Engine::PostgreSql, page)
+    }
+
+    pub(super) fn inspect_for(self, engine: Engine, page: Option<&'static str>) -> Option<Action> {
         match self {
             Target::Folder(g) if g.label == "Sessões" => return Some(Action::Sessions(None)),
             Target::Item(g, name) if g.label == "Sessões" => return Some(session_item(name)),
@@ -321,7 +382,7 @@ impl Target<'_> {
         }
         if let Target::Folder(g) = self {
             let parent = Target::Object(g.schema?, g.parent?);
-            let spec = Box::new(ObjectSpec::new(parent));
+            let spec = Box::new(ObjectSpec::new(engine, parent));
             let label = spec.sections.iter().find(|(label, _)| *label == g.label)?.0;
             return Some(Action::Inspect {
                 spec,
@@ -329,15 +390,20 @@ impl Target<'_> {
             });
         }
         Some(Action::Inspect {
-            spec: Box::new(ObjectSpec::new(self)),
+            spec: Box::new(ObjectSpec::new(engine, self)),
             page,
         })
     }
 
-    pub(super) fn route(self, mut action: Action) -> Action {
+    #[cfg(test)]
+    pub(super) fn route(self, action: Action) -> Action {
+        self.route_for(Engine::PostgreSql, action)
+    }
+
+    pub(super) fn route_for(self, engine: Engine, mut action: Action) -> Action {
         if let Action::Change(Change { object, .. }) | Action::Maintenance { object, .. } =
             &mut action
-            && let Some(Action::Inspect { spec, .. }) = self.inspect(None)
+            && let Some(Action::Inspect { spec, .. }) = self.inspect_for(engine, None)
         {
             *object = Some(spec);
         }
@@ -354,21 +420,22 @@ impl Target<'_> {
             "Consultar valor" => "Valor atual",
             _ => return action,
         };
-        self.inspect(Some(label)).unwrap_or(action)
+        self.inspect_for(engine, Some(label)).unwrap_or(action)
     }
 }
 
 impl ObjectSpec {
     pub fn change(&self, catalog: &Catalog, rename: bool) -> Option<Action> {
         let target = self.target(catalog)?;
-        let cmd = build(target)
+        let cmd = target
+            .menu(self.engine)
             .0
             .into_iter()
             .find_map(|entry| match entry.command {
                 Command::One(Action::Change(c)) if c.new_name.is_some() == rename => Some(c),
                 _ => None,
             })?;
-        Some(target.route(Action::Change(cmd)))
+        Some(target.route_for(self.engine, Action::Change(cmd)))
     }
 
     pub fn renamed(&self, catalog: &Catalog, name: &str) -> Option<Box<Self>> {
@@ -388,29 +455,40 @@ impl ObjectSpec {
                 return Self::created(catalog, "SCHEMA", "", name);
             }
             Target::Schema(schema) => {
-                let item = catalog
-                    .schemas
-                    .iter()
-                    .find(|s| s.name == schema)?
-                    .objects
-                    .iter()
-                    .find(|o| {
-                        o.name == name
-                            && match page {
-                                "Tabelas" => matches!(o.kind, Kind::Table | Kind::ForeignTable),
-                                "Views" => matches!(o.kind, Kind::View | Kind::MaterializedView),
-                                "Índices" => o.kind == Kind::Index,
-                                "Sequências" => o.kind == Kind::Sequence,
-                                "Objetos" => {
-                                    readable(o.kind)
-                                        || matches!(o.kind, Kind::Index | Kind::Sequence)
-                                }
-                                _ => false,
+                let objects = &catalog.schemas.iter().find(|s| s.name == schema)?.objects;
+                if page == "Objetos" && self.engine == Engine::Oracle {
+                    // A package and its body share a name. Never guess which
+                    // one to alter when the grid can only supply the first cell.
+                    let mut named = objects.iter().filter(|o| o.name == name);
+                    let first = named.next()?;
+                    return named.next().is_none().then(|| {
+                        Box::new(Self::new(catalog.engine, Target::Object(schema, first)))
+                    });
+                }
+                let item = objects.iter().find(|o| {
+                    o.name == name
+                        && match page {
+                            "Tabelas" => matches!(o.kind, Kind::Table | Kind::ForeignTable),
+                            "Views" => matches!(o.kind, Kind::View | Kind::MaterializedView),
+                            "Índices" => o.kind == Kind::Index,
+                            "Sequências" => o.kind == Kind::Sequence,
+                            label if self.engine == Engine::Oracle && group(o.kind).0 == label => {
+                                true
                             }
-                    })?;
-                return Some(Box::new(Self::new(Target::Object(schema, item))));
+                            "Objetos" => {
+                                readable(o.kind) || matches!(o.kind, Kind::Index | Kind::Sequence)
+                            }
+                            _ => false,
+                        }
+                })?;
+                return Some(Box::new(Self::new(
+                    catalog.engine,
+                    Target::Object(schema, item),
+                )));
             }
-            Target::Object(schema, obj) if readable(obj.kind) => (schema, obj),
+            Target::Object(schema, obj) if readable(obj.kind) || obj.kind == Kind::Package => {
+                (schema, obj)
+            }
             _ => return None,
         };
         let target = match page {
@@ -418,6 +496,8 @@ impl ObjectSpec {
             "Índices"
             | "Restrições"
             | "Chaves estrangeiras"
+            | "Referências"
+            | "Procedimentos"
             | "Triggers"
             | "Políticas"
             | "Regras"
@@ -427,7 +507,7 @@ impl ObjectSpec {
             }
             _ => return None,
         };
-        let mut spec = Self::new(target);
+        let mut spec = Self::new(catalog.engine, target);
         spec.resolve_index(catalog);
         Some(Box::new(spec))
     }
@@ -436,11 +516,26 @@ impl ObjectSpec {
         let Target::Object(schema, obj) = self.target(catalog)? else {
             return None;
         };
-        obj.table_options.as_ref()?;
+        if self.engine == Engine::Oracle {
+            if obj.kind != Kind::Table {
+                return None;
+            }
+        } else {
+            obj.table_options.as_ref()?;
+        }
         Some(Design::new("EDIT TABLE", Some(schema), Some(obj)))
     }
 
     pub fn section_design(&self, catalog: &Catalog, page: &str) -> Option<Design> {
+        if self.engine == Engine::Oracle {
+            let (schema, parent) = match self.target(catalog)? {
+                Target::Schema(schema) => (schema, None),
+                Target::Object(schema, obj) => (schema, Some(obj)),
+                _ => return None,
+            };
+            let kind = oracle::child_kind(page, parent)?;
+            return Some(Design::new(kind, Some(schema), parent));
+        }
         let kind = match page {
             "Colunas" => "COLUMN",
             "Restrições" => "CONSTRAINT",
@@ -501,14 +596,17 @@ impl ObjectSpec {
                 v.as_str() == name
                     || (kind == "EXTENSION" && v.split_once(" · ").is_some_and(|(n, _)| n == name))
             })?;
-            return Some(Box::new(Self::new(Target::Item(Group::new(label), item))));
+            return Some(Box::new(Self::new(
+                catalog.engine,
+                Target::Item(Group::new(label), item),
+            )));
         }
         if kind == "SCHEMA" {
             return catalog
                 .schemas
                 .iter()
                 .find(|s| s.name == name)
-                .map(|s| Box::new(Self::new(Target::Schema(&s.name))));
+                .map(|s| Box::new(Self::new(catalog.engine, Target::Schema(&s.name))));
         }
         let ns = catalog.schemas.iter().find(|s| s.name == schema)?;
         let mut matches = ns.objects.iter().filter(|o| {
@@ -518,6 +616,9 @@ impl ObjectSpec {
         if matches.next().is_some() {
             return None;
         }
-        Some(Box::new(Self::new(Target::Object(schema, obj))))
+        Some(Box::new(Self::new(
+            catalog.engine,
+            Target::Object(schema, obj),
+        )))
     }
 }

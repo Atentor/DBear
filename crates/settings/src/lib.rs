@@ -79,6 +79,16 @@ mod tests {
         assert_eq!(loaded.profiles, settings.profiles);
         let mut legacy = serde_json::to_value(&loaded.profiles[0]).unwrap();
         legacy.as_object_mut().unwrap().remove("show_all_databases");
+        legacy.as_object_mut().unwrap().remove("engine");
+        assert_eq!(
+            serde_json::from_value::<Profile>(legacy.clone())
+                .unwrap()
+                .engine,
+            database::Engine::PostgreSql
+        );
+        let mut unknown = legacy.clone();
+        unknown["engine"] = "not-installed".into();
+        assert!(serde_json::from_value::<Profile>(unknown).is_err());
         assert!(
             !serde_json::from_value::<Profile>(legacy)
                 .unwrap()

@@ -26,6 +26,7 @@ pub(super) async fn list(client: &Client) -> Result<Vec<SessionActivity>, Error>
         .iter()
         .map(|row| {
             Ok(SessionActivity {
+                oracle: None,
                 pid: row.try_get("pid")?,
                 is_current: row.try_get("is_current")?,
                 same_database_and_user: row.try_get("same_login")?,

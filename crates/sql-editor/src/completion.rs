@@ -2,7 +2,8 @@
 mod context;
 
 use self::context::{Context, Source, Target};
-use database::{Catalog, DbObject, ObjectKind, Schema};
+use crate::dialect;
+use database::{Catalog, DbObject, Engine, ObjectKind, Schema};
 use std::ops::Range;
 
 #[rustfmt::skip]
@@ -47,23 +48,34 @@ fn relation(object: &DbObject) -> bool {
             | ObjectKind::ForeignTable
             | ObjectKind::View
             | ObjectKind::MaterializedView
+            | ObjectKind::Synonym
     )
 }
 
-fn ident(name: &str) -> String {
-    if name.starts_with(|c: char| c == '_' || c.is_ascii_lowercase())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'$'))
-        && !crate::keyword(name)
-    {
+fn ident(engine: Engine, name: &str) -> String {
+    let plain = match engine {
+        Engine::PostgreSql => {
+            name.starts_with(|c: char| c == '_' || c.is_ascii_lowercase())
+                && name.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'$')
+                })
+        }
+        Engine::Oracle => {
+            name.starts_with(|c: char| c.is_ascii_uppercase())
+                && name.bytes().all(|b| {
+                    b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'_' | b'$' | b'#')
+                })
+                && !dialect::oracle_type(name)
+        }
+    };
+    if plain && !dialect::keyword(engine, name) {
         name.to_owned()
     } else {
         format!("\"{}\"", name.replace('"', "\"\""))
     }
 }
 
-fn next_alias(sources: &[Source]) -> String {
+fn next_alias(engine: Engine, sources: &[Source]) -> String {
     // Bijective base 26: a .. z, aa, ab, ...
     let mut n = 0;
     loop {
@@ -76,28 +88,49 @@ fn next_alias(sources: &[Source]) -> String {
             }
             index = index / 26 - 1;
         }
-        if !crate::keyword(&alias) && !sources.iter().any(|s| s.qualifier() == alias) {
+        let normalized = crate::relations::name(engine, &alias);
+        if !dialect::keyword(engine, &alias) && !sources.iter().any(|s| s.qualifier() == normalized)
+        {
             return alias;
         }
         n += 1;
     }
 }
 
-fn resolve<'a>(schemas: &'a [Schema], schema: Option<&str>, name: &str) -> Option<&'a DbObject> {
-    // The catalog lists public first. Explicit schema names always take precedence.
-    schemas
-        .iter()
-        .filter(|s| schema.is_none_or(|ns| ns == s.name))
-        .flat_map(|s| &s.objects)
-        .find(|o| relation(o) && o.name == name)
-}
-
-struct Matches {
+struct Matches<'a> {
+    engine: Engine,
+    default_schema: &'a str,
     prefix: String,
     items: Vec<(u8, Item)>,
 }
 
-impl Matches {
+impl Matches<'_> {
+    fn resolve<'a>(
+        &self,
+        schemas: &'a [Schema],
+        schema: Option<&str>,
+        name: &str,
+    ) -> Option<&'a DbObject> {
+        let find = |owner: Option<&str>| {
+            schemas
+                .iter()
+                .filter(|s| owner.is_none_or(|ns| ns == s.name))
+                .flat_map(|s| &s.objects)
+                .find(|o| relation(o) && o.name == name)
+        };
+        if schema.is_some() {
+            return find(schema);
+        }
+        find(Some(self.default_schema)).or_else(|| match self.engine {
+            Engine::PostgreSql => find(None),
+            Engine::Oracle => find(Some("PUBLIC")),
+        })
+    }
+
+    fn implicit(&self, schema: &str) -> bool {
+        schema == self.default_schema || (self.engine == Engine::Oracle && schema == "PUBLIC")
+    }
+
     fn add(&mut self, name: &str, priority: u8, item: impl FnOnce() -> Item) {
         let mut rank = priority;
         if !name.starts_with(&self.prefix) {
@@ -113,8 +146,9 @@ impl Matches {
     }
 
     fn tables(&mut self, ctx: &Context<'_>, schemas: &[Schema]) {
+        let engine = self.engine;
         let suffix = if ctx.target == Target::AliasedRelation {
-            format!(" {}", next_alias(&ctx.sources))
+            format!(" {}", next_alias(engine, &ctx.sources))
         } else {
             String::new()
         };
@@ -122,25 +156,26 @@ impl Matches {
             if ctx.qualifier.as_ref().is_some_and(|q| *q != s.name) {
                 continue;
             }
-            if ctx.qualifier.is_none() {
+            if ctx.qualifier.is_none() && !(engine == Engine::Oracle && s.name == "PUBLIC") {
                 self.add(&s.name, 2, || Item {
-                    insert: format!("{}.", ident(&s.name)),
+                    insert: format!("{}.", ident(engine, &s.name)),
                     detail: "Esquema".into(),
                     kind: Kind::Schema,
                 });
             }
-            let qualify = ctx.qualifier.is_none() && s.name != "public";
+            let qualify = ctx.qualifier.is_none() && !self.implicit(&s.name);
             for obj in s.objects.iter().filter(|o| relation(o)) {
                 self.add(&obj.name, u8::from(qualify), || {
                     let (kind, label) = match obj.kind {
                         ObjectKind::View => (Kind::View, "View"),
+                        ObjectKind::Synonym => (Kind::Table, "Sinônimo"),
                         ObjectKind::MaterializedView => (Kind::View, "View materializada"),
                         ObjectKind::ForeignTable => (Kind::Table, "Tabela estrangeira"),
                         _ => (Kind::Table, "Tabela"),
                     };
-                    let mut insert = ident(&obj.name);
+                    let mut insert = ident(engine, &obj.name);
                     if qualify {
-                        insert = format!("{}.{insert}", ident(&s.name));
+                        insert = format!("{}.{insert}", ident(engine, &s.name));
                     }
                     insert.push_str(&suffix);
                     Item {
@@ -154,11 +189,12 @@ impl Matches {
     }
 
     fn columns(&mut self, table: &DbObject, qualifier: &str, qualify: bool) {
+        let engine = self.engine;
         for col in &table.columns {
             self.add(&col.name, 1, || {
-                let mut insert = ident(&col.name);
+                let mut insert = ident(engine, &col.name);
                 if qualify {
-                    insert = format!("{}.{insert}", ident(qualifier));
+                    insert = format!("{}.{insert}", ident(engine, qualifier));
                 }
                 Item {
                     insert,
@@ -170,23 +206,51 @@ impl Matches {
     }
 
     fn routines(&mut self, ctx: &Context<'_>, schemas: &[Schema]) {
+        let engine = self.engine;
         let call = ctx.previous.eq_ignore_ascii_case("call");
         for s in schemas {
             if ctx.qualifier.as_ref().is_some_and(|q| *q != s.name) {
                 continue;
             }
+            let qualify = ctx.qualifier.is_none() && !self.implicit(&s.name);
             for obj in &s.objects {
+                if engine == Engine::Oracle
+                    && matches!(obj.kind, ObjectKind::Package | ObjectKind::Sequence)
+                {
+                    if call && obj.kind == ObjectKind::Sequence {
+                        continue;
+                    }
+                    self.add(&obj.name, 3 + u8::from(qualify), || {
+                        let mut insert = format!("{}.", ident(engine, &obj.name));
+                        if qualify {
+                            insert = format!("{}.{insert}", ident(engine, &s.name));
+                        }
+                        let kind = if obj.kind == ObjectKind::Package {
+                            "Pacote"
+                        } else {
+                            "Sequência"
+                        };
+                        Item {
+                            insert,
+                            detail: format!("{} · {kind}", s.name),
+                            kind: Kind::Function,
+                        }
+                    });
+                    continue;
+                }
                 let Some(name) = obj.routine_name.as_deref() else {
                     continue;
                 };
-                if call != (obj.kind == ObjectKind::Procedure) {
+                let plsql = engine == Engine::Oracle
+                    && (ctx.previous.eq_ignore_ascii_case("begin") || ctx.previous.is_empty());
+                if !plsql && call != (obj.kind == ObjectKind::Procedure) {
                     continue;
                 }
-                self.add(name, 3, || Item {
-                    insert: if s.name == "public" || ctx.qualifier.is_some() {
-                        ident(name)
+                self.add(name, 3 + u8::from(qualify), || Item {
+                    insert: if !qualify {
+                        ident(engine, name)
                     } else {
-                        format!("{}.{}", ident(&s.name), ident(name))
+                        format!("{}.{}", ident(engine, &s.name), ident(engine, name))
                     },
                     detail: format!("{} · {}", s.name, obj.name),
                     kind: Kind::Function,
@@ -195,17 +259,58 @@ impl Matches {
         }
     }
 
+    fn oracle_members(&mut self, ctx: &Context<'_>, schemas: &[Schema], q: &str) -> bool {
+        let owner = ctx.owner.as_deref().unwrap_or(self.default_schema);
+        let obj = schemas
+            .iter()
+            .filter(|s| s.name == owner)
+            .flat_map(|s| &s.objects)
+            .find(|o| o.name == q && matches!(o.kind, ObjectKind::Package | ObjectKind::Sequence));
+        let Some(obj) = obj else {
+            return false;
+        };
+        let add = |matches: &mut Self, member: &str| {
+            matches.add(member, 1, || Item {
+                insert: ident(Engine::Oracle, member),
+                detail: format!("{owner}.{q}"),
+                kind: Kind::Function,
+            });
+        };
+        if obj.kind == ObjectKind::Sequence {
+            for member in ["NEXTVAL", "CURRVAL"] {
+                add(self, member);
+            }
+        } else if let Some(routines) = obj.sections.get("Procedimentos") {
+            for member in routines {
+                add(self, member);
+            }
+        }
+        true
+    }
+
     fn expressions(&mut self, ctx: &Context<'_>, schemas: &[Schema]) {
+        let engine = self.engine;
+        if engine == Engine::Oracle
+            && let Some(q) = &ctx.qualifier
+            && (ctx.owner.is_some() || !ctx.sources.iter().any(|s| s.qualifier() == q))
+            && self.oracle_members(ctx, schemas, q)
+        {
+            return;
+        }
         if ctx.previous.eq_ignore_ascii_case("call") {
             self.routines(ctx, schemas);
             return;
         }
         if let Some(q) = &ctx.qualifier {
-            if let Some(source) = ctx.sources.iter().find(|s| s.qualifier() == q) {
-                if let Some(table) = resolve(schemas, source.schema.as_deref(), &source.name) {
+            if let Some(source) = ctx
+                .sources
+                .iter()
+                .find(|s| ctx.owner.is_none() && s.qualifier() == q)
+            {
+                if let Some(table) = self.resolve(schemas, source.schema.as_deref(), &source.name) {
                     self.columns(table, q, false);
                 }
-            } else if let Some(table) = resolve(schemas, None, q) {
+            } else if let Some(table) = self.resolve(schemas, ctx.owner.as_deref(), q) {
                 self.columns(table, q, false);
             } else {
                 self.tables(ctx, schemas);
@@ -218,12 +323,12 @@ impl Matches {
             let q = source.qualifier();
             if !ctx.unqualified && q != "(" {
                 self.add(q, 0, || Item {
-                    insert: format!("{}.", ident(q)),
+                    insert: format!("{}.", ident(engine, q)),
                     detail: source.name.clone(),
                     kind: Kind::Alias,
                 });
             }
-            if let Some(table) = resolve(schemas, source.schema.as_deref(), &source.name) {
+            if let Some(table) = self.resolve(schemas, source.schema.as_deref(), &source.name) {
                 self.columns(
                     table,
                     q,
@@ -244,9 +349,16 @@ impl Matches {
             }
         };
         let words = if ctx.target == Target::Alias {
-            AFTER_TABLE
+            if self.engine == Engine::Oracle {
+                &[
+                    "CONNECT", "CROSS", "FETCH", "FULL", "GROUP", "INNER", "JOIN", "LEFT",
+                    "OFFSET", "ON", "ORDER", "RIGHT", "SET", "START", "WHERE",
+                ]
+            } else {
+                AFTER_TABLE
+            }
         } else {
-            crate::KEYWORDS
+            dialect::keywords(self.engine)
         };
         for &word in words {
             if ctx.prefix.eq_ignore_ascii_case(word) {
@@ -267,36 +379,58 @@ impl Matches {
         if ctx.target == Target::Alias {
             return;
         }
-        for &func in BUILTINS {
+        let engine = self.engine;
+        let add_builtin = |func: &str| {
             self.add(func, 3, || Item {
                 insert: sql(func),
                 detail: "Função".into(),
                 kind: Kind::Function,
             });
+        };
+        match engine {
+            Engine::PostgreSql => BUILTINS.iter().copied().for_each(add_builtin),
+            Engine::Oracle => dialect::oracle_builtins().for_each(add_builtin),
         }
     }
 }
 
 impl Completion {
+    #[cfg(test)]
     pub fn suggest(
         text: &str,
         cursor: usize,
         catalog: Option<&Catalog>,
         manual: bool,
     ) -> Option<Self> {
-        let ctx = Context::parse(text, cursor)?;
+        Self::suggest_for(
+            catalog.map_or(Engine::default(), |c| c.engine),
+            text,
+            cursor,
+            catalog,
+            manual,
+        )
+    }
+
+    pub fn suggest_for(
+        engine: Engine,
+        text: &str,
+        cursor: usize,
+        catalog: Option<&Catalog>,
+        manual: bool,
+    ) -> Option<Self> {
+        let ctx = Context::parse(engine, text, cursor)?;
         if !manual
             && ctx.qualifier.is_none()
             && match ctx.target {
                 Target::Expression => {
                     ctx.prefix.is_empty()
-                        || crate::keyword(ctx.prefix)
+                        || dialect::keyword(engine, ctx.prefix)
                         || (ctx.prefix.len() == 1 && ctx.sources.is_empty())
                 }
                 Target::Alias => {
                     (ctx.prefix.is_empty() && !ctx.previous.eq_ignore_ascii_case("as"))
                         || ctx.prefix.len() == 1
-                        || crate::keyword(ctx.prefix)
+                        || dialect::keyword(engine, ctx.prefix)
                 }
                 _ => false,
             }
@@ -304,7 +438,14 @@ impl Completion {
             return None;
         }
         let schemas = catalog.map_or(&[][..], |c| c.schemas.as_slice());
+        let default_schema = catalog.map_or("", |c| c.default_schema.as_str());
         let mut matches = Matches {
+            engine,
+            default_schema: if default_schema.is_empty() && engine == Engine::PostgreSql {
+                "public"
+            } else {
+                default_schema
+            },
             prefix: ctx
                 .prefix
                 .trim_start_matches('"')
@@ -315,7 +456,7 @@ impl Completion {
         match ctx.target {
             Target::Expression => matches.expressions(&ctx, schemas),
             Target::Alias => {
-                let alias = next_alias(&ctx.sources);
+                let alias = next_alias(engine, &ctx.sources);
                 matches.add(&alias, 0, || Item {
                     insert: alias.clone(),
                     detail: "Apelido".into(),

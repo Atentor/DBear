@@ -1,8 +1,8 @@
 use crate::object::ObjectState;
+use crate::provider::Session;
 use data_grid::{DataGrid, GridRequest};
 use database::{Catalog, Command, Event, Profile, QueryResult, ServerInfo};
 use explorer::Tree;
-use restgo_postgres::Session;
 use settings::{Settings, credentials};
 use sql_editor::SqlEditor;
 use std::{
@@ -43,12 +43,15 @@ impl Live {
     fn new(session: Session, info: ServerInfo) -> Self {
         Self {
             session_password: None,
+            catalog: Catalog {
+                engine: session.engine,
+                ..Default::default()
+            },
             session,
             info,
             loading: false,
             designing: None,
             running: None,
-            catalog: Catalog::default(),
             tree: Tree::default(),
         }
     }
@@ -157,6 +160,7 @@ impl Tab {
         self.grid.append(set, batch.sets.remove(0).rows);
         result.elapsed += batch.elapsed;
         result.affected += batch.affected;
+        result.truncated |= batch.truncated;
         result.notices.push_str(&batch.notices);
         result.cursor = batch.cursor;
         if all && result.cursor.is_some() {
@@ -206,10 +210,12 @@ pub enum ChooseAction {
     Refresh,
     Tab,
     Execute(bool),
+    Quick(crate::provider::QuickQuery),
 }
 
 pub enum Dialog {
     Backup(Box<crate::backup::BackupDialog>),
+    DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
     Login(Box<Login>),
     Shortcuts,
@@ -363,7 +369,10 @@ impl App {
         object: Option<Box<ObjectState>>,
     ) {
         let id = self.id();
-        let editor = SqlEditor::new(sql.clone());
+        let mut editor = SqlEditor::new(sql.clone());
+        if let Some(c) = self.connection(connection) {
+            editor.set_engine(c.profile.engine);
+        }
         self.tabs.push(Tab {
             id,
             name,
@@ -428,7 +437,7 @@ impl App {
         };
         if self.tabs[index].controlling_session() {
             self.notice =
-                Some("Aguarde a resposta do PostgreSQL antes de fechar o gerenciador.".into());
+                Some("Aguarde a resposta do servidor antes de fechar o gerenciador.".into());
             return;
         }
         if self.tabs[index].running() {
@@ -514,6 +523,15 @@ impl App {
     pub fn use_profile(&mut self, id: Id, action: ChooseAction) {
         self.selected = Some(id);
         match action {
+            ChooseAction::Quick(query) => {
+                if let Some(c) = self.connection(Some(id)) {
+                    self.new_tab(
+                        Some(crate::provider::title(query).into()),
+                        crate::provider::quick_sql(c.profile.engine, query).into(),
+                        Some(id),
+                    );
+                }
+            }
             ChooseAction::Sessions => self.open_sessions(Some(id), None),
             ChooseAction::Refresh => self.refresh(id),
             ChooseAction::Connect => {
@@ -606,7 +624,8 @@ impl App {
         self.connections
             .iter()
             .find(|c| {
-                c.profile.database == database
+                c.profile.engine == origin.profile.engine
+                    && c.profile.database == database
                     && c.profile.host == origin.profile.host
                     && c.profile.port == origin.profile.port
                     && c.profile.user == origin.profile.user
@@ -687,7 +706,8 @@ impl App {
                 }
                 Event::Connected(info) if purpose == LoginPurpose::Test => {
                     let mut message = format!(
-                        "Conexão bem-sucedida com PostgreSQL {} em {}.",
+                        "Conexão bem-sucedida com {} {} em {}.",
+                        profile.engine,
                         info.version,
                         milliseconds(info.connect_elapsed)
                     );
@@ -712,7 +732,7 @@ impl App {
                         Ok(warning) => warning,
                         Err(error) => {
                             login.form.status = Some(Err(format!(
-                                "O PostgreSQL aceitou a conexão, mas o perfil não foi atualizado. {error}"
+                                "O servidor aceitou a conexão, mas o perfil não foi atualizado. {error}"
                             )));
                             self.dialog = Some(Dialog::Login(login));
                             return;
@@ -849,6 +869,10 @@ impl App {
     }
 
     pub fn execute(&mut self, all: bool) {
+        let engine = self
+            .connection(self.tab().and_then(|tab| tab.connection))
+            .map(|c| c.profile.engine)
+            .unwrap_or_default();
         let Some(tab) = self.tab_mut() else { return };
         if tab.running() || !tab.sql_tab() {
             return;
@@ -860,6 +884,7 @@ impl App {
             );
             return;
         }
+        tab.editor.set_engine(engine);
         let sql = if all {
             tab.editor.text.trim().to_owned()
         } else {
@@ -1264,7 +1289,7 @@ impl App {
             }
         }
 
-        // Keep the original result and pending edits until PostgreSQL confirms
+        // Keep the original result and pending edits until the provider confirms
         // the batch. Never submit an already sent batch after reconnecting.
         for tab in self
             .tabs
@@ -1362,8 +1387,16 @@ fn commit_profile(
 }
 
 fn same_target(a: &Profile, b: &Profile) -> bool {
-    a.host == b.host && a.database == b.database && a.user == b.user && a.port == b.port
+    a.engine == b.engine
+        && a.host == b.host
+        && a.database == b.database
+        && a.user == b.user
+        && a.port == b.port
 }
+
+#[cfg(test)]
+#[path = "provider_tests.rs"]
+mod provider_tests;
 
 #[cfg(test)]
 mod tests {

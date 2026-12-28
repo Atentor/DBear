@@ -24,7 +24,7 @@ mod native {
             &profile.ca_file,
         ))
         .map_err(|_| "Não foi possível identificar a conexão.")?;
-        let mut name = String::from("RestGO DBAdmin/PostgreSQL/v1/");
+        let mut name = format!("RestGO DBAdmin/{}/v1/", profile.engine);
         for byte in Sha256::digest(binding) {
             write!(name, "{byte:02x}").expect("writing to a string cannot fail");
         }
@@ -112,6 +112,11 @@ mod native {
             let p = sample();
             let original = target(&p, "a").unwrap();
             assert_ne!(original, target(&p, "b").unwrap());
+            let other = Profile {
+                engine: database::Engine::Oracle,
+                ..p.clone()
+            };
+            assert_ne!(target(&p, "id"), target(&other, "id"));
             let renamed = Profile {
                 name: "Novo".into(),
                 ..p.clone()

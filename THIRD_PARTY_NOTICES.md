@@ -1,5 +1,11 @@
 # Avisos de terceiros
 
+## Oracle Database driver for Rust
+
+O DBear incorpora [rust-oracledb](https://github.com/oracle/rust-oracledb) sob a [Universal Permissive License, versão 1.0](https://oss.oracle.com/licenses/upl).
+
+Copyright (c) 2026, Oracle and/or its affiliates.
+
 ## JetBrains Mono
 
 O DBear incorpora [JetBrains Mono NL Light 2.304](https://github.com/JetBrains/JetBrainsMono/blob/v2.304/fonts/ttf/JetBrainsMonoNL-Light.ttf)

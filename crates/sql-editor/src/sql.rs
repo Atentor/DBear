@@ -1,17 +1,8 @@
 //! Shared scanner for the editor colors and the statement under the cursor.
 //! Assumes PostgreSQL's default standard_conforming_strings = on.
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Space,
-    Comment,
-    Literal,
-    Identifier,
-    Word,
-    Number,
-    Parameter,
-    Symbol,
-}
+use database::{Engine, oracle_sql};
+pub use oracle_sql::Kind;
 
 /// Return the end of a string or quoted identifier, including doubled quotes.
 /// An unclosed delimiter must consume the rest of the buffer.
@@ -73,7 +64,17 @@ fn dollar_literal(s: &str) -> Option<usize> {
     )
 }
 
-pub fn tokens(mut sql: &str) -> impl Iterator<Item = (Kind, &str)> {
+pub fn tokens(engine: Engine, sql: &str) -> impl Iterator<Item = (Kind, &str)> {
+    // Only the selected lexer advances.
+    let mut pg = postgres_tokens(sql);
+    let mut oracle = oracle_sql::tokens(sql);
+    std::iter::from_fn(move || match engine {
+        Engine::PostgreSql => pg.next(),
+        Engine::Oracle => oracle.next(),
+    })
+}
+
+fn postgres_tokens(mut sql: &str) -> impl Iterator<Item = (Kind, &str)> {
     use Kind::*;
     // PostgreSQL permits a continued E'...' string on the following line
     // without repeating E before the opening quote.
@@ -139,13 +140,16 @@ pub(super) fn blank_lines(space: &str) -> Option<(usize, usize)> {
 }
 
 /// Untrimmed byte range of the cursor's command, shared by execution and completion.
-pub fn command_range(sql: &str, cursor: usize) -> std::ops::Range<usize> {
+pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Range<usize> {
+    if engine == Engine::Oracle {
+        return oracle_sql::command_range(sql, cursor);
+    }
     let mut start = 0;
     let mut end = 0;
     let mut parens = 0_usize;
     let mut block_depth = 0_usize;
     let mut begin = false;
-    for (kind, token) in tokens(sql) {
+    for (kind, token) in postgres_tokens(sql) {
         let offset = end;
         end += token.len();
         if kind == Kind::Space
@@ -196,16 +200,22 @@ pub fn command_range(sql: &str, cursor: usize) -> std::ops::Range<usize> {
     start..end
 }
 
-pub fn statement(sql: &str, cursor: usize) -> &str {
-    let range = command_range(sql, cursor);
+#[cfg(test)]
+fn statement(sql: &str, cursor: usize) -> &str {
+    statement_for(Engine::PostgreSql, sql, cursor)
+}
+
+pub fn statement_for(engine: Engine, sql: &str, cursor: usize) -> &str {
+    let range = command_range(engine, sql, cursor);
     let block = &sql[range.clone()];
     let mut first = range.start;
-    for (kind, token) in tokens(block) {
+    for (kind, token) in tokens(engine, block) {
         if matches!(kind, Kind::Space | Kind::Comment) {
             first += token.len();
             continue;
         }
         if token == ";"
+            || (engine == Engine::Oracle && token == "/")
             || (cursor < first && !sql[cursor..first].trim_matches([' ', '\t']).is_empty())
         {
             break;
@@ -304,4 +314,33 @@ mod tests {
             assert_eq!(at(&sql, "drop"), "drop table t;");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn oracle_caret_executes_one_unit_and_preserves_explicit_selections() {
+    use egui::text::{CCursor, CCursorRange};
+    let block = "DECLARE x VARCHAR2(30); BEGIN\n\nx := q'[á';\n/\nval]';\nIF x IS NOT NULL THEN NULL; END IF;\nEND;";
+    let script = format!("select 1 from dual;\n{block}\n/\nselect 2 from dual;");
+    let mut editor = crate::SqlEditor::new(&script);
+    editor.set_engine(Engine::Oracle);
+    for (needle, expected) in [
+        ("1 from", "select 1 from dual"),
+        ("val", block),
+        ("THEN", block),
+        ("END;", block),
+        ("2 from", "select 2 from dual"),
+    ] {
+        let pos = script[..script.find(needle).unwrap()].chars().count();
+        editor.selection = CCursorRange::one(CCursor::new(pos));
+        assert_eq!(
+            database::oracle_statements(&editor.current_sql()),
+            [expected]
+        );
+    }
+    editor.selection = CCursorRange::two(CCursor::new(script.chars().count()), CCursor::new(0));
+    assert_eq!(
+        database::oracle_statements(&editor.current_sql()),
+        ["select 1 from dual", block, "select 2 from dual"]
+    );
 }

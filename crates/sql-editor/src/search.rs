@@ -13,6 +13,7 @@ pub(super) struct Hit {
 
 #[derive(Default)]
 pub(super) struct Search {
+    pub engine: database::Engine,
     pub query: String,
     pub replacement: String,
     pub case: bool,
@@ -24,10 +25,6 @@ pub(super) struct Search {
     pub error: Option<String>,
     pub replaced: Option<usize>,
     pattern: Option<Regex>,
-}
-
-fn in_name(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '$')
 }
 
 pub(super) fn selection_bytes(text: &str, selection: CCursorRange) -> Range<usize> {
@@ -67,6 +64,11 @@ impl Search {
         let scope = self.scope.clone().unwrap_or(0..text.len());
         let mut byte = 0;
         let mut character = 0;
+        let in_name = |c: char| {
+            c.is_alphanumeric()
+                || matches!(c, '_' | '$')
+                || (self.engine == database::Engine::Oracle && c == '#')
+        };
         for found in re.find_iter(&text[scope.clone()]) {
             let start = scope.start + found.start();
             let end = scope.start + found.end();

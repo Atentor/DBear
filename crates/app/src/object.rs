@@ -84,17 +84,13 @@ impl ObjectState {
                 }
             }
             Page::Data(offset) => self.batch_query(offset),
-            Page::All => format!("{};", self.spec.data.as_ref().unwrap()),
-            Page::Diagram => diagram::query(self.spec.diagram.unwrap()),
+            Page::All => self.spec.data_sql(None),
+            Page::Diagram => diagram::query_for(self.spec.engine, self.spec.diagram.unwrap()),
         }
     }
 
     fn batch_query(&self, offset: usize) -> String {
-        format!(
-            "{}\nLIMIT {} OFFSET {offset};",
-            self.spec.data.as_ref().unwrap(),
-            BATCH + 1
-        )
+        self.spec.data_sql(Some((BATCH + 1, offset)))
     }
 
     fn take_batch(&mut self, set: &mut ResultSet, offset: usize) {
@@ -114,7 +110,7 @@ impl ObjectState {
             self.summary = Some(result.sets.remove(0));
         }
         let Some(set) = result.sets.first_mut() else {
-            return Err("O PostgreSQL não retornou a seção solicitada.".into());
+            return Err("O servidor não retornou a seção solicitada.".into());
         };
         match self.page {
             Page::Data(offset) => self.take_batch(set, offset),
@@ -155,8 +151,17 @@ impl Tab {
             }
         };
         let set = &mut current.sets[0];
-        if batch.truncated
-            || batch.sets.len() != 1
+        if batch.truncated {
+            current.truncated = true;
+            current.notices.push_str(&batch.notices);
+            o.paused = true;
+            self.grid.failed(
+                "Lote parcial. Restrinja a consulta para ver os dados restantes.".into(),
+                false,
+            );
+            return;
+        }
+        if batch.sets.len() != 1
             || batch.sets[0].columns != set.columns
             || batch.sets[0].column_types != set.column_types
             || batch.grid.as_ref().and_then(|g| g.as_ref().ok())
@@ -438,10 +443,7 @@ impl Tab {
                     "Abrir consulta desta seção no editor SQL",
                 ) {
                     let sql = match o.page {
-                        Page::Data(offset) => format!(
-                            "{}\nLIMIT {BATCH} OFFSET {offset};",
-                            o.spec.data.as_ref().unwrap()
-                        ),
+                        Page::Data(offset) => o.spec.data_sql(Some((BATCH, offset))),
                         Page::Properties(index) => o.spec.sections[index].1.clone(),
                         Page::Diagram | Page::All => o.query(),
                     };
@@ -625,12 +627,14 @@ impl Tab {
                                     .and_then(Option::as_deref);
                                 if let Some(name) = item
                                     && ui.available_width() > 55.
-                                    && o.spec.diagram.is_some()
+                                    && (o.spec.diagram.is_some()
+                                        || o.page_label() == "Procedimentos")
                                     && matches!(
                                         o.page_label(),
                                         "Colunas"
                                             | "Índices"
                                             | "Restrições"
+                                            | "Procedimentos"
                                             | "Chaves estrangeiras"
                                             | "Triggers"
                                             | "Políticas"

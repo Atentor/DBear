@@ -8,6 +8,54 @@ use std::collections::HashMap;
 use theme::{Icon, bold};
 use ui::{glyph, palette, tool};
 
+pub(crate) fn query_for(engine: database::Engine, oid: u32) -> String {
+    match engine {
+        database::Engine::PostgreSql => query(oid),
+        database::Engine::Oracle => oracle_query(oid),
+    }
+}
+
+// Keep the graph renderer independent of the dictionary. Oracle foreign keys
+// point to a named constraint, and its columns are paired by POSITION.
+fn oracle_query(oid: u32) -> String {
+    format!(
+        r#"WITH root_object AS (
+    SELECT owner, object_name FROM all_objects WHERE object_id = {oid}
+), edges AS (
+    SELECT c.owner src_owner, c.table_name src_table, c.constraint_name fk_name,
+           p.owner dst_owner, p.table_name dst_table, p.constraint_name pk_name
+    FROM all_constraints c
+    JOIN all_constraints p ON p.owner = c.r_owner AND p.constraint_name = c.r_constraint_name
+    JOIN root_object r ON (r.owner = c.owner AND r.object_name = c.table_name)
+                       OR (r.owner = p.owner AND r.object_name = p.table_name)
+    WHERE c.constraint_type = 'R'
+), relations AS (
+    SELECT {oid} id FROM dual
+    UNION
+    SELECT o.object_id FROM all_objects o JOIN edges e
+      ON (o.owner = e.src_owner AND o.object_name = e.src_table)
+      OR (o.owner = e.dst_owner AND o.object_name = e.dst_table)
+    WHERE o.object_type = 'TABLE' AND o.subobject_name IS NULL
+), links AS (
+    SELECT e.src_owner, e.src_table, sc.column_name src_column, d.object_id dst,
+           dc.column_name dst_column, e.fk_name
+    FROM edges e
+    JOIN all_cons_columns sc ON sc.owner = e.src_owner AND sc.constraint_name = e.fk_name
+    JOIN all_cons_columns dc ON dc.owner = e.dst_owner AND dc.constraint_name = e.pk_name AND dc.position = sc.position
+    JOIN all_objects d ON d.owner = e.dst_owner AND d.object_name = e.dst_table AND d.object_type = 'TABLE' AND d.subobject_name IS NULL
+)
+SELECT o.object_id, o.owner, o.object_name, a.column_name AS column_key, a.column_name, a.data_type,
+       CASE WHEN EXISTS (SELECT 1 FROM all_constraints pk JOIN all_cons_columns k ON k.owner = pk.owner AND k.constraint_name = pk.constraint_name
+              WHERE pk.constraint_type = 'P' AND pk.owner = o.owner AND pk.table_name = o.object_name AND k.column_name = a.column_name)
+            THEN 't' ELSE 'f' END AS is_pk,
+       l.dst, l.dst_column, l.fk_name
+FROM relations r JOIN all_objects o ON o.object_id = r.id
+LEFT JOIN all_tab_columns a ON a.owner = o.owner AND a.table_name = o.object_name
+LEFT JOIN links l ON l.src_owner = o.owner AND l.src_table = o.object_name AND l.src_column = a.column_name
+ORDER BY CASE WHEN o.object_id = {oid} THEN 0 ELSE 1 END, o.owner, o.object_name, a.column_id, l.fk_name"#
+    )
+}
+
 /// Match both ends of a composite key by position. Keep the selected relation
 /// first, including when there are no foreign keys or even no columns.
 pub(crate) fn query(oid: u32) -> String {

@@ -1,9 +1,10 @@
-//! A PostgreSQL editor with a fixed line-number gutter and independent tab state.
+//! A SQL editor with a fixed line-number gutter and independent tab state.
 
 mod brackets;
 mod completion;
 #[cfg(test)]
 mod completion_tests;
+mod dialect;
 mod edit;
 #[cfg(test)]
 mod highlight_tests;
@@ -14,10 +15,10 @@ mod sql;
 mod syntax;
 mod tools;
 
-pub use syntax::highlight;
+pub use syntax::{highlight, highlight_for};
 pub use tools::shortcuts;
 
-use database::Catalog;
+use database::{Catalog, Engine};
 use egui::{
     Align2, Frame, Id, Layout, ScrollArea, Shape, Stroke, TextEdit, Ui, UiBuilder, pos2,
     text::{CCursorRange, LayoutJob},
@@ -33,6 +34,7 @@ const PADDING: i8 = 9;
 
 pub struct SqlEditor {
     pub text: String,
+    engine: Engine,
     id: Id,
     focus: bool,
     selection: CCursorRange,
@@ -56,6 +58,7 @@ impl SqlEditor {
         let text = text.into();
         Self {
             text,
+            engine: Engine::default(),
             id: Id::unique(("sql-editor", NEXT_ID.fetch_add(1, Ordering::Relaxed))),
             focus: false,
             selection: CCursorRange::default(),
@@ -68,12 +71,22 @@ impl SqlEditor {
         }
     }
 
+    /// Switch the tab's dialect even before its catalog has loaded.
+    pub fn set_engine(&mut self, engine: Engine) {
+        if self.engine != engine {
+            self.engine = engine;
+            self.tools.search.engine = engine;
+            self.dismiss_completion();
+            self.highlighted = None;
+        }
+    }
+
     /// Explicit selections can span multiple statements.
     pub fn current_sql(&self) -> String {
         if !self.selection.is_empty() {
             return self.selection.slice_str(&self.text).trim_ascii().to_owned();
         }
-        sql::statement(&self.text, self.cursor_byte()).to_owned()
+        sql::statement_for(self.engine, &self.text, self.cursor_byte()).to_owned()
     }
 
     fn cursor_byte(&self) -> usize {
@@ -102,6 +115,9 @@ impl SqlEditor {
     }
 
     pub fn show_with_catalog(&mut self, ui: &mut Ui, catalog: Option<&Catalog>) {
+        if let Some(catalog) = catalog {
+            self.set_engine(catalog.engine);
+        }
         let palette = Palette::new(ui.visuals().dark_mode);
         if std::mem::take(&mut self.focus) {
             ui.memory_mut(|m| m.request_focus(self.id));
@@ -115,7 +131,7 @@ impl SqlEditor {
         }
         self.show_tools(ui);
         let (_, area) = ui.allocate_space(ui.available_size());
-        let galley = layout(ui, &self.text, &mut self.highlighted);
+        let galley = layout(ui, self.engine, &self.text, &mut self.highlighted);
         let digits = galley.rows.len().max(1).ilog10() as f32 + 1.0;
         let gutter = (18.0 + digits * 8.0).max(38.0).min(area.width());
         let mut body = area;
@@ -143,7 +159,7 @@ impl SqlEditor {
                     if text.as_str() == galley.text() {
                         Arc::clone(&galley)
                     } else {
-                        layout(ui, text.as_str(), &mut self.highlighted)
+                        layout(ui, self.engine, text.as_str(), &mut self.highlighted)
                     }
                 };
                 let width = viewport.width().max(galley.size().x + 2.0 * PADDING as f32);
@@ -241,13 +257,18 @@ impl SqlEditor {
     }
 }
 
-fn layout(ui: &Ui, text: &str, cache: &mut Option<(bool, LayoutJob)>) -> Arc<egui::Galley> {
+fn layout(
+    ui: &Ui,
+    engine: Engine,
+    text: &str,
+    cache: &mut Option<(bool, LayoutJob)>,
+) -> Arc<egui::Galley> {
     let dark = ui.visuals().dark_mode;
     if cache
         .as_ref()
         .is_none_or(|(mode, job)| *mode != dark || job.text != text)
     {
-        *cache = Some((dark, highlight(text, dark)));
+        *cache = Some((dark, highlight_for(engine, text, dark)));
     }
     let job = &cache.as_ref().unwrap().1;
     ui.fonts_mut(|f| f.layout_job(job.clone()))
@@ -275,12 +296,6 @@ const KEYWORDS: &[&str] = &[
     "UNION", "UNIQUE", "UNLOGGED", "UPDATE", "USER", "USING", "VACUUM", "VALUES", "VARIADIC", "VERBOSE", "VIEW",
     "VIRTUAL", "WHEN", "WHERE", "WINDOW", "WITH", "WITHOUT", "ZONE",
 ];
-
-fn keyword(word: &str) -> bool {
-    KEYWORDS
-        .binary_search(&word.to_ascii_uppercase().as_str())
-        .is_ok()
-}
 
 #[cfg(test)]
 fn test_context() -> egui::Context {

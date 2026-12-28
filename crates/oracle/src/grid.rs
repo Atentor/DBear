@@ -1,0 +1,184 @@
+//! Oracle does not expose the full origin of a projected column through this
+//! driver. Only unambiguous direct projections of ordinary tables are editable.
+mod save;
+use crate::{Result, projection};
+use database::{ColumnKeys, ForeignReference, GridColumn, GridTarget, ResultSet};
+use oracledb::Connection;
+pub(super) use save::{apply, transaction_open};
+use std::collections::{HashMap, HashSet};
+
+const CHANGED: &str = "A tabela ou suas colunas mudaram. Recarregue os dados antes de salvar.";
+const KEY: &str =
+    "Inclua a chave primária completa ou uma coluna UNIQUE NOT NULL para editar a grade.";
+
+const METADATA: &str = r#"
+SELECT t.owner, t.table_name, o.object_id, c.column_name, c.column_id, c.data_type,
+       c.nullable, c.virtual_column, i.generation_type, c.default_length, k.pk, k.uk,
+       c.data_precision, c.data_scale, c.data_length
+  FROM sys.all_tables t
+  JOIN sys.all_objects o ON o.owner = t.owner AND o.object_name = t.table_name
+       AND o.object_type = 'TABLE' AND o.subobject_name IS NULL
+  JOIN sys.all_tab_cols c ON c.owner = t.owner AND c.table_name = t.table_name
+  LEFT JOIN sys.all_tab_identity_cols i ON i.owner = c.owner AND i.table_name = c.table_name
+       AND i.column_name = c.column_name
+  LEFT JOIN (
+     SELECT owner, table_name, column_name,
+            MAX(CASE WHEN constraint_type = 'P' THEN 1 ELSE 0 END) pk,
+            MAX(CASE WHEN constraint_type = 'U' AND n = 1 THEN 1 ELSE 0 END) uk
+       FROM (
+           SELECT k.owner, k.table_name, k.column_name, p.constraint_type,
+                  COUNT(*) OVER (PARTITION BY p.owner, p.constraint_name) n
+             FROM sys.all_constraints p JOIN sys.all_cons_columns k
+               ON k.owner = p.owner AND k.constraint_name = p.constraint_name
+            WHERE p.constraint_type IN ('P','U') AND p.status = 'ENABLED'
+              AND p.validated = 'VALIDATED' AND p.deferrable = 'NOT DEFERRABLE'
+              AND p.owner = :1 AND p.table_name = :2
+       )
+      GROUP BY owner, table_name, column_name
+  ) k ON k.owner = c.owner AND k.table_name = c.table_name AND k.column_name = c.column_name
+ WHERE t.owner = :3 AND t.table_name = :4
+   AND t.iot_type IS NULL AND t.nested = 'NO' AND c.hidden_column = 'NO'
+   AND NOT EXISTS (SELECT 1 FROM sys.all_objects m WHERE m.owner = t.owner
+                   AND m.object_name = t.table_name AND m.object_type = 'MATERIALIZED VIEW')
+ ORDER BY c.column_id
+"#;
+
+const FOREIGN_KEYS: &str = r#"
+SELECT s.column_name, d.owner, d.table_name, d.column_name, o.object_id
+  FROM sys.all_constraints f JOIN sys.all_cons_columns s
+    ON s.owner = f.owner AND s.constraint_name = f.constraint_name
+  JOIN sys.all_cons_columns d ON d.owner = f.r_owner AND d.constraint_name = f.r_constraint_name
+    AND d.position = s.position
+  JOIN sys.all_objects o ON o.owner = d.owner AND o.object_name = d.table_name
+    AND o.object_type = 'TABLE' AND o.subobject_name IS NULL
+ WHERE f.constraint_type = 'R' AND f.owner = :1 AND f.table_name = :2
+"#;
+
+pub(super) fn identify(
+    conn: &Connection,
+    sql: &str,
+    set: &mut ResultSet,
+) -> std::result::Result<GridTarget, String> {
+    let (schema, table, names) = projection::projection(sql, &set.columns)?;
+    let target =
+        resolve(conn, schema.as_deref(), &table, &names, Some(set)).map_err(|e| e.to_string())?;
+    let mut seen = HashSet::new();
+    for row in &set.rows {
+        let key = target
+            .columns
+            .iter()
+            .zip(row)
+            .filter(|(col, _)| col.key)
+            .map(|(_, value)| value.as_deref().ok_or(KEY))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if !seen.insert(key) {
+            return Err("A mesma chave aparece mais de uma vez no resultado.".into());
+        }
+    }
+    Ok(target)
+}
+
+fn resolve(
+    conn: &Connection,
+    schema: Option<&str>,
+    table: &str,
+    names: &[String],
+    set: Option<&mut ResultSet>,
+) -> Result<GridTarget> {
+    let mut columns = HashMap::new();
+    let mut unique = HashSet::new();
+    let mut primary = 0;
+    let mut owner = String::new();
+    let mut oid = 0;
+    let current_schema;
+    let schema = if let Some(owner) = schema {
+        owner
+    } else {
+        current_schema = conn.query_row(
+            "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM sys.dual",
+            &[],
+        )?;
+        current_schema.get::<&str>(0)?
+    };
+    for row in conn.query(METADATA, &[&schema, &table, &schema, &table])? {
+        let row = row?;
+        owner = row.get(0)?;
+        oid = row.get(2)?;
+        let name: String = row.get(3)?;
+        let identity = row.get::<Option<&str>>(8)?;
+        let nullable = row.get::<&str>(6)? == "Y";
+        let key = row.get::<Option<i32>>(10)? == Some(1);
+        if key {
+            primary += 1;
+        }
+        if !nullable && row.get::<Option<i32>>(11)? == Some(1) {
+            unique.insert(name.clone());
+        }
+        let kind = row.get::<&str>(5)?;
+        let data_type = match kind {
+            "NUMBER" if let Some(p) = row.get::<Option<i32>>(12)? => format!(
+                "NUMBER({p},{})",
+                row.get::<Option<i32>>(13)?.unwrap_or_default()
+            ),
+            "CHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR2" | "RAW" => {
+                format!("{kind}({})", row.get::<i32>(14)?)
+            }
+            _ => kind.to_string(),
+        };
+        columns.insert(
+            name.clone(),
+            GridColumn {
+                name,
+                data_type,
+                nullable,
+                key,
+                attnum: row.get(4)?,
+                generated: row.get::<&str>(7)? == "YES" || identity == Some("ALWAYS"),
+                defaulted: identity.is_some() || row.get::<Option<u32>>(9)?.is_some(),
+            },
+        );
+    }
+    if columns.is_empty() {
+        return Err("A edição exige uma tabela comum acessível, sem sinônimo ou view.".into());
+    }
+    let mut chosen = names
+        .iter()
+        .map(|name| columns.remove(name).ok_or(CHANGED))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if let Some(set) = set {
+        set.column_keys = chosen
+            .iter()
+            .map(|column| ColumnKeys {
+                primary: column.key,
+                references: Vec::new(),
+            })
+            .collect();
+        for row in conn.query(FOREIGN_KEYS, &[&owner, &table])? {
+            let row = row?;
+            let column = row.get::<&str>(0)?;
+            if let Some(i) = names.iter().position(|c| c == column) {
+                set.column_keys[i].references.push(ForeignReference {
+                    schema: row.get(1)?,
+                    table: row.get(2)?,
+                    column: row.get(3)?,
+                    oid: row.get(4)?,
+                });
+            }
+        }
+    }
+    if primary == 0 || chosen.iter().filter(|c| c.key).count() != primary {
+        let index = chosen
+            .iter()
+            .position(|c| unique.contains(&c.name))
+            .ok_or(KEY)?;
+        for (i, c) in chosen.iter_mut().enumerate() {
+            c.key = i == index;
+        }
+    }
+    Ok(GridTarget {
+        oid,
+        schema: owner,
+        table: table.into(),
+        columns: chosen,
+    })
+}

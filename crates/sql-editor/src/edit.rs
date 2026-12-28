@@ -17,8 +17,14 @@ pub(super) enum Edit {
 }
 
 impl Edit {
-    pub(super) fn apply(
+    #[cfg(test)]
+    fn apply(self, text: &str, selection: CCursorRange) -> Option<(String, CCursorRange)> {
+        self.apply_for(database::Engine::PostgreSql, text, selection)
+    }
+
+    pub(super) fn apply_for(
         self,
+        engine: database::Engine,
         text: &str,
         selection: CCursorRange,
     ) -> Option<(String, CCursorRange)> {
@@ -65,7 +71,7 @@ impl Edit {
                 if body.is_empty() && !range.is_empty() {
                     return None;
                 }
-                let (replacement, shift) = block(body)?;
+                let (replacement, shift) = block(engine, body)?;
                 out.replace_range(at..at + body.len(), &replacement);
                 if range.is_empty() {
                     let caret = if start < at {
@@ -98,7 +104,7 @@ impl Edit {
                 let mut insert = format!("{eol}{indent}");
                 let before = text[..start].trim_end_matches([' ', '\t']);
                 if before.ends_with(['(', '['])
-                    && let Some((Kind::Symbol, open)) = sql::tokens(before).last()
+                    && let Some((Kind::Symbol, open)) = sql::tokens(engine, before).last()
                 {
                     insert.push('\t');
                     let rest = text[end..].trim_start_matches([' ', '\t']);
@@ -182,12 +188,12 @@ fn indent_len(line: &str) -> usize {
     line.len() - line.trim_start_matches([' ', '\t']).len()
 }
 
-fn block(body: &str) -> Option<(String, isize)> {
+fn block(engine: database::Engine, body: &str) -> Option<(String, isize)> {
     // Inside a PostgreSQL block comment even delimiters inside SQL strings
     // affect nesting. A sentinel distinguishes an unterminated comment.
     let whole = |s: &str| {
         let test = format!("{s};");
-        matches!(sql::tokens(&test).next(), Some((Kind::Comment, raw)) if raw == s)
+        matches!(sql::tokens(engine, &test).next(), Some((Kind::Comment, raw)) if raw == s)
     };
     if let Some(inner) = body.strip_prefix("/*").and_then(|s| s.strip_suffix("*/"))
         && whole(body)

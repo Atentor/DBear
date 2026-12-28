@@ -1,8 +1,8 @@
 use crate::model::{App, ChooseAction, Id, Live, Tab};
+use crate::provider::Session;
 use crate::sessions::{SessionRequest, SessionsView};
 use database::{Command, Event, SessionAction, SessionTarget};
 use egui::Ui;
-use restgo_postgres::Session;
 use std::time::Instant;
 use theme::Icon;
 
@@ -49,7 +49,14 @@ impl SessionMonitor {
                         let items = rows
                             .iter()
                             .filter(|row| {
-                                row.database.as_deref() == Some(live.info.database.as_str())
+                                row.database.as_deref().is_some_and(|name| {
+                                    match live.session.engine {
+                                        database::Engine::Oracle => {
+                                            name.eq_ignore_ascii_case(&live.info.database)
+                                        }
+                                        database::Engine::PostgreSql => name == live.info.database,
+                                    }
+                                })
                             })
                             .map(|row| {
                                 format!(
@@ -68,10 +75,10 @@ impl SessionMonitor {
                     if let Some(Pending::Control(action, pid)) = pending {
                         confirmation = Some(match action {
                             SessionAction::CancelQuery => {
-                                format!("Cancelamento solicitado para o PID {pid}.")
+                                format!("Cancelamento solicitado para a sessão {pid}.")
                             }
                             SessionAction::Terminate => {
-                                format!("Encerramento solicitado para o PID {pid}.")
+                                format!("Encerramento solicitado para a sessão {pid}.")
                             }
                         });
                     }
@@ -107,8 +114,8 @@ impl SessionMonitor {
         let status = match self.pending {
             Some(Pending::Connect) => Some("Conectando o monitor…"),
             Some(Pending::List) => Some("Atualizando sessões…"),
-            Some(Pending::Control(..)) => Some("Aguardando resposta do PostgreSQL…"),
-            Some(Pending::Explain(_)) => Some("Gerando plano estimado…"),
+            Some(Pending::Control(..)) => Some("Aguardando resposta do servidor…"),
+            Some(Pending::Explain(_)) => Some("Buscando plano de execução…"),
             None if connecting => Some("Conectando ao perfil…"),
             _ => None,
         };
@@ -286,7 +293,7 @@ impl App {
                 let target = self
                     .connection(profile)
                     .and_then(|source| self.database_profile(source, database.as_deref()?));
-                self.new_tab(Some(format!("SQL · PID {pid}")), sql, target);
+                self.new_tab(Some(format!("SQL · Sessão {pid}")), sql, target);
             }
             None => {}
         }

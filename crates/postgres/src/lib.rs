@@ -46,6 +46,48 @@ pub struct Session {
     monitor: bool,
 }
 
+pub struct Provider;
+
+impl database::DatabaseProvider for Provider {
+    fn open(
+        &self,
+        profile: Profile,
+        password: String,
+        purpose: database::SessionPurpose,
+        wake: database::Wake,
+    ) -> Box<dyn database::DatabaseSession> {
+        Box::new(Session::start(
+            profile,
+            password,
+            purpose == database::SessionPurpose::Monitor,
+            wake,
+        ))
+    }
+
+    fn quick_sql(&self, query: database::QuickQuery) -> &'static str {
+        match query {
+            database::QuickQuery::Tables => {
+                "SELECT table_schema, table_name\nFROM information_schema.tables\nWHERE table_type = 'BASE TABLE'\n  AND table_schema NOT IN ('pg_catalog', 'information_schema')\nORDER BY table_schema, table_name;"
+            }
+            database::QuickQuery::Sizes => {
+                "SELECT schemaname AS schema, relname AS tabela,\n       pg_size_pretty(pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nORDER BY pg_total_relation_size(relid) DESC;"
+            }
+        }
+    }
+}
+
+impl database::DatabaseSession for Session {
+    fn send(&self, command: Command) -> Result<(), String> {
+        self.send(command)
+    }
+    fn try_recv(&self) -> Option<Event> {
+        self.try_recv()
+    }
+    fn cancel(&self) {
+        self.cancel()
+    }
+}
+
 impl Session {
     pub fn connect(
         profile: Profile,
@@ -71,11 +113,7 @@ impl Session {
     ) -> Self {
         let (requests, inbox) = channel::unbounded_channel();
         // PostgreSQL escapes non-ASCII characters in application_name.
-        let application = if monitor {
-            "DBear - Sessoes"
-        } else {
-            "DBear"
-        };
+        let application = if monitor { "DBear - Sessoes" } else { "DBear" };
         let (sender, events) = mpsc::channel();
         let worker = sender.clone();
         let started = std::thread::Builder::new()
@@ -125,7 +163,10 @@ impl Session {
         {
             return Err("Operação incompatível com o tipo de conexão.".into());
         }
-        if let Command::Execute(sql) | Command::GridQuery(sql) | Command::TableData(sql) = &command
+        if let Command::Execute(sql)
+        | Command::ApplyDdl(sql)
+        | Command::GridQuery(sql)
+        | Command::TableData(sql) = &command
             && sql.contains('\0')
         {
             return Err("O SQL contém um caractere nulo.".into());
@@ -161,6 +202,9 @@ impl Session {
 }
 
 fn config(profile: &Profile, password: String, application: &str) -> Result<Config, String> {
+    if profile.engine != database::Engine::PostgreSql {
+        return Err("Perfil incompatível com o provedor PostgreSQL.".into());
+    }
     if profile.host.trim().is_empty()
         || profile.port == 0
         || profile.database.trim().is_empty()
@@ -314,7 +358,10 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         }
         let executing_sql = matches!(
             command,
-            Command::Execute(_) | Command::GridQuery(_) | Command::TableData(_)
+            Command::Execute(_)
+                | Command::ApplyDdl(_)
+                | Command::GridQuery(_)
+                | Command::TableData(_)
         );
         let table = matches!(command, Command::TableData(_));
         notices.borrow_mut().clear();
@@ -332,9 +379,11 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         sessions::control(client, target, action).await
                     }
                     Command::ExplainSession(target) => sessions::explain(client, target).await,
-                    Command::Execute(sql) => query::run(client, &sql, query::Mode::Limited)
-                        .await
-                        .map(Event::Finished),
+                    Command::Execute(sql) | Command::ApplyDdl(sql) => {
+                        query::run(client, &sql, query::Mode::Limited)
+                            .await
+                            .map(Event::Finished)
+                    }
                     Command::FetchRows(handle) => Cursor::fetch(client, &mut active, handle)
                         .await
                         .map(Event::Finished),

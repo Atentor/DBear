@@ -2,6 +2,7 @@
 //! so references on either side of the caret are available (SELECT … FROM …).
 use crate::relations::{RelationList, alias, at, identifier, name};
 use crate::sql::{self, Kind};
+use database::Engine;
 use std::ops::Range;
 
 pub(super) struct Source {
@@ -28,6 +29,7 @@ pub(super) struct Context<'a> {
     pub replace: Range<usize>,
     pub prefix: &'a str,
     pub qualifier: Option<String>,
+    pub owner: Option<String>,
     pub sources: Vec<Source>,
     pub target: Target,
     pub previous: &'a str,
@@ -35,13 +37,13 @@ pub(super) struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
-    pub fn parse(text: &'a str, cursor: usize) -> Option<Self> {
-        let range = sql::command_range(text, cursor);
+    pub fn parse(engine: Engine, text: &'a str, cursor: usize) -> Option<Self> {
+        let range = sql::command_range(engine, text, cursor);
         let mut tokens = Vec::new();
         let mut offset = range.start;
         let mut replace = cursor..cursor;
         let mut marked = false;
-        for (kind, token) in sql::tokens(&text[range]) {
+        for (kind, token) in sql::tokens(engine, &text[range]) {
             let start = offset;
             offset += token.len();
             if token == ";" {
@@ -53,7 +55,7 @@ impl<'a> Context<'a> {
             }
             let at_name_start = start == cursor
                 && matches!(kind, Kind::Word | Kind::Identifier)
-                && !crate::keyword(token)
+                && !crate::dialect::keyword(engine, token)
                 && !marked;
             if (start < cursor && cursor <= offset) || at_name_start {
                 match kind {
@@ -85,10 +87,21 @@ impl<'a> Context<'a> {
         }
         let index = tokens.iter().position(|s| s.is_empty())?;
         let before = &tokens[..index];
-        let qualifier = before
-            .strip_suffix(&["."])
-            .and_then(|parts| parts.last().filter(|s| identifier(s)).map(|s| name(s)));
-        let previous = if qualifier.is_some() {
+        let qualifier = before.strip_suffix(&["."]).and_then(|parts| {
+            parts
+                .last()
+                .filter(|s| identifier(s))
+                .map(|s| name(engine, s))
+        });
+        let owner = if before.len() >= 4 && before[before.len() - 3] == "." && qualifier.is_some() {
+            let raw = before[before.len() - 4];
+            identifier(raw).then(|| name(engine, raw))
+        } else {
+            None
+        };
+        let previous = if owner.is_some() {
+            &before[..before.len() - 4]
+        } else if qualifier.is_some() {
             &before[..before.len() - 2]
         } else {
             before
@@ -97,22 +110,23 @@ impl<'a> Context<'a> {
             prefix: &text[replace.start..cursor],
             replace,
             qualifier,
+            owner,
             sources: Vec::new(),
             target: Target::Expression,
             previous: previous.last().copied().unwrap_or_default(),
             unqualified: false,
         };
-        ctx.relations(&query_level(&tokens, index));
+        ctx.relations(engine, &query_level(engine, &tokens, index));
         Some(ctx)
     }
 
-    fn relations(&mut self, tokens: &[&str]) {
+    fn relations(&mut self, engine: Engine, tokens: &[&str]) {
         let mut list = RelationList::default();
         for (i, token) in tokens.iter().enumerate() {
             if token.is_empty() {
                 self.unqualified = list.in_set;
             }
-            let Some(source) = list.source(tokens, i) else {
+            let Some(source) = list.source(engine, tokens, i) else {
                 continue;
             };
             let table = at(tokens, source.table);
@@ -120,7 +134,7 @@ impl<'a> Context<'a> {
             if table.is_empty() {
                 // Editing a source in place must preserve its authored alias.
                 self.target = if source.with_alias
-                    && !alias(next)
+                    && !alias(engine, next)
                     && !next.eq_ignore_ascii_case("as")
                     && !matches!(next, "(" | ".")
                 {
@@ -138,9 +152,9 @@ impl<'a> Context<'a> {
                 self.target = Target::Alias;
             }
             self.sources.push(Source {
-                schema: source.schema.map(|i| name(tokens[i])),
-                name: name(table),
-                alias: alias(raw).then(|| name(raw)),
+                schema: source.schema.map(|i| name(engine, tokens[i])),
+                name: name(engine, table),
+                alias: alias(engine, raw).then(|| name(engine, raw)),
             });
         }
     }
@@ -148,7 +162,7 @@ impl<'a> Context<'a> {
 
 // Keep only the active query block. Parentheses in expressions (e.g. sum(a.))
 // keep their enclosing FROM, while a nested SELECT gets its own sources.
-fn query_level<'a>(tokens: &[&'a str], cursor: usize) -> Vec<&'a str> {
+fn query_level<'a>(engine: Engine, tokens: &[&'a str], cursor: usize) -> Vec<&'a str> {
     let mut stack = Vec::new();
     for (i, token) in tokens[..cursor].iter().enumerate() {
         match *token {
@@ -177,9 +191,10 @@ fn query_level<'a>(tokens: &[&'a str], cursor: usize) -> Vec<&'a str> {
             depth -= 1;
         }
         if depth == 0 {
-            if ["union", "except", "intersect"]
-                .iter()
-                .any(|k| token.eq_ignore_ascii_case(k))
+            if (engine == Engine::Oracle && token.eq_ignore_ascii_case("minus"))
+                || ["union", "except", "intersect"]
+                    .iter()
+                    .any(|k| token.eq_ignore_ascii_case(k))
             {
                 if i > cursor {
                     break;

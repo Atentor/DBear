@@ -112,8 +112,12 @@ impl SessionsView {
         let initial = self.rows.is_empty();
         let previous = self.selected.and_then(|i| self.rows.get(i));
         self.selected = previous.and_then(|old| {
-            rows.iter()
-                .position(|row| row.pid == old.pid && row.backend_start == old.backend_start)
+            rows.iter().position(|row| {
+                row.pid == old.pid
+                    && row.backend_start == old.backend_start
+                    && row.oracle.as_ref().map(|k| (k.instance, k.serial))
+                        == old.oracle.as_ref().map(|k| (k.instance, k.serial))
+            })
         });
         self.rows = rows;
         self.reorder();
@@ -325,14 +329,15 @@ impl SessionsView {
             |ui| {
                 ui.label(RichText::new(format!("{title}?")).font(bold(19.)));
                 ui.label(format!(
-                    "PID {}   ·   {}   ·   {}",
+                    "{} {}   ·   {}   ·   {}",
+                    if row.oracle.is_some() { "SID" } else { "PID" },
                     row.pid,
                     row.user.as_deref().unwrap_or("—"),
                     row.database.as_deref().unwrap_or("—")
                 ));
                 ui.label(match control {
                     SessionAction::CancelQuery => {
-                        "O PostgreSQL receberá um pedido para interromper a consulta em execução."
+                        "O servidor receberá um pedido para interromper a consulta em execução."
                     }
                     SessionAction::Terminate => {
                         "O cliente será desconectado e a transação aberta será revertida."
@@ -376,9 +381,14 @@ fn command_button(ui: &mut Ui, icon: Icon, label: &str, compact: bool, enabled: 
 #[derive(Default)]
 struct SqlHighlighter;
 
-impl egui::cache::ComputerMut<(&str, bool), egui::text::LayoutJob> for SqlHighlighter {
-    fn compute(&mut self, (sql, dark): (&str, bool)) -> egui::text::LayoutJob {
-        sql_editor::highlight(sql, dark)
+impl egui::cache::ComputerMut<(database::Engine, &str, bool), egui::text::LayoutJob>
+    for SqlHighlighter
+{
+    fn compute(
+        &mut self,
+        (engine, sql, dark): (database::Engine, &str, bool),
+    ) -> egui::text::LayoutJob {
+        sql_editor::highlight_for(engine, sql, dark)
     }
 }
 
@@ -390,6 +400,12 @@ fn inspector_view(
     ready: bool,
 ) -> Option<Intent> {
     let p = palette(ui);
+    let oracle = row.is_some_and(|r| r.oracle.is_some());
+    let engine = if oracle {
+        database::Engine::Oracle
+    } else {
+        database::Engine::PostgreSql
+    };
     let wide = ui.available_width() >= 730.;
     let mut intent = None;
     if wide {
@@ -437,7 +453,7 @@ fn inspector_view(
                                 let job = ui.memory_mut(|m| {
                                     m.caches
                                         .cache::<egui::cache::FrameCache<_, SqlHighlighter>>()
-                                        .get((sql, dark))
+                                        .get((engine, sql, dark))
                                         .clone()
                                 });
                                 ui.add(egui::Label::new(job).wrap().selectable(true));
@@ -449,7 +465,7 @@ fn inspector_view(
                                         if r.query.as_deref()
                                             == Some("<insufficient privilege>") =>
                                     {
-                                        "O PostgreSQL restringiu o acesso ao SQL desta sessão."
+                                        "O servidor restringiu o acesso ao SQL desta sessão."
                                     }
                                     _ => "Sem consulta disponível para esta sessão.",
                                 };
@@ -465,7 +481,11 @@ fn inspector_view(
                 if command_button(
                     ui,
                     Icon::ListTree,
-                    "Gerar plano estimado",
+                    if oracle {
+                        "Consultar plano do cursor"
+                    } else {
+                        "Gerar plano estimado"
+                    },
                     false,
                     ready && available,
                 ) {
@@ -482,7 +502,7 @@ fn inspector_view(
                     if let Some(plan) = plan {
                         ui.add(egui::Label::new(RichText::new(plan).monospace().size(13.)).extend().selectable(true));
                     } else if available {
-                        ui.label(RichText::new("Estimativa do PostgreSQL com os parâmetros do monitor.").color(p.muted));
+                        ui.label(RichText::new(if oracle { "Plano do cursor da consulta atual no Oracle." } else { "Estimativa do PostgreSQL com os parâmetros do monitor." }).color(p.muted));
                     } else {
                         ui.label(RichText::new("Selecione uma consulta de outra sessão do mesmo usuário e banco de dados.").color(p.muted));
                     }
@@ -506,15 +526,32 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>) {
                     );
                     return;
                 };
-                let pid = row.pid.to_string();
+                let pid = row.oracle.as_ref().map_or_else(
+                    || row.pid.to_string(),
+                    |key| format!("{},{} · instância {}", row.pid, key.serial, key.instance),
+                );
                 let port = row.client_port.map(|v| v.to_string());
                 type Property<'a> = (&'static str, Option<&'a str>);
                 let groups: &[(&str, &[Property<'_>])] = &[
                     (
                         "Geral",
                         &[
-                            ("PID", Some(&pid)),
-                            ("Banco de dados", row.database.as_deref()),
+                            (
+                                if row.oracle.is_some() {
+                                    "SID, SERIAL#"
+                                } else {
+                                    "PID"
+                                },
+                                Some(&pid),
+                            ),
+                            (
+                                if row.oracle.is_some() {
+                                    "Serviço"
+                                } else {
+                                    "Banco de dados"
+                                },
+                                row.database.as_deref(),
+                            ),
                             ("Estado", row.state.as_deref()),
                             ("Tipo de processo", row.backend_type.as_deref()),
                             ("Tipo de espera", row.wait_event_type.as_deref()),
