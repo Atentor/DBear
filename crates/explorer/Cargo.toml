@@ -9,6 +9,7 @@ publish.workspace = true
 egui.workspace = true
 theme.workspace = true
 database.workspace = true
+serde.workspace = true
 ui.workspace = true
 
 [dev-dependencies]

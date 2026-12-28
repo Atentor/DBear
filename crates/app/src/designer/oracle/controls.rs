@@ -120,9 +120,11 @@ impl OracleForm {
         relation: &str,
     ) {
         let kind = spec.kind;
-        ui.weak(
-            "Os nomes preservam maiúsculas e minúsculas. Use maiúsculas para acessá-los sem aspas.",
-        );
+        ui.weak(if catalog.oracle_legacy {
+            "Use nomes de até 30 bytes. Para acessá-los sem aspas, escreva em maiúsculas."
+        } else {
+            "Os nomes preservam maiúsculas e minúsculas. Use maiúsculas para acessá-los sem aspas."
+        });
         match kind {
             "TABLE" | "COLUMN" => self.field_controls(ui, catalog, kind),
             "EDIT TABLE" | "EDIT COLUMN" => self.edit_controls(ui, catalog, spec),

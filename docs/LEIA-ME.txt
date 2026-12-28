@@ -1,19 +1,52 @@
 DBear para Windows x64
 
-Extraia o ZIP e abra DBear.exe. As conexões com PostgreSQL e Oracle já estão
-incluídas. Você pode abrir os dois bancos ao mesmo tempo.
+Extraia o ZIP e abra DBear.exe. PostgreSQL e Oracle nativo já estão
+incluídos. Para Oracle 10g ou 11g, consulte o modo legado abaixo.
+
+Atualizações automáticas
+
+As versões estáveis consultam o GitHub ao abrir e a cada quatro horas.
+Mantenha o nome DBear.exe e extraia o pacote em uma pasta onde você possa
+gravar arquivos. Clique na versão na barra inferior para verificar agora.
+O download e a instalação ocorrem em segundo plano, sem fechar suas abas.
+A nova versão entra em uso quando você reabrir o DBear. A cópia anterior
+fica na mesma pasta com o nome DBear.exe.bak.
 
 Primeira conexão
 
 1. Clique em Nova conexão e escolha PostgreSQL ou Oracle.
 2. Informe o host, a porta, o usuário e a senha. No PostgreSQL, preencha
-   o banco de dados. No Oracle, use o Service Name fornecido pelo administrador.
-3. Mantenha a verificação de certificado e host. Para Oracle, use a porta do
-   listener TCPS. Se o servidor usar uma CA privada, indique o certificado
+   o banco de dados. No Oracle, use o Service Name ou SID indicado pelo administrador.
+3. Mantenha a verificação de certificado e host. Para Oracle nativo, use
+   a porta do listener TCPS. Se o servidor usar uma CA privada, indique o certificado
    público da CA em PEM. Confira os dados com o administrador se o teste falhar.
 4. Clique em Testar e depois em Conectar. Salvar senha é opcional e usa o
    Gerenciador de Credenciais do Windows. Os perfis ficam na conta local do
    Windows e não acompanham o executável.
+
+Continuar de onde parou
+
+O DBear salva a área de trabalho automaticamente e ao sair. Ao reabrir,
+retoma a aba ativa, os rascunhos SQL, a seleção de texto e o Explorador.
+Os scripts ficam em workspace.dat, protegido pela conta do Windows.
+Use Ctrl + S para gravar o arquivo SQL ou Ctrl + Shift + S para salvar uma cópia.
+
+O DBear abre as abas sem se conectar aos bancos nem repetir comandos.
+Use F5 para reconectar e atualizar uma aba de objeto ou de sessões. Salve as edições
+da grade e do designer antes de sair. O DBear não recupera essas edições,
+as transações, o histórico ou os resultados da consulta.
+
+Oracle legado (10g e 11g)
+
+Instale o Oracle Instant Client Basic para Windows x64 compatível com o servidor.
+Para Oracle 10g, consulte o administrador sobre o cliente 11.2. No DBear,
+escolha Oracle e o driver Legado. Selecione a pasta local confiável que contém
+oci.dll ou deixe em branco para procurar no PATH. Ao trocar de cliente, reinicie
+o DBear. Esse modo exige confirmação de TCP sem TCPS. Use em rede protegida.
+O DBear não instala o cliente. Os testes reais desse modo usaram XE 11.2.0.2
+com Instant Client 19.33. Valide em seu servidor antes de usar em produção.
+Consulte o arquivo oracle-legado.md para escolher a versão do cliente,
+configurar a conexão e diagnosticar erros.
 
 Consultas
 
@@ -32,5 +65,5 @@ O Oracle Data Pump exporta e importa o esquema do usuário conectado. O arquivo
 .dmp e o log ficam no servidor. É preciso ter acesso ao objeto DIRECTORY.
 Para o PostgreSQL, o DBear pode baixar e conferir pg_dump e pg_restore.
 
-O driver Oracle incorporado está em versão beta. Valide seu ambiente em
+O driver Oracle nativo está em versão beta. Valide seu ambiente em
 homologação antes da adoção em produção.

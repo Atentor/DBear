@@ -1,0 +1,91 @@
+//! Dictionary queries use the same strongly typed row decoding for both transports.
+//! No conversion of keys, numeric IDs or timestamps via session NLS settings.
+use crate::Result;
+use oracle::sql_type::{FromSql, ToSql};
+use oracledb::{FromDbValue, ToDbValue};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Dictionary<'a> {
+    Native(&'a oracledb::Connection),
+    Oci(&'a oracle::Connection),
+}
+
+pub(crate) enum Row {
+    Native(oracledb::Row),
+    Oci(oracle::Row),
+}
+
+impl Row {
+    pub(crate) fn get<'a, T: FromDbValue<'a> + FromSql>(&'a self, index: usize) -> Result<T> {
+        match self {
+            Self::Native(row) => Ok(row.get(index)?),
+            Self::Oci(row) => Ok(row.get(index)?),
+        }
+    }
+}
+
+impl Dictionary<'_> {
+    pub(crate) fn major(self) -> Result<i32> {
+        match self {
+            Self::Native(conn) => Ok(conn.version()?.0 as i32),
+            Self::Oci(conn) => Ok(conn.server_version()?.0.major()),
+        }
+    }
+    pub(crate) fn query(
+        self,
+        sql: &str,
+        params: &[&str],
+    ) -> Result<Box<dyn Iterator<Item = Result<Row>>>> {
+        match self {
+            Self::Native(conn) => {
+                let args = params
+                    .iter()
+                    .map(|p| p as &dyn ToDbValue)
+                    .collect::<Vec<_>>();
+                Ok(Box::new(
+                    conn.query(sql, &args)?.map(|r| Ok(Row::Native(r?))),
+                ))
+            }
+            Self::Oci(conn) => {
+                let args = params.iter().map(|p| p as &dyn ToSql).collect::<Vec<_>>();
+                Ok(Box::new(conn.query(sql, &args)?.map(|r| Ok(Row::Oci(r?)))))
+            }
+        }
+    }
+}
+
+// There are no identity columns before 12c or virtual columns in 10g.
+// Keep these fragments identical for catalog display and save-time verification.
+pub(crate) fn columns_sql(template: &str, major: i32) -> String {
+    let virtual_col = if major >= 11 {
+        "c.virtual_column"
+    } else {
+        "'NO'"
+    };
+    let (identity, join) = if major >= 12 {
+        (
+            "i.generation_type",
+            "LEFT JOIN sys.all_tab_identity_cols i ON i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name",
+        )
+    } else {
+        ("CAST(NULL AS VARCHAR2(30))", "")
+    };
+    template
+        .replace("{virtual}", virtual_col)
+        .replace("{identity}", identity)
+        .replace("{identity_join}", join)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn identity_and_virtual_columns_follow_the_server_version() {
+        let sql = "SELECT {virtual}, {identity} FROM sys.all_tab_cols c {identity_join}";
+        let old = columns_sql(sql, 10);
+        assert!(!old.contains("virtual_column") && !old.contains("identity"));
+        let eleven = columns_sql(sql, 11);
+        assert!(eleven.contains("virtual_column") && !eleven.contains("identity"));
+        assert!(columns_sql(sql, 12).contains("all_tab_identity_cols"));
+    }
+}

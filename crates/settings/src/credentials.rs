@@ -14,7 +14,7 @@ mod native {
     fn target(profile: &Profile, id: &str) -> Result<String, String> {
         // Bind the lookup to the exact destination and trust policy. A profile
         // rename is harmless, a change to the host or TLS settings is not.
-        let binding = serde_json::to_vec(&(
+        let destination = (
             id,
             &profile.host,
             profile.port,
@@ -22,9 +22,25 @@ mod native {
             &profile.user,
             profile.tls,
             &profile.ca_file,
-        ))
+        );
+        // Keep the exact v1 bytes for PostgreSQL and native Oracle services.
+        // A matching name on a SID or use of a different OCI client is a
+        // separate login destination, even when the TCP address is identical.
+        let extended = profile.engine == database::Engine::Oracle
+            && (profile.oracle_legacy || profile.oracle_sid);
+        let binding = if extended {
+            serde_json::to_vec(&(
+                destination,
+                profile.oracle_sid,
+                profile.oracle_legacy,
+                profile.oracle_legacy.then_some(&profile.oracle_client_dir),
+            ))
+        } else {
+            serde_json::to_vec(&destination)
+        }
         .map_err(|_| "Não foi possível identificar a conexão.")?;
-        let mut name = format!("RestGO DBAdmin/{}/v1/", profile.engine);
+        let version = if extended { "v2" } else { "v1" };
+        let mut name = format!("RestGO DBAdmin/{}/{version}/", profile.engine);
         for byte in Sha256::digest(binding) {
             write!(name, "{byte:02x}").expect("writing to a string cannot fail");
         }
@@ -104,6 +120,32 @@ mod native {
                 user: "teste".into(),
                 ca_file: "root.pem".into(),
                 ..Profile::default()
+            }
+        }
+
+        #[test]
+        fn oracle_login_bindings_distinguish_service_sid_and_instant_client() {
+            let mut p = Profile {
+                engine: database::Engine::Oracle,
+                ..sample()
+            };
+            let mut targets = std::collections::HashSet::new();
+            for legacy in [false, true] {
+                for sid in [false, true] {
+                    p.oracle_sid = sid;
+                    p.oracle_legacy = legacy;
+                    p.oracle_client_dir.clear();
+                    let key = target(&p, "reference").unwrap();
+                    assert!(key.contains(if legacy || sid { "/v2/" } else { "/v1/" }));
+                    assert!(targets.insert(key.clone()));
+                    p.oracle_client_dir = r"C:\Oracle\Instant Client".into();
+                    let other = target(&p, "reference").unwrap();
+                    if legacy {
+                        assert!(targets.insert(other));
+                    } else {
+                        assert_eq!(other, key);
+                    }
+                }
             }
         }
 
@@ -196,6 +238,36 @@ mod native {
             assert_eq!(load(&replacement.0).unwrap(), "outra-senha");
             delete(&replacement.0).unwrap();
             assert_eq!(load(&replacement.0).unwrap_err(), MISSING);
+
+            let mut oci = Temporary(Profile {
+                engine: database::Engine::Oracle,
+                oracle_sid: true,
+                oracle_legacy: true,
+                oracle_client_dir: r"C:\Oracle\instantclient_11_2".into(),
+                tls: TlsMode::Disable,
+                ca_file: String::new(),
+                ..sample()
+            });
+            oci.0.credential_id = Some(save(&oci.0, secret).unwrap());
+            assert_eq!(load(&oci.0).unwrap(), secret);
+            for changed in [
+                Profile {
+                    oracle_sid: false,
+                    ..oci.0.clone()
+                },
+                Profile {
+                    oracle_legacy: false,
+                    ..oci.0.clone()
+                },
+                Profile {
+                    oracle_client_dir: String::new(),
+                    ..oci.0.clone()
+                },
+            ] {
+                assert_eq!(load(&changed).unwrap_err(), MISSING);
+            }
+            delete(&oci.0).unwrap();
+            assert_eq!(check(&oci.0).unwrap_err(), MISSING);
         }
     }
 }

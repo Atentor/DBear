@@ -25,6 +25,15 @@ pub struct Profile {
     /// Profiles written before multi-engine support are PostgreSQL profiles.
     #[serde(default)]
     pub engine: Engine,
+    /// Use the locally installed Instant Client instead of the native driver.
+    #[serde(default)]
+    pub oracle_legacy: bool,
+    /// Interpret database as an Oracle SID. Existing profiles use Service Name.
+    #[serde(default)]
+    pub oracle_sid: bool,
+    /// Trusted Instant Client location for legacy Oracle. Empty selects PATH.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oracle_client_dir: String,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -44,6 +53,9 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             engine: Engine::default(),
+            oracle_legacy: false,
+            oracle_sid: false,
+            oracle_client_dir: String::new(),
             name: String::new(),
             host: String::new(),
             port: 5432,
@@ -69,9 +81,11 @@ pub struct ServerInfo {
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     pub engine: Engine,
+    /// Generate SQL usable by 10g/11g for an Instant Client profile.
+    pub oracle_legacy: bool,
     pub default_schema: String,
     pub databases: Vec<String>,
-    /// PostgreSQL server_version_num. Zero until the first catalog load.
+    /// Provider version number. Zero until the first catalog load.
     pub server_version_num: u32,
     pub schemas: Vec<Schema>,
     pub sections: Sections,
@@ -126,7 +140,7 @@ pub struct TableOptions {
     pub force_security: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum ObjectKind {
     Table,
     View,
@@ -290,6 +304,7 @@ pub enum SessionAction {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OracleSession {
+    pub legacy: bool,
     pub instance: i32,
     pub serial: i32,
     pub sql_id: Option<String>,
@@ -325,6 +340,9 @@ impl SessionActivity {
             return None;
         }
         let query_start = match action {
+            SessionAction::CancelQuery if self.oracle.as_ref().is_some_and(|id| id.legacy) => {
+                return None;
+            }
             SessionAction::CancelQuery if self.state.as_deref() == Some("active") => {
                 Some(self.query_start.clone()?)
             }

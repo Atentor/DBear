@@ -12,12 +12,28 @@ mod ddl;
 pub use create::Design;
 mod menu;
 mod relation;
-pub use menu::{Action, Change, Group, ObjectSpec, Target};
+pub use menu::{Action, Change, Group, ObjectIdentity, ObjectSpec, Target};
+
+/// Carry SQL compatibility through tree clicks, keyboard shortcuts and tabs.
+/// A modern server may also be reached through an Instant Client profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Dialect {
+    engine: Engine,
+    oracle_legacy: bool,
+}
+impl From<&Catalog> for Dialect {
+    fn from(catalog: &Catalog) -> Self {
+        Self {
+            engine: catalog.engine,
+            oracle_legacy: catalog.engine == Engine::Oracle && catalog.oracle_legacy,
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct Tree {
-    engine: Engine,
-    toggled: HashSet<Id>,
+    dialect: Dialect,
+    toggled: HashSet<u64>,
     selected: Option<Id>,
     action: Option<Action>,
     scope: u64,
@@ -126,7 +142,22 @@ fn row(
 }
 
 impl Tree {
-    fn toggle(&mut self, key: egui::Id) {
+    /// Only explicit changes to the default expansion survive a restart.
+    /// Search results can temporarily open other branches.
+    pub fn expansion(&self) -> &HashSet<u64> {
+        &self.toggled
+    }
+
+    pub fn restore_expansion(&mut self, toggled: HashSet<u64>) {
+        self.toggled = toggled;
+    }
+
+    fn expanded(&self, key: Id, default: bool) -> bool {
+        default ^ self.toggled.contains(&key.value())
+    }
+
+    fn toggle(&mut self, key: Id) {
+        let key = key.value();
         if !self.toggled.remove(&key) {
             self.toggled.insert(key);
         }
@@ -141,7 +172,7 @@ impl Tree {
         default: bool,
         force: bool,
     ) -> bool {
-        let open = force || (default ^ self.toggled.contains(&key));
+        let open = force || self.expanded(key, default);
         let sessions = group.label == "Sessões";
         let icon = if sessions {
             Icon::Users
@@ -214,8 +245,8 @@ impl Tree {
         filter: &str,
     ) -> Option<Action> {
         let needle = filter.trim().to_lowercase();
-        self.engine = catalog.engine;
-        let oracle = self.engine == Engine::Oracle;
+        self.dialect = catalog.into();
+        let oracle = self.dialect.engine == Engine::Oracle;
         let search = !needle.is_empty();
         self.scope = ui.scope_id().value();
         let mut found = false;
@@ -238,7 +269,7 @@ impl Tree {
             1,
             root.with("dbs"),
             Group::new(if oracle {
-                "Serviços"
+                "Serviços e instâncias"
             } else {
                 "Bancos de dados"
             }),
@@ -246,7 +277,7 @@ impl Tree {
             search,
         ) {
             let multiple = catalog.databases.iter().any(|name| name != database);
-            let open = search || (!multiple ^ self.toggled.contains(&db));
+            let open = search || self.expanded(db, !multiple);
             found |= search && database.to_lowercase().contains(&needle);
             let resp = row(
                 ui,
@@ -337,7 +368,7 @@ impl Tree {
             for name in catalog
                 .databases
                 .iter()
-                .filter(|_| self.engine.capabilities().list_databases)
+                .filter(|_| self.dialect.engine.capabilities().list_databases)
             {
                 if name == database || (search && !name.to_lowercase().contains(&needle)) {
                     continue;
@@ -417,11 +448,10 @@ impl Tree {
             }
             found = true;
             let schema_id = Id::unique(("schema", &schema.name));
-            let open = searching
-                || ((schema.name == catalog.default_schema
-                    || (self.engine == Engine::PostgreSql && schema.name == "public")
-                    || catalog.schemas.len() == 1)
-                    ^ self.toggled.contains(&schema_id));
+            let default = schema.name == catalog.default_schema
+                || (self.dialect.engine == Engine::PostgreSql && schema.name == "public")
+                || catalog.schemas.len() == 1;
+            let open = searching || self.expanded(schema_id, default);
             let resp = row(ui, 4, Some(open), Icon::Layers, &schema.name, "");
             self.context(&resp, schema_id, Target::Schema(&schema.name));
             if resp.clicked() && !resp.double_clicked() && !searching {
@@ -446,7 +476,7 @@ impl Tree {
                 ObjectKind::Synonym,
                 ObjectKind::Trigger,
             ] {
-                match self.engine {
+                match self.dialect.engine {
                     Engine::PostgreSql
                         if matches!(
                             kind,
@@ -492,7 +522,7 @@ impl Tree {
                 for obj in objects {
                     let key = group_id.with(obj.oid);
                     let all = schema_match || obj.name.to_lowercase().contains(needle);
-                    let open = !all || self.toggled.contains(&key);
+                    let open = !all || self.expanded(key, false);
                     let can_read = matches!(
                         kind,
                         ObjectKind::Table
@@ -500,7 +530,8 @@ impl Tree {
                             | ObjectKind::View
                             | ObjectKind::MaterializedView
                     );
-                    let package = self.engine == Engine::Oracle && kind == ObjectKind::Package;
+                    let package =
+                        self.dialect.engine == Engine::Oracle && kind == ObjectKind::Package;
                     if self.selected == Some(key) {
                         let r = egui::Rect::from_min_size(
                             ui.next_widget_position(),
@@ -588,7 +619,7 @@ impl Tree {
                             "Políticas",
                             "Regras",
                         ] {
-                            if self.engine == Engine::Oracle
+                            if self.dialect.engine == Engine::Oracle
                                 && matches!(name, "Regras" | "Políticas")
                             {
                                 continue;
@@ -612,6 +643,30 @@ impl Tree {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn restores_both_collapsed_and_expanded_folders_without_replaying_actions() {
+        use super::{Action, Id, Tree};
+
+        let root = Id::unique("server");
+        let mut tree = Tree {
+            selected: Some(root),
+            action: Some(Action::Select),
+            ..Default::default()
+        };
+        tree.toggle(root.with("dbs"));
+        tree.toggle(root.with("admin"));
+
+        let mut reopened = Tree::default();
+        reopened.restore_expansion(tree.expansion().clone());
+        let root = Id::unique("server");
+        assert!(!reopened.expanded(root.with("dbs"), true));
+        assert!(reopened.expanded(root.with("admin"), false));
+        assert!(!reopened.expanded(root.with("info"), false));
+        assert!(reopened.selected.is_none() && reopened.action.is_none());
+        reopened.toggle(root.with("admin"));
+        assert!(!reopened.expanded(root.with("admin"), false));
+    }
+
     #[test]
     fn quotes_sql_identifiers() {
         assert_eq!(

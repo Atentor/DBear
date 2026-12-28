@@ -10,6 +10,7 @@ pub enum ConnectAction {
     ListDatabases(Profile),
     Connect(Profile),
     PickCa,
+    PickOracleClient,
 }
 
 pub struct ConnectionForm {
@@ -22,6 +23,8 @@ pub struct ConnectionForm {
     pub available_databases: Option<Vec<String>>,
     // Keep the original binding separate from the editable connection parameters.
     saved_profile: Option<Profile>,
+    // Switching to OCI must never weaken the native driver's TLS policy.
+    native_oracle_tls: TlsMode,
     focus: bool,
     show_password: bool,
 }
@@ -55,6 +58,11 @@ impl ConnectionForm {
         profile.credential_id = None;
         Self {
             port: profile.port.to_string(),
+            native_oracle_tls: if profile.oracle_legacy {
+                TlsMode::VerifyFull
+            } else {
+                profile.tls
+            },
             remember_password: cfg!(windows) && remember && saved_profile.is_some(),
             saved_profile,
             profile,
@@ -72,12 +80,22 @@ impl ConnectionForm {
         let saved = self.saved_profile.as_ref()?;
         let draft = &self.profile;
         if saved.engine == draft.engine
+            && (draft.engine != Engine::Oracle
+                || (saved.oracle_sid == draft.oracle_sid
+                    && saved.oracle_legacy == draft.oracle_legacy
+                    && (!draft.oracle_legacy
+                        || saved.oracle_client_dir == draft.oracle_client_dir.trim())))
             && saved.host == draft.host.trim()
             && Some(saved.port) == self.port.trim().parse::<u16>().ok()
             && saved.database == draft.database
             && saved.user == draft.user
             && saved.tls == draft.tls
-            && saved.ca_file == draft.ca_file.trim()
+            && saved.ca_file
+                == if draft.engine == Engine::Oracle && draft.oracle_legacy {
+                    ""
+                } else {
+                    draft.ca_file.trim()
+                }
         {
             saved.credential_id.as_deref()
         } else {
@@ -101,8 +119,8 @@ impl ConnectionForm {
         }
         // Keep the display name only. A password typed for one server must
         // never be silently submitted to a different provider.
-        self.password.zeroize();
-        self.show_password = false;
+        self.clear_destination();
+        self.native_oracle_tls = TlsMode::VerifyFull;
         self.profile = Profile {
             engine,
             name: std::mem::take(&mut self.profile.name),
@@ -110,13 +128,57 @@ impl ConnectionForm {
             ..Default::default()
         };
         self.port = self.profile.port.to_string();
+        self.focus = true;
+    }
+
+    fn clear_destination(&mut self) {
+        self.password.zeroize();
+        self.show_password = false;
         self.available_databases = None;
         self.status = None;
-        self.focus = true;
+    }
+
+    fn oracle_options(&mut self, legacy: bool, sid: bool) {
+        if self.profile.oracle_legacy != legacy {
+            if legacy {
+                self.native_oracle_tls = self.profile.tls;
+                // An explicit check in this mode is required for a TCP login.
+                self.profile.tls = TlsMode::VerifyFull;
+            } else {
+                self.profile.tls = self.native_oracle_tls;
+            }
+            self.profile.oracle_legacy = legacy;
+            self.clear_destination();
+        }
+        if self.profile.oracle_sid != sid {
+            self.profile.oracle_sid = sid;
+            self.clear_destination();
+        }
+    }
+
+    pub fn set_oracle_client_dir(&mut self, dir: String) {
+        if self.profile.oracle_client_dir != dir {
+            self.profile.oracle_client_dir = dir;
+            self.clear_destination();
+        }
+    }
+
+    pub fn set_ca_file(&mut self, path: String) {
+        if self.profile.ca_file != path {
+            self.profile.ca_file = path;
+            if self.profile.engine == Engine::Oracle {
+                self.clear_destination();
+            }
+            self.status = None;
+            self.available_databases = None;
+        }
     }
 
     fn set_tls(&mut self, mode: TlsMode) {
         if mode != self.profile.tls {
+            if self.profile.engine == Engine::Oracle && !self.profile.oracle_legacy {
+                self.clear_destination();
+            }
             self.profile.tls = mode;
             self.available_databases = None;
             self.status = None;
@@ -137,11 +199,42 @@ impl ConnectionForm {
             p.show_all_databases = false;
             p.database = p.database.trim().to_owned();
             if p.database.is_empty() {
-                return Err("Informe o nome do serviço Oracle (Service Name).".into());
+                return Err(if p.oracle_sid {
+                    "Informe o SID da instância Oracle."
+                } else {
+                    "Informe o nome do serviço Oracle (Service Name)."
+                }
+                .into());
+            }
+            if p.oracle_legacy {
+                if p.tls != TlsMode::Disable {
+                    return Err("O driver legado exige TCP. Confirme a conexão sem TCPS ou selecione o driver nativo.".into());
+                }
+                p.ca_file.clear();
+                p.oracle_client_dir = p.oracle_client_dir.trim().to_owned();
+                if !p.oracle_client_dir.is_empty() {
+                    let dir = std::path::Path::new(&p.oracle_client_dir);
+                    // The worker checks the library and architecture. Opening
+                    // the directory here could block the UI on a mapped drive.
+                    if !dir.is_absolute()
+                        || p.oracle_client_dir.replace('/', "\\").starts_with(r"\\")
+                    {
+                        return Err("Use o caminho absoluto de uma pasta local confiável do Oracle Instant Client.".into());
+                    }
+                }
+            } else {
+                p.oracle_client_dir.clear();
             }
             if p.tls == TlsMode::Require {
                 return Err("Use TCPS com verificação de certificado e host.".into());
             }
+            if p.host.is_empty() || p.user.trim().is_empty() {
+                return Err("Informe o host e o usuário Oracle.".into());
+            }
+        } else {
+            p.oracle_sid = false;
+            p.oracle_legacy = false;
+            p.oracle_client_dir.clear();
         }
         if p.show_all_databases && p.database.trim().is_empty() {
             p.database = "postgres".into();
@@ -163,6 +256,139 @@ impl ConnectionForm {
         }
         p.credential_id = self.saved_reference().map(str::to_owned);
         Ok(p)
+    }
+
+    fn oracle_fields(&mut self, ui: &mut Ui, act: &mut Option<ConnectAction>) {
+        let mut legacy = self.profile.oracle_legacy;
+        let mut sid = self.profile.oracle_sid;
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.label(RichText::new("Driver Oracle").font(bold(13.)));
+                egui::ComboBox::from_id_salt("oracle-driver")
+                    .width(width)
+                    .selected_text(if legacy {
+                        "Legado · 10g e 11g"
+                    } else {
+                        "Nativo"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut legacy, false, "Nativo");
+                        ui.selectable_value(&mut legacy, true, "Legado · 10g e 11g");
+                    });
+            });
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                ui.label(RichText::new("Identificação do banco").font(bold(13.)));
+                egui::ComboBox::from_id_salt("oracle-destination")
+                    .width(width)
+                    .selected_text(if sid { "SID" } else { "Service Name" })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut sid, false, "Service Name");
+                        ui.selectable_value(&mut sid, true, "SID");
+                    });
+            });
+        });
+        self.oracle_options(legacy, sid);
+        if legacy {
+            let (dir, browse) = labeled_input(
+                ui,
+                "Pasta do Oracle Instant Client (opcional)",
+                TextEdit::singleline(&mut self.profile.oracle_client_dir)
+                    .hint_text("Em branco, usa oci.dll do PATH"),
+                Some((Icon::FolderOpen, "Selecionar pasta com oci.dll")),
+            );
+            if dir.changed() {
+                self.clear_destination();
+            }
+            if !self.profile.oracle_client_dir.trim().is_empty() {
+                dir.on_hover_text(&self.profile.oracle_client_dir);
+            }
+            if browse {
+                *act = Some(ConnectAction::PickOracleClient);
+            }
+            ui.colored_label(
+                palette(ui).muted,
+                "Instale o Instant Client Basic para Windows x64, de preferência 11.2. Use somente uma pasta local confiável.",
+            );
+            ui.horizontal_wrapped(|ui| {
+                let mut tcp = self.profile.tls == TlsMode::Disable;
+                if ui.checkbox(&mut tcp, "Conectar por TCP sem TCPS").changed() {
+                    self.set_tls(if tcp {
+                        TlsMode::Disable
+                    } else {
+                        TlsMode::VerifyFull
+                    });
+                    self.clear_destination();
+                }
+                ui.colored_label(
+                    palette(ui).warning,
+                    "Sem TLS. Use apenas em rede confiável.",
+                );
+            });
+        }
+    }
+
+    fn tls_fields(&mut self, ui: &mut Ui, act: &mut Option<ConnectAction>) {
+        let oracle = self.profile.engine == Engine::Oracle;
+        let mut tls = self.profile.tls;
+        ui.separator();
+        ui.label(
+            RichText::new(if oracle {
+                "Segurança da conexão (TCPS)"
+            } else {
+                "Segurança da conexão (TLS)"
+            })
+            .font(bold(15.)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            ui.radio_value(
+                &mut tls,
+                TlsMode::VerifyFull,
+                "Verificar certificado e host",
+            )
+            .on_hover_text("verify-full · Exige TLS e verifica a identidade do servidor.");
+            if !oracle {
+                ui.radio_value(&mut tls, TlsMode::Require, "Exigir criptografia")
+                    .on_hover_text("require · Exige TLS sem validar a CA ou o nome do servidor.");
+            }
+            ui.radio_value(&mut tls, TlsMode::Disable, "Desativado")
+                .on_hover_text("disable · Conecta sem TLS.");
+        });
+        self.set_tls(tls);
+        if self.profile.tls == TlsMode::VerifyFull {
+            let (resp, browse) = labeled_input(
+                ui,
+                "Certificado CA opcional",
+                TextEdit::singleline(&mut self.profile.ca_file).hint_text(if oracle {
+                    "Usar autoridades públicas do driver"
+                } else {
+                    "Usar certificados do sistema"
+                }),
+                Some((Icon::FolderOpen, "Selecionar arquivo PEM")),
+            );
+            if resp.changed() && oracle {
+                self.clear_destination();
+            }
+            if resp.changed() {
+                self.status = None;
+                self.available_databases = None;
+            }
+            if browse {
+                *act = Some(ConnectAction::PickCa);
+            }
+        } else if self.profile.tls == TlsMode::Require {
+            ui.colored_label(
+                palette(ui).warning,
+                "Tráfego criptografado. A identidade do servidor não será verificada.",
+            );
+        } else {
+            ui.colored_label(
+                palette(ui).warning,
+                "Tráfego sem criptografia. Use apenas em rede confiável.",
+            );
+        }
     }
 
     pub fn show(&mut self, ctx: &egui::Context, busy: bool) -> Option<ConnectAction> {
@@ -230,6 +456,9 @@ impl ConnectionForm {
                             if a.changed() {
                                 self.status = None;
                             }
+                            if oracle {
+                                self.oracle_fields(ui, &mut act);
+                            }
                             ui.horizontal(|ui| {
                                 let width = ui.available_width() - ui.spacing().item_spacing.x;
                                 let port_width = 96.;
@@ -257,9 +486,9 @@ impl ConnectionForm {
                                     ui.set_width(width);
                                     changed |= field(
                                         ui,
-                                        if oracle { "Serviço (Service Name)" } else { "Banco de dados" },
+                                        if oracle && self.profile.oracle_sid { "SID da instância" } else if oracle { "Serviço (Service Name)" } else { "Banco de dados" },
                                         &mut self.profile.database,
-                                        if oracle { "Ex. FREEPDB1" } else if self.profile.show_all_databases { "Padrão: postgres" } else { "Nome do banco" },
+                                        if oracle && self.profile.oracle_sid { "Ex. ORCL" } else if oracle { "Ex. FREEPDB1" } else if self.profile.show_all_databases { "Padrão: postgres" } else { "Nome do banco" },
                                     )
                                     .changed();
                                 });
@@ -308,6 +537,9 @@ impl ConnectionForm {
                                 }
                             }
                             }
+                            if oracle && changed {
+                                self.clear_destination();
+                            }
                             let saved = self.using_saved_password();
                             if saved {
                                 self.show_password = false;
@@ -345,40 +577,8 @@ impl ConnectionForm {
                             if toggle {
                                 self.show_password = !self.show_password;
                             }
-                            let mut tls = self.profile.tls;
-                            ui.separator();
-                            ui.label(RichText::new(if oracle { "Segurança da conexão (TCPS)" } else { "Segurança da conexão (TLS)" }).font(bold(15.)));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.radio_value(&mut tls, TlsMode::VerifyFull, "Verificar certificado e host")
-                                    .on_hover_text("verify-full · Exige TLS e verifica a identidade do servidor.");
-                                if !oracle { ui.radio_value(&mut tls, TlsMode::Require, "Exigir criptografia")
-                                    .on_hover_text("require · Exige TLS sem validar a CA ou o nome do servidor."); }
-                                ui.radio_value(&mut tls, TlsMode::Disable, "Desativado")
-                                    .on_hover_text("disable · Conecta sem TLS.");
-                            });
-                            self.set_tls(tls);
-                            if self.profile.tls == TlsMode::VerifyFull {
-                                let (resp, browse) = labeled_input(
-                                    ui,
-                                    "Certificado CA opcional",
-                                    TextEdit::singleline(&mut self.profile.ca_file)
-                                        .hint_text(if oracle { "Usar autoridades públicas do driver" } else { "Usar certificados do sistema" }),
-                                    Some((Icon::FolderOpen, "Selecionar arquivo PEM")),
-                                );
-                                changed |= resp.changed();
-                                if browse {
-                                    act = Some(ConnectAction::PickCa);
-                                }
-                            } else if self.profile.tls == TlsMode::Require {
-                                ui.colored_label(
-                                    p.warning,
-                                    "Tráfego criptografado. A identidade do servidor não será verificada.",
-                                );
-                            } else {
-                                ui.colored_label(
-                                    p.warning,
-                                    "Tráfego sem criptografia. Use apenas em rede confiável.",
-                                );
+                            if !oracle || !self.profile.oracle_legacy {
+                                self.tls_fields(ui, &mut act);
                             }
                             if changed {
                                 self.status = None;
@@ -400,7 +600,7 @@ impl ConnectionForm {
                             if cfg!(windows) && self.saved_profile.is_some() && !self.remember_password {
                                 ui.colored_label(p.muted,"Ao conectar, a senha salva será removida.");
                             } else if self.saved_profile.is_some() && self.saved_reference().is_none() && self.password.is_empty() {
-                                ui.colored_label(p.muted,"O destino ou o TLS mudou. Digite a senha para esta conexão.");
+                                ui.colored_label(p.muted,"Os dados de conexão mudaram. Digite a senha para este destino.");
                             }
                         });
                     });
@@ -558,6 +758,130 @@ mod tests {
         assert_eq!(oracle.engine, Engine::Oracle);
         assert!(!oracle.show_all_databases && oracle.credential_id.is_none());
         assert_eq!(oracle.tls, TlsMode::VerifyFull);
+    }
+
+    fn oracle_login() -> ConnectionForm {
+        ConnectionForm::new(
+            Profile {
+                engine: Engine::Oracle,
+                host: "db.example.invalid".into(),
+                port: 1521,
+                database: "ORCL".into(),
+                user: "app".into(),
+                credential_id: Some("native".into()),
+                ca_file: "internal.pem".into(),
+                ..Default::default()
+            },
+            true,
+        )
+    }
+
+    #[test]
+    fn switching_sid_and_driver_never_downgrades_or_forwards_a_secret() {
+        let mut form = oracle_login();
+        form.password = "typed".into();
+        form.oracle_options(false, true);
+        assert!(form.password.is_empty() && !form.using_saved_password());
+        let sid = form.validated().unwrap();
+        assert!(sid.oracle_sid && !sid.oracle_legacy);
+        assert_eq!(sid.tls, TlsMode::VerifyFull);
+        form.oracle_options(true, true);
+        assert!(form.validated().unwrap_err().contains("TCP"));
+        form.set_tls(TlsMode::Disable);
+        let legacy = form.validated().unwrap();
+        assert!(legacy.oracle_sid && legacy.oracle_legacy && legacy.ca_file.is_empty());
+        assert!(legacy.oracle_client_dir.is_empty() && legacy.credential_id.is_none());
+        form.password = "typed".into();
+        form.set_oracle_client_dir("relative".into());
+        assert!(form.password.is_empty());
+        assert!(form.validated().unwrap_err().contains("absoluto"));
+        form.set_oracle_client_dir(r"\\server\share".into());
+        assert!(form.validated().unwrap_err().contains("local"));
+        let dir = std::env::temp_dir().join("dbear-oci");
+        form.set_oracle_client_dir(format!("  {}  ", dir.display()));
+        assert_eq!(
+            form.validated().unwrap().oracle_client_dir,
+            dir.to_string_lossy()
+        );
+        form.oracle_options(false, false);
+        let restored = form.validated().unwrap();
+        assert!(restored.oracle_client_dir.is_empty());
+        assert_eq!(restored.tls, TlsMode::VerifyFull);
+        assert_eq!(restored.ca_file, "internal.pem");
+        assert_eq!(restored.credential_id.as_deref(), Some("native"));
+    }
+
+    #[test]
+    fn saved_legacy_client_binding_and_sid_are_reversible() {
+        let mut profile = oracle_login().validated().unwrap();
+        profile.oracle_legacy = true;
+        profile.oracle_sid = true;
+        profile.oracle_client_dir.clear();
+        profile.tls = TlsMode::Disable;
+        profile.ca_file.clear();
+        let mut form = ConnectionForm::new(profile, true);
+        assert!(form.using_saved_password());
+        form.set_oracle_client_dir(r"C:\Oracle\client".into());
+        assert!(!form.using_saved_password());
+        form.set_oracle_client_dir(String::new());
+        assert!(form.using_saved_password());
+        form.oracle_options(true, false);
+        assert!(!form.using_saved_password());
+        form.oracle_options(true, true);
+        assert!(form.using_saved_password());
+        form.oracle_options(false, true);
+        assert_eq!(form.validated().unwrap().tls, TlsMode::VerifyFull);
+        assert!(!form.using_saved_password());
+        form.profile.database.clear();
+        assert!(form.validated().unwrap_err().contains("SID"));
+    }
+
+    #[test]
+    fn small_window_keeps_oracle_legacy_controls_and_actions_reachable() {
+        use egui::{Pos2, RawInput, Rect, Shape};
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 550.));
+        let mut form = oracle_login();
+        form.oracle_options(true, true);
+        form.focus = false;
+        let mut render = || {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    form.show(ui.ctx(), false);
+                },
+            )
+        };
+        render().drop_without_applying_deltas();
+        let mut frame = render();
+        frame.textures_delta.clear();
+        let visible = |label: &str| {
+            frame.shapes.iter().any(|s| {
+                let Shape::Text(t) = &s.shape else {
+                    return false;
+                };
+                t.galley.text() == label
+                    && s.clip_rect
+                        .intersect(screen)
+                        .contains_rect(Rect::from_min_size(t.pos, t.galley.size()))
+            })
+        };
+        for label in [
+            "Driver Oracle",
+            "Legado · 10g e 11g",
+            "SID",
+            "Pasta do Oracle Instant Client (opcional)",
+            "Conectar por TCP sem TCPS",
+            "Testar",
+            "Conectar",
+        ] {
+            assert!(visible(label), "{label}");
+        }
+        assert!(!visible("Verificar certificado e host"));
     }
 
     #[test]

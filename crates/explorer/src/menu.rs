@@ -1,13 +1,13 @@
 //! Build the menu only while it is open. SQL is generated from the catalog
 //! identity of the clicked node, never from the active editor's connection.
-use super::{Design, Tree, quote};
+use super::{Design, Dialect, Tree, quote};
 use database::{Column, DbObject, Engine, ObjectKind as Kind};
 use egui::{Id, Key, Modifiers, Response, Ui};
 use theme::Icon;
 
 mod inspect;
 mod oracle;
-pub use inspect::ObjectSpec;
+pub use inspect::{ObjectIdentity, ObjectSpec};
 
 #[derive(Debug)]
 pub enum Action {
@@ -51,7 +51,7 @@ pub struct Change {
     pub target: String,
     pub new_name: Option<String>,
     pub database: bool,
-    engine: Engine,
+    dialect: Dialect,
     prefix: String,
     original: String,
 }
@@ -63,7 +63,10 @@ impl Change {
             if name.trim().is_empty() || name.contains('\0') {
                 return Err("Informe o novo nome.");
             }
-            if self.engine == Engine::Oracle {
+            if self.dialect.engine == Engine::Oracle {
+                if self.dialect.oracle_legacy && name.len() > 30 {
+                    return Err("Use até 30 bytes no identificador do Oracle 10g/11g.");
+                }
                 if name.len() > 128 || name.contains('"') {
                     return Err("Use até 128 bytes sem aspas duplas no identificador Oracle.");
                 }
@@ -75,7 +78,7 @@ impl Change {
             }
             sql.push_str(&quote(name));
         }
-        if self.engine == Engine::PostgreSql {
+        if self.dialect.engine == Engine::PostgreSql {
             sql.push(';');
         }
         Ok(sql)
@@ -235,11 +238,11 @@ impl Menu {
         drop_sql: String,
         database: bool,
     ) {
-        self.change_for(Engine::PostgreSql, name, target, rename, drop_sql, database);
+        self.change_for(Dialect::default(), name, target, rename, drop_sql, database);
     }
     fn change_for(
         &mut self,
-        engine: Engine,
+        dialect: Dialect,
         name: &str,
         target: &str,
         rename: Option<String>,
@@ -253,7 +256,7 @@ impl Menu {
                 "Renomear…",
                 "F2",
                 Action::Change(Change {
-                    engine,
+                    dialect,
                     object: None,
                     label: "Renomear",
                     target: target.into(),
@@ -269,7 +272,7 @@ impl Menu {
             "Excluir…",
             "Del",
             Action::Change(Change {
-                engine,
+                dialect,
                 object: None,
                 label: "Excluir",
                 target: target.into(),
@@ -810,7 +813,7 @@ fn column_menu(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
             "Renomear…",
             "F2",
             Action::Change(Change {
-                engine: Engine::PostgreSql,
+                dialect: Dialect::default(),
                 object: None,
                 label: "Renomear",
                 target: full,
@@ -1105,16 +1108,16 @@ impl Menu {
 }
 
 impl Target<'_> {
-    fn menu(self, engine: Engine) -> Menu {
-        match engine {
+    fn menu(self, dialect: Dialect) -> Menu {
+        match dialect.engine {
             Engine::PostgreSql => build(self),
-            Engine::Oracle => oracle::build(self),
+            Engine::Oracle => oracle::build(self, dialect),
         }
     }
 
-    fn show_menu(self, engine: Engine, ui: &mut Ui, action: &mut Option<Action>) {
-        self.menu(engine).show(ui, action);
-        if engine == Engine::Oracle {
+    fn show_menu(self, dialect: Dialect, ui: &mut Ui, action: &mut Option<Action>) {
+        self.menu(dialect).show(ui, action);
+        if dialect.engine == Engine::Oracle {
             return;
         }
         // Construct the inspector only when clicked. Building a menu is also
@@ -1150,7 +1153,7 @@ impl Target<'_> {
                     "Editar propriedades",
                 ))
                 .clicked()
-            && let Some(Action::Inspect { spec, .. }) = self.inspect_for(engine, None)
+            && let Some(Action::Inspect { spec, .. }) = self.inspect_for(dialect, None)
         {
             *action = Some(Action::Edit(spec));
             ui.close();
@@ -1186,12 +1189,12 @@ impl Tree {
                 }
             });
             if shortcut == Some("F4") {
-                requested = target.inspect_for(self.engine, Some("Propriedades"));
+                requested = target.inspect_for(self.dialect, Some("Propriedades"));
             } else if shortcut == Some("Open") {
-                requested = target.inspect_for(self.engine, None);
+                requested = target.inspect_for(self.dialect, None);
             } else if let Some(key) = shortcut
                 && let Some(entry) = target
-                    .menu(self.engine)
+                    .menu(self.dialect)
                     .0
                     .into_iter()
                     .find(|e| e.shortcut == key)
@@ -1201,11 +1204,11 @@ impl Tree {
             }
         }
         if resp.double_clicked() {
-            requested = target.inspect_for(self.engine, None);
+            requested = target.inspect_for(self.dialect, None);
         }
-        popup.show(|ui| target.show_menu(self.engine, ui, &mut requested));
+        popup.show(|ui| target.show_menu(self.dialect, ui, &mut requested));
         if let Some(action) = requested {
-            self.action = Some(target.route_for(self.engine, action));
+            self.action = Some(target.route_for(self.dialect, action));
         }
     }
 }

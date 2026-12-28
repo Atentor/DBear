@@ -1,5 +1,5 @@
 //! Build suggestions from the tab's in-memory catalog, only on editing or request.
-mod context;
+pub(super) mod context;
 
 use self::context::{Context, Source, Target};
 use crate::dialect;
@@ -41,7 +41,7 @@ pub(super) struct Completion {
     pub selected: usize,
 }
 
-fn relation(object: &DbObject) -> bool {
+pub(super) fn relation(object: &DbObject) -> bool {
     matches!(
         object.kind,
         ObjectKind::Table
@@ -99,6 +99,7 @@ fn next_alias(engine: Engine, sources: &[Source]) -> String {
 
 struct Matches<'a> {
     engine: Engine,
+    oracle_legacy: bool,
     default_schema: &'a str,
     prefix: String,
     items: Vec<(u8, Item)>,
@@ -361,7 +362,13 @@ impl Matches<'_> {
             dialect::keywords(self.engine)
         };
         for &word in words {
-            if ctx.prefix.eq_ignore_ascii_case(word) {
+            if ctx.prefix.eq_ignore_ascii_case(word)
+                || (self.oracle_legacy
+                    && (matches!(
+                        word,
+                        "OFFSET" | "IDENTITY" | "LATERAL" | "EDITIONABLE" | "NONEDITIONABLE"
+                    ) || (ctx.target == Target::Alias && word == "FETCH")))
+            {
                 continue;
             }
             let rank = match word {
@@ -380,7 +387,11 @@ impl Matches<'_> {
             return;
         }
         let engine = self.engine;
+        let legacy = self.oracle_legacy;
         let add_builtin = |func: &str| {
+            if legacy && (func.starts_with("JSON") || func == "VECTOR") {
+                return;
+            }
             self.add(func, 3, || Item {
                 insert: sql(func),
                 detail: "Função".into(),
@@ -404,6 +415,7 @@ impl Completion {
     ) -> Option<Self> {
         Self::suggest_for(
             catalog.map_or(Engine::default(), |c| c.engine),
+            catalog.is_some_and(|c| c.oracle_legacy),
             text,
             cursor,
             catalog,
@@ -413,6 +425,7 @@ impl Completion {
 
     pub fn suggest_for(
         engine: Engine,
+        oracle_legacy: bool,
         text: &str,
         cursor: usize,
         catalog: Option<&Catalog>,
@@ -441,6 +454,7 @@ impl Completion {
         let default_schema = catalog.map_or("", |c| c.default_schema.as_str());
         let mut matches = Matches {
             engine,
+            oracle_legacy: engine == Engine::Oracle && oracle_legacy,
             default_schema: if default_schema.is_empty() && engine == Engine::PostgreSql {
                 "public"
             } else {

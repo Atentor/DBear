@@ -59,13 +59,14 @@ pub(super) fn child_kind(page: &str, parent: Option<&DbObject>) -> Option<&'stat
 }
 
 fn inspect(
+    dialect: Dialect,
     menu: &mut Menu,
     target: Target<'_>,
     page: &'static str,
     title: &'static str,
     icon: Icon,
 ) {
-    if let Some(action) = target.inspect_for(Engine::Oracle, Some(page)) {
+    if let Some(action) = target.inspect_for(dialect, Some(page)) {
         menu.add(icon, title, if page == "Geral" { "F4" } else { "" }, action);
     }
 }
@@ -111,14 +112,31 @@ fn database_tools(menu: &mut Menu) {
     }
 }
 
-fn relation_scripts(menu: &mut Menu, schema: &str, obj: &DbObject) {
+// Repeat the visible projection outside legacy ROWNUM paging. This keeps
+// the helper column out of the grid and out of generated SQL exports.
+fn data_select(schema: &str, obj: &DbObject, legacy: bool) -> String {
+    let projection = if legacy && !obj.columns.is_empty() {
+        obj.columns
+            .iter()
+            .map(|c| quote(&c.name))
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        "*".into()
+    };
+    inspect::select_relation(schema, obj, &projection)
+}
+
+fn relation_scripts(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject) {
     let table = qualified(schema, &obj.name);
-    let sql = inspect::select(schema, obj, "*");
+    let sql = data_select(schema, obj, dialect.oracle_legacy);
     let mut scripts = Menu::default();
     scripts.script(
         Icon::Code,
         "SELECT",
-        Engine::Oracle.page_sql(&sql, 200, 0),
+        dialect
+            .engine
+            .page_sql_for(&sql, 200, 0, dialect.oracle_legacy),
         false,
     );
     scripts.script(
@@ -173,21 +191,35 @@ fn relation_scripts(menu: &mut Menu, schema: &str, obj: &DbObject) {
     menu.sub(Icon::Code, "Gerar SQL", scripts);
 }
 
-fn object(menu: &mut Menu, schema: &str, obj: &DbObject) {
+fn object(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject) {
     let q = qualified(schema, &obj.name);
     let target = Target::Object(schema, obj);
     let kind = object_kind(obj);
     let mut tools = Menu::default();
     if readable(obj.kind) {
-        inspect(menu, target, "Dados", "Visualizar 200 linhas", Icon::Rows3);
-        inspect(menu, target, "Colunas", "Ver colunas", Icon::Columns2);
+        inspect(
+            dialect,
+            menu,
+            target,
+            "Dados",
+            "Visualizar 200 linhas",
+            Icon::Rows3,
+        );
+        inspect(
+            dialect,
+            menu,
+            target,
+            "Colunas",
+            "Ver colunas",
+            Icon::Columns2,
+        );
         menu.query(
             Icon::Hash,
             "Contar linhas",
             format!(r#"SELECT COUNT(*) AS "Total" FROM {q}"#),
         );
         menu.create(Group::table("", schema, obj), children(Some(obj)));
-        relation_scripts(menu, schema, obj);
+        relation_scripts(dialect, menu, schema, obj);
         if obj.kind == Kind::Table {
             menu.add(
                 Icon::Pencil,
@@ -283,11 +315,18 @@ fn object(menu: &mut Menu, schema: &str, obj: &DbObject) {
                     false,
                 );
             }
-            inspect(menu, target, "Erros", "Erros de compilação", Icon::FileText);
+            inspect(
+                dialect,
+                menu,
+                target,
+                "Erros",
+                "Erros de compilação",
+                Icon::FileText,
+            );
         }
         _ => {}
     }
-    if let Some(Action::Inspect { spec, .. }) = target.inspect_for(Engine::Oracle, Some("DDL")) {
+    if let Some(Action::Inspect { spec, .. }) = target.inspect_for(dialect, Some("DDL")) {
         if spec.replaceable_definition() {
             menu.add(
                 Icon::Pencil,
@@ -313,7 +352,7 @@ fn object(menu: &mut Menu, schema: &str, obj: &DbObject) {
         let rename = matches!(obj.kind, Kind::Table | Kind::Index | Kind::Trigger)
             .then(|| format!("ALTER {kind} {q} RENAME TO "));
         menu.change_for(
-            Engine::Oracle,
+            dialect,
             &obj.name,
             &q,
             rename,
@@ -323,13 +362,21 @@ fn object(menu: &mut Menu, schema: &str, obj: &DbObject) {
     }
 }
 
-fn column(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
+fn column(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
     let q = qualified(schema, &obj.name);
     let name = quote(&col.name);
     let full = format!("{q}.{name}");
     let target = Target::Column(schema, obj, col);
-    inspect(menu, target, "Dados", "Visualizar valores", Icon::Rows3);
     inspect(
+        dialect,
+        menu,
+        target,
+        "Dados",
+        "Visualizar valores",
+        Icon::Rows3,
+    );
+    inspect(
+        dialect,
         menu,
         target,
         "DDL",
@@ -343,7 +390,12 @@ fn column(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
         menu.query(
             Icon::List,
             "Valores distintos",
-            format!("SELECT DISTINCT {name} FROM {q} ORDER BY 1 FETCH FIRST 200 ROWS ONLY"),
+            dialect.engine.page_sql_for(
+                &format!("SELECT DISTINCT {name} FROM {q} ORDER BY 1"),
+                200,
+                0,
+                dialect.oracle_legacy,
+            ),
         );
     }
     if obj.kind == Kind::Table {
@@ -378,7 +430,7 @@ fn column(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
     );
     if obj.kind == Kind::Table {
         menu.change_for(
-            Engine::Oracle,
+            dialect,
             &col.name,
             &full,
             Some(format!("ALTER TABLE {q} RENAME COLUMN {name} TO ")),
@@ -388,7 +440,7 @@ fn column(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
     }
 }
 
-fn item(menu: &mut Menu, group: Group<'_>, name: &str) {
+fn item(dialect: Dialect, menu: &mut Menu, group: Group<'_>, name: &str) {
     if matches!(group.label, "Sessões" | "Bloqueios") {
         menu.add(
             Icon::Users,
@@ -466,6 +518,7 @@ fn item(menu: &mut Menu, group: Group<'_>, name: &str) {
         _ => return,
     };
     inspect(
+        dialect,
         menu,
         Target::Item(group, name),
         "DDL",
@@ -473,7 +526,7 @@ fn item(menu: &mut Menu, group: Group<'_>, name: &str) {
         Icon::FileCode,
     );
     menu.change_for(
-        Engine::Oracle,
+        dialect,
         name,
         &format!("{table} · {id}"),
         Some(rename),
@@ -482,11 +535,18 @@ fn item(menu: &mut Menu, group: Group<'_>, name: &str) {
     );
 }
 
-pub(super) fn build(target: Target<'_>) -> Menu {
+pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
     let mut menu = Menu::default();
     menu.script(Icon::SquareTerminal, "Nova consulta SQL", "", false);
     if !matches!(target, Target::Folder(_)) {
-        inspect(&mut menu, target, "Geral", "Propriedades", Icon::Info);
+        inspect(
+            dialect,
+            &mut menu,
+            target,
+            "Geral",
+            "Propriedades",
+            Icon::Info,
+        );
     }
     match target {
         Target::Database(name) => {
@@ -516,6 +576,7 @@ pub(super) fn build(target: Target<'_>) -> Menu {
                 );
             }
             inspect(
+                dialect,
                 &mut menu,
                 target,
                 "Objetos",
@@ -524,11 +585,11 @@ pub(super) fn build(target: Target<'_>) -> Menu {
             );
             menu.common(schema, Some(&quote(schema)), None);
         }
-        Target::Object(schema, obj) => object(&mut menu, schema, obj),
-        Target::Column(schema, obj, col) => column(&mut menu, schema, obj, col),
-        Target::Item(group, name) => item(&mut menu, group, name),
+        Target::Object(schema, obj) => object(dialect, &mut menu, schema, obj),
+        Target::Column(schema, obj, col) => column(dialect, &mut menu, schema, obj, col),
+        Target::Item(group, name) => item(dialect, &mut menu, group, name),
         Target::Folder(group) => {
-            if matches!(group.label, "Administrar" | "Serviços") {
+            if matches!(group.label, "Administrar" | "Serviços e instâncias") {
                 database_tools(&mut menu);
             } else if group.label == "Sessões" {
                 menu.add(
@@ -545,7 +606,14 @@ pub(super) fn build(target: Target<'_>) -> Menu {
                 menu.add(Icon::Plus, "Criar…", "", Action::Design(Box::new(design)));
             }
             if group.parent.is_some() {
-                inspect(&mut menu, target, "Geral", "Listar detalhes", Icon::List);
+                inspect(
+                    dialect,
+                    &mut menu,
+                    target,
+                    "Geral",
+                    "Listar detalhes",
+                    Icon::List,
+                );
             }
             menu.common(group.label, None, None);
         }

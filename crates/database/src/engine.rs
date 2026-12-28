@@ -70,8 +70,52 @@ impl Engine {
 
     /// Only for generated ordered SELECTs. Never rewrite arbitrary user SQL.
     pub fn page_sql(self, base: &str, limit: usize, offset: usize) -> String {
+        self.page_sql_for(base, limit, offset, false)
+    }
+
+    pub fn page_sql_for(
+        self,
+        base: &str,
+        limit: usize,
+        offset: usize,
+        oracle_legacy: bool,
+    ) -> String {
         match self {
             Self::PostgreSql => format!("{base}\nLIMIT {limit} OFFSET {offset};"),
+            Self::Oracle if oracle_legacy => {
+                if offset == 0 {
+                    return format!("SELECT * FROM (\n{base}\n) WHERE ROWNUM <= {limit}");
+                }
+                // The explorer projects the physical columns explicitly so that
+                // the row number is never part of the returned data.
+                let columns = base
+                    .strip_prefix("SELECT ")
+                    .and_then(|s| {
+                        let mut pos = 0;
+                        for (kind, part) in crate::oracle_sql::tokens(s) {
+                            if kind == crate::oracle_sql::Kind::Word
+                                && part.eq_ignore_ascii_case("FROM")
+                            {
+                                return Some(s[..pos].trim_end());
+                            }
+                            pos += part.len();
+                        }
+                        None
+                    })
+                    .unwrap_or("*");
+                let mut index = 0u32;
+                let alias = loop {
+                    let candidate = format!("DBEAR_ROW_{index}");
+                    if !columns.contains(&candidate) {
+                        break candidate;
+                    }
+                    index += 1;
+                };
+                let end = offset.saturating_add(limit);
+                format!(
+                    "SELECT {columns} FROM (\nSELECT d.*, ROWNUM {alias} FROM (\n{base}\n) d WHERE ROWNUM <= {end}\n) WHERE {alias} > {offset} ORDER BY {alias}"
+                )
+            }
             Self::Oracle => format!("{base}\nOFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"),
         }
     }

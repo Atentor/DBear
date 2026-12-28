@@ -1,11 +1,13 @@
 //! Instance-local monitoring. Never run another session's SQL to display a plan.
+use crate::dictionary::Row;
 use database::{
     Catalog, Command, Event, OracleSession, SessionAction, SessionActivity, SessionTarget,
 };
-use oracledb::{Connection, Row};
+use oracledb::Connection;
 
-const STALE: &str = "A sessão ou a consulta mudou. Atualize o monitor antes de repetir a operação.";
-const LIST: &str = r#"
+pub(crate) const STALE: &str =
+    "A sessão ou a consulta mudou. Atualize o monitor antes de repetir a operação.";
+pub(crate) const LIST: &str = r#"
 SELECT s.sid, s.serial#, TO_NUMBER(SYS_CONTEXT('USERENV','INSTANCE')),
        s.username, s.service_name, COALESCE(s.module,s.program), s.status, s.type,
        s.machine, s.port, TO_CHAR(s.logon_time,'YYYY-MM-DD HH24:MI:SS'),
@@ -21,10 +23,11 @@ WHERE s.type = 'USER' AND s.username IS NOT NULL
   AND s.con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))
 ORDER BY 18, s.status, s.sid"#;
 
-fn activity(r: Row) -> Result<SessionActivity, oracledb::Error> {
+pub(crate) fn activity(r: Row, legacy: bool) -> crate::Result<SessionActivity> {
     let state: String = r.get(6)?;
     Ok(SessionActivity {
         oracle: Some(OracleSession {
+            legacy,
             serial: r.get(1)?,
             instance: r.get(2)?,
             sql_id: r.get(14)?,
@@ -57,7 +60,8 @@ fn activity(r: Row) -> Result<SessionActivity, oracledb::Error> {
 
 fn list(conn: &Connection) -> Result<Vec<SessionActivity>, String> {
     conn.query(LIST, &[])
-        .and_then(|rows| rows.map(|row| activity(row?)).collect())
+        .map_err(crate::Failure::from)
+        .and_then(|rows| rows.map(|r| activity(Row::Native(r?), false)).collect())
         .map_err(|e| format!("Não foi possível consultar V$SESSION e V$SQL nesta instância. {e}"))
 }
 
@@ -80,7 +84,7 @@ pub(super) fn sections(conn: &Connection, catalog: &mut Catalog) {
     }
 }
 
-fn control_sql(
+pub(crate) fn control_sql(
     sid: i32,
     serial: i32,
     action: SessionAction,
@@ -161,6 +165,7 @@ pub(super) fn cancel(
         .map_err(|e| e.to_string())?;
     let target = SessionTarget {
         oracle: Some(OracleSession {
+            legacy: false,
             instance,
             serial,
             sql_id: r.get(0).map_err(|e| e.to_string())?,

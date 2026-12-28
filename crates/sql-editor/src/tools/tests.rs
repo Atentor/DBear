@@ -43,6 +43,42 @@ fn setup(sql: &str) -> (Context, SqlEditor) {
 }
 
 #[test]
+fn restored_selection_survives_an_unfocused_frame_and_edits_the_expected_text() {
+    let ctx = crate::test_context();
+    let mut editor = SqlEditor::new("select '🍉';\nselect ação");
+    let start = editor.text.chars().count() - 4;
+    editor.restore_selection([usize::MAX, start]);
+    assert_eq!(editor.selection_indices(), [start + 4, start]);
+    assert_eq!(editor.current_sql(), "ação");
+    frame(&ctx, &mut editor, vec![]);
+    assert!(!editor.has_focus(&ctx));
+    let state = TextEditState::load(&ctx, editor.id).unwrap();
+    assert_eq!(state.cursor.char_range(), Some(editor.selection));
+    frame(&ctx, &mut editor, vec![]);
+    editor.request_focus();
+    frame(&ctx, &mut editor, vec![]);
+    assert_eq!(editor.cursor(), (2, 8));
+    assert_eq!(editor.selection_indices(), [start + 4, start]);
+    frame(&ctx, &mut editor, vec![Event::Paste("1".into())]);
+    assert_eq!(editor.text, "select '🍉';\nselect 1");
+    assert_eq!(editor.selection_indices(), [start + 1; 2]);
+}
+
+#[test]
+fn restored_caret_scrolls_into_view_on_first_display() {
+    let ctx = crate::test_context();
+    let mut editor = SqlEditor::new(format!("{}select 2;", "select 1;\n".repeat(30)));
+    editor.restore_selection([usize::MAX; 2]);
+    editor.request_focus();
+    frame(&ctx, &mut editor, vec![]);
+    let shapes = frame(&ctx, &mut editor, vec![]);
+    assert_eq!(editor.cursor(), (31, 10));
+    assert_eq!(editor.current_sql(), "select 2;");
+    assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text() == "31" && s.clip_rect.contains(t.pos))));
+}
+
+#[test]
 fn find_navigates_and_reveals_matches_offscreen() {
     let sql = format!("select 'área';\n{}select 'ÁREA';", "select 2;\n".repeat(30));
     let (ctx, mut ed) = setup(&sql);

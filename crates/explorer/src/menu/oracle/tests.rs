@@ -1,6 +1,15 @@
 use super::*;
 use database::{Catalog, Schema};
 
+const MODERN: Dialect = Dialect {
+    engine: Engine::Oracle,
+    oracle_legacy: false,
+};
+const LEGACY: Dialect = Dialect {
+    engine: Engine::Oracle,
+    oracle_legacy: true,
+};
+
 fn actions(menu: Menu) -> Vec<Action> {
     let mut result = vec![];
     for entry in menu.0 {
@@ -37,8 +46,108 @@ fn table() -> DbObject {
 }
 
 #[test]
+fn legacy_pages_and_context_menus_match_the_connected_catalog() {
+    let mut object = table();
+    let mut extra = object.columns[0].clone();
+    extra.name = "DBEAR_ROW_0".into();
+    extra.primary_key = false;
+    object.columns.push(extra);
+    let mut catalog = Catalog {
+        engine: Engine::Oracle,
+        oracle_legacy: true,
+        schemas: vec![Schema {
+            name: "Owner".into(),
+            objects: vec![object.clone()],
+        }],
+        ..Default::default()
+    };
+    let mut spec = ObjectSpec::relation(&catalog, 99).unwrap();
+    assert!(spec.oracle_legacy());
+    let sql = spec.data_sql(Some((201, 200)));
+    assert!(
+        sql.starts_with(r#"SELECT "Id", "DBEAR_ROW_0" FROM ("#),
+        "{sql}"
+    );
+    assert!(
+        sql.contains("ROWNUM") && sql.contains("401") && !sql.contains("FETCH"),
+        "{sql}"
+    );
+    assert!(sql.contains(r#"ORDER BY "Id""#));
+    let Action::Change(mut rename) = spec.change(&catalog, true).unwrap() else {
+        panic!()
+    };
+    rename.new_name = Some("é".repeat(15));
+    assert!(rename.sql().is_ok());
+    rename.new_name = Some("é".repeat(16));
+    assert!(rename.sql().is_err());
+    let check = |sql: &str| {
+        let upper = sql.to_ascii_uppercase();
+        for unsupported in [
+            "OFFSET ",
+            "FETCH FIRST",
+            "FETCH NEXT",
+            "ORACLE_MAINTAINED",
+            "CON_NAME",
+            "IDENTITY_COLUMN",
+            "SEARCH_CONDITION_VC",
+            "VISIBILITY",
+            "SUBPROGRAM_ID",
+            "DEFAULTED",
+            "AUTHID",
+        ] {
+            assert!(!upper.contains(unsupported), "{unsupported} in {sql}");
+        }
+    };
+    let inspect = |target: Target<'_>| {
+        for action in actions(target.menu(LEGACY)) {
+            match target.route_for(LEGACY, action) {
+                Action::Query { sql, .. }
+                | Action::Editor { sql, .. }
+                | Action::Maintenance { sql, .. } => check(&sql),
+                Action::Inspect { spec, .. } | Action::Edit(spec) => {
+                    assert!(spec.oracle_legacy());
+                    for (_, sql) in &spec.sections {
+                        check(sql);
+                    }
+                    if spec.data.is_some() {
+                        check(&spec.data_sql(Some((10, 20))));
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+    inspect(Target::Database("XE"));
+    inspect(Target::Schema("Owner"));
+    inspect(Target::Column("Owner", &object, &object.columns[0]));
+    for label in [
+        "Restrições",
+        "Índices",
+        "Chaves estrangeiras",
+        "Procedimentos",
+    ] {
+        inspect(Target::Item(Group::table(label, "Owner", &object), "TEST"));
+    }
+    for kind in [
+        Kind::Table,
+        Kind::View,
+        Kind::MaterializedView,
+        Kind::Index,
+        Kind::Procedure,
+        Kind::Package,
+        Kind::PackageBody,
+    ] {
+        object.kind = kind;
+        inspect(Target::Object("Owner", &object));
+    }
+    catalog.oracle_legacy = false;
+    assert!(spec.refresh(&catalog));
+    assert!(spec.data_sql(Some((201, 200))).contains("FETCH NEXT"));
+}
+
+#[test]
 fn oracle_database_menu_does_not_offer_postgres_tools() {
-    let actions = actions(build(Target::Database("FREEPDB1")));
+    let actions = actions(build(Target::Database("FREEPDB1"), MODERN));
     assert!(actions.iter().any(|a| matches!(a, Action::Sessions(None))));
     assert!(actions.iter().any(|a| matches!(a, Action::Backup)));
     assert!(actions.iter().any(|a| matches!(a, Action::Restore)));
@@ -49,7 +158,7 @@ fn oracle_database_menu_does_not_offer_postgres_tools() {
             }
             Action::Query { sql, .. } => assert!(!sql.contains("pg_") && !sql.ends_with(';')),
             Action::Inspect { spec, .. } => {
-                assert_eq!(spec.engine, Engine::Oracle);
+                assert_eq!(spec.engine(), Engine::Oracle);
                 assert!(
                     spec.sections
                         .iter()
@@ -128,13 +237,13 @@ fn oracle_objects_do_not_inherit_postgres_scripts_or_create_options() {
     ] {
         obj.kind = kind;
         let target = Target::Object("APP", &obj);
-        let Some(Action::Inspect { spec, .. }) = target.inspect_for(Engine::Oracle, None) else {
+        let Some(Action::Inspect { spec, .. }) = target.inspect_for(MODERN, None) else {
             panic!()
         };
         assert!(spec.sections.iter().any(|(name, _)| *name == "DDL"));
         let mut dropped = false;
-        for action in actions(target.menu(Engine::Oracle)) {
-            match target.route_for(Engine::Oracle, action) {
+        for action in actions(target.menu(MODERN)) {
+            match target.route_for(MODERN, action) {
                 Action::Maintenance { object, sql, .. } => {
                     assert!(object.unwrap().same_object(&spec));
                     assert!(!sql.contains("VACUUM") && !sql.contains("REINDEX"));

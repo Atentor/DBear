@@ -1,4 +1,4 @@
-mod compile;
+pub(crate) mod compile;
 use super::{Operation, Result, grid, values};
 use database::{
     Event, GridCursor, MAX_ROWS, QueryResult, ResultSet, oracle_sql::checked_statements,

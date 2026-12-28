@@ -448,6 +448,7 @@ impl App {
             let live = conn.live.as_ref();
             let empty = Catalog {
                 engine: profile.engine,
+                oracle_legacy: profile.oracle_legacy,
                 ..Default::default()
             };
             let catalog = live.map_or(&empty, |l| &l.catalog);

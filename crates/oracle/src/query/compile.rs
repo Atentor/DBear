@@ -16,7 +16,7 @@ fn identifier((kind, raw): (Kind, &str)) -> Option<String> {
     }
 }
 
-fn unit(sql: &str) -> Option<(Option<String>, String, String)> {
+pub(crate) fn unit(sql: &str) -> Option<(Option<String>, String, String)> {
     let mut t = tokens(sql)
         .filter(|(kind, _)| !matches!(kind, Kind::Space | Kind::Comment))
         .peekable();

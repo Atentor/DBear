@@ -980,6 +980,22 @@ impl eframe::App for Smoke {
             }
             136 if self.check_vault => {
                 assert!(self.app.connections[0].live.is_some());
+                // A restored draft must stay offline even with a working vault entry.
+                let dir = tempfile::tempdir().unwrap();
+                let file = settings::WorkspaceFile::at(dir.path().join("workspace.dat"));
+                self.app
+                    .resume_workspace(model::recovery::Workspace::open(file.clone()));
+                self.app.new_tab(None, String::new(), Some(0));
+                self.app.tab_mut().unwrap().editor.text = "SELECT 136;".into();
+                self.app.flush_workspace().unwrap();
+                let saved = model::recovery::Workspace::open(file).unwrap();
+                assert_eq!(saved.layout().size, self.app.layout.size);
+                self.app = test_app(&ctx);
+                self.app.resume_workspace(Ok(saved));
+                let draft = self.app.tab().unwrap();
+                assert_eq!(draft.editor.text, "SELECT 136;");
+                assert!(draft.dirty() && draft.connection == Some(0));
+                assert!(self.app.connections[0].connecting.is_none() && self.app.dialog.is_none());
                 self.app = test_app(&ctx);
                 assert_eq!(self.app.selected, Some(0));
                 assert!(self.app.connections[0].connecting.is_none());
@@ -1141,7 +1157,9 @@ impl eframe::App for Smoke {
     }
 }
 fn main() -> eframe::Result {
-    if env::var("DBEAR_TEST_ORACLE").as_deref() == Ok("1") {
+    if env::var("DBEAR_TEST_ORACLE").as_deref() == Ok("1")
+        || env::var_os("DBEAR_TEST_OCI").is_some()
+    {
         return oracle::run();
     }
     assert_eq!(

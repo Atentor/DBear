@@ -6,6 +6,14 @@ O DBear incorpora [rust-oracledb](https://github.com/oracle/rust-oracledb) sob a
 
 Copyright (c) 2026, Oracle and/or its affiliates.
 
+## Conectividade OCI opcional
+
+Para o modo Oracle legado, o DBear incorpora [rust-oracle](https://github.com/kubo/rust-oracle), [odpic-sys](https://github.com/kubo/odpic-sys) e [ODPI-C](https://github.com/oracle/odpi) sob a [Universal Permissive License, versão 1.0](https://oss.oracle.com/licenses/upl). O usuário obtém o Oracle Instant Client separadamente.
+
+Copyright (c) 2017-2023 Kubo Takehiro <kubo@jiubao.org>. All rights reserved.
+
+Copyright (c) 2016, 2024, Oracle and/or its affiliates.
+
 ## JetBrains Mono
 
 O DBear incorpora [JetBrains Mono NL Light 2.304](https://github.com/JetBrains/JetBrainsMono/blob/v2.304/fonts/ttf/JetBrainsMonoNL-Light.ttf)

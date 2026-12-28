@@ -1,18 +1,122 @@
-use database::ResultSet;
+use database::{Catalog, ObjectKind, ResultSet};
 use egui::{
     Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2,
     text::{LayoutJob, TextWrapping},
     vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use theme::{Icon, bold};
 use ui::{glyph, palette, tool};
 
-pub(crate) fn query_for(engine: database::Engine, oid: u32) -> String {
-    match engine {
+pub(crate) fn query_for(spec: &explorer::ObjectSpec) -> String {
+    let oid = spec.diagram.expect("relation with a diagram");
+    match spec.engine() {
         database::Engine::PostgreSql => query(oid),
+        database::Engine::Oracle if spec.oracle_legacy() => legacy_query(oid),
         database::Engine::Oracle => oracle_query(oid),
     }
+}
+
+// 10g/11g expand repeated joins to the dictionary views very aggressively.
+// Fetch only the links and reuse the relation metadata already in the catalog.
+fn legacy_query(oid: u32) -> String {
+    format!(
+        r#"WITH root_object AS (
+    SELECT /*+ materialize */ owner, object_name FROM sys.all_objects WHERE object_id = {oid}
+), edges AS (
+    SELECT /*+ materialize */ f.owner, f.table_name, f.constraint_name, p.owner AS other_owner, p.table_name AS other_table, p.constraint_name AS other_key
+    FROM sys.all_constraints f JOIN sys.all_constraints p ON p.owner = f.r_owner AND p.constraint_name = f.r_constraint_name
+    CROSS JOIN root_object r
+    WHERE f.constraint_type = 'R' AND ((f.owner = r.owner AND f.table_name = r.object_name)
+          OR (p.owner = r.owner AND p.table_name = r.object_name))
+), fields AS (
+    SELECT /*+ materialize */ k.owner, k.constraint_name, k.column_name, k.position
+    FROM sys.all_cons_columns k
+    WHERE (k.owner, k.constraint_name) IN (SELECT owner, constraint_name FROM edges UNION SELECT other_owner, other_key FROM edges)
+)
+SELECT e.owner, e.table_name, sc.column_name AS source_column, e.other_owner, e.other_table, dc.column_name AS target_column, e.constraint_name
+FROM edges e
+JOIN fields sc ON sc.owner = e.owner AND sc.constraint_name = e.constraint_name
+JOIN fields dc ON dc.owner = e.other_owner AND dc.constraint_name = e.other_key AND dc.position = sc.position
+ORDER BY e.owner, e.table_name, e.constraint_name, sc.position"#
+    )
+}
+
+pub(crate) fn legacy_rows(edges: &ResultSet, catalog: &Catalog, root: u32) -> ResultSet {
+    let mut related = HashSet::new();
+    let mut links = HashMap::new();
+    for row in &edges.rows {
+        let [
+            Some(owner),
+            Some(table),
+            Some(column),
+            Some(other),
+            Some(target),
+            Some(field),
+            Some(fk),
+        ] = row.as_slice()
+        else {
+            continue;
+        };
+        let source = (owner, table);
+        let destination = (other, target);
+        related.extend([source, destination]);
+        links
+            .entry((source, column))
+            .or_insert_with(Vec::new)
+            .push((destination, field, fk));
+    }
+    let mut relations = Vec::new();
+    let mut ids = HashMap::new();
+    for schema in &catalog.schemas {
+        for object in &schema.objects {
+            let key = (&schema.name, &object.name);
+            if object.oid == root || (object.kind == ObjectKind::Table && related.contains(&key)) {
+                relations.push((key, object));
+                ids.insert(key, object.oid.to_string());
+            }
+        }
+    }
+    relations.sort_by_key(|(_, obj)| obj.oid != root);
+    let mut set = ResultSet::default();
+    for (key, object) in relations {
+        let row = || {
+            vec![
+                Some(object.oid.to_string()),
+                Some(key.0.clone()),
+                Some(key.1.clone()),
+            ]
+        };
+        if object.columns.is_empty() {
+            let mut empty = row();
+            empty.resize(10, None);
+            set.rows.push(empty);
+        }
+        for column in &object.columns {
+            let mut values = row();
+            values.extend([
+                Some(column.name.clone()),
+                Some(column.name.clone()),
+                Some(column.data_type.clone()),
+                Some(if column.primary_key { "t" } else { "f" }.into()),
+            ]);
+            if let Some(targets) = links.get(&(key, &column.name)) {
+                for &(destination, field, fk) in targets {
+                    let mut linked = values.clone();
+                    linked.extend([
+                        ids.get(&destination).cloned(),
+                        Some(field.clone()),
+                        Some(fk.clone()),
+                    ]);
+                    set.rows.push(linked);
+                }
+            } else {
+                values.resize(10, None);
+                set.rows.push(values);
+            }
+        }
+    }
+    set
 }
 
 // Keep the graph renderer independent of the dictionary. Oracle foreign keys

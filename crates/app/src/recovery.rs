@@ -1,0 +1,379 @@
+//! Durable workspace state. The snapshot contains no executable requests, live
+//! sessions, query results, history, credentials, or pending database changes.
+use super::{App, Id, ObjectState, Profile, same_target};
+use crate::object::ObjectBookmark;
+use serde::{Deserialize, Serialize};
+use settings::WorkspaceFile;
+use std::{
+    collections::HashSet,
+    io,
+    path::PathBuf,
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+const VERSION: u32 = 1;
+const INTERVAL: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+#[path = "recovery_tests.rs"]
+mod tests;
+
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct LayoutState {
+    pub size: [f32; 2],
+    pub maximized: bool,
+    pub explorer_width: f32,
+    pub results_height: Option<f32>,
+}
+
+impl Default for LayoutState {
+    fn default() -> Self {
+        Self {
+            size: [1280., 820.],
+            maximized: true,
+            explorer_width: 328.,
+            results_height: None,
+        }
+    }
+}
+
+impl LayoutState {
+    pub fn update_window(&mut self, viewport: &egui::ViewportInfo) {
+        if viewport.minimized == Some(true) || viewport.fullscreen == Some(true) {
+            return;
+        }
+        if let Some(maximized) = viewport.maximized {
+            self.maximized = maximized;
+            if !maximized
+                && let Some(rect) = viewport.inner_rect
+                && rect.width() >= 800.
+                && rect.height() >= 550.
+            {
+                self.size = rect.size().into();
+            }
+        }
+    }
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct Snapshot {
+    version: u32,
+    layout: LayoutState,
+    sidebar: bool,
+    filter: String,
+    profiles: Vec<SavedProfile>,
+    selected: Option<usize>,
+    tabs: Vec<SavedTab>,
+    active: Option<usize>,
+    next_sql: usize,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct SavedProfile {
+    target: Profile,
+    expansion: HashSet<u64>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+struct SavedTab {
+    name: String,
+    profile: Option<usize>,
+    content: Content,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
+enum Content {
+    Sql {
+        text: String,
+        original: Option<String>,
+        path: Option<PathBuf>,
+        selection: [usize; 2],
+        collapsed: bool,
+        messages: bool,
+        refresh_after_success: bool,
+    },
+    Object(ObjectBookmark),
+    Sessions(crate::sessions::SessionPreferences),
+}
+
+impl Snapshot {
+    fn capture(app: &App) -> Self {
+        // Indices refer only to the profiles and tabs inside this snapshot.
+        // Runtime IDs and the order in settings.json can change on every launch.
+        let mut profiles = Vec::new();
+        let mut ids = Vec::new();
+        for c in app.connections.iter().filter(|c| c.saved) {
+            let mut target = c.profile.clone();
+            target.credential_id = None;
+            ids.push(c.id);
+            profiles.push(SavedProfile {
+                target,
+                expansion: c.tree.expansion().clone(),
+            });
+        }
+        let index = |id| ids.iter().position(|&saved| Some(saved) == id);
+        let mut active = None;
+        let mut tabs = Vec::new();
+        for tab in &app.tabs {
+            let profile = index(tab.connection);
+            let content = if tab.sql_tab() {
+                Content::Sql {
+                    text: tab.editor.text.clone(),
+                    original: (tab.editor.text != tab.original).then(|| tab.original.clone()),
+                    path: tab.path.clone(),
+                    selection: tab.editor.selection_indices(),
+                    collapsed: tab.collapsed,
+                    messages: tab.messages,
+                    refresh_after_success: tab.refresh_after_success,
+                }
+            } else if let Some(object) = &tab.object
+                && profile.is_some()
+            {
+                Content::Object(object.bookmark())
+            } else if let Some(monitor) = &tab.sessions
+                && (profile.is_some() || tab.connection.is_none())
+            {
+                Content::Sessions(monitor.preferences())
+            } else {
+                // A standalone designer or inspector on a temporary profile
+                // cannot be resumed safely without its original catalog.
+                continue;
+            };
+            if Some(tab.id) == app.active {
+                active = Some(tabs.len());
+            }
+            tabs.push(SavedTab {
+                name: tab.name.clone(),
+                profile,
+                content,
+            });
+        }
+        Self {
+            version: VERSION,
+            layout: app.layout,
+            sidebar: app.sidebar,
+            filter: app.filter.clone(),
+            profiles,
+            selected: index(app.selected),
+            tabs,
+            active,
+            next_sql: app.next_sql,
+        }
+    }
+
+    fn restore(&self, app: &mut App) {
+        app.layout = self.layout;
+        app.sidebar = self.sidebar;
+        app.filter.clone_from(&self.filter);
+        app.next_sql = self.next_sql.clamp(1, usize::MAX / 2);
+        let ids: Vec<_> = self
+            .profiles
+            .iter()
+            .map(|saved| {
+                let p = &saved.target;
+                let c = app.connections.iter_mut().find(|c| {
+                    c.saved
+                        && c.profile.name == p.name
+                        && same_target(&c.profile, p)
+                        && c.profile.tls == p.tls
+                        && c.profile.ca_file == p.ca_file
+                })?;
+                c.tree.restore_expansion(saved.expansion.clone());
+                Some(c.id)
+            })
+            .collect();
+        let resolve = |index: Option<usize>| -> Option<Id> { *ids.get(index?)? };
+        let mut active = None;
+        let mut missing = false;
+        for (i, saved) in self.tabs.iter().enumerate() {
+            let connection = resolve(saved.profile);
+            if saved.profile.is_some() && connection.is_none() {
+                missing = true;
+                if !matches!(saved.content, Content::Sql { .. }) {
+                    continue;
+                }
+            }
+            let name = saved.name.clone();
+            let tab = match &saved.content {
+                Content::Sql {
+                    text,
+                    original,
+                    path,
+                    selection,
+                    collapsed,
+                    messages,
+                    refresh_after_success,
+                } => {
+                    let tab = app.push_tab(name, text.clone(), connection, None);
+                    if let Some(base) = original {
+                        tab.original.clone_from(base);
+                    }
+                    tab.path.clone_from(path);
+                    tab.editor.restore_selection(*selection);
+                    tab.collapsed = *collapsed;
+                    tab.messages = *messages;
+                    tab.refresh_after_success = *refresh_after_success;
+                    tab
+                }
+                Content::Object(bookmark) => {
+                    let Some(c) = app.connection(connection) else {
+                        continue;
+                    };
+                    let object = ObjectState::restore(bookmark.clone(), &c.profile);
+                    app.push_tab(name, String::new(), connection, Some(object))
+                }
+                Content::Sessions(prefs) => {
+                    let tab = app.push_tab(name, String::new(), connection, None);
+                    tab.sessions = Some(crate::session_monitor::SessionMonitor::reopen(*prefs));
+                    tab
+                }
+            };
+            if Some(i) == self.active {
+                active = Some(tab.id);
+            }
+        }
+        app.focus_tab(active);
+        // The explorer selection may intentionally differ from the SQL target.
+        if let Some(selected) = resolve(self.selected) {
+            app.selected = Some(selected);
+        }
+        if missing && app.notice.is_none() {
+            app.notice = Some("Perfil removido ou alterado. Os scripts afetados ficaram sem conexão e os respectivos painéis não foram reabertos.".into());
+        }
+    }
+
+    fn write(&self, file: &WorkspaceFile) -> io::Result<()> {
+        file.write(&Zeroizing::new(serde_json::to_vec(self)?))
+    }
+}
+
+pub(crate) struct Workspace {
+    file: WorkspaceFile,
+    saved: Option<Snapshot>,
+    pending: Option<JoinHandle<io::Result<Snapshot>>>,
+    next_check: Instant,
+}
+
+impl Workspace {
+    pub fn open(file: WorkspaceFile) -> io::Result<Self> {
+        let saved = file
+            .read()?
+            .map(|bytes| {
+                let mut snapshot: Snapshot = serde_json::from_slice(&Zeroizing::new(bytes))?;
+                if snapshot.version != VERSION {
+                    return Err(io::Error::other("Versão da área de trabalho incompatível."));
+                }
+                let [width, height] = &mut snapshot.layout.size;
+                *width = width.clamp(800., 16384.);
+                *height = height.clamp(550., 16384.);
+                Ok(snapshot)
+            })
+            .transpose()?;
+        Ok(Self {
+            file,
+            saved,
+            pending: None,
+            next_check: Instant::now() + INTERVAL,
+        })
+    }
+
+    pub fn layout(&self) -> LayoutState {
+        self.saved.as_ref().map(|s| s.layout).unwrap_or_default()
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if let Some(writer) = self.pending.take() {
+            self.saved = Some(
+                writer
+                    .join()
+                    .map_err(|_| io::Error::other("Gravação interrompida."))??,
+            );
+        }
+        Ok(())
+    }
+}
+
+impl App {
+    pub(crate) fn resume_workspace(&mut self, workspace: io::Result<Workspace>) {
+        match workspace {
+            Ok(workspace) => {
+                if let Some(saved) = &workspace.saved {
+                    saved.restore(self);
+                }
+                // Never replace profile bindings if settings could not be read.
+                if self.settings_writer.is_some() {
+                    self.recovery = Some(workspace);
+                }
+            }
+            Err(error) => {
+                self.notice = Some(format!(
+                    "Não foi possível abrir workspace.dat. Restauração e gravação da área de trabalho suspensas. {error}"
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn autosave_workspace(&mut self) {
+        let Some(workspace) = &mut self.recovery else {
+            return;
+        };
+        if self.exit {
+            return;
+        }
+        let now = Instant::now();
+        if now < workspace.next_check {
+            self.ctx.request_repaint_after(workspace.next_check - now);
+            return;
+        }
+        workspace.next_check = now + INTERVAL;
+        self.ctx.request_repaint_after(INTERVAL);
+        if workspace.pending.as_ref().is_some_and(|w| !w.is_finished()) {
+            return;
+        }
+        if let Err(error) = workspace.finish() {
+            self.notice = Some(format!("Falha ao salvar a área de trabalho. {error}"));
+        }
+        let current = Snapshot::capture(self);
+        let workspace = self.recovery.as_mut().unwrap();
+        if workspace.saved.as_ref() != Some(&current) {
+            let file = workspace.file.clone();
+            let writer = thread::Builder::new()
+                .name("workspace".into())
+                .spawn(move || {
+                    current.write(&file)?;
+                    Ok(current)
+                });
+            match writer {
+                Ok(writer) => workspace.pending = Some(writer),
+                Err(error) => {
+                    self.notice = Some(format!("Falha ao salvar a área de trabalho. {error}"))
+                }
+            }
+        }
+    }
+
+    pub(crate) fn flush_workspace(&mut self) -> io::Result<()> {
+        let Some(workspace) = &mut self.recovery else {
+            return if self.tabs.iter().any(|tab| tab.sql_tab() && tab.dirty()) {
+                Err(io::Error::other(
+                    "A gravação da área de trabalho está suspensa.",
+                ))
+            } else {
+                Ok(())
+            };
+        };
+        // A previous failure gets a final retry with the latest text. Wait for
+        // the worker first so an older snapshot can never win the race at exit.
+        let _ = workspace.finish();
+        let current = Snapshot::capture(self);
+        let workspace = self.recovery.as_mut().unwrap();
+        if workspace.saved.as_ref() != Some(&current) {
+            current.write(&workspace.file)?;
+            workspace.saved = Some(current);
+        }
+        Ok(())
+    }
+}

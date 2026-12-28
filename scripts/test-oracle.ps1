@@ -5,6 +5,7 @@ param(
     [switch]$Desktop,
     [switch]$Tcps,
     [switch]$Xe,
+    [string]$LegacyClient,
     [string]$OracleImage = 'gvenzl/oracle-free:23-slim-faststart',
     [string]$PgImage = 'postgres:18-bookworm'
 )
@@ -20,15 +21,28 @@ function Invoke-DbearCargo {
 
 $vars = @('PGHOST','PGPORT','PGDATABASE','PGUSER','PGPASSWORD','PGSSLMODE',
     'ORACLE_HOST','ORACLE_PORT','ORACLE_SERVICE','ORACLE_USER','ORACLE_PASSWORD',
-    'APP_USER_PASSWORD','POSTGRES_PASSWORD','DBEAR_TEST_ORACLE','DBADMIN_SMALL')
+    'APP_USER_PASSWORD','POSTGRES_PASSWORD','DBEAR_TEST_ORACLE','DBADMIN_SMALL',
+    'DBEAR_TEST_OCI','ORACLE_SID','TNS_ADMIN')
 $prior = @{}
 foreach ($key in $vars) {
     $prior[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
 }
 $pg = $null
 $ora = $null
+$net = $null
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
+    Remove-Item Env:DBEAR_TEST_OCI,Env:ORACLE_SID -ErrorAction SilentlyContinue
+    if ($LegacyClient) {
+        if ($Xe) { throw 'Use either -Xe (21c) or -LegacyClient (11g).' }
+        $env:DBEAR_TEST_OCI = (Resolve-Path -LiteralPath $LegacyClient).Path
+        $OracleImage = 'gvenzl/oracle-xe:11-full-faststart'
+        # Docker Desktop port forwarding may not carry TCP urgent data.
+        # Limit the Oracle Net override to this test process and instance.
+        $net = New-Item -ItemType Directory -Path (Join-Path ([IO.Path]::GetTempPath()) ('dbear-net-' + [guid]::NewGuid().ToString('N')))
+        Set-Content -Encoding ASCII -LiteralPath (Join-Path $net.FullName 'sqlnet.ora') -Value 'DISABLE_OOB=ON'
+        $env:TNS_ADMIN = $net.FullName
+    }
     if ($Xe) { $OracleImage = 'gvenzl/oracle-xe:21-slim-faststart' }
     $env:ORACLE_PASSWORD = 'Test7' + [guid]::NewGuid().ToString('N').Substring(0,20)
     $env:APP_USER_PASSWORD = 'User7' + [guid]::NewGuid().ToString('N').Substring(0,20)
@@ -43,7 +57,7 @@ try {
     $env:PGSSLMODE = 'disable'
     $env:ORACLE_HOST = '127.0.0.1'
     $env:ORACLE_PORT = (Invoke-DbearDocker port $ora 1521/tcp).Split(':')[-1]
-    $env:ORACLE_SERVICE = if ($Xe) { 'XEPDB1' } else { 'FREEPDB1' }
+    $env:ORACLE_SERVICE = if ($LegacyClient) { 'XE' } elseif ($Xe) { 'XEPDB1' } else { 'FREEPDB1' }
     $env:ORACLE_USER = 'DBEAR'
     $env:ORACLE_PASSWORD = $env:APP_USER_PASSWORD
     $until = [DateTime]::UtcNow.AddMinutes(5)
@@ -53,31 +67,40 @@ try {
         $ready = docker logs $ora 2>&1 | Select-String -SimpleMatch 'DATABASE IS READY TO USE!'
     } until ($ready)
     Invoke-DbearDocker exec $pg pg_isready -h 127.0.0.1 -U postgres
-    # These privileges exist only inside the disposable PDB. The DBEAR_PUMP
+    # These privileges exist only inside the disposable database. The DBEAR_PUMP
     # account deliberately has no session monitoring or ALTER SYSTEM rights.
+    $setup = if ($LegacyClient) {
+        'alter user DBEAR default tablespace users quota 250m on users;' + "`n" + 'grant execute on sys.dbms_lock to DBEAR;'
+    } else { "alter session set container=$env:ORACLE_SERVICE;" }
     $sql = @"
 whenever sqlerror exit failure
-alter session set container=$env:ORACLE_SERVICE;
+$setup
 grant create view, create materialized view, create synonym, create type, create sequence, create trigger, create procedure to DBEAR;
 grant select on sys.v_`$session to DBEAR;
 grant select on sys.v_`$sql to DBEAR;
 grant select on sys.v_`$sql_plan to DBEAR;
 grant select on sys.v_`$sql_plan_statistics_all to DBEAR;
 grant alter system to DBEAR;
-create user DBEAR_PUMP identified by "$env:APP_USER_PASSWORD" quota 100m on users;
+create user DBEAR_PUMP identified by "$env:APP_USER_PASSWORD" default tablespace users quota 100m on users;
 grant create session, create table, create procedure, create sequence to DBEAR_PUMP;
 grant read,write on directory data_pump_dir to DBEAR_PUMP;
 exit
 "@
     $sql | docker exec -i $ora sqlplus -s / as sysdba | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the disposable PDB.' }
-    Invoke-DbearCargo test --locked -p dbear-oracle --lib --test admin --test native '--' --include-ignored --test-threads=1
+    if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the disposable database.' }
+    if ($LegacyClient) {
+        Invoke-DbearCargo test --locked -p dbear-oracle --lib --test legacy '--' --include-ignored --test-threads=1
+        Invoke-DbearCargo test --locked -p dbear-oracle --test admin export_and_restore_schema '--' --ignored
+    } else {
+        Invoke-DbearCargo test --locked -p dbear-oracle --lib --test admin --test native '--' --include-ignored --test-threads=1
+    }
     Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --include-ignored 'designer::oracle::' 'model::provider_tests::' --test-threads=1
     if ($Desktop) {
         $env:DBEAR_TEST_ORACLE = '1'
         Remove-Item Env:DBADMIN_SMALL -ErrorAction SilentlyContinue
         Invoke-DbearCargo run --release --locked --example smoke
         $env:DBADMIN_SMALL = '1'
+        if ($LegacyClient) { $env:ORACLE_SID = '1' }
         Invoke-DbearCargo run --release --locked --example smoke
     }
 } finally {
@@ -85,5 +108,9 @@ exit
     foreach ($key in $vars) { [Environment]::SetEnvironmentVariable($key,$prior[$key],'Process') }
     if ($pg) { docker rm --force $pg | Out-Null }
     if ($ora) { docker rm --force $ora | Out-Null }
+    if ($net) {
+        Remove-Item -LiteralPath (Join-Path $net.FullName 'sqlnet.ora') -ErrorAction SilentlyContinue
+        Remove-Item -LiteralPath $net.FullName
+    }
 }
 if ($Tcps) { & (Join-Path $PSScriptRoot 'test-oracle-tcps.ps1') }

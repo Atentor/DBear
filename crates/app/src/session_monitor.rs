@@ -1,6 +1,6 @@
 use crate::model::{App, ChooseAction, Id, Live, Tab};
 use crate::provider::Session;
-use crate::sessions::{SessionRequest, SessionsView};
+use crate::sessions::{SessionPreferences, SessionRequest, SessionsView};
 use database::{Command, Event, SessionAction, SessionTarget};
 use egui::Ui;
 use std::time::Instant;
@@ -22,6 +22,17 @@ pub(crate) struct SessionMonitor {
 }
 
 impl SessionMonitor {
+    pub(crate) fn preferences(&self) -> SessionPreferences {
+        self.view.preferences()
+    }
+
+    pub(crate) fn reopen(prefs: SessionPreferences) -> Box<Self> {
+        Box::new(Self {
+            view: SessionsView::reopen(prefs),
+            ..Self::default()
+        })
+    }
+
     fn send(&mut self, command: Command, pending: Pending) {
         if self.pending.is_some() {
             return;

@@ -1,22 +1,17 @@
+use crate::dictionary::{self, Dictionary, Row};
 use crate::{Operation, Result, sessions};
 use database::{
     Catalog, Column, ColumnDetails, DbObject, Engine, FieldType, ObjectKind, Schema, TableOptions,
 };
-use oracledb::{Connection, Row};
+use oracledb::Connection;
 use std::collections::BTreeMap;
 
 const OBJECTS: &str = r#"
-SELECT o.owner, o.object_name, o.object_type, o.object_id,
-       t.tablespace_name, c.comments
+SELECT o.owner, o.object_name, o.object_type, o.object_id
   FROM sys.all_objects o
-  LEFT JOIN sys.all_tables t ON o.object_type = 'TABLE'
-        AND t.owner = o.owner AND t.table_name = o.object_name
-  LEFT JOIN sys.all_tab_comments c ON o.object_type = 'TABLE'
-        AND c.owner = o.owner AND c.table_name = o.object_name
  WHERE o.subobject_name IS NULL AND o.object_id IS NOT NULL
    AND o.object_name NOT LIKE 'BIN$%'
-   AND o.owner IN (SELECT username FROM sys.all_users
-                    WHERE oracle_maintained = 'N' OR username = SYS_CONTEXT('USERENV','CURRENT_SCHEMA'))
+   AND o.owner IN ({owners})
    AND o.object_type IN ('TABLE','MATERIALIZED VIEW','VIEW','INDEX','SEQUENCE','TYPE',
                         'FUNCTION','PROCEDURE','PACKAGE','PACKAGE BODY','TRIGGER','SYNONYM')
 "#;
@@ -24,7 +19,7 @@ SELECT o.owner, o.object_name, o.object_type, o.object_id,
 const COLUMNS: &str = r#"
 SELECT c.owner, c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_length,
        c.char_length, c.char_used, c.data_precision, c.data_scale, c.nullable,
-       c.virtual_column, i.generation_type, d.comments,
+       {virtual}, {identity}, d.comments,
        CASE WHEN EXISTS (
           SELECT 1 FROM sys.all_cons_columns k JOIN sys.all_constraints p
             ON p.owner = k.owner AND p.constraint_name = k.constraint_name
@@ -32,13 +27,30 @@ SELECT c.owner, c.table_name, c.column_name, c.data_type, c.data_type_owner, c.d
              AND k.table_name = c.table_name AND k.column_name = c.column_name
        ) THEN 1 ELSE 0 END AS pk, c.data_default
   FROM sys.all_tab_cols c
-  LEFT JOIN sys.all_tab_identity_cols i ON i.owner = c.owner
-       AND i.table_name = c.table_name AND i.column_name = c.column_name
+  {identity_join}
   LEFT JOIN sys.all_col_comments d ON d.owner = c.owner
        AND d.table_name = c.table_name AND d.column_name = c.column_name
  WHERE c.hidden_column = 'NO'
    AND c.owner = :1
  ORDER BY c.owner, c.table_name, c.column_id
+"#;
+
+// USER_* views avoid per-row privilege checks on older servers. Bind the
+// authenticated user separately: ALTER SESSION can change CURRENT_SCHEMA.
+const OWN_COLUMNS: &str = r#"
+SELECT USER, c.table_name, c.column_name, c.data_type, c.data_type_owner, c.data_length,
+       c.char_length, c.char_used, c.data_precision, c.data_scale, c.nullable,
+       {virtual}, {identity}, d.comments,
+       CASE WHEN EXISTS (
+          SELECT 1 FROM sys.user_cons_columns k JOIN sys.user_constraints p
+            ON p.constraint_name = k.constraint_name
+           WHERE p.constraint_type = 'P'
+             AND k.table_name = c.table_name AND k.column_name = c.column_name
+       ) THEN 1 ELSE 0 END AS pk, c.data_default
+  FROM sys.user_tab_cols c
+  LEFT JOIN sys.user_col_comments d ON d.table_name = c.table_name AND d.column_name = c.column_name
+ WHERE c.hidden_column = 'NO' AND USER = :1
+ ORDER BY c.table_name,c.column_id
 "#;
 
 const CONSTRAINTS: &str = r#"
@@ -60,7 +72,7 @@ const SECTIONS: &[(ObjectKind, &str, &str)] = &[
     (
         ObjectKind::Package,
         "Procedimentos",
-        "SELECT DISTINCT object_name, procedure_name FROM sys.all_procedures WHERE owner = :1 AND object_type = 'PACKAGE' AND procedure_name IS NOT NULL ORDER BY procedure_name",
+        "SELECT DISTINCT object_name, procedure_name FROM sys.all_procedures WHERE owner = :1 AND procedure_name IS NOT NULL ORDER BY procedure_name",
     ),
 ];
 
@@ -101,7 +113,7 @@ fn column_type(row: &Row, name: &str) -> Result<String> {
     let scale = row.get::<Option<i32>>(9)?;
     Ok(match name {
         "VARCHAR2" | "CHAR" => {
-            let (length, unit) = if row.get::<Option<&str>>(7)? == Some("C") {
+            let (length, unit) = if row.get::<Option<String>>(7)?.as_deref() == Some("C") {
                 (row.get::<u32>(6)?, "CHAR")
             } else {
                 (row.get::<u32>(5)?, "BYTE")
@@ -123,25 +135,25 @@ fn column_type(row: &Row, name: &str) -> Result<String> {
 
 fn column(row: &Row) -> Result<Column> {
     let type_name: String = row.get(3)?;
-    let identity = match row.get::<Option<&str>>(12)? {
+    let identity = match row.get::<Option<String>>(12)?.as_deref() {
         Some("ALWAYS") => "a",
         Some(_) => "d",
         None => "",
     };
-    let generated = if row.get::<&str>(11)? == "YES" {
+    let generated = if row.get::<String>(11)? == "YES" {
         "v"
     } else {
         ""
     };
     let default_sql = if identity.is_empty() {
-        row.get::<Option<&str>>(15)?.map(|s| s.trim().to_owned())
+        row.get::<Option<String>>(15)?.map(|s| s.trim().to_owned())
     } else {
         None
     };
     Ok(Column {
         name: row.get(2)?,
         data_type: column_type(row, &type_name)?,
-        nullable: row.get::<&str>(10)? == "Y",
+        nullable: row.get::<String>(10)? == "Y",
         primary_key: row.get::<u32>(14)? == 1,
         details: ColumnDetails {
             type_schema: row.get::<Option<String>>(4)?.unwrap_or_default(),
@@ -184,6 +196,39 @@ pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
             format!("Fuso horário · {}", row.get::<String>(3)?),
         ],
     );
+    populate(Dictionary::Native(conn), op, &mut catalog)?;
+    sessions::sections(conn, &mut catalog);
+    op.check()?;
+    Ok(catalog)
+}
+
+pub(crate) fn populate(conn: Dictionary<'_>, op: &Operation, catalog: &mut Catalog) -> Result<()> {
+    let major = conn.major()?;
+    let app_user = if major >= 12 {
+        "oracle_maintained = 'N'"
+    } else {
+        // Before ORACLE_MAINTAINED there is no dictionary flag for supplied schemas.
+        "username NOT IN ('SYS','SYSTEM','XDB','CTXSYS','MDSYS','ORDSYS','ORDDATA','ORDPLUGINS','OLAPSYS','SYSMAN','DBSNMP','OUTLN','WMSYS','EXFSYS','DMSYS','TSMSYS','DIP','ANONYMOUS','FLOWS_FILES','APEX_PUBLIC_USER','ORACLE_OCM','SI_INFORMTN_SCHEMA','PERFSTAT') AND username NOT LIKE 'APEX\\_%' ESCAPE '\\' AND username NOT LIKE 'FLOWS\\_%' ESCAPE '\\'"
+    };
+    let user_sql = format!(
+        "SELECT username FROM sys.all_users WHERE ({app_user}) OR username = SYS_CONTEXT('USERENV','CURRENT_SCHEMA')"
+    );
+    let owners = conn
+        .query(&user_sql, &[])?
+        .map(|r| r?.get::<String>(0))
+        .collect::<Result<Vec<_>>>()?;
+    let columns_sql = dictionary::columns_sql(COLUMNS, major);
+    let connected_user = if major < 12 {
+        Some(
+            conn.query("SELECT USER FROM sys.dual", &[])?
+                .next()
+                .transpose()?
+                .ok_or("Usuário Oracle indisponível.")?
+                .get::<String>(0)?,
+        )
+    } else {
+        None
+    };
     for name in [
         "VARCHAR2",
         "NUMBER",
@@ -209,7 +254,7 @@ pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
             ..Default::default()
         });
     }
-    if version.0 >= 23 {
+    if major >= 23 {
         catalog.field_types.push(FieldType {
             name: "BOOLEAN".into(),
             ..Default::default()
@@ -219,50 +264,60 @@ pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
     // A newly provisioned user can have no visible objects at all.
     schemas.entry(catalog.default_schema.clone()).or_default();
     op.check()?;
-    for row in conn.query(OBJECTS, &[])? {
-        op.check()?;
-        let row = row?;
-        let owner: String = row.get(0)?;
-        let name: String = row.get(1)?;
-        let Some(kind) = kind(row.get::<&str>(2)?) else {
-            continue;
-        };
-        if kind == ObjectKind::DataType {
-            catalog.field_types.push(FieldType {
-                schema: owner.clone(),
-                name: name.clone(),
-                ..Default::default()
-            });
+    // Bind owners before walking ALL_OBJECTS. Older optimizer versions can
+    // otherwise evaluate visibility and comment joins for the entire dictionary.
+    for group in owners.chunks(32) {
+        let binds = (1..=group.len())
+            .map(|i| format!(":{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let names = group.iter().map(String::as_str).collect::<Vec<_>>();
+        let objects_sql = OBJECTS.replace("{owners}", &binds);
+        for row in conn.query(&objects_sql, &names)? {
+            op.check()?;
+            let row = row?;
+            let owner: String = row.get(0)?;
+            let name: String = row.get(1)?;
+            let Some(kind) = kind(&row.get::<String>(2)?) else {
+                continue;
+            };
+            if kind == ObjectKind::DataType {
+                catalog.field_types.push(FieldType {
+                    schema: owner.clone(),
+                    name: name.clone(),
+                    ..Default::default()
+                });
+            }
+            let table_options = if kind == ObjectKind::Table {
+                Some(TableOptions {
+                    owner: owner.clone(),
+                    tablespace: String::new(),
+                    comment: String::new(),
+                    row_security: false,
+                    force_security: false,
+                })
+            } else {
+                None
+            };
+            schemas.entry(owner).or_default().insert(
+                (kind, name.clone()),
+                DbObject {
+                    oid: row.get(3)?,
+                    routine_name: matches!(kind, ObjectKind::Function | ObjectKind::Procedure)
+                        .then(|| name.clone()),
+                    name,
+                    kind,
+                    return_type: None,
+                    routine_args: None,
+                    is_domain: false,
+                    ordered_set: false,
+                    columns: Vec::new(),
+                    table_options,
+                    size: None,
+                    sections: Default::default(),
+                },
+            );
         }
-        let table_options = if kind == ObjectKind::Table {
-            Some(TableOptions {
-                owner: owner.clone(),
-                tablespace: row.get::<Option<String>>(4)?.unwrap_or_default(),
-                comment: row.get::<Option<String>>(5)?.unwrap_or_default(),
-                row_security: false,
-                force_security: false,
-            })
-        } else {
-            None
-        };
-        schemas.entry(owner).or_default().insert(
-            (kind, name.clone()),
-            DbObject {
-                oid: row.get(3)?,
-                routine_name: matches!(kind, ObjectKind::Function | ObjectKind::Procedure)
-                    .then(|| name.clone()),
-                name,
-                kind,
-                return_type: None,
-                routine_args: None,
-                is_domain: false,
-                ordered_set: false,
-                columns: Vec::new(),
-                table_options,
-                size: None,
-                sections: Default::default(),
-            },
-        );
     }
     // Keep the materialized view ID, not the backing table with the same name.
     // Bind individual visible owners to keep Oracle from doing privilege checks
@@ -282,20 +337,69 @@ pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
             continue;
         }
         op.check()?;
-        for row in conn.query(COLUMNS, &[owner])? {
+        let own = connected_user.as_ref() == Some(owner);
+        if objects.keys().any(|(kind, _)| *kind == ObjectKind::Table) {
+            for (sql, is_comment) in [
+                (
+                    if own {
+                        "SELECT table_name,tablespace_name FROM sys.user_tables WHERE USER=:1"
+                    } else {
+                        "SELECT table_name,tablespace_name FROM sys.all_tables WHERE owner=:1"
+                    },
+                    false,
+                ),
+                (
+                    if own {
+                        "SELECT table_name,comments FROM sys.user_tab_comments WHERE USER=:1 AND comments IS NOT NULL"
+                    } else {
+                        "SELECT table_name,comments FROM sys.all_tab_comments WHERE owner=:1 AND comments IS NOT NULL"
+                    },
+                    true,
+                ),
+            ] {
+                for row in conn.query(sql, &[owner])? {
+                    op.check()?;
+                    let row = row?;
+                    if let Some(options) = objects
+                        .get_mut(&(ObjectKind::Table, row.get(0)?))
+                        .and_then(|o| o.table_options.as_mut())
+                    {
+                        let value = row.get::<Option<String>>(1)?.unwrap_or_default();
+                        if is_comment {
+                            options.comment = value;
+                        } else {
+                            options.tablespace = value;
+                        }
+                    }
+                }
+            }
+        }
+        let own_sql;
+        let sql = if own {
+            own_sql = dictionary::columns_sql(OWN_COLUMNS, major);
+            &own_sql
+        } else {
+            &columns_sql
+        };
+        for row in conn.query(sql, &[owner])? {
             op.check()?;
             let row = row?;
-            if let Some(obj) = relation(objects, row.get(1)?) {
+            if let Some(obj) = relation(objects, &row.get::<String>(1)?) {
                 obj.columns.push(column(&row)?);
             }
         }
         op.check()?;
-        for row in conn.query(CONSTRAINTS, &[owner])? {
+        let constraints = if own {
+            "SELECT table_name, constraint_type, constraint_name, r_owner, r_constraint_name FROM sys.user_constraints WHERE owner = :1 ORDER BY table_name, constraint_name"
+        } else {
+            CONSTRAINTS
+        };
+        for row in conn.query(constraints, &[owner])? {
             op.check()?;
             let row = row?;
             let table: String = row.get(0)?;
             let name: String = row.get(2)?;
-            let section = match row.get::<&str>(1)? {
+            let section = match row.get::<String>(1)?.as_str() {
                 "P" | "U" => {
                     keys.insert((owner.clone(), name.clone()), table.clone());
                     "Restrições"
@@ -319,13 +423,18 @@ pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
                 continue;
             }
             op.check()?;
+            let sql = if own && kind == ObjectKind::Index {
+                "SELECT table_name, index_name FROM sys.user_indexes WHERE table_owner=:1 ORDER BY index_name"
+            } else {
+                sql
+            };
             for row in conn.query(sql, &[owner])? {
                 op.check()?;
                 let row = row?;
                 let obj = if kind == ObjectKind::Package {
                     objects.get_mut(&(kind, row.get(0)?))
                 } else {
-                    relation(objects, row.get(0)?)
+                    relation(objects, &row.get::<String>(0)?)
                 };
                 if let Some(obj) = obj {
                     obj.sections
@@ -376,7 +485,5 @@ pub(super) fn load(conn: &Connection, op: &Operation) -> Result<Catalog> {
         }
     }
     op.check()?;
-    sessions::sections(conn, &mut catalog);
-    op.check()?;
-    Ok(catalog)
+    Ok(())
 }

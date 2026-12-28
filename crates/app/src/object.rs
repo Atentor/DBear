@@ -4,6 +4,7 @@ use crate::{diagram, model::*};
 use database::{Catalog, Command, QueryResult, ResultSet};
 use egui::{Align, FontId, Layout, Rect, RichText, ScrollArea, Sense, Ui, UiBuilder, vec2};
 use explorer::ObjectSpec;
+use serde::{Deserialize, Serialize};
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
@@ -17,8 +18,16 @@ enum Page {
     Diagram,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ObjectBookmark {
+    identity: explorer::ObjectIdentity,
+    section: String,
+    offset: usize,
+}
+
 pub(crate) struct ObjectState {
     pub spec: Box<ObjectSpec>,
+    resume_section: Option<String>,
     page: Page,
     detail: usize,
     offset: usize,
@@ -28,10 +37,44 @@ pub(crate) struct ObjectState {
     paused: bool,
     summary: Option<ResultSet>,
     diagram: diagram::Diagram,
+    legacy_diagram: Option<ResultSet>,
     missing: bool,
 }
 
 impl ObjectState {
+    pub(crate) fn bookmark(&self) -> ObjectBookmark {
+        ObjectBookmark {
+            identity: self.spec.identity(),
+            section: self
+                .resume_section
+                .clone()
+                .unwrap_or_else(|| self.page_label().into()),
+            offset: match self.page {
+                Page::Data(offset) => offset,
+                _ if self.resume_section.is_some() => self.offset,
+                _ => 0,
+            },
+        }
+    }
+
+    pub(crate) fn restore(bookmark: ObjectBookmark, profile: &database::Profile) -> Box<Self> {
+        let mut state = Self::new(ObjectSpec::offline(bookmark.identity, profile));
+        state.missing = true;
+        state.resume_section = Some(bookmark.section);
+        if bookmark.offset.checked_add(BATCH + 1).is_some() {
+            state.offset = bookmark.offset;
+        }
+        Box::new(state)
+    }
+
+    fn awaiting_catalog(&self, conn: &Connection) -> bool {
+        self.missing
+            || conn
+                .live
+                .as_ref()
+                .is_none_or(|live| live.loading || self.spec.target(&live.catalog).is_none())
+    }
+
     pub(crate) fn data_page(&self) -> bool {
         matches!(self.page, Page::Data(_) | Page::All)
     }
@@ -39,6 +82,7 @@ impl ObjectState {
     fn new(spec: Box<ObjectSpec>) -> Self {
         Self {
             spec,
+            resume_section: None,
             page: Page::Properties(0),
             detail: 0,
             offset: 0,
@@ -48,6 +92,7 @@ impl ObjectState {
             paused: false,
             summary: None,
             diagram: Default::default(),
+            legacy_diagram: None,
             missing: false,
         }
     }
@@ -68,7 +113,11 @@ impl ObjectState {
 
     pub fn page_label(&self) -> &'static str {
         match self.page {
-            Page::Properties(index) => self.spec.sections[index].0,
+            Page::Properties(index) => self
+                .spec
+                .sections
+                .get(index)
+                .map_or("Propriedades", |section| section.0),
             Page::Data(_) | Page::All => "Dados",
             Page::Diagram => "Diagrama",
         }
@@ -85,7 +134,7 @@ impl ObjectState {
             }
             Page::Data(offset) => self.batch_query(offset),
             Page::All => self.spec.data_sql(None),
-            Page::Diagram => diagram::query_for(self.spec.engine, self.spec.diagram.unwrap()),
+            Page::Diagram => diagram::query_for(&self.spec),
         }
     }
 
@@ -113,6 +162,7 @@ impl ObjectState {
             return Err("O servidor não retornou a seção solicitada.".into());
         };
         match self.page {
+            Page::Diagram => self.legacy_diagram = None,
             Page::Data(offset) => self.take_batch(set, offset),
             Page::All => {
                 self.more = false;
@@ -201,6 +251,7 @@ impl Tab {
     pub(crate) fn reload_properties(&mut self) {
         if let Some(o) = &self.object
             && !o.missing
+            && o.resume_section.is_none()
             && !o.data_page()
         {
             self.output = Output::Waiting(o.query());
@@ -215,6 +266,7 @@ impl Tab {
             return;
         }
         let old = o.spec.path.clone();
+        o.legacy_diagram = None;
         o.missing = !o.spec.refresh(catalog);
         if o.missing {
             o.summary = None;
@@ -224,7 +276,19 @@ impl Tab {
             return;
         }
         self.name.clone_from(&o.spec.title);
-        if matches!(self.output, Output::Waiting(_)) {
+        if let Some(label) = &o.resume_section {
+            // Match by label, since section order may vary between server versions.
+            // Only the visible tab will request its page. Never replay "Exibir todos".
+            o.page = match o.requested(label) {
+                Page::Properties(index) => {
+                    o.detail = index;
+                    Page::Properties(index)
+                }
+                Page::Data(_) => Page::Data(o.offset),
+                page => page,
+            };
+            self.output = Output::Idle;
+        } else if matches!(self.output, Output::Waiting(_)) {
             self.output = Output::Waiting(o.query());
         } else if old != o.spec.path {
             o.summary = None;
@@ -284,6 +348,14 @@ impl App {
             return;
         }
         let Some(id) = tab.connection else { return };
+        if let Some(o) = &tab.object
+            && o.resume_section.is_some()
+            && let Some(conn) = self.connection(Some(id))
+            && o.awaiting_catalog(conn)
+        {
+            self.refresh(id);
+            return;
+        }
         if !self.connect(id) {
             return;
         }
@@ -293,6 +365,7 @@ impl App {
             self.refresh(id);
             return;
         }
+        o.resume_section = None;
         o.page = page;
         match page {
             Page::Properties(index) => o.detail = index,
@@ -354,6 +427,43 @@ impl App {
             profile.database,
             tab.object.as_ref().unwrap().spec.path
         );
+        let object = tab.object.as_ref().unwrap();
+        if let Some(section) = &object.resume_section {
+            if !object.awaiting_catalog(conn) {
+                self.load_page(object.page);
+                return;
+            }
+            let loading =
+                conn.connecting.is_some() || conn.live.as_ref().is_some_and(|l| l.loading);
+            let online = conn.live.is_some();
+            let retry = egui::Frame::NONE.inner_margin(14.).show(ui, |ui| {
+                ui.label(RichText::new(section).font(bold(14.)));
+                ui.label(&path);
+                ui.add_space(8.);
+                if loading {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Carregando catálogo…");
+                    });
+                    return false;
+                }
+                let (icon, label) = if online {
+                    if let Output::Error(message) = &tab.output {
+                        ui.colored_label(palette(ui).danger, message);
+                    }
+                    (Icon::RefreshCw, "Atualizar catálogo")
+                } else {
+                    (Icon::Plug, "Reconectar")
+                };
+                action(ui, icon, label, Kind::Outline)
+                    .on_hover_text("F5")
+                    .clicked()
+            });
+            if retry.inner {
+                self.refresh(connection);
+            }
+            return;
+        }
         let command = ui
             .push_id(("object", id), |ui| {
                 ui.set_width(ui.available_width());
@@ -522,6 +632,16 @@ impl Tab {
                 egui::Frame::NONE.inner_margin(14.).show(ui, |ui| {
                     if let Output::Error(err) = &self.output {
                         ui.colored_label(p.danger, err);
+                        if o.spec.engine() == database::Engine::Oracle && o.page_label() == "DDL" {
+                            if err.contains("ORA-39212") || err.contains("ORA-31605") {
+                                ui.label("O servidor não conseguiu gerar o DDL. Peça ao administrador para verificar os estilos XSL do DBMS_METADATA.");
+                            }
+                            if let Some(index) = o.spec.sections.iter().position(|(name, _)| *name == "Fonte")
+                                && action(ui, Icon::FileCode, "Ver código-fonte", Kind::Outline).clicked()
+                            {
+                                task = Some(Task::Load(Page::Properties(index)));
+                            }
+                        }
                     }
                     ui.add_space(8.);
                     if action(ui, Icon::RefreshCw, "Atualizar", Kind::Outline).clicked() {
@@ -538,6 +658,15 @@ impl Tab {
                     );
                 }
                 if o.page == Page::Diagram {
+                    let set = if o.spec.oracle_legacy()
+                        && let Some(catalog) = catalog
+                    {
+                        o.legacy_diagram.get_or_insert_with(|| {
+                            diagram::legacy_rows(set, catalog, o.spec.diagram.unwrap())
+                        })
+                    } else {
+                        set
+                    };
                     if let Some(oid) = o.diagram.show(ui, set) {
                         task = Some(Task::Relation(oid));
                     }
@@ -926,6 +1055,90 @@ mod tests {
     }
 
     #[test]
+    fn restored_inspector_waits_for_catalog_and_visibility_then_requests_a_limited_page() {
+        let ctx = egui::Context::default();
+        let profile = Profile::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![profile.clone()],
+                ..Default::default()
+            }),
+        );
+        let mut catalog = tables();
+        let mut state = ObjectState::new(ObjectSpec::relation(&catalog, 10).unwrap());
+        state.page = Page::All;
+        state.spec.data = Some("SELECT 'stale projection'".into());
+        let encoded = serde_json::to_string(&state.bookmark()).unwrap();
+        assert!(!encoded.contains("SELECT"));
+        let bookmark = serde_json::from_str(&encoded).unwrap();
+        let restored = ObjectState::restore(bookmark, &profile);
+        assert_eq!(restored.bookmark(), state.bookmark());
+        assert!(restored.spec.sections.is_empty() && restored.spec.data.is_none());
+        app.add_tab("itens".into(), String::new(), Some(0), Some(restored));
+        let inspector = app.active;
+        let frame = |app: &mut App| {
+            ctx.run_ui(egui::RawInput::default(), |ui| app.shell(ui))
+                .drop_without_applying_deltas();
+        };
+        frame(&mut app);
+        assert!(app.dialog.is_none() && matches!(app.tabs[0].output, Output::Idle));
+        app.reload_object();
+        assert!(matches!(app.dialog, Some(Dialog::Login(_))));
+        app.dialog = None;
+        app.activate(None);
+        catalog.schemas[0].objects[0].name = "produto".into();
+        app.connections[0].connecting =
+            Some(crate::provider::Session::with_catalog(catalog.clone()));
+        app.poll();
+        frame(&mut app);
+        assert_eq!(app.tabs[0].name, "produto");
+        assert!(matches!(app.tabs[0].output, Output::Idle));
+        app.activate(inspector);
+        frame(&mut app);
+        assert!(matches!(
+            &app.tabs[0].output, Output::Waiting(sql)
+            if sql == "SELECT *\nFROM \"vendas\".\"produto\"\nLIMIT 201 OFFSET 0;"
+        ));
+        app.open_object(0, ObjectSpec::relation(&catalog, 10).unwrap(), None);
+        assert_eq!(app.tabs.len(), 1);
+        app.cancel();
+        frame(&mut app);
+        assert!(matches!(app.tabs[0].output, Output::Idle));
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
+    fn restored_sections_reject_replacement_and_preserve_legacy_pagination() {
+        let mut catalog = tables();
+        catalog.engine = database::Engine::Oracle;
+        catalog.oracle_legacy = true;
+        let profile = Profile {
+            engine: catalog.engine,
+            oracle_legacy: true,
+            ..Default::default()
+        };
+        let mut app = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
+        let mut state = ObjectState::new(ObjectSpec::relation(&catalog, 10).unwrap());
+        for page in [state.requested("Colunas"), Page::Data(200), Page::Diagram] {
+            state.page = page;
+            let restored = ObjectState::restore(state.bookmark(), &profile);
+            app.add_tab("itens".into(), String::new(), Some(0), Some(restored));
+            let tab = app.tab_mut().unwrap();
+            catalog.schemas[0].objects[0].oid = 99;
+            tab.sync_object(&catalog);
+            assert!(matches!(tab.output, Output::Error(_)));
+            assert_eq!(tab.object.as_ref().unwrap().bookmark(), state.bookmark());
+            catalog.schemas[0].objects[0].oid = 10;
+            tab.sync_object(&catalog);
+            let object = tab.object.as_ref().unwrap();
+            assert!(matches!(tab.output, Output::Idle));
+            assert_eq!(object.page, page);
+            assert_eq!(object.query(), state.query());
+        }
+    }
+
+    #[test]
     fn row_commands_use_the_selected_object_and_not_its_parent() {
         let mut catalog = tables();
         catalog.schemas[0].objects[0]
@@ -985,6 +1198,90 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_click_opens_and_reuses_the_object_on_the_sql_tabs_connection() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, Shape, text::CCursor};
+
+        const SQL: &str = "select *\n  from tbvideos a";
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![Profile::default(), Profile::default()],
+                ..Default::default()
+            }),
+        );
+        let mut catalog = tables();
+        for schema in &mut catalog.schemas {
+            schema.objects[0].name = "tbvideos".into();
+        }
+        let expected = ObjectSpec::relation(&catalog, 11).unwrap();
+        for (conn, schema) in app.connections.iter_mut().zip(["financeiro", "vendas"]) {
+            catalog.default_schema = schema.into();
+            conn.connecting = Some(crate::provider::Session::with_catalog(catalog.clone()));
+        }
+        app.poll();
+        app.new_tab(None, String::new(), Some(0));
+        app.tab_mut().unwrap().editor.text = SQL.into();
+        let query = app.active;
+        let modifiers = Modifiers::CTRL | Modifiers::COMMAND;
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.workspace(ui),
+            )
+        };
+        let out = frame(&mut app, vec![]);
+        let pos = out
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == SQL => {
+                    let cursor = CCursor::new(SQL.find("tbvideos").unwrap() + 3);
+                    Some(t.pos + t.galley.pos_from_cursor(cursor).center().to_vec2())
+                }
+                _ => None,
+            })
+            .unwrap();
+        out.drop_without_applying_deltas();
+        let click = |app: &mut App| {
+            app.selected = Some(1);
+            frame(
+                app,
+                vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)],
+            )
+            .drop_without_applying_deltas();
+            for pressed in [true, false] {
+                let event = Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers,
+                };
+                frame(app, vec![event]).drop_without_applying_deltas();
+            }
+        };
+        click(&mut app);
+        let tab = app.tab().unwrap();
+        let object = tab.object.as_ref().unwrap();
+        assert_eq!(tab.connection, Some(0));
+        assert!(object.spec.same_object(&expected));
+        assert_eq!(object.page, Page::Properties(0));
+        assert!(matches!(&tab.output, Output::Waiting(sql) if sql == &object.query()));
+        let inspector = app.active;
+        app.activate(query);
+        click(&mut app);
+        assert_eq!(app.active, inspector);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(app.tabs[0].editor.text, SQL);
+        assert!(app.tabs[0].dirty() && matches!(app.tabs[0].output, Output::Idle));
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
     fn catalog_refresh_rebinds_pending_data_after_rename_and_rejects_replacements() {
         let mut catalog = tables();
         let spec = ObjectSpec::relation(&catalog, 10).unwrap();
@@ -1008,6 +1305,77 @@ mod tests {
         catalog.schemas[0].objects[0].oid = 999;
         tab.sync_object(&catalog);
         assert!(matches!(tab.output, Output::Error(_)));
+    }
+
+    #[test]
+    fn legacy_tab_paginates_with_the_visible_columns_and_keeps_pagination_after_refresh() {
+        let mut catalog = tables();
+        catalog.engine = database::Engine::Oracle;
+        catalog.oracle_legacy = true;
+        catalog.schemas[0].objects[0]
+            .columns
+            .push(database::Column {
+                name: "ID".into(),
+                data_type: "NUMBER".into(),
+                nullable: false,
+                primary_key: true,
+                details: Default::default(),
+            });
+        let mut state = ObjectState::new(ObjectSpec::relation(&catalog, 10).unwrap());
+        state.page = Page::Data(0);
+        assert!(state.query().contains("ROWNUM <= 201"));
+        state.page = Page::Data(200);
+        assert!(state.query().starts_with("SELECT \"ID\" FROM ("));
+        assert!(!state.query().contains("OFFSET"));
+        catalog.schemas[0].objects[0].name = "NOVA".into();
+        assert!(state.spec.refresh(&catalog));
+        let next = state.query();
+        assert!(next.contains("NOVA") && next.contains("ROWNUM") && next.contains("401"));
+        state.page = Page::All;
+        assert_eq!(
+            state.query(),
+            "SELECT \"ID\"\nFROM \"vendas\".\"NOVA\"\nORDER BY \"ID\""
+        );
+        state.page = Page::Diagram;
+        let graph = state.query();
+        assert!(graph.contains("all_cons_columns") && !graph.contains("CON_ID"));
+    }
+
+    #[test]
+    fn legacy_diagrams_match_columns_by_schema_and_include_isolated_roots() {
+        let mut catalog = tables();
+        catalog.engine = database::Engine::Oracle;
+        catalog.oracle_legacy = true;
+        for schema in &mut catalog.schemas {
+            for name in ["ID", "REF"] {
+                schema.objects[0].columns.push(database::Column {
+                    name: name.into(),
+                    data_type: "NUMBER".into(),
+                    primary_key: name == "ID",
+                    nullable: name != "ID",
+                    details: Default::default(),
+                });
+            }
+        }
+        let mut edges = ResultSet::default();
+        let isolated = diagram::legacy_rows(&edges, &catalog, 11);
+        assert_eq!(isolated.rows.len(), 2);
+        assert_eq!(isolated.rows[0][0].as_deref(), Some("11"));
+        for (other, name) in [("financeiro", "fk"), ("vendas", "self")] {
+            edges.rows.push(
+                ["vendas", "itens", "REF", other, "itens", "ID", name]
+                    .into_iter()
+                    .map(|s| Some(s.to_owned()))
+                    .collect(),
+            );
+        }
+        let diagram = diagram::legacy_rows(&edges, &catalog, 11);
+        assert_eq!(diagram.rows.len(), 5);
+        assert_eq!(diagram.rows[0][0].as_deref(), Some("11"));
+        assert_eq!(diagram.rows[0][6].as_deref(), Some("t"));
+        assert_eq!(diagram.rows[3][7].as_deref(), Some("11"));
+        assert_eq!(diagram.rows[4][7].as_deref(), Some("10"));
+        assert_eq!(diagram.rows[4][9].as_deref(), Some("self"));
     }
 
     #[test]

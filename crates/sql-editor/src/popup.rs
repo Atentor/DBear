@@ -108,6 +108,7 @@ impl SqlEditor {
         if refresh {
             self.completion = Completion::suggest_for(
                 self.engine,
+                self.oracle_legacy,
                 &self.text,
                 self.cursor_byte(),
                 catalog,
@@ -159,7 +160,14 @@ impl SqlEditor {
         state.store(ui.ctx(), self.id);
         self.reveal_cursor = true;
         if item.insert.ends_with('.') {
-            self.completion = Completion::suggest_for(self.engine, &self.text, end, catalog, false);
+            self.completion = Completion::suggest_for(
+                self.engine,
+                self.oracle_legacy,
+                &self.text,
+                end,
+                catalog,
+                false,
+            );
         }
         ui.ctx().request_discard("layout after SQL completion");
     }

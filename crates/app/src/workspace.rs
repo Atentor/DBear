@@ -292,7 +292,7 @@ impl App {
                             let title = format!(
                                 "{}  ·  {}  ·  {}",
                                 c.profile.name,
-                                c.profile.engine,
+                                profile_driver(&c.profile),
                                 if c.live.is_some() {
                                     "Conectado"
                                 } else if c.connecting.is_some() {
@@ -304,8 +304,10 @@ impl App {
                             if ui
                                 .selectable_value(&mut target, Some(c.id), title)
                                 .on_hover_text(format!(
-                                    "{} / {}",
-                                    c.profile.host, c.profile.database
+                                    "{} / {} {}",
+                                    c.profile.host,
+                                    target_kind(&c.profile),
+                                    c.profile.database
                                 ))
                                 .clicked()
                             {
@@ -432,8 +434,10 @@ impl App {
             .connections
             .iter()
             .find(|c| Some(c.id) == tab.connection);
-        tab.editor
-            .set_engine(profile.map(|c| c.profile.engine).unwrap_or_default());
+        let (engine, legacy) = profile
+            .map(|c| (c.profile.engine, c.profile.oracle_legacy))
+            .unwrap_or_default();
+        tab.editor.set_dialect(engine, legacy);
         let catalog = profile
             .and_then(|c| c.live.as_ref())
             .map(|live| &live.catalog);
@@ -444,28 +448,49 @@ impl App {
         {
             tab.editor.open_search();
         }
-        let panel = Panel::bottom(if tab.collapsed {
+        let collapsed = tab.collapsed;
+        let panel = Panel::bottom(if collapsed {
             "results-collapsed"
         } else {
             "results"
         })
         .frame(Frame::NONE.fill(p.surface))
         .show_separator_line(true);
-        let panel = if tab.collapsed {
+        let panel = if collapsed {
             panel.exact_size(RESULTS_HEADER_HEIGHT).resizable(false)
         } else {
             panel
                 .resizable(true)
-                .default_size((h * 0.46).max(130.))
+                .default_size(
+                    self.layout
+                        .results_height
+                        .unwrap_or_else(|| (h * 0.46).max(130.)),
+                )
                 .size_range(105.0..=(h - 86.).max(110.))
         };
-        panel.show(ui, |ui| {
+        let results = panel.show(ui, |ui| {
             ui.set_min_height(ui.available_height());
             ui.push_id(tab.id, |ui| tab.results(ui, &destination));
         });
+        if !collapsed {
+            self.layout.results_height = Some(results.response.rect.height());
+        }
         let area = ui.available_rect_before_wrap();
         ui::rule(ui, area.left_top(), area.right_top());
-        tab.editor.show_with_catalog(ui, catalog);
+        if let Some(link) = tab.editor.show_with_catalog(ui, catalog)
+            && let (Some(profile), Some(catalog)) = (profile, catalog)
+        {
+            use explorer::Target;
+            use sql_editor::ObjectLink;
+            let target = match link {
+                ObjectLink::Schema(schema) => Target::Schema(schema),
+                ObjectLink::Object(schema, obj) => Target::Object(schema, obj),
+                ObjectLink::Column(schema, obj, col) => Target::Column(schema, obj, col),
+            };
+            if let Some(action) = target.open(catalog) {
+                self.object_action(ui.ctx(), profile.id, action);
+            }
+        }
     }
 }
 

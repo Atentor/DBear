@@ -1,10 +1,11 @@
 use super::{CHANGED, resolve};
+use crate::dictionary::Dictionary;
 use crate::{Failure, Operation, Result, values};
 use database::{GridBatch, GridChange, GridColumn, GridSaved, GridTarget};
 use oracledb::{Connection, OracleNumber, OracleTimestamp, ToDbValue};
 use std::collections::HashSet;
 
-const CONFLICT: &str = "Conflito ao salvar. A linha foi alterada, excluída ou deixou de estar acessível. Recarregue os dados.";
+pub(crate) const CONFLICT: &str = "Conflito ao salvar. A linha foi alterada, excluída ou deixou de estar acessível. Recarregue os dados.";
 
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -22,10 +23,35 @@ pub(crate) fn transaction_open(conn: &Connection) -> Result<bool> {
 }
 
 pub(crate) fn apply(conn: &Connection, batch: GridBatch, op: &Operation) -> Result<GridSaved> {
+    save_batch(conn, batch, op)
+}
+
+pub(crate) trait Writer {
+    type Bind;
+    fn placeholder(_column: &GridColumn, index: usize) -> String {
+        format!(":{index}")
+    }
+    fn dictionary(&self) -> Dictionary<'_>;
+    fn transaction_open(&self) -> Result<bool>;
+    fn execute_sql(&self, sql: &str) -> Result<()>;
+    fn commit_batch(&self) -> Result<()>;
+    fn rollback_batch(&self) -> Result<()>;
+    fn bind(column: &GridColumn, text: Option<&str>) -> Result<Self::Bind>;
+    fn lock_row(&self, sql: &str, params: &[Self::Bind]) -> Result<(String, Vec<Option<String>>)>;
+    fn delete(&self, sql: &str, rowid: &str) -> Result<bool>;
+    fn update(&self, sql: &str, params: Vec<Self::Bind>, rowid: Option<String>) -> Result<String>;
+    fn read(&self, sql: &str, rowid: &str) -> Result<Vec<Option<String>>>;
+}
+
+pub(crate) fn save_batch(
+    conn: &impl Writer,
+    batch: GridBatch,
+    op: &Operation,
+) -> Result<GridSaved> {
     if batch.changes.is_empty() || !batch.target.columns.iter().any(|c| c.key) {
         return Err("Lote sem alterações ou chave de edição.".into());
     }
-    let in_transaction = transaction_open(conn)?;
+    let in_transaction = conn.transaction_open()?;
     // Oracle replaces an older savepoint of the same name. Keep the identifier
     // short enough for Oracle 12 and unique even across repeated grid saves.
     let nonce = std::time::SystemTime::now()
@@ -34,14 +60,17 @@ pub(crate) fn apply(conn: &Connection, batch: GridBatch, op: &Operation) -> Resu
         .as_nanos();
     let point = format!("dbear_{:x}", nonce as u64);
     if in_transaction {
-        conn.execute(&format!("SAVEPOINT {point}"), &[])?;
+        conn.execute_sql(&format!("SAVEPOINT {point}"))?;
     }
     let result = save(conn, &batch, op).and_then(|rows| {
         op.check()?;
-        if !in_transaction && let Err(err) = conn.commit() {
-            let unknown = err.db_error_code().is_none();
-            let error = Failure::from(err);
-            if unknown || error.disconnected() {
+        if !in_transaction && let Err(error) = conn.commit_batch() {
+            let known = match &error {
+                Failure::Driver(e)=>e.db_error_code().is_some(),
+                Failure::Oci(e)=>e.oci_code().is_some(),
+                _=>false
+            };
+            if !known || error.disconnected() {
                 return Err(Failure::Uncertain(format!("Não foi possível confirmar o COMMIT da grade. Verifique os dados antes de repetir. {error}")));
             }
             return Err(error);
@@ -52,10 +81,9 @@ pub(crate) fn apply(conn: &Connection, batch: GridBatch, op: &Operation) -> Resu
         && !matches!(error, Failure::Uncertain(_))
     {
         let undo = if in_transaction {
-            conn.execute(&format!("ROLLBACK TO SAVEPOINT {point}"), &[])
-                .map(|_| ())
+            conn.execute_sql(&format!("ROLLBACK TO SAVEPOINT {point}"))
         } else {
-            conn.rollback()
+            conn.rollback_batch()
         };
         if let Err(err) = undo {
             return Err(Failure::Uncertain(format!(
@@ -68,7 +96,7 @@ pub(crate) fn apply(conn: &Connection, batch: GridBatch, op: &Operation) -> Resu
 
 type SavedRow = Option<Vec<Option<String>>>;
 
-fn save(conn: &Connection, batch: &GridBatch, op: &Operation) -> Result<Vec<SavedRow>> {
+fn save(conn: &impl Writer, batch: &GridBatch, op: &Operation) -> Result<Vec<SavedRow>> {
     let target = &batch.target;
     let relation = format!("{}.{}", quote(&target.schema), quote(&target.table));
     let names = target
@@ -77,11 +105,17 @@ fn save(conn: &Connection, batch: &GridBatch, op: &Operation) -> Result<Vec<Save
         .map(|c| c.name.clone())
         .collect::<Vec<_>>();
     op.check()?;
-    conn.execute(
-        &format!("LOCK TABLE {relation} IN ROW EXCLUSIVE MODE NOWAIT"),
-        &[],
-    )?;
-    if resolve(conn, Some(&target.schema), &target.table, &names, None)? != *target {
+    conn.execute_sql(&format!(
+        "LOCK TABLE {relation} IN ROW EXCLUSIVE MODE NOWAIT"
+    ))?;
+    if resolve(
+        conn.dictionary(),
+        Some(&target.schema),
+        &target.table,
+        &names,
+        None,
+    )? != *target
+    {
         return Err(CHANGED.into());
     }
     let fields = names
@@ -174,8 +208,8 @@ fn refs(params: &[Param]) -> Vec<&dyn ToDbValue> {
 
 // Lock by verified key, compare all projected values exactly in the same
 // representation shown to the user, then write by the locked ROWID only.
-fn lock(
-    conn: &Connection,
+fn lock<W: Writer>(
+    conn: &W,
     target: &GridTarget,
     relation: &str,
     fields: &str,
@@ -187,28 +221,26 @@ fn lock(
     let mut params = Vec::new();
     let mut predicates = Vec::new();
     for (c, cell) in target.columns.iter().zip(original).filter(|(c, _)| c.key) {
-        params.push(bind(c, Some(cell.as_deref().ok_or(CONFLICT)?))?);
-        predicates.push(format!("{} = :{}", quote(&c.name), params.len()));
+        params.push(W::bind(c, Some(cell.as_deref().ok_or(CONFLICT)?))?);
+        predicates.push(format!(
+            "{} = {}",
+            quote(&c.name),
+            W::placeholder(c, params.len())
+        ));
     }
     let sql = format!(
         "SELECT ROWID, {fields} FROM {relation} WHERE {} FOR UPDATE NOWAIT",
         predicates.join(" AND ")
     );
-    let mut cursor = conn
-        .statement(&sql)?
-        .fetch_lobs()
-        .build()?
-        .query(&refs(&params))?;
-    let row = cursor.next().transpose()?.ok_or(CONFLICT)?;
-    let rowid = row.get(0)?;
-    if cursor.next().transpose()?.is_some() || &values::row(row)?[1..] != original {
+    let (rowid, current) = conn.lock_row(&sql, &params)?;
+    if current[1..] != *original {
         return Err(CONFLICT.into());
     }
     Ok(rowid)
 }
 
-fn write(
-    conn: &Connection,
+fn write<W: Writer>(
+    conn: &W,
     target: &GridTarget,
     relation: &str,
     fields: &str,
@@ -223,14 +255,15 @@ fn write(
         GridChange::Delete { original } => {
             let rowid = lock(conn, target, relation, fields, original)?;
             let sql = format!("DELETE FROM {relation} WHERE ROWID = CHARTOROWID(:1)");
-            if conn.execute(&sql, &[&rowid])?.rows_affected() != 1 {
+            if !conn.delete(&sql, &rowid)? {
                 return Err(CONFLICT.into());
             }
             return Ok(None);
         }
     };
     let mut names = Vec::new();
-    let mut params: Vec<Param> = Vec::new();
+    let mut params = Vec::new();
+    let mut placeholders = Vec::new();
     let mut seen = HashSet::new();
     for (index, text) in edits {
         let col = target.columns.get(*index).ok_or(CHANGED)?;
@@ -238,22 +271,22 @@ fn write(
             return Err("Coluna gerada ou repetida no lote.".into());
         }
         names.push(quote(&col.name));
-        params.push(bind(col, text.as_deref())?);
+        params.push(W::bind(col, text.as_deref())?);
+        placeholders.push(W::placeholder(col, params.len()));
     }
-    let sql = if let Some(rowid) = rowid {
+    let sql = if rowid.is_some() {
         if names.is_empty() {
             return Err("Nenhuma coluna para atualizar.".into());
         }
         let updates = names
             .iter()
             .enumerate()
-            .map(|(i, name)| format!("{name} = :{}", i + 1))
+            .map(|(i, name)| format!("{name} = {}", placeholders[i]))
             .collect::<Vec<_>>();
-        params.push(Box::new(rowid));
         format!(
             "UPDATE {relation} SET {} WHERE ROWID = CHARTOROWID(:{})",
             updates.join(", "),
-            params.len()
+            params.len() + 1
         )
     } else {
         let expressions = if names.is_empty() {
@@ -265,10 +298,7 @@ fn write(
             names.push(quote(&first.name));
             "DEFAULT".to_string()
         } else {
-            (1..=params.len())
-                .map(|i| format!(":{i}"))
-                .collect::<Vec<_>>()
-                .join(", ")
+            placeholders.join(", ")
         };
         format!(
             "INSERT INTO {relation} ({}) VALUES ({expressions})",
@@ -276,19 +306,67 @@ fn write(
         )
     };
     let sql = format!("{sql} RETURNING ROWID INTO :out_rowid");
-    params.push(Box::new(" ".repeat(18)));
-    let mut result = conn.execute(&sql, &refs(&params))?;
-    if result.rows_affected() != 1 {
-        return Err(CONFLICT.into());
-    }
-    let rowid: String = result.returned_data().first().ok_or(CONFLICT)?.get(0)?;
+    let rowid = conn.update(&sql, params, rowid)?;
     let sql = format!("SELECT {fields} FROM {relation} WHERE ROWID = CHARTOROWID(:1)");
-    let row = conn
-        .statement(&sql)?
-        .fetch_lobs()
-        .build()?
-        .query_row(&[&rowid])?;
-    Ok(Some(values::row(row)?))
+    Ok(Some(conn.read(&sql, &rowid)?))
+}
+
+impl Writer for Connection {
+    type Bind = Param;
+    fn dictionary(&self) -> Dictionary<'_> {
+        Dictionary::Native(self)
+    }
+    fn transaction_open(&self) -> Result<bool> {
+        transaction_open(self)
+    }
+    fn execute_sql(&self, sql: &str) -> Result<()> {
+        self.execute(sql, &[])?;
+        Ok(())
+    }
+    fn commit_batch(&self) -> Result<()> {
+        Ok(self.commit()?)
+    }
+    fn rollback_batch(&self) -> Result<()> {
+        Ok(self.rollback()?)
+    }
+    fn bind(column: &GridColumn, text: Option<&str>) -> Result<Param> {
+        bind(column, text)
+    }
+    fn lock_row(&self, sql: &str, params: &[Param]) -> Result<(String, Vec<Option<String>>)> {
+        let mut cursor = self
+            .statement(sql)?
+            .fetch_lobs()
+            .build()?
+            .query(&refs(params))?;
+        let row = cursor.next().transpose()?.ok_or(CONFLICT)?;
+        let rowid = row.get(0)?;
+        if cursor.next().transpose()?.is_some() {
+            return Err(CONFLICT.into());
+        }
+        Ok((rowid, values::row(row)?))
+    }
+    fn delete(&self, sql: &str, rowid: &str) -> Result<bool> {
+        Ok(self.execute(sql, &[&rowid])?.rows_affected() == 1)
+    }
+    fn update(&self, sql: &str, mut params: Vec<Param>, rowid: Option<String>) -> Result<String> {
+        if let Some(id) = rowid {
+            params.push(Box::new(id));
+        }
+        params.push(Box::new(" ".repeat(18)));
+        let mut result = self.execute(sql, &refs(&params))?;
+        if result.rows_affected() != 1 {
+            return Err(CONFLICT.into());
+        }
+        Ok(result.returned_data().first().ok_or(CONFLICT)?.get(0)?)
+    }
+    fn read(&self, sql: &str, rowid: &str) -> Result<Vec<Option<String>>> {
+        let row = self
+            .statement(sql)?
+            .fetch_lobs()
+            .build()?
+            .query_row(&[&rowid])?;
+        values::row(row)
+    }
 }
 
 #[test]

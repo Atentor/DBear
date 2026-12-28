@@ -12,20 +12,21 @@ const STATUS_HEIGHT: f32 = 24.;
 
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        if self.exit {
+            return;
+        }
+        ctx.input(|i| self.layout.update_window(i.viewport()));
         self.poll();
-        if !self.exit && ctx.input(|i| i.viewport().close_requested()) {
-            if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running())
-                || matches!(&self.dialog, Some(Dialog::DataPump(form)) if form.running())
-            {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.request_exit() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            } else if self
-                .tabs
-                .iter()
-                .any(|t| t.dirty() || t.running() || t.controlling_session())
-            {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.dialog = Some(Dialog::Exit);
             }
+            return;
+        }
+        self.autosave_workspace();
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(updater) = &mut self.updater {
+            updater.poll(ctx);
         }
         if self.dialog.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
             return;
@@ -79,7 +80,16 @@ impl eframe::App for App {
         }
     }
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.shell(ui);
+        if !self.exit {
+            self.shell(ui);
+        }
+    }
+    fn on_exit(&mut self) {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.updater.take();
+        if !self.exit {
+            let _ = self.flush_workspace();
+        }
     }
 }
 
@@ -95,6 +105,35 @@ enum Nav {
 }
 
 impl App {
+    fn request_exit(&mut self) -> bool {
+        if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running())
+            || matches!(&self.dialog, Some(Dialog::DataPump(form)) if form.running())
+        {
+            return false;
+        }
+        if self
+            .tabs
+            .iter()
+            .any(|t| t.design.is_some() || t.grid.dirty() || t.running() || t.controlling_session())
+        {
+            self.dialog = Some(Dialog::Exit);
+            return false;
+        }
+        self.save_before_exit()
+    }
+
+    fn save_before_exit(&mut self) -> bool {
+        match self.flush_workspace() {
+            Ok(()) => self.exit = true,
+            Err(error) => {
+                self.dialog = Some(Dialog::ExitWithoutSaving(format!(
+                    "Não foi possível salvar a área de trabalho. {error} Se sair agora, você poderá perder os últimos rascunhos SQL. Cancele para salvar os scripts em arquivos ou tentar novamente."
+                )));
+            }
+        }
+        self.exit
+    }
+
     pub fn shell(&mut self, ui: &mut Ui) {
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
@@ -104,13 +143,16 @@ impl App {
             .show_separator_line(true)
             .show(ui, |ui| self.status(ui));
         if self.sidebar {
-            Panel::left("explorer")
-                .default_size(328.)
+            self.layout.explorer_width = Panel::left("explorer")
+                .default_size(self.layout.explorer_width)
                 .resizable(true)
                 .size_range(196.0..=(ui.available_width() * 0.42).max(196.))
                 .frame(Frame::NONE.fill(p.subtle))
                 .show_separator_line(true)
-                .show(ui, |ui| self.navigator(ui));
+                .show(ui, |ui| self.navigator(ui))
+                .response
+                .rect
+                .width();
         }
         Panel::top("header")
             .frame(Frame::NONE.fill(p.bg))
@@ -191,7 +233,7 @@ impl App {
         self.dialogs(ui.ctx());
     }
 
-    fn status(&self, ui: &mut Ui) {
+    fn status(&mut self, ui: &mut Ui) {
         let p = palette(ui);
         bar(ui, STATUS_HEIGHT, 10., p.subtle, |ui| {
             let label = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).color(p.muted).size(12.));
@@ -203,13 +245,20 @@ impl App {
                 3.8,
                 if live.is_some() { p.accent } else { p.muted },
             );
-            if let Some(l) = live {
-                label(ui, &format!("{} {}", l.session.engine, l.info.version));
+            if let (Some(c), Some(l)) = (conn, live) {
+                label(
+                    ui,
+                    &format!("{} {}", profile_driver(&c.profile), l.info.version),
+                );
                 ui::spacer(ui);
-                let db = format!("{} @ {}", l.info.user, l.info.database);
+                let db = if c.profile.engine == database::Engine::Oracle && c.profile.oracle_sid {
+                    format!("{} @ SID {}", l.info.user, l.info.database)
+                } else {
+                    format!("{} @ {}", l.info.user, l.info.database)
+                };
                 label(ui, &short(&db, 34)).on_hover_text(db);
                 ui::spacer(ui);
-                match conn.unwrap().profile.tls {
+                match c.profile.tls {
                     TlsMode::VerifyFull => {
                         ui.label(theme::icon(Icon::Lock, 13., p.accent));
                         label(ui, "TLS verificado")
@@ -272,7 +321,16 @@ impl App {
             } else {
                 label(ui, "Desconectado");
             }
+            let driver = conn.map_or("SQL", |c| profile_driver(&c.profile));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if let Some(updater) = &mut self.updater {
+                    updater.status(ui);
+                    if ui.available_width() < 180. {
+                        return;
+                    }
+                    ui::spacer(ui);
+                }
                 if let Some(design) = self.tab().and_then(|tab| tab.design.as_ref()) {
                     label(ui, design.title());
                     ui.label(theme::icon(design.icon(), 14., p.muted));
@@ -290,7 +348,7 @@ impl App {
                     let (line, col) = tab.editor.cursor();
                     label(ui, &format!("Ln {line}, Col {col}"));
                 } else {
-                    label(ui, conn.map_or("SQL", |c| c.profile.engine.label()));
+                    label(ui, driver);
                     ui.label(theme::icon(Icon::Database, 14., p.muted));
                 }
             });
@@ -429,7 +487,9 @@ impl App {
                             egui::Align2::LEFT_CENTER,
                             format!(
                                 "{} · {}:{}",
-                                conn.profile.engine, conn.profile.host, conn.profile.port
+                                profile_driver(&conn.profile),
+                                conn.profile.host,
+                                conn.profile.port
                             ),
                             egui::FontId::proportional(12.),
                             p.muted,
@@ -511,12 +571,13 @@ impl App {
                         }
                     });
                     resp.on_hover_text(format!(
-                        "{} · {}\n{}@{}:{} / {}",
+                        "{} · {}\n{}@{}:{} / {} {}",
                         conn.profile.name,
-                        conn.profile.engine,
+                        profile_driver(&conn.profile),
                         conn.profile.user,
                         conn.profile.host,
                         conn.profile.port,
+                        target_kind(&conn.profile),
                         conn.profile.database
                     ));
                     if conn.open
@@ -541,7 +602,7 @@ impl App {
                         });
                         ui.push_id(id, |ui| {
                             if !live.loading
-                                && let Some(action) = live.tree.show(
+                                && let Some(action) = conn.tree.show(
                                     ui,
                                     &live.info.database,
                                     &live.catalog,
@@ -622,7 +683,7 @@ impl App {
                     };
                     ctx.copy_text(format!(
                         "{}\nSistema = {}\nHost = {}\nPorta = {}\n{} = {}\nUsuário = {}\nTLS = {tls}",
-                        p.name, p.engine,p.host, p.port, if p.engine == database::Engine::Oracle { "Serviço" } else { "Banco" }, p.database, p.user
+                        p.name, profile_driver(p), p.host, p.port, target_kind(p), p.database, p.user
                     ));
                 }
             }
@@ -659,8 +720,13 @@ impl App {
                             for c in &self.connections {
                                 let p = &c.profile;
                                 let address = format!(
-                                    "{} · {}@{}:{} / {}",
-                                    p.engine, p.user, p.host, p.port, p.database
+                                    "{} · {}@{}:{} / {} {}",
+                                    profile_driver(p),
+                                    p.user,
+                                    p.host,
+                                    p.port,
+                                    target_kind(p),
+                                    p.database
                                 );
                                 if ui
                                     .add(
@@ -724,8 +790,13 @@ impl App {
             ),
             Dialog::Exit => (
                 "Sair do DBear?",
-                "Há alterações pendentes ou operações em execução. Ao sair, as edições não salvas serão perdidas e as sessões serão encerradas.",
+                "Há alterações pendentes ou operações em execução. As sessões serão encerradas. Edições da grade e do designer serão perdidas. Operações em andamento não serão retomadas.",
                 "Sair",
+            ),
+            Dialog::ExitWithoutSaving(message) => (
+                "Sair sem salvar a área de trabalho?",
+                message.as_str(),
+                "Sair sem salvar",
             ),
             Dialog::Shortcuts => ("Atalhos de teclado", "", "Fechar"),
         };
@@ -816,6 +887,11 @@ impl App {
                     self.persist();
                 }
                 Dialog::Exit => {
+                    if self.save_before_exit() {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+                Dialog::ExitWithoutSaving(_) => {
                     self.exit = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -842,6 +918,34 @@ pub fn short(s: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use egui::{Event, PointerButton, RawInput, Rect, Shape};
+
+    #[test]
+    fn exit_protects_pending_work_and_retries_failed_draft_saves() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace.dat");
+        let file = settings::WorkspaceFile::at(path.clone());
+        let mut app = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
+        app.resume_workspace(recovery::Workspace::open(file.clone()));
+        app.new_tab(None, String::new(), None);
+        app.tab_mut().unwrap().output = Output::Waiting("select 1".into());
+        assert!(!app.request_exit());
+        assert!(matches!(app.dialog.take(), Some(Dialog::Exit)));
+        app.tab_mut().unwrap().output = Output::Idle;
+        app.tab_mut().unwrap().editor.text = "SELECT 2;".into();
+        // Block replacement without changing permissions on the user's machine.
+        std::fs::create_dir(&path).unwrap();
+        assert!(!app.request_exit());
+        assert!(matches!(
+            app.dialog.take(),
+            Some(Dialog::ExitWithoutSaving(_))
+        ));
+        assert!(!app.exit && app.tab().unwrap().dirty());
+        std::fs::remove_dir(&path).unwrap();
+        assert!(app.request_exit());
+        let mut again = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
+        again.resume_workspace(recovery::Workspace::open(file));
+        assert_eq!(again.tab().unwrap().editor.text, "SELECT 2;");
+    }
 
     #[test]
     fn editor_find_and_grid_filter_share_ctrl_f_by_focus() {

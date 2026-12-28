@@ -71,6 +71,48 @@ fn oracle_drafts_guard_dialect_identifiers_and_statement_boundaries() {
 }
 
 #[test]
+fn legacy_designer_rejects_long_names_and_modern_ddl() {
+    let catalog = Catalog {
+        engine: Engine::Oracle,
+        oracle_legacy: true,
+        server_version_num: 100200,
+        schemas: vec![database::Schema {
+            name: "LEGACY".into(),
+            objects: vec![],
+        }],
+        ..Default::default()
+    };
+    let good = draft("TABLE", "LEGACY", &"é".repeat(15), None, |form| {
+        form.fields[0].name = "ID".into()
+    });
+    assert!(good.sql(&catalog).is_ok());
+    let bad = draft("TABLE", "LEGACY", "OK", None, |form| {
+        form.fields[0].name = "é".repeat(16)
+    });
+    assert!(bad.sql(&catalog).unwrap_err().contains("30 bytes"));
+    let view = |source: &str| {
+        draft("VIEW", "LEGACY", "VIEW_1", None, |form| {
+            form.source = source.into()
+        })
+        .sql(&catalog)
+    };
+    assert!(
+        view("SELECT 'abcdefghijklmnopqrstuvwxyz0123456789' AS V FROM dual WHERE ROWNUM <= 10")
+            .is_ok()
+    );
+    assert!(view("SELECT * FROM dual FETCH FIRST 1 ROWS ONLY").is_err());
+    assert!(view("SELECT * FROM dual OFFSET 5 ROWS").is_err());
+    assert!(!uses_row_limiting_clause(
+        "SELECT offset, \"fetch\" FROM items"
+    ));
+    assert!(uses_row_limiting_clause(
+        "SELECT * FROM x FETCH NEXT 1 ROW ONLY"
+    ));
+    assert!(default_expression("my_seq.nextval", &catalog).is_err());
+    assert!(default_expression("'nextval'", &catalog).is_ok());
+}
+
+#[test]
 fn oracle_controls_render_in_narrow_tabs_and_preserve_catalog_type() {
     let ctx = egui::Context::default();
     theme::install(&ctx);
@@ -195,6 +237,13 @@ impl Live {
         }
         if spec.data.is_some() {
             let sql = spec.data_sql(Some((201, 0)));
+            if spec.oracle_legacy() {
+                assert!(sql.contains("ROWNUM <= 201"));
+                let initial = self.exec(&sql);
+                let next = self.exec(&spec.data_sql(Some((201, 200))));
+                assert_eq!(initial.sets[0].columns, next.sets[0].columns);
+                return;
+            }
             assert!(sql.ends_with("OFFSET 0 ROWS FETCH NEXT 201 ROWS ONLY"));
             self.exec(&sql);
         }
@@ -219,8 +268,13 @@ impl Drop for Live {
 fn oracle_ddl_inspectors_and_diagram() {
     let host = env::var("ORACLE_HOST").unwrap();
     assert_eq!(host, "127.0.0.1");
+    let client = env::var("DBEAR_TEST_OCI").ok();
+    let legacy = client.is_some();
     let profile = Profile {
         engine: Engine::Oracle,
+        oracle_legacy: legacy,
+        oracle_sid: env::var("ORACLE_SID").is_ok_and(|s| s == "1" || s == "true"),
+        oracle_client_dir: client.unwrap_or_default(),
         host,
         port: env::var("ORACLE_PORT").unwrap().parse().unwrap(),
         database: env::var("ORACLE_SERVICE").unwrap(),
@@ -241,6 +295,7 @@ fn oracle_ddl_inspectors_and_diagram() {
     let catalog = live.catalog();
     let owner = &catalog.default_schema;
     assert_eq!(catalog.engine, Engine::Oracle);
+    assert_eq!(catalog.oracle_legacy, legacy);
     live.inspect(&ObjectSpec::created(&catalog, "SCHEMA", "", owner).unwrap());
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -363,13 +418,14 @@ fn oracle_ddl_inspectors_and_diagram() {
             .unwrap_or_else(|| panic!("{kind} {name}"));
         live.inspect(&spec);
         if kind == "TABLE" {
-            let diagram = live.exec(&crate::diagram::query_for(
-                Engine::Oracle,
-                spec.diagram.unwrap(),
-            ));
+            let diagram = live.exec(&crate::diagram::query_for(&spec));
+            let set = if spec.oracle_legacy() {
+                &crate::diagram::legacy_rows(&diagram.sets[0], &catalog, spec.diagram.unwrap())
+            } else {
+                &diagram.sets[0]
+            };
             assert!(
-                diagram.sets[0]
-                    .rows
+                set.rows
                     .iter()
                     .any(|row| row[9] == Some(format!("{prefix}_FK"))),
                 "{diagram:?}"

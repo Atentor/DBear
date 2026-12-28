@@ -19,8 +19,8 @@ pub(crate) fn title(query: QuickQuery) -> &'static str {
     }
 }
 
-pub(crate) fn quick_sql(engine: Engine, query: QuickQuery) -> &'static str {
-    provider(engine).quick_sql(query)
+pub(crate) fn quick_sql_for(profile: &Profile, query: QuickQuery) -> &'static str {
+    provider(profile.engine).quick_sql(query)
 }
 
 pub(crate) struct Session {
@@ -29,6 +29,36 @@ pub(crate) struct Session {
 }
 
 impl Session {
+    #[cfg(test)]
+    pub(crate) fn with_catalog(catalog: database::Catalog) -> Self {
+        use std::{cell::RefCell, collections::VecDeque};
+
+        struct Worker(RefCell<VecDeque<Event>>);
+        impl DatabaseSession for Worker {
+            fn send(&self, command: Command) -> Result<(), String> {
+                assert!(matches!(command, Command::LoadCatalog));
+                Ok(())
+            }
+            fn try_recv(&self) -> Option<Event> {
+                self.0.borrow_mut().pop_front()
+            }
+            fn cancel(&self) {}
+        }
+
+        let info = database::ServerInfo {
+            version: String::new(),
+            database: String::new(),
+            user: String::new(),
+            connect_elapsed: Default::default(),
+        };
+        let engine = catalog.engine;
+        let events = [Event::Connected(info), Event::Catalog(catalog)];
+        Self {
+            engine,
+            worker: Box::new(Worker(RefCell::new(events.into()))),
+        }
+    }
+
     pub fn connect(
         profile: Profile,
         password: String,

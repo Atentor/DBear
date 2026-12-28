@@ -1,6 +1,7 @@
 //! Oracle does not expose the full origin of a projected column through this
 //! driver. Only unambiguous direct projections of ordinary tables are editable.
-mod save;
+pub(crate) mod save;
+use crate::dictionary::{self, Dictionary};
 use crate::{Result, projection};
 use database::{ColumnKeys, ForeignReference, GridColumn, GridTarget, ResultSet};
 use oracledb::Connection;
@@ -13,14 +14,13 @@ const KEY: &str =
 
 const METADATA: &str = r#"
 SELECT t.owner, t.table_name, o.object_id, c.column_name, c.column_id, c.data_type,
-       c.nullable, c.virtual_column, i.generation_type, c.default_length, k.pk, k.uk,
+       c.nullable, {virtual}, {identity}, c.default_length, k.pk, k.uk,
        c.data_precision, c.data_scale, c.data_length
   FROM sys.all_tables t
   JOIN sys.all_objects o ON o.owner = t.owner AND o.object_name = t.table_name
        AND o.object_type = 'TABLE' AND o.subobject_name IS NULL
   JOIN sys.all_tab_cols c ON c.owner = t.owner AND c.table_name = t.table_name
-  LEFT JOIN sys.all_tab_identity_cols i ON i.owner = c.owner AND i.table_name = c.table_name
-       AND i.column_name = c.column_name
+  {identity_join}
   LEFT JOIN (
      SELECT owner, table_name, column_name,
             MAX(CASE WHEN constraint_type = 'P' THEN 1 ELSE 0 END) pk,
@@ -59,6 +59,14 @@ pub(super) fn identify(
     sql: &str,
     set: &mut ResultSet,
 ) -> std::result::Result<GridTarget, String> {
+    identify_in(Dictionary::Native(conn), sql, set)
+}
+
+pub(crate) fn identify_in(
+    conn: Dictionary<'_>,
+    sql: &str,
+    set: &mut ResultSet,
+) -> std::result::Result<GridTarget, String> {
     let (schema, table, names) = projection::projection(sql, &set.columns)?;
     let target =
         resolve(conn, schema.as_deref(), &table, &names, Some(set)).map_err(|e| e.to_string())?;
@@ -79,7 +87,7 @@ pub(super) fn identify(
 }
 
 fn resolve(
-    conn: &Connection,
+    conn: Dictionary<'_>,
     schema: Option<&str>,
     table: &str,
     names: &[String],
@@ -94,19 +102,25 @@ fn resolve(
     let schema = if let Some(owner) = schema {
         owner
     } else {
-        current_schema = conn.query_row(
-            "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM sys.dual",
-            &[],
-        )?;
-        current_schema.get::<&str>(0)?
+        current_schema = conn
+            .query(
+                "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM sys.dual",
+                &[],
+            )?
+            .next()
+            .transpose()?
+            .ok_or(CHANGED)?
+            .get::<String>(0)?;
+        &current_schema
     };
-    for row in conn.query(METADATA, &[&schema, &table, &schema, &table])? {
+    let metadata = dictionary::columns_sql(METADATA, conn.major()?);
+    for row in conn.query(&metadata, &[schema, table, schema, table])? {
         let row = row?;
         owner = row.get(0)?;
         oid = row.get(2)?;
         let name: String = row.get(3)?;
-        let identity = row.get::<Option<&str>>(8)?;
-        let nullable = row.get::<&str>(6)? == "Y";
+        let identity = row.get::<Option<String>>(8)?;
+        let nullable = row.get::<String>(6)? == "Y";
         let key = row.get::<Option<i32>>(10)? == Some(1);
         if key {
             primary += 1;
@@ -114,8 +128,8 @@ fn resolve(
         if !nullable && row.get::<Option<i32>>(11)? == Some(1) {
             unique.insert(name.clone());
         }
-        let kind = row.get::<&str>(5)?;
-        let data_type = match kind {
+        let kind = row.get::<String>(5)?;
+        let data_type = match kind.as_str() {
             "NUMBER" if let Some(p) = row.get::<Option<i32>>(12)? => format!(
                 "NUMBER({p},{})",
                 row.get::<Option<i32>>(13)?.unwrap_or_default()
@@ -133,7 +147,7 @@ fn resolve(
                 nullable,
                 key,
                 attnum: row.get(4)?,
-                generated: row.get::<&str>(7)? == "YES" || identity == Some("ALWAYS"),
+                generated: row.get::<String>(7)? == "YES" || identity.as_deref() == Some("ALWAYS"),
                 defaulted: identity.is_some() || row.get::<Option<u32>>(9)?.is_some(),
             },
         );
@@ -153,10 +167,10 @@ fn resolve(
                 references: Vec::new(),
             })
             .collect();
-        for row in conn.query(FOREIGN_KEYS, &[&owner, &table])? {
+        for row in conn.query(FOREIGN_KEYS, &[&owner, table])? {
             let row = row?;
-            let column = row.get::<&str>(0)?;
-            if let Some(i) = names.iter().position(|c| c == column) {
+            let column = row.get::<String>(0)?;
+            if let Some(i) = names.iter().position(|c| c == &column) {
                 set.column_keys[i].references.push(ForeignReference {
                     schema: row.get(1)?,
                     table: row.get(2)?,

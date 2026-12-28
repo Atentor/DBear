@@ -1,7 +1,10 @@
 //! DBear Oracle Database provider. Each session owns a dedicated worker thread.
 mod catalog;
 mod connect;
+mod dictionary;
 mod grid;
+mod legacy;
+mod legacy_client;
 mod projection;
 pub mod pump;
 mod query;
@@ -29,6 +32,7 @@ type Result<T> = std::result::Result<T, Failure>;
 enum Failure {
     Message(String),
     Driver(oracledb::Error),
+    Oci(oracle::Error),
     Uncertain(String),
 }
 
@@ -54,6 +58,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Message(msg) | Self::Uncertain(msg) => fmt.write_str(msg),
+            Self::Oci(err) => write!(fmt, "{err}"),
             Self::Driver(err) => {
                 write!(fmt, "{err}")?;
                 if matches!(
@@ -75,6 +80,7 @@ impl Failure {
             ErrorKind::DeadConnection | ErrorKind::NotConnected | ErrorKind::StreamOperation
             | ErrorKind::UnableToRecover | ErrorKind::LockPoisoned | ErrorKind::TlsOperation
         ) || matches!(err.db_error_code(), Some(28 | 1012 | 1089 | 3113 | 3114 | 3135)))
+            || matches!(self, Self::Oci(e) if matches!(e.oci_code(), Some(28 | 1012 | 1089 | 3113 | 3114 | 3135 | 12537 | 12547)) || matches!(e.dpi_code(), Some(1010 | 1080)))
     }
 }
 
@@ -100,9 +106,14 @@ struct Operation {
     // completion and accept another command on the same Oracle session.
     finished: Mutex<bool>,
     interruptible: bool,
+    oci: OnceLock<std::sync::Weak<oracle::Connection>>,
 }
 
 impl Operation {
+    fn set_oci(&self, connection: &Arc<oracle::Connection>) {
+        let _ = self.oci.set(Arc::downgrade(connection));
+    }
+
     fn check(&self) -> Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err(
@@ -176,6 +187,9 @@ impl Session {
                 }
             };
             let result = (|| -> Result<()> {
+                if profile.oracle_legacy {
+                    return legacy::serve(&profile, password, monitor, inbox, &emit);
+                }
                 let started = Instant::now();
                 let config = ClientConfig::new(&profile, &password)?;
                 drop(password);
@@ -280,6 +294,11 @@ impl Session {
             .spawn(move || {
                 if let Some(target) = target.get() {
                     let _ = op.interrupt(target);
+                } else if let Some(conn) = op.oci.get().and_then(std::sync::Weak::upgrade) {
+                    let done = op.finished.lock().unwrap();
+                    if !*done {
+                        let _ = conn.break_execution();
+                    }
                 }
             });
     }

@@ -5,7 +5,7 @@ use crate::sql::{self, Kind};
 use database::Engine;
 use std::ops::Range;
 
-pub(super) struct Source {
+pub(crate) struct Source {
     pub schema: Option<String>,
     pub name: String,
     pub alias: Option<String>,
@@ -18,14 +18,14 @@ impl Source {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Target {
+pub(crate) enum Target {
     Expression,
     Relation,
     AliasedRelation,
     Alias,
 }
 
-pub(super) struct Context<'a> {
+pub(crate) struct Context<'a> {
     pub replace: Range<usize>,
     pub prefix: &'a str,
     pub qualifier: Option<String>,
@@ -33,6 +33,8 @@ pub(super) struct Context<'a> {
     pub sources: Vec<Source>,
     pub target: Target,
     pub previous: &'a str,
+    pub next: &'a str,
+    pub ctes: Vec<String>,
     pub unqualified: bool,
 }
 
@@ -114,6 +116,8 @@ impl<'a> Context<'a> {
             sources: Vec::new(),
             target: Target::Expression,
             previous: previous.last().copied().unwrap_or_default(),
+            next: at(&tokens, index + 1),
+            ctes: visible_ctes(engine, before),
             unqualified: false,
         };
         ctx.relations(engine, &query_level(engine, &tokens, index));
@@ -158,6 +162,57 @@ impl<'a> Context<'a> {
             });
         }
     }
+}
+
+// A WITH name shadows catalog tables in nested SELECTs and all UNION branches.
+// Keep outer names, dropping those introduced inside a completed subquery.
+fn visible_ctes(engine: Engine, before: &[&str]) -> Vec<String> {
+    let mut names = Vec::new();
+    let Some(start) = before.iter().position(|t| t.eq_ignore_ascii_case("with")) else {
+        return names;
+    };
+    let mut scopes = Vec::new();
+    for (i, &word) in before.iter().enumerate() {
+        match word {
+            "(" => {
+                let cte = (i > start).then(|| cte_before(&before[..i])).flatten();
+                scopes.push((names.len(), cte));
+                if let Some((raw, true)) = cte {
+                    names.push(name(engine, raw));
+                }
+            }
+            ")" => {
+                if let Some((keep, cte)) = scopes.pop() {
+                    names.truncate(keep);
+                    if let Some((raw, _)) = cte {
+                        names.push(name(engine, raw));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+// Prefix of "WITH [RECURSIVE] name [(columns)] AS [NOT] [MATERIALIZED] (".
+fn cte_before<'a>(prefix: &[&'a str]) -> Option<(&'a str, bool)> {
+    let mut words = prefix.iter().rev().copied().peekable();
+    if words
+        .next_if(|s| s.eq_ignore_ascii_case("materialized"))
+        .is_some()
+    {
+        words.next_if(|s| s.eq_ignore_ascii_case("not"));
+    }
+    words.next_if(|s| s.eq_ignore_ascii_case("as"))?;
+    if words.next_if_eq(&")").is_some() {
+        words.find(|s| *s == "(")?;
+    }
+    let raw = words.next()?;
+    let prev = words.next()?;
+    let recursive = prev.eq_ignore_ascii_case("recursive");
+    (identifier(raw) && (recursive || prev == "," || prev.eq_ignore_ascii_case("with")))
+        .then_some((raw, recursive))
 }
 
 // Keep only the active query block. Parentheses in expressions (e.g. sum(a.))

@@ -31,12 +31,20 @@ enum Intent {
     Control(SessionAction),
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum InspectorPage {
     #[default]
     Sql,
     Plan,
     Details,
+}
+
+// PIDs, query text, plans and pending controls are specific to a live server session.
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct SessionPreferences {
+    show_idle: bool,
+    sort: Option<(usize, bool)>,
+    page: InspectorPage,
 }
 
 pub(crate) struct SessionsView {
@@ -83,6 +91,23 @@ fn control_label(action: SessionAction) -> &'static str {
 }
 
 impl SessionsView {
+    pub(crate) fn preferences(&self) -> SessionPreferences {
+        SessionPreferences {
+            show_idle: self.show_idle,
+            sort: self.sort,
+            page: self.page,
+        }
+    }
+
+    pub(crate) fn reopen(prefs: SessionPreferences) -> Self {
+        Self {
+            show_idle: prefs.show_idle,
+            sort: prefs.sort,
+            page: prefs.page,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn clear(&mut self) {
         self.rows.clear();
         self.order.clear();

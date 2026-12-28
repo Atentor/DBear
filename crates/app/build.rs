@@ -4,10 +4,17 @@ use image::{
     imageops::{FilterType, resize},
 };
 use std::{env, error::Error, fs, path::PathBuf};
+use version::stable_version;
+use winresource::{VersionInfo, WindowsResource};
+
+#[path = "src/update/version.rs"]
+mod version;
 
 fn main() -> Result<(), Box<dyn Error>> {
     const LOGO: &str = "../../assets/Logo.png";
     println!("cargo:rerun-if-changed={LOGO}");
+    println!("cargo:rerun-if-changed=src/update/version.rs");
+    println!("cargo:rerun-if-env-changed=DBEAR_RELEASE_TAG");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let logo = image::open(LOGO)?.into_rgba8();
     assert_eq!(logo.width(), logo.height(), "Logo.png deve ser quadrada");
@@ -35,7 +42,21 @@ fn main() -> Result<(), Box<dyn Error>> {
     if windows {
         let icon = out.join("DBear.ico");
         IcoEncoder::new(fs::File::create(&icon)?).encode_images(&frames)?;
-        winresource::WindowsResource::new()
+        let mut resource = WindowsResource::new();
+        if let Ok(tag) = env::var("DBEAR_RELEASE_TAG")
+            && let Some(version) = stable_version(&tag)
+        {
+            println!("cargo:rustc-env=DBEAR_RELEASE_VERSION={version}");
+            // Windows stores each of the four version components in 16 bits.
+            let packed = (version.major << 48) | (version.minor << 32) | (version.patch << 16);
+            let text = version.to_string();
+            resource
+                .set("FileVersion", &text)
+                .set("ProductVersion", &text)
+                .set_version_info(VersionInfo::FILEVERSION, packed)
+                .set_version_info(VersionInfo::PRODUCTVERSION, packed);
+        }
+        resource
             .set_icon(&icon.to_string_lossy())
             .set("ProductName", "DBear")
             .set("FileDescription", "DBear")

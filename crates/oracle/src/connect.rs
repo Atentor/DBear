@@ -19,6 +19,7 @@ impl ClientConfig {
         let host = profile.host.trim();
         let service = profile.database.trim();
         if profile.engine != Engine::Oracle
+            || profile.oracle_legacy
             || profile.port == 0
             || profile.user.trim().is_empty()
             || service.is_empty()
@@ -40,8 +41,13 @@ impl ClientConfig {
                 return Err("Para TCPS, use a verificação de certificado e host.".into());
             }
         };
+        let field = if profile.oracle_sid {
+            "SID"
+        } else {
+            "SERVICE_NAME"
+        };
         let descriptor = format!(
-            "(DESCRIPTION=(ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={}))(CONNECT_DATA=(SERVICE_NAME={service})))",
+            "(DESCRIPTION=(ADDRESS=(PROTOCOL={protocol})(HOST={host})(PORT={}))(CONNECT_DATA=({field}={service})))",
             profile.port
         );
         let mut config = Config::default()
@@ -132,6 +138,9 @@ mod tests {
         let d = c.config.get_connect_descriptor();
         assert!(d.contains("PROTOCOL=tcps") && d.contains("SERVICE_NAME=FREEPDB1"));
         assert!(!d.contains("secret"));
+        p.oracle_sid = true;
+        let c = ClientConfig::new(&p, "secret").unwrap();
+        assert!(c.config.get_connect_descriptor().contains("(SID=FREEPDB1)"));
         p.tls = TlsMode::Require;
         assert!(ClientConfig::new(&p, "").is_err());
         p.tls = TlsMode::Disable;

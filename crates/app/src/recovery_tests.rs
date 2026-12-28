@@ -1,0 +1,293 @@
+use super::*;
+use crate::model::{Dialog, Output};
+use database::{Catalog, Engine, QueryResult};
+use settings::Settings;
+use std::fs;
+
+fn profiles() -> Vec<Profile> {
+    vec![
+        Profile {
+            name: "Vendas".into(),
+            database: "prod".into(),
+            ..Default::default()
+        },
+        Profile {
+            name: "Compras".into(),
+            engine: Engine::Oracle,
+            database: "XE".into(),
+            oracle_sid: true,
+            ..Default::default()
+        },
+    ]
+}
+
+fn launch(file: &WorkspaceFile, profiles: Vec<Profile>) -> App {
+    let settings = Settings {
+        profiles,
+        ..Default::default()
+    };
+    let mut app = App::new(&egui::Context::default(), Ok(settings));
+    app.resume_workspace(Workspace::open(file.clone()));
+    app
+}
+
+fn frame(app: &mut App) {
+    let ctx = app.ctx.clone();
+    ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Default::default(),
+                egui::vec2(1280., 820.),
+            )),
+            ..Default::default()
+        },
+        |ui| app.shell(ui),
+    )
+    .drop_without_applying_deltas();
+}
+
+#[test]
+fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_login() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, profiles());
+    assert!(app.tabs.is_empty() && app.notice.is_none());
+    let script = dir.path().join("produção.sql");
+    fs::write(&script, "SELECT 1;").unwrap();
+    app.new_tab(Some("produção.sql".into()), "SELECT 1;".into(), Some(0));
+    let tab = app.tab_mut().unwrap();
+    tab.path = Some(script.clone());
+    tab.editor.text = "SELECT 'edição';".into();
+    tab.editor.restore_selection([14, 8]);
+    tab.collapsed = true;
+    tab.messages = true;
+    tab.refresh_after_success = true;
+    let active = tab.id;
+    app.new_tab(None, "SELECT 2 FROM dual".into(), Some(1));
+    app.push_tab("Sessões · Compras".into(), String::new(), Some(1), None)
+        .sessions = Some(Box::default());
+    app.focus_tab(Some(active));
+    app.selected = Some(1);
+    app.sidebar = false;
+    app.filter = "pedidos".into();
+    app.layout.explorer_width = 371.;
+    app.layout.results_height = Some(293.);
+    app.layout.update_window(&egui::ViewportInfo {
+        maximized: Some(false),
+        inner_rect: Some(egui::Rect::from_min_size(
+            Default::default(),
+            egui::vec2(1024., 700.),
+        )),
+        ..Default::default()
+    });
+    app.connections[1]
+        .tree
+        .restore_expansion(HashSet::from([12, 99]));
+    app.connections[0].profile.credential_id = Some("vault-reference".into());
+    app.flush_workspace().unwrap();
+    let encoded = String::from_utf8(file.read().unwrap().unwrap()).unwrap();
+    assert!(!encoded.contains("vault-reference") && !encoded.contains("credential_id"));
+    let mut reordered = profiles();
+    reordered[0].credential_id = Some("new-reference".into());
+    reordered.reverse();
+    let mut again = launch(&file, reordered);
+    assert_eq!(again.layout.size, [1024., 700.]);
+    assert!(!again.layout.maximized);
+    assert_eq!(again.filter, "pedidos");
+    assert!(!again.sidebar);
+    assert_eq!(again.selected, Some(0));
+    assert_eq!(
+        again.connections[0].tree.expansion(),
+        &HashSet::from([12, 99])
+    );
+    assert_eq!(again.tabs.len(), 3);
+    assert_eq!(again.active, Some(again.tabs[0].id));
+    assert_eq!(again.tabs[1].connection, Some(0));
+    assert!(!again.tabs[1].dirty());
+    assert!(again.tabs[2].sessions.is_some());
+    assert_eq!(again.tabs[2].connection, Some(0));
+    frame(&mut again);
+    let tab = again.tab().unwrap();
+    assert_eq!(tab.name, "produção.sql");
+    assert_eq!(tab.connection, Some(1));
+    assert_eq!(tab.path.as_ref(), Some(&script));
+    assert_eq!(tab.editor.text, "SELECT 'edição';");
+    assert_eq!(tab.editor.selection_indices(), [14, 8]);
+    assert!(tab.dirty() && tab.collapsed && tab.messages && tab.refresh_after_success);
+    assert!(again.dialog.is_none() && again.notice.is_none());
+    assert!(
+        again
+            .connections
+            .iter()
+            .all(|c| c.connecting.is_none() && c.live.is_none())
+    );
+    assert_eq!(fs::read_to_string(&script).unwrap(), "SELECT 1;");
+    again.save_file(false);
+    assert!(!again.tab().unwrap().dirty());
+    assert_eq!(fs::read_to_string(&script).unwrap(), "SELECT 'edição';");
+    again.sidebar = true;
+    again.tab_mut().unwrap().collapsed = false;
+    frame(&mut again);
+    assert_eq!(again.layout.explorer_width, 371.);
+    assert_eq!(again.layout.results_height, Some(293.));
+    again.new_tab(None, String::new(), Some(0));
+    assert_eq!(again.tab().unwrap().name, "Consulta 2");
+}
+
+#[test]
+fn reopening_a_file_keeps_the_draft_without_overwriting_external_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let path = dir.path().join("consulta.sql");
+    let mut app = launch(&file, vec![]);
+    app.new_tab(None, "base".into(), None);
+    app.tab_mut().unwrap().path = Some(path.clone());
+    app.tab_mut().unwrap().editor.text = "rascunho".into();
+    app.flush_workspace().unwrap();
+    fs::write(&path, "nova versão").unwrap();
+    let mut again = launch(&file, vec![]);
+    again.save_file(false);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "nova versão");
+    assert!(again.notice.unwrap().contains("Salvar como"));
+    fs::remove_file(&path).unwrap();
+    let mut again = launch(&file, vec![]);
+    again.save_file(false);
+    assert!(!path.exists());
+    assert_eq!(again.tab().unwrap().editor.text, "rascunho");
+    assert!(again.tab().unwrap().dirty());
+}
+
+#[test]
+fn temporary_and_replaced_profiles_never_retarget_tabs_or_replay_pending_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, profiles());
+    app.connections[0].saved = false;
+    app.new_tab(None, "rascunho".into(), Some(0));
+    app.tab_mut().unwrap().output = Output::Waiting("DELETE PENDENTE".into());
+    app.history.push((Some(0), "historico local".into()));
+    app.push_tab("Sessões · Compras".into(), String::new(), Some(1), None)
+        .sessions = Some(Box::default());
+    app.new_tab(None, "texto".into(), Some(1));
+    app.tab_mut().unwrap().output = Output::Finished(QueryResult {
+        notices: "resposta confidencial".into(),
+        ..Default::default()
+    });
+    app.flush_workspace().unwrap();
+    let encoded = String::from_utf8(file.read().unwrap().unwrap()).unwrap();
+    for excluded in [
+        "Vendas",
+        "DELETE PENDENTE",
+        "historico local",
+        "resposta confidencial",
+    ] {
+        assert!(!encoded.contains(excluded));
+    }
+    let mut changed = profiles();
+    changed[1].oracle_sid = false;
+    let mut again = launch(&file, changed);
+    again.poll();
+    assert_eq!(again.tabs.len(), 2);
+    assert_eq!(again.tab().unwrap().editor.text, "texto");
+    assert!(
+        again
+            .tabs
+            .iter()
+            .all(|t| t.connection.is_none() && matches!(t.output, Output::Idle))
+    );
+    assert!(again.history.is_empty() && again.dialog.is_none());
+    assert!(again.notice.unwrap().contains("Perfil"));
+}
+
+#[test]
+fn object_tabs_survive_two_offline_launches_and_disappear_with_their_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, profiles());
+    let Some(explorer::Action::Inspect { spec, .. }) =
+        explorer::Target::Schema("public").open(&Catalog::default())
+    else {
+        panic!()
+    };
+    app.open_object(0, spec, None);
+    app.dialog = None;
+    let expected = app.tab().unwrap().object.as_ref().unwrap().bookmark();
+    app.flush_workspace().unwrap();
+    for _ in 0..2 {
+        let mut again = launch(&file, profiles());
+        frame(&mut again);
+        assert_eq!(
+            again.tab().unwrap().object.as_ref().unwrap().bookmark(),
+            expected
+        );
+        assert!(again.dialog.is_none() && !again.tab().unwrap().running());
+        again.filter.push('x');
+        again.flush_workspace().unwrap();
+    }
+    let missing = launch(&file, vec![profiles().remove(1)]);
+    assert!(missing.tabs.is_empty() && missing.active.is_none());
+}
+
+#[test]
+fn closing_a_tab_discards_it_and_home_is_a_real_selection() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, vec![]);
+    app.new_tab(None, String::new(), None);
+    app.tab_mut().unwrap().editor.text = "alterado".into();
+    app.activate(None);
+    app.flush_workspace().unwrap();
+    let mut again = launch(&file, vec![]);
+    assert!(again.active.is_none());
+    let id = again.tabs[0].id;
+    again.close_tab(id, false);
+    assert!(matches!(again.dialog, Some(Dialog::Discard(_))));
+    again.close_tab(id, true);
+    again.flush_workspace().unwrap();
+    assert!(launch(&file, vec![]).tabs.is_empty());
+}
+
+#[test]
+fn autosave_does_not_rewrite_unchanged_state_and_exit_waits_for_older_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, vec![]);
+    let tick = |app: &mut App| {
+        app.recovery.as_mut().unwrap().next_check = Instant::now();
+        app.autosave_workspace();
+    };
+    app.new_tab(None, "primeiro".into(), None);
+    tick(&mut app);
+    let recovery = app.recovery.as_mut().unwrap();
+    assert!(recovery.pending.is_some());
+    recovery.finish().unwrap();
+    assert_eq!(launch(&file, vec![]).tab().unwrap().editor.text, "primeiro");
+    tick(&mut app);
+    assert!(app.recovery.as_ref().unwrap().pending.is_none());
+    app.tab_mut().unwrap().editor.text = "parcial".into();
+    tick(&mut app);
+    app.tab_mut().unwrap().editor.text = "última tecla".into();
+    eframe::App::on_exit(&mut app);
+    assert_eq!(
+        launch(&file, vec![]).tab().unwrap().editor.text,
+        "última tecla"
+    );
+}
+
+#[test]
+fn unreadable_or_incompatible_workspace_does_not_erase_existing_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut future = Snapshot::capture(&launch(&file, profiles()));
+    future.version = VERSION + 1;
+    for bytes in [serde_json::to_vec(&future).unwrap(), b"{broken".to_vec()] {
+        file.write(&bytes).unwrap();
+        let mut app = launch(&file, profiles());
+        assert!(app.notice.is_some() && app.tabs.is_empty());
+        assert_eq!(app.connections.len(), 2);
+        app.new_tab(None, String::new(), Some(0));
+        app.tab_mut().unwrap().editor.text = "draft".into();
+        assert!(app.flush_workspace().is_err());
+        assert_eq!(file.read().unwrap().unwrap(), bytes);
+    }
+}

@@ -32,6 +32,65 @@ fn comment(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+fn legacy_identifiers(sql: &str) -> Result<(), String> {
+    use database::oracle_sql::{Kind, tokens};
+    // The server counts bytes, including for quoted names. String literals and
+    // comments may contain arbitrary text and are never treated as identifiers.
+    for (kind, text) in tokens(sql) {
+        let bytes = match kind {
+            Kind::Identifier => text.len().saturating_sub(2),
+            Kind::Word => text.len(),
+            _ => continue,
+        };
+        if bytes > 30 {
+            return Err(format!("O nome {text} excede 30 bytes no Oracle 10g/11g."));
+        }
+    }
+    Ok(())
+}
+
+fn default_expression(value: &str, catalog: &Catalog) -> Sql {
+    use database::oracle_sql::{Kind, tokens};
+    if catalog.oracle_legacy
+        && tokens(value).any(|(kind, word)| {
+            kind == Kind::Word
+                && (word.eq_ignore_ascii_case("nextval") || word.eq_ignore_ascii_case("currval"))
+        })
+    {
+        return Err(
+            "No Oracle 10g/11g, use uma sequência em uma trigger para gerar o valor.".into(),
+        );
+    }
+    expression_for(&OracleDialect {}, value)
+}
+
+fn uses_row_limiting_clause(query: &str) -> bool {
+    use database::oracle_sql::{Kind, tokens};
+    let mut parts = tokens(query)
+        .filter(|(kind, _)| !matches!(kind, Kind::Space | Kind::Comment))
+        .peekable();
+    while let Some((kind, word)) = parts.next() {
+        if kind != Kind::Word {
+            continue;
+        }
+        if word.eq_ignore_ascii_case("fetch")
+            && let Some((Kind::Word, next)) = parts.peek()
+            && (next.eq_ignore_ascii_case("first") || next.eq_ignore_ascii_case("next"))
+        {
+            return true;
+        }
+        if word.eq_ignore_ascii_case("offset")
+            && matches!(
+                parts.peek(),
+                Some((Kind::Number | Kind::Parameter, _) | (Kind::Symbol, "(" | "+" | "-"))
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn objects<'a>(catalog: &'a Catalog, schema: &str) -> &'a [DbObject] {
     catalog
         .schemas
@@ -209,6 +268,11 @@ impl OracleForm {
                 }
                 "VIEW" | "MATERIALIZED VIEW" => {
                     let query = view_query_for(&OracleDialect {}, &self.source)?;
+                    if catalog.oracle_legacy && uses_row_limiting_clause(&query) {
+                        return Err(
+                            "No Oracle 10g/11g, limite os registros da view usando ROWNUM.".into(),
+                        );
+                    }
                     let create = if kind == "VIEW" { create } else { "CREATE" };
                     format!("{create} {kind} {q} AS\n{query}")
                 }
@@ -232,6 +296,9 @@ impl OracleForm {
                 _ => return Err("Operação indisponível neste serviço Oracle.".into()),
             }
         };
+        if catalog.oracle_legacy {
+            legacy_identifiers(&sql)?;
+        }
         if sql.contains('\0') || database::oracle_statements(&sql).as_slice() != [sql.trim()] {
             return Err(
                 "Use uma única instrução Oracle, sem barra de execução ou comandos adicionais."
@@ -324,7 +391,7 @@ impl OracleForm {
                             comment(&self.note)
                         ))
                     }
-                    "Tablespace" => {
+                    "Tablespace" if !catalog.oracle_legacy => {
                         if !catalog
                             .sections
                             .get("Espaços de tabelas")
@@ -337,8 +404,16 @@ impl OracleForm {
                             ident(&self.other_table)?
                         ))
                     }
-                    "Somente leitura" => Ok(format!("{alter} READ ONLY")),
-                    "Leitura e escrita" => Ok(format!("{alter} READ WRITE")),
+                    "Somente leitura"
+                        if !catalog.oracle_legacy || catalog.server_version_num >= 110000 =>
+                    {
+                        Ok(format!("{alter} READ ONLY"))
+                    }
+                    "Leitura e escrita"
+                        if !catalog.oracle_legacy || catalog.server_version_num >= 110000 =>
+                    {
+                        Ok(format!("{alter} READ WRITE"))
+                    }
                     _ => Err("Escolha uma operação.".into()),
                 }
             }

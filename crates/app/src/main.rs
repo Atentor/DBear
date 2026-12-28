@@ -14,11 +14,13 @@ mod sessions;
 mod workspace;
 
 fn main() -> eframe::Result {
+    let workspace = settings::WorkspaceFile::local().and_then(model::recovery::Workspace::open);
+    let layout = workspace.as_ref().map(|w| w.layout()).unwrap_or_default();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280., 820.])
+            .with_inner_size(layout.size)
             .with_min_inner_size([800., 550.])
-            .with_maximized(true)
+            .with_maximized(layout.maximized)
             .with_icon(brand::window_icon()),
         centered: true,
         persist_window: false,
@@ -27,11 +29,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "DBear",
         options,
-        Box::new(|cc| {
-            Ok(Box::new(model::App::new(
-                &cc.egui_ctx,
-                settings::Settings::load(),
-            )))
+        Box::new(move |cc| {
+            let mut app = model::App::new(&cc.egui_ctx, settings::Settings::load());
+            app.resume_workspace(workspace);
+            Ok(Box::new(app))
         }),
     )
 }

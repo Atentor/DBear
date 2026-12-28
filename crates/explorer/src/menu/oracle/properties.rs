@@ -4,7 +4,43 @@ use super::*;
 
 pub(super) const SIZES: &str = r#"SELECT segment_name AS "Segmento", segment_type AS "Tipo", tablespace_name AS "Tablespace", bytes AS "Bytes", blocks AS "Blocos" FROM user_segments ORDER BY bytes DESC"#;
 pub(super) const PLAN: &str = "SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY())";
-const SESSION: &str = r#"SELECT SYS_CONTEXT('USERENV', 'DB_NAME') AS "Banco", SYS_CONTEXT('USERENV', 'CON_NAME') AS "Contêiner", SYS_CONTEXT('USERENV', 'SERVICE_NAME') AS "Serviço", SYS_CONTEXT('USERENV', 'INSTANCE_NAME') AS "Instância", SYS_CONTEXT('USERENV', 'SERVER_HOST') AS "Servidor", SYS_CONTEXT('USERENV', 'SESSION_USER') AS "Usuário", SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS "Esquema" FROM dual"#;
+fn session(legacy: bool) -> String {
+    let container = if legacy {
+        ""
+    } else {
+        r#"SYS_CONTEXT('USERENV', 'CON_NAME') AS "Contêiner", "#
+    };
+    format!(
+        r#"SELECT SYS_CONTEXT('USERENV', 'DB_NAME') AS "Banco", {container}SYS_CONTEXT('USERENV', 'SERVICE_NAME') AS "Serviço", SYS_CONTEXT('USERENV', 'INSTANCE_NAME') AS "Instância", SYS_CONTEXT('USERENV', 'SERVER_HOST') AS "Servidor", SYS_CONTEXT('USERENV', 'SESSION_USER') AS "Usuário", SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS "Esquema" FROM dual"#
+    )
+}
+
+fn users(label: &str, legacy: bool) -> String {
+    let maintained = if legacy {
+        ""
+    } else {
+        r#", oracle_maintained AS "Mantido pelo Oracle""#
+    };
+    format!(
+        r#"SELECT username AS "{label}", user_id AS "ID", created AS "Criação"{maintained} FROM all_users"#
+    )
+}
+
+fn procedure_list(legacy: bool) -> &'static str {
+    if legacy {
+        r#"SELECT DISTINCT procedure_name AS "Nome", pipelined AS "Pipelined", parallel AS "Paralela" FROM all_procedures"#
+    } else {
+        r#"SELECT procedure_name AS "Nome", overload AS "Sobrecarga", subprogram_id AS "ID", authid AS "Direitos" FROM all_procedures"#
+    }
+}
+
+fn argument_order(legacy: bool) -> &'static str {
+    if legacy {
+        "object_name, overload, sequence"
+    } else {
+        "subprogram_id, sequence"
+    }
+}
 
 fn ddl(kind: &str, owner: &str, name: &str) -> String {
     let value = format!("SYS.DBMS_METADATA.GET_DDL('{kind}', {name}, {owner})");
@@ -22,7 +58,13 @@ fn ddl(kind: &str, owner: &str, name: &str) -> String {
 
 fn schema_pages(spec: &mut ObjectSpec, schema: &str) {
     let owner = literal(schema);
-    spec.sections.push(("Geral", format!(r#"SELECT username AS "Nome", user_id AS "ID", created AS "Criação", oracle_maintained AS "Mantido pelo Oracle" FROM all_users WHERE username = {owner}"#)));
+    spec.sections.push((
+        "Geral",
+        format!(
+            "{} WHERE username = {owner}",
+            users("Nome", spec.oracle_legacy())
+        ),
+    ));
     let sql = format!(
         r#"SELECT object_name AS "Nome", object_type AS "Tipo", status AS "Status", created AS "Criação", last_ddl_time AS "Último DDL", object_id AS "ID" FROM all_objects WHERE owner = {owner} AND subobject_name IS NULL"#
     );
@@ -54,21 +96,32 @@ fn schema_pages(spec: &mut ObjectSpec, schema: &str) {
     }
 }
 
-fn columns(owner: &str, name: &str) -> String {
+fn columns(owner: &str, name: &str, legacy: bool) -> String {
+    let identity = if legacy {
+        ""
+    } else {
+        r#"c.identity_column AS "Identidade", "#
+    };
     format!(
         r#"SELECT c.column_name AS "Nome", c.data_type AS "Tipo", c.char_length AS "Caracteres", c.data_length AS "Bytes",
        c.data_precision AS "Precisão", c.data_scale AS "Escala", c.nullable AS "Permite NULL",
-       c.identity_column AS "Identidade", c.virtual_column AS "Virtual", m.comments AS "Comentário", c.column_id AS "Posição"
+       {identity}c.virtual_column AS "Virtual", m.comments AS "Comentário", c.column_id AS "Posição"
 FROM all_tab_cols c LEFT JOIN all_col_comments m ON m.owner = c.owner AND m.table_name = c.table_name AND m.column_name = c.column_name
 WHERE c.owner = {owner} AND c.table_name = {name} AND c.hidden_column = 'NO'"#
     )
 }
 
-fn constraints(owner: &str, name: &str) -> String {
+fn constraints(owner: &str, name: &str, legacy: bool) -> String {
+    // 10g/11g expose the check expression as LONG. Keep it last for OCI.
+    let condition = if legacy {
+        "c.search_condition"
+    } else {
+        "c.search_condition_vc"
+    };
     format!(
         r#"SELECT c.constraint_name AS "Nome", c.constraint_type AS "Tipo", c.status AS "Status", c.validated AS "Validada",
-       c.search_condition_vc AS "Condição", c.r_owner AS "Esquema de destino", p.table_name AS "Tabela de destino",
-       c.delete_rule AS "Ao excluir", c.deferrable AS "Adiável", c.deferred AS "Adiada"
+       c.r_owner AS "Esquema de destino", p.table_name AS "Tabela de destino",
+       c.delete_rule AS "Ao excluir", c.deferrable AS "Adiável", c.deferred AS "Adiada", {condition} AS "Condição"
 FROM all_constraints c LEFT JOIN all_constraints p ON p.owner = c.r_owner AND p.constraint_name = c.r_constraint_name
 WHERE c.owner = {owner} AND c.table_name = {name}"#
     )
@@ -83,10 +136,19 @@ WHERE p.owner = {owner} AND p.table_name = {name} AND c.constraint_type = 'R'"#
     )
 }
 
-fn indexes(owner: &str, name: &str) -> String {
+fn visibility(legacy: bool) -> &'static str {
+    if legacy {
+        ""
+    } else {
+        r#"visibility AS "Visibilidade", "#
+    }
+}
+
+fn indexes(owner: &str, name: &str, legacy: bool) -> String {
+    let visibility = visibility(legacy);
     format!(
         r#"SELECT index_name AS "Nome", index_type AS "Tipo", uniqueness AS "Unicidade", status AS "Status",
-       visibility AS "Visibilidade", tablespace_name AS "Tablespace", table_owner AS "Esquema", table_name AS "Tabela",
+       {visibility}tablespace_name AS "Tablespace", table_owner AS "Esquema", table_name AS "Tabela",
        num_rows AS "Linhas", last_analyzed AS "Última análise"
 FROM all_indexes WHERE owner = {owner} AND index_name = {name}"#
     )
@@ -101,15 +163,17 @@ FROM all_triggers WHERE owner = {owner} AND trigger_name = {name}"#
 }
 
 fn relation_pages(spec: &mut ObjectSpec, schema: &str, obj: &DbObject, owner: &str, name: &str) {
-    spec.data = Some(inspect::select(schema, obj, "*"));
+    let legacy = spec.oracle_legacy();
+    let visibility = visibility(legacy);
+    spec.data = Some(data_select(schema, obj, legacy));
     spec.diagram = Some(obj.oid);
-    let fk = constraints(owner, name);
+    let fk = constraints(owner, name, legacy);
     spec.sections.extend([
-        ("Colunas", format!("{} ORDER BY c.column_id", columns(owner, name))),
+        ("Colunas", format!("{} ORDER BY c.column_id", columns(owner, name, legacy))),
         ("Restrições", format!("{fk} AND c.constraint_type <> 'R' ORDER BY 1")),
         ("Chaves estrangeiras", format!("{fk} AND c.constraint_type = 'R' ORDER BY 1")),
         ("Referências", format!("{} ORDER BY 1", references(owner, name))),
-        ("Índices", format!(r#"SELECT index_name AS "Nome", index_type AS "Tipo", uniqueness AS "Unicidade", status AS "Status", visibility AS "Visibilidade", owner AS "Esquema" FROM all_indexes WHERE table_owner = {owner} AND table_name = {name} ORDER BY 1"#)),
+        ("Índices", format!(r#"SELECT index_name AS "Nome", index_type AS "Tipo", uniqueness AS "Unicidade", status AS "Status", {visibility}owner AS "Esquema" FROM all_indexes WHERE table_owner = {owner} AND table_name = {name} ORDER BY 1"#)),
         ("Triggers", format!(r#"SELECT trigger_name AS "Nome", trigger_type AS "Tipo", triggering_event AS "Evento", status AS "Status", owner AS "Esquema" FROM all_triggers WHERE table_owner = {owner} AND table_name = {name} ORDER BY 1"#)),
         ("Comentários", format!(r#"SELECT comments AS "Comentário" FROM all_tab_comments WHERE owner = {owner} AND table_name = {name}"#)),
     ]);
@@ -120,7 +184,9 @@ fn relation_pages(spec: &mut ObjectSpec, schema: &str, obj: &DbObject, owner: &s
         }
         Kind::MaterializedView => {
             spec.sections.push(("Atualização", format!(r#"SELECT refresh_mode AS "Modo", refresh_method AS "Método", last_refresh_date AS "Última atualização", staleness AS "Estado", compile_state AS "Compilação" FROM all_mviews WHERE owner = {owner} AND mview_name = {name}"#)));
+            spec.sections.push(("Fonte", format!(r#"SELECT query AS "Consulta" FROM all_mviews WHERE owner = {owner} AND mview_name = {name}"#)));
         }
+        Kind::View => spec.sections.push(("Fonte", format!(r#"SELECT text AS "Consulta" FROM all_views WHERE owner = {owner} AND view_name = {name}"#))),
         _ => {}
     }
 }
@@ -129,6 +195,7 @@ fn object_pages(spec: &mut ObjectSpec, schema: &str, obj: &DbObject) {
     let owner = literal(schema);
     let name = literal(&obj.name);
     let kind = object_kind(obj);
+    let legacy = spec.oracle_legacy();
     spec.can_drop = schema != "PUBLIC";
     spec.sections.push(("Geral", format!(r#"SELECT object_name AS "Nome", owner AS "Esquema", object_type AS "Tipo", status AS "Status",
        object_id AS "ID", created AS "Criação", last_ddl_time AS "Último DDL", temporary AS "Temporário", generated AS "Gerado"
@@ -146,7 +213,7 @@ FROM all_objects WHERE object_id = {} AND owner = {owner} AND object_name = {nam
     }
     match obj.kind {
         Kind::Index => {
-            spec.sections.push(("Índice", indexes(&owner, &name)));
+            spec.sections.push(("Índice", indexes(&owner, &name, legacy)));
             spec.sections.push(("Colunas", format!(r#"SELECT column_name AS "Nome", column_position AS "Posição", descend AS "Ordem", column_length AS "Tamanho" FROM all_ind_columns WHERE index_owner = {owner} AND index_name = {name} ORDER BY column_position"#)));
         }
         Kind::Trigger => spec.sections.push(("Evento", triggers(&owner, &name))),
@@ -155,12 +222,13 @@ FROM all_objects WHERE object_id = {} AND owner = {owner} AND object_name = {nam
         Kind::DataType => spec.sections.push(("Atributos", format!(r#"SELECT attr_name AS "Nome", attr_type_owner AS "Esquema", attr_type_name AS "Tipo", attr_no AS "Posição" FROM all_type_attrs WHERE owner = {owner} AND type_name = {name} ORDER BY attr_no"#))),
         Kind::Procedure | Kind::Function | Kind::Package | Kind::PackageBody => {
             let filter = if matches!(obj.kind, Kind::Package | Kind::PackageBody) {
-                spec.sections.push(("Procedimentos", format!(r#"SELECT procedure_name AS "Nome", overload AS "Sobrecarga", subprogram_id AS "ID", authid AS "Direitos" FROM all_procedures WHERE owner = {owner} AND object_name = {name} AND procedure_name IS NOT NULL ORDER BY 1, 2"#)));
+                spec.sections.push(("Procedimentos", format!("{} WHERE owner = {owner} AND object_name = {name} AND procedure_name IS NOT NULL ORDER BY 1, 2", procedure_list(legacy))));
                 format!("package_name = {name}")
             } else {
                 format!("package_name IS NULL AND object_name = {name}")
             };
-            spec.sections.push(("Parâmetros", format!(r#"SELECT object_name AS "Rotina", overload AS "Sobrecarga", argument_name AS "Nome", position AS "Posição", in_out AS "Modo", data_type AS "Tipo", type_owner AS "Esquema", type_name AS "Tipo definido", defaulted AS "Padrão" FROM all_arguments WHERE owner = {owner} AND {filter} ORDER BY subprogram_id, sequence"#)));
+            let defaulted = if legacy { "" } else { r#", defaulted AS "Padrão""# };
+            spec.sections.push(("Parâmetros", format!(r#"SELECT object_name AS "Rotina", overload AS "Sobrecarga", argument_name AS "Nome", position AS "Posição", in_out AS "Modo", data_type AS "Tipo", type_owner AS "Esquema", type_name AS "Tipo definido"{defaulted} FROM all_arguments WHERE owner = {owner} AND {filter} ORDER BY {}"#, argument_order(legacy))));
         }
         _ => {}
     }
@@ -195,6 +263,7 @@ FROM all_objects WHERE object_id = {} AND owner = {owner} AND object_name = {nam
 }
 
 fn item_pages(spec: &mut ObjectSpec, group: Group<'_>, item: &str) {
+    let legacy = spec.oracle_legacy();
     let name = literal(item);
     let (Some(schema), Some(obj)) = (group.schema, group.parent) else {
         let sql = match group.label {
@@ -207,7 +276,7 @@ fn item_pages(spec: &mut ObjectSpec, group: Group<'_>, item: &str) {
             "Espaços de tabelas" => format!(
                 r#"SELECT tablespace_name AS "Tablespace", block_size AS "Bloco", status AS "Status", contents AS "Conteúdo", extent_management AS "Extensões" FROM user_tablespaces WHERE tablespace_name = {name}"#
             ),
-            _ => SESSION.into(),
+            _ => session(legacy),
         };
         spec.sections.push(("Geral", sql));
         return;
@@ -216,13 +285,13 @@ fn item_pages(spec: &mut ObjectSpec, group: Group<'_>, item: &str) {
     let table = literal(&obj.name);
     let (sql, metadata) = match group.label {
         "Procedimentos" => {
-            spec.sections.push(("Geral", format!(r#"SELECT procedure_name AS "Nome", overload AS "Sobrecarga", authid AS "Direitos" FROM all_procedures WHERE owner = {owner} AND object_name = {table} AND procedure_name = {name} ORDER BY overload"#)));
-            spec.sections.push(("Parâmetros", format!(r#"SELECT argument_name AS "Nome", position AS "Posição", overload AS "Sobrecarga", in_out AS "Modo", data_type AS "Tipo" FROM all_arguments WHERE owner = {owner} AND package_name = {table} AND object_name = {name} ORDER BY subprogram_id, sequence"#)));
+            spec.sections.push(("Geral", format!("{} WHERE owner = {owner} AND object_name = {table} AND procedure_name = {name} ORDER BY 2", procedure_list(legacy))));
+            spec.sections.push(("Parâmetros", format!(r#"SELECT argument_name AS "Nome", position AS "Posição", overload AS "Sobrecarga", in_out AS "Modo", data_type AS "Tipo" FROM all_arguments WHERE owner = {owner} AND package_name = {table} AND object_name = {name} ORDER BY {}"#, argument_order(legacy))));
             spec.sections
                 .push(("DDL", ddl("PACKAGE_SPEC", &owner, &table)));
             return;
         }
-        "Índices" => (indexes(&owner, &name), "INDEX"),
+        "Índices" => (indexes(&owner, &name, legacy), "INDEX"),
         "Triggers" => (triggers(&owner, &name), "TRIGGER"),
         "Referências" => {
             spec.sections.push((
@@ -237,7 +306,7 @@ fn item_pages(spec: &mut ObjectSpec, group: Group<'_>, item: &str) {
         _ => (
             format!(
                 "{} AND c.constraint_name = {name}",
-                constraints(&owner, &table)
+                constraints(&owner, &table, legacy)
             ),
             if group.label == "Chaves estrangeiras" {
                 "REF_CONSTRAINT"
@@ -255,10 +324,11 @@ fn item_pages(spec: &mut ObjectSpec, group: Group<'_>, item: &str) {
 }
 
 pub(in crate::menu) fn populate(spec: &mut ObjectSpec, target: Target<'_>) {
+    let legacy = spec.oracle_legacy();
     match target {
         Target::Database(_) => spec.sections.extend([
-            ("Geral", SESSION.into()),
-            ("Esquemas", r#"SELECT username AS "Esquema", user_id AS "ID", created AS "Criação", oracle_maintained AS "Mantido pelo Oracle" FROM all_users ORDER BY username"#.into()),
+            ("Geral", session(legacy)),
+            ("Esquemas", format!("{} ORDER BY username", users("Esquema", legacy))),
             ("Tamanho dos segmentos", SIZES.into()),
             ("Papéis", r#"SELECT role AS "Papel" FROM session_roles ORDER BY role"#.into()),
             ("Privilégios", r#"SELECT privilege AS "Privilégio" FROM session_privs ORDER BY privilege"#.into()),
@@ -274,7 +344,7 @@ pub(in crate::menu) fn populate(spec: &mut ObjectSpec, target: Target<'_>) {
             spec.can_drop = obj.kind == Kind::Table;
             spec.data = Some(inspect::select(schema, obj, &quote(&col.name)));
             spec.sections.extend([
-                ("Geral", format!("{} AND c.column_name = {field}", columns(&owner, &name))),
+                ("Geral", format!("{} AND c.column_name = {field}", columns(&owner, &name, legacy))),
                 ("Padrão", format!(r#"SELECT data_default AS "Valor padrão" FROM all_tab_columns WHERE owner = {owner} AND table_name = {name} AND column_name = {field}"#)),
                 ("Restrições", format!(r#"SELECT constraint_name AS "Nome", position AS "Posição" FROM all_cons_columns WHERE owner = {owner} AND table_name = {name} AND column_name = {field} ORDER BY 1"#)),
                 ("DDL", ddl(if obj.kind == Kind::MaterializedView { "MATERIALIZED_VIEW" } else { object_kind(obj) }, &owner, &name)),

@@ -2,6 +2,7 @@
 //! session, so opening/stopping a job cannot commit the editor's transaction.
 use super::{ClientConfig, Failure};
 use database::Profile;
+use oracle::sql_type::OracleType;
 use oracledb::{Connection, DB_TYPE_NUMBER, DB_TYPE_VARCHAR};
 use std::{sync::mpsc, thread};
 use zeroize::Zeroizing;
@@ -62,10 +63,11 @@ impl Job {
         thread::Builder::new()
             .name("oracle-data-pump".into())
             .spawn(move || {
-                let result = ClientConfig::new(&profile, &password)
-                    .and_then(|config| config.login(false))
+                let session = connect(&profile, &password);
+                drop(password);
+                let result = session
                     .map_err(|e| e.to_string())
-                    .and_then(|conn| perform(&conn, &request, &tx, &abort));
+                    .and_then(|conn| perform(conn.as_ref(), &request, &tx, &abort));
                 let _ = tx.send(Status::Finished(result));
             })
             .map_err(|e| e.to_string())?;
@@ -88,7 +90,16 @@ impl Job {
 
 // Bind even validated filenames. Scope is always the logged-in schema. An
 // import never drops or replaces existing tables. Exports never reuse dumps.
-const START: &str = r#"
+fn start_sql(oracle_10_1: bool) -> String {
+    // Only 10g Release 1 may lack DBMS_ASSERT. In either case the schema
+    // comes from Oracle's USER and embedded single quotes are doubled.
+    let scope = if oracle_10_1 {
+        "'IN (''' || REPLACE(USER,'''','''''') || ''')'"
+    } else {
+        "'IN (' || SYS.DBMS_ASSERT.ENQUOTE_LITERAL(REPLACE(USER,'''','''''')) || ')'"
+    };
+    format!(
+        r#"
 DECLARE
     h NUMBER;
     op VARCHAR2(10) := :op;
@@ -98,7 +109,7 @@ BEGIN
     h := SYS.DBMS_DATAPUMP.OPEN(op,'SCHEMA', job_name => name);
     SYS.DBMS_DATAPUMP.ADD_FILE(h, :file_name, d, filetype => SYS.DBMS_DATAPUMP.KU$_FILE_TYPE_DUMP_FILE);
     SYS.DBMS_DATAPUMP.ADD_FILE(h, name || '.log', d, filetype => SYS.DBMS_DATAPUMP.KU$_FILE_TYPE_LOG_FILE);
-    SYS.DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', 'IN (' || SYS.DBMS_ASSERT.ENQUOTE_LITERAL(REPLACE(USER,'''','''''')) || ')');
+    SYS.DBMS_DATAPUMP.METADATA_FILTER(h, 'SCHEMA_EXPR', {scope});
     IF op = 'IMPORT' THEN
         SYS.DBMS_DATAPUMP.SET_PARAMETER(h, 'TABLE_EXISTS_ACTION', 'SKIP');
     END IF;
@@ -109,7 +120,9 @@ EXCEPTION WHEN OTHERS THEN
         BEGIN SYS.DBMS_DATAPUMP.STOP_JOB(h,1,0,0); EXCEPTION WHEN OTHERS THEN NULL; END;
     END IF;
     RAISE;
-END;"#;
+END;"#
+    )
+}
 
 const CHECK: &str = r#"
 DECLARE
@@ -129,61 +142,55 @@ BEGIN
     :message := details;
 END;"#;
 
-fn perform(
-    conn: &Connection,
-    request: &Request,
-    tx: &mpsc::Sender<Status>,
-    abort: &mpsc::Receiver<()>,
-) -> Result<String, String> {
-    // KU$_STATUS is a public synonym for a versioned type on older releases.
-    // Make sure we can monitor jobs before starting a server-side operation.
-    conn.execute(
-        "DECLARE st KU$_STATUS; BEGIN IF st IS NOT NULL THEN NULL; END IF; END;",
-        &[],
-    )
-    .map_err(|e| {
-        format!("O monitor do Data Pump não está disponível. Nenhum trabalho iniciado. {e}")
-    })?;
-    let job: String = conn
-        .query_row(
-            "SELECT 'DBEAR_' || SUBSTR(RAWTOHEX(SYS_GUID()),1,21) FROM dual",
-            &[],
-        )
-        .and_then(|r| r.get(0))
-        .map_err(|e| e.to_string())?;
-    let label = format!("{} / {} · Log {job}.log", request.directory, request.file);
-    let run = || -> Result<(), Failure> {
-        if abort.try_recv().is_ok() {
-            return Err("Operação cancelada antes de iniciar.".into());
-        }
-        let op = if request.import { "IMPORT" } else { "EXPORT" };
-        let mut started = conn.execute(
-            START,
-            &[
-                &op,
-                &request.directory.to_ascii_uppercase(),
-                &job,
-                &request.file,
-                &DB_TYPE_NUMBER,
-            ],
+// KU$_STATUS is a public synonym for a versioned type on older releases.
+// Make sure we can monitor jobs before starting a server-side operation.
+const PREFLIGHT: &str = "DECLARE st KU$_STATUS; BEGIN IF st IS NOT NULL THEN NULL; END IF; END;";
+const JOB_NAME: &str = "SELECT 'DBEAR_' || SUBSTR(RAWTOHEX(SYS_GUID()),1,21) FROM sys.dual";
+const STOP: &str = "BEGIN SYS.DBMS_DATAPUMP.STOP_JOB(:1,1,0,0); END;";
+const DETACH: &str = "BEGIN SYS.DBMS_DATAPUMP.DETACH(:1); END;";
+
+struct Progress {
+    state: String,
+    percent: i32,
+    errors: i32,
+    message: Option<String>,
+}
+
+// The two drivers have different OUT bind APIs. Keep all job semantics and
+// permissions in one place, including the export no-overwrite policy.
+trait Pump {
+    fn prepare(&self) -> crate::Result<String>;
+    fn start(&self, op: &str, dir: &str, job: &str, file: &str) -> crate::Result<i32>;
+    fn check(&self, handle: i32) -> crate::Result<Progress>;
+    fn finish(&self, handle: i32, stop: bool) -> crate::Result<()>;
+}
+
+fn connect(profile: &Profile, password: &str) -> crate::Result<Box<dyn Pump>> {
+    if profile.oracle_legacy {
+        return Ok(Box::new(super::legacy::connect(profile, password, false)?));
+    }
+    Ok(Box::new(
+        ClientConfig::new(profile, password)?.login(false)?,
+    ))
+}
+
+impl Pump for Connection {
+    fn prepare(&self) -> crate::Result<String> {
+        self.execute(PREFLIGHT, &[])?;
+        Ok(self.query_row(JOB_NAME, &[])?.get(0)?)
+    }
+
+    fn start(&self, op: &str, dir: &str, job: &str, file: &str) -> crate::Result<i32> {
+        let mut started = self.execute(
+            &start_sql(false),
+            &[&op, &dir, &job, &file, &DB_TYPE_NUMBER],
         )?;
-        let handle: i32 = started.out_bind_data().get(0)?;
-        let mut progress = None;
-        let mut errors = 0;
-        let mut detail = None;
-        let mut stopped = false;
-        loop {
-            if !stopped && !matches!(abort.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-                conn.execute(
-                    "BEGIN SYS.DBMS_DATAPUMP.STOP_JOB(:1,1,0,0); END;",
-                    &[&handle],
-                )?;
-                return Err(
-                    "Trabalho interrompido. Verifique os objetos e arquivos parciais no servidor."
-                        .into(),
-                );
-            }
-            let mut event = conn.execute(
+        Ok(started.out_bind_data().get(0)?)
+    }
+
+    fn check(&self, handle: i32) -> crate::Result<Progress> {
+        let data = self
+            .execute(
                 CHECK,
                 &[
                     &handle,
@@ -192,12 +199,101 @@ fn perform(
                     &DB_TYPE_NUMBER,
                     &DB_TYPE_VARCHAR,
                 ],
-            )?;
-            let data = event.out_bind_data();
-            let state: String = data.get(0)?;
-            let percent: i32 = data.get(1)?;
-            errors = errors.max(data.get::<i32>(2)?);
-            let message: Option<String> = data.get(3)?;
+            )?
+            .out_bind_data();
+        Ok(Progress {
+            state: data.get(0)?,
+            percent: data.get(1)?,
+            errors: data.get(2)?,
+            message: data.get(3)?,
+        })
+    }
+
+    fn finish(&self, handle: i32, stop: bool) -> crate::Result<()> {
+        self.execute(if stop { STOP } else { DETACH }, &[&handle])?;
+        Ok(())
+    }
+}
+
+impl Pump for oracle::Connection {
+    fn prepare(&self) -> crate::Result<String> {
+        self.execute(PREFLIGHT, &[])?;
+        Ok(self.query_row_as(JOB_NAME, &[])?)
+    }
+
+    fn start(&self, op: &str, dir: &str, job: &str, file: &str) -> crate::Result<i32> {
+        let (version, _) = self.server_version()?;
+        let sql = start_sql((version.major(), version.minor()) == (10, 1));
+        let stmt = self.execute(&sql, &[&op, &dir, &job, &file, &OracleType::Number(0, 0)])?;
+        Ok(stmt.bind_value(5)?)
+    }
+
+    fn check(&self, handle: i32) -> crate::Result<Progress> {
+        let number = OracleType::Number(0, 0);
+        let stmt = self.execute(
+            CHECK,
+            &[
+                &handle,
+                &OracleType::Varchar2(40),
+                &number,
+                &number,
+                &OracleType::Varchar2(2000),
+            ],
+        )?;
+        Ok(Progress {
+            state: stmt.bind_value(2)?,
+            percent: stmt.bind_value(3)?,
+            errors: stmt.bind_value(4)?,
+            message: stmt.bind_value(5)?,
+        })
+    }
+
+    fn finish(&self, handle: i32, stop: bool) -> crate::Result<()> {
+        self.execute(if stop { STOP } else { DETACH }, &[&handle])?;
+        Ok(())
+    }
+}
+
+fn perform(
+    conn: &dyn Pump,
+    request: &Request,
+    tx: &mpsc::Sender<Status>,
+    abort: &mpsc::Receiver<()>,
+) -> Result<String, String> {
+    let job = conn.prepare().map_err(|e| {
+        format!("O monitor do Data Pump não está disponível. Nenhum trabalho iniciado. {e}")
+    })?;
+    let label = format!("{} / {} · Log {job}.log", request.directory, request.file);
+    let run = || -> Result<(), Failure> {
+        if !matches!(abort.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+            return Err("Operação cancelada antes de iniciar.".into());
+        }
+        let op = if request.import { "IMPORT" } else { "EXPORT" };
+        let handle = conn.start(
+            op,
+            &request.directory.to_ascii_uppercase(),
+            &job,
+            &request.file,
+        )?;
+        let mut progress = None;
+        let mut errors = 0;
+        let mut detail = None;
+        let mut stopped = false;
+        loop {
+            if !stopped && !matches!(abort.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                conn.finish(handle, true)?;
+                return Err(
+                    "Trabalho interrompido. Verifique os objetos e arquivos parciais no servidor."
+                        .into(),
+                );
+            }
+            let Progress {
+                state,
+                percent,
+                errors: count,
+                message,
+            } = conn.check(handle)?;
+            errors = errors.max(count);
             if message.is_some() && detail.is_none() {
                 detail = message;
             }
@@ -211,7 +307,7 @@ fn perform(
             }
             stopped = state == "STOPPING";
             if state == "COMPLETED" || state == "STOPPED" {
-                conn.execute("BEGIN SYS.DBMS_DATAPUMP.DETACH(:1); END;", &[&handle])?;
+                conn.finish(handle, false)?;
                 if state != "COMPLETED" || errors > 0 || detail.is_some() {
                     return Err(format!(
                         "Data Pump {state} · {errors} erro(s). {}",

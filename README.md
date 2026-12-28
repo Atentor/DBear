@@ -10,7 +10,17 @@ IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultanea
 
 ## Executar no Windows
 
-**Para usar o DBear no Windows x64**, copie `target\release\DBear.exe`. O cliente Oracle está incorporado. A estação dispensa Oracle Instant Client, OCI, ODBC, Java, Node.js, Rust e servidor de banco local. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+**Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e abra `DBear.exe`. O PostgreSQL e o modo **Oracle nativo** dispensam a instalação de drivers. Apenas o modo [Oracle legado (10g e 11g)](docs/oracle-legado.md) usa o Instant Client de 64 bits instalado pelo usuário. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+
+### Atualizações automáticas
+
+O DBear verifica as versões estáveis do GitHub ao abrir e a cada quatro horas. Clique na versão exibida na barra inferior para verificar novamente. Se a consulta ou a instalação falhar, passe o mouse sobre **Verificar atualização** para ver o motivo. O DBear tenta de novo após 30 minutos.
+
+O download ocorre em segundo plano. O DBear confere o tamanho e o SHA-256 do ZIP com os dados do GitHub e o arquivo `.sha256`, depois verifica o nome e a versão do produto no executável. Só o `DBear.exe` é substituído. A cópia anterior fica em `DBear.exe.bak`. Suas consultas e conexões continuam abertas. **A versão nova entra em uso na próxima abertura.**
+
+Mantenha o nome `DBear.exe` e a permissão de gravação na pasta. Se você usa uma cópia anterior ao atualizador, instale a primeira versão estável com esse recurso manualmente. Compilações locais sem tag e pré-releases ficam fora da atualização automática.
+
+### Compilar localmente
 
 Para compilar, use Rust estável 1.95 ou mais recente com o alvo MSVC, as ferramentas de compilação C++ do Visual Studio para Windows e CMake para as dependências nativas do driver. Na raiz deste repositório, execute `cargo run --locked` para desenvolvimento.
 
@@ -21,7 +31,7 @@ cargo build --release --locked
 .\target\release\DBear.exe
 ```
 
-Para gerar o pacote portátil, execute `./scripts/package-portable.ps1` no PowerShell. O script recompila o DBear, cria `target\release\DBear-portable.zip`, verifica cada arquivo com SHA-256 e mostra os hashes do executável e do ZIP. O pacote inclui o [guia de uso](docs/LEIA-ME.txt) e os avisos de terceiros.
+Para gerar o pacote portátil, execute `./scripts/package-portable.ps1` no PowerShell. O script recompila o DBear, cria `target\release\DBear-portable.zip`, verifica cada arquivo com SHA-256 e mostra os hashes do executável e do ZIP. O pacote inclui o [guia de uso](docs/LEIA-ME.txt), o [guia do Oracle legado](docs/oracle-legado.md) e os avisos de terceiros.
 
 O [backup do PostgreSQL](#reindexar-gerar-e-restaurar-backups) usa `pg_dump` e `pg_restore`. Para as versões disponíveis no [manifesto](crates/app/src/pg_tools.json), o DBear pode baixar e verificar os utilitários automaticamente no Windows x64. Sem acesso à rede, aponte para uma pasta `bin` compatível. O Data Pump do Oracle roda no servidor.
 
@@ -29,12 +39,37 @@ Os scripts SQL usam JetBrains Mono NL Light a 13 px (peso 300), incorporada ao e
 
 A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de terceiros](THIRD_PARTY_NOTICES.md).
 
+### Publicar uma versão para Windows x64
+
+Crie a tag no commit que contém o [workflow de release](.github/workflows/release-windows.yml) e o código da versão. Por exemplo, para publicar `v0.1.0`, execute os comandos abaixo.
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+O GitHub Actions compila o DBear, verifica o pacote e publica `DBear-portable.zip` e `DBear-portable.zip.sha256` em [Releases](https://github.com/Atentor/DBear/releases). Use uma versão crescente no formato `vX.Y.Z` ou `X.Y.Z`, com cada número entre 0 e 65535. A tag define a versão do executável, sem precisar editar o `Cargo.toml`. Use uma única tag por versão.
+
+Por exemplo, após publicar `v0.1.0`, envie `v0.1.1` para distribuir uma correção automaticamente. As outras tags, como `v0.2.0-rc.1`, geram pré-releases. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
+
+## Continuar de onde parou
+
+O DBear verifica a cada cinco segundos se a área de trabalho mudou e salva novamente ao sair, se necessário. Ao reabrir, você volta à aba ativa, inclusive **Início**, com as outras abas na mesma ordem. A janela recupera o tamanho e o estado maximizado. O Explorador lembra o perfil selecionado, o filtro, as pastas expandidas e a largura. O painel de resultados mantém a altura e o estado recolhido de cada aba.
+
+- **Consultas SQL** recuperam o texto, o cursor, a seleção e o caminho do arquivo. Um rascunho continua marcado como alterado. Para gravá-lo no arquivo, pressione **Ctrl + S**. Se o arquivo mudou ou ficou indisponível, use **Ctrl + Shift + S** para guardar uma cópia. Fechar a aba e confirmar **Descartar** remove o rascunho da próxima sessão.
+- **Objetos e Sessões** voltam desconectados. Use **Reconectar** ou **F5** para consultar o servidor. As abas de objetos conferem a identidade no catálogo e recuperam a seção selecionada. Depois de **Exibir todos**, a aba **Dados** volta a carregar em lotes. O gerenciador de sessões lembra a ordenação e o filtro de conexões ociosas.
+- **Perfis** precisam estar salvos e manter o mesmo destino. Se faltar o perfil ou o destino mudar, os scripts voltam sem conexão. As abas de objetos e de monitoramento vinculadas a esse perfil ficam de fora.
+
+O DBear não repete comandos ao iniciar. Resultados, histórico, transações, operações em andamento e edições pendentes da grade ou do designer ficam fora da restauração. Salve essas edições antes de sair.
+
+No Windows, o arquivo `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\config\workspace.dat` é protegido com a DPAPI da conta do usuário. Ele inclui o texto dos scripts abertos, inclusive valores sensíveis digitados no SQL. As senhas de conexão continuam no Gerenciador de Credenciais quando você marca **Salvar senha**. Para começar com uma área vazia, feche o DBear e mova apenas `workspace.dat` para outra pasta. Os perfis e o tema permanecem em `settings.json`.
+
 ## Conectar ao Oracle
 
-1. Em **Nova conexão**, selecione **Oracle** ao lado de **Conexão**. Preencha o host, a porta do listener e o **Service Name**. Para um Oracle Free local, um exemplo de serviço é `FREEPDB1`. O campo recebe o nome do serviço, sem URL, SID ou descritor TNS.
-2. Informe usuário e senha. Para TCPS, use o DNS do certificado e a porta TCPS definida pelo administrador. **Verificar certificado e host** começa selecionado. Uma CA privada pode ser fornecida em PEM, sem chave privada. A porta sugerida, 1521, é comum para TCP. Se o listener só oferecer TCP, **Desativado** permite acesso sem TLS em uma rede confiável. O DBear nunca muda de protocolo automaticamente.
+1. Em **Nova conexão**, selecione **Oracle** ao lado de **Conexão**. Para servidores modernos, mantenha o driver **Nativo**. Para Oracle 10g e 11g, siga o [guia de instalação do Instant Client](docs/oracle-legado.md). Preencha o host e a porta do listener e escolha **Service Name** ou **SID**. Para um Oracle Free local, um exemplo de serviço é `FREEPDB1`. Informe apenas o nome do serviço ou o SID da instância, sem URL ou descritor TNS.
+2. Informe usuário e senha. Para TCPS com o driver nativo, use o DNS do certificado e a porta TCPS definida pelo administrador. **Verificar certificado e host** começa selecionado. Uma CA privada pode ser fornecida em PEM, sem chave privada. A porta sugerida, 1521, é comum para TCP. Se o listener só oferecer TCP, **Desativado** permite acesso sem TLS em uma rede confiável. O DBear nunca muda de protocolo automaticamente.
 3. Use **Testar** e depois **Conectar**. O perfil antigo sem identificador de banco continua PostgreSQL. No Windows, **Salvar senha** vincula a credencial ao provedor, servidor, porta, serviço, usuário e política de TLS.
-4. Abra **Serviços → serviço → Esquemas**. O catálogo prioriza o esquema atual e lista objetos de aplicação acessíveis. Abra uma tabela para examinar propriedades, registros, chaves e diagrama. A aba **DDL** consulta o servidor sob demanda. **F5** recarrega o catálogo após alterações externas.
+4. Expanda a conexão no Explorador até **Esquemas**. O catálogo prioriza o esquema atual e lista objetos de aplicação acessíveis. Abra uma tabela para examinar propriedades, registros, chaves e diagrama. A aba **DDL** consulta o servidor sob demanda. **F5** recarrega o catálogo após alterações externas.
 
 ![SQL e PL/SQL em uma conexão local com dados de exemplo](docs/oracle.png)
 
@@ -62,7 +97,7 @@ As abas do mesmo perfil compartilham a sessão. Depois de editar pelo SQL, execu
 - A grade permite editar uma projeção direta de tabela com chave primária completa ou uma coluna única obrigatória. Consultas com junções, agregações e expressões podem ser abertas para leitura. Para testar, abra **Dados** de uma tabela com chave. Altere uma célula, pressione **Ctrl + S** e confira o lote. O DBear relê a linha sob bloqueio e rejeita conflitos. Uma transação preexistente fica sob controle do usuário. Na ausência dela, o DBear confirma o lote concluído.
 - A consulta individual do editor busca até 1.000 linhas por lote, com limite de 64 MiB de resultados por consulta. Um cursor ocioso expira em dois minutos. Um script com vários comandos guarda até 100 conjuntos de resultados, 1.000 linhas por consulta e 16 MiB no total. Um LOB de mais de 8 MiB na representação exibida exige uma projeção menor. Use `DBMS_LOB.SUBSTR` para ler um trecho.
 - O menu do objeto oferece as ações aplicáveis. Há formulários para tabelas, colunas, chaves, índices, sequências, views, funções, procedures, packages, tipos, sinônimos e triggers. O designer preserva maiúsculas e minúsculas dos nomes entre aspas. Para trabalhar com nomes sem aspas em SQL Oracle, prefira criá-los em maiúsculas.
-- O monitor usa uma conexão separada e consulta `V$SESSION` e `V$SQL` da instância. O plano usa o cursor existente por `DBMS_XPLAN.DISPLAY_CURSOR`. Essas consultas dependem dos privilégios da conta. Consultas comuns e o catálogo podem ser usados sem permissão para monitorar o servidor. Cancelar uma execução já iniciada pode exigir `ALTER SYSTEM` e uma conexão auxiliar na mesma instância. Sem esse acesso, o cancelamento pode aguardar o fim do comando ou do lote atual.
+- O monitor usa uma conexão separada e consulta `V$SESSION` e `V$SQL` da instância. O plano usa o cursor existente por `DBMS_XPLAN.DISPLAY_CURSOR`. Essas consultas dependem dos privilégios da conta. Consultas comuns e o catálogo podem ser usados sem permissão para monitorar o servidor. No modo nativo, cancelar uma execução já iniciada pode exigir `ALTER SYSTEM` e uma conexão auxiliar na mesma instância. Sem esse acesso, o cancelamento pode aguardar o fim do comando ou do lote atual.
 
 ### Exportar e importar com Oracle Data Pump
 
@@ -70,7 +105,7 @@ No menu do serviço, escolha **Exportar com Data Pump** ou **Importar com Data P
 
 O arquivo e o log ficam no servidor Oracle. O escopo é o esquema do usuário conectado. A exportação preserva arquivos existentes. A importação ignora tabelas existentes e pode criar objetos ou executar código. Use somente arquivos confiáveis e prefira um esquema vazio. Em caso de interrupção, consulte o log e **Operações do Data Pump** antes de tentar novamente. [Referência do DBMS_DATAPUMP](https://docs.oracle.com/en/database/oracle/oracle-database/26/arpls/DBMS_DATAPUMP.html).
 
-O driver [Oracle para Rust](https://github.com/oracle/rust-oracledb) está fixado em `26.0.0-beta.7`. Antes de distribuir, valide a versão de servidor, o serviço, os certificados, os privilégios e o volume de dados usados na sua instalação. A configuração de conexão exposta pelo DBear usa usuário, senha e Service Name. Autenticação externa e carteiras com certificado de cliente não estão disponíveis no formulário.
+O driver nativo [Oracle para Rust](https://github.com/oracle/rust-oracledb) está fixado em `26.0.0-beta.7`. Antes de distribuir, valide a versão de servidor, o serviço, os certificados, os privilégios e o volume de dados usados na sua instalação. A configuração de conexão exposta pelo DBear usa usuário, senha e Service Name ou SID. Autenticação externa e carteiras com certificado de cliente não estão disponíveis no formulário.
 
 ## Conectar ao PostgreSQL
 
@@ -248,6 +283,7 @@ O serviço que atende a porta do PostgreSQL apresentou um certificado marcado co
 | Abrir ou salvar arquivo SQL em UTF-8 | Ctrl + O ou Ctrl + S |
 | Salvar como | Ctrl + Shift + S |
 | Mostrar sugestões SQL | Ctrl + Espaço |
+| Abrir o objeto sob o ponteiro no SQL | Ctrl + clique |
 | Localizar ou substituir no script | Ctrl + F ou Ctrl + H |
 | Próxima ocorrência ou anterior | F3 ou Shift + F3, também Ctrl + K ou Ctrl + Shift + K |
 | Ir para uma linha ou posição, por exemplo `42:8` | Ctrl + L |
@@ -274,6 +310,8 @@ O serviço que atende a porta do PostgreSQL apresentou um certificado marcado co
 | Copiar célula selecionada | Ctrl + C |
 
 Nos temas claro e escuro, o editor diferencia tabelas, colunas, apelidos, tipos, operadores, parâmetros como `$1` e os valores `TRUE`, `FALSE` e `NULL`. Os pares de parênteses alternam entre três cores conforme a profundidade. O destaque usa o contexto do próprio script e funciona mesmo sem conexão. A cor de um nome não confirma que ele existe no banco.
+
+Em `SELECT * FROM tbvideos a`, segure **Ctrl** e passe o mouse sobre `tbvideos`. Quando o nome ficar sublinhado, clique para abrir a mesma aba de propriedades do duplo clique no Explorador. O DBear usa o catálogo da conexão da consulta e preserva o script e os resultados. Se houver tabelas de mesmo nome em esquemas diferentes, indique o esquema, como em `public.tbvideos`.
 
 Use a **lupa** na barra da consulta ou clique com o botão direito no script para abrir as ferramentas de edição. Com o cursor junto a um parêntese ou colchete, o editor destaca as duas pontas e marca em vermelho um delimitador sem par. Aspas e comentários protegem os símbolos que fazem parte do texto. **Enter** mantém o recuo da linha e cria um nível adicional após `(` ou `[`.
 
@@ -356,11 +394,11 @@ Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruçõ
 | `ui`, `theme` | Componentes de interface, conexão, temas e Lucide |
 | `database` | Mecanismos disponíveis, capacidades, contrato de sessão, modelos, comandos, eventos e divisão de scripts Oracle |
 | `postgres` | Provedor PostgreSQL com Tokio, TLS, catálogo, cursores, gravação, monitor e backup |
-| `oracle` | Provedor Oracle nativo com TCPS, catálogo, cursores, gravação, monitor e Data Pump |
+| `oracle` | Driver Oracle nativo com TCPS e integração OCI opcional para 10g/11g, catálogo, cursores, gravação, monitor e Data Pump |
 | `explorer` | Navegação, filtro e geração de prévias SQL |
 | `sql-editor` | Edição, realce, sugestões do catálogo e identificação de comandos |
 | `data-grid` | Visualização virtualizada, edição, filtros, seleção, cópia e exportação |
-| `settings` | Persistência local de perfis e tema |
+| `settings` | Persistência local de perfis, tema e área de trabalho |
 
 ## Verificação
 
@@ -370,7 +408,7 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 ```
 
-Para testar a integração Oracle e a coexistência dos bancos, use Docker Desktop com contêineres Linux e execute `./scripts/test-oracle.ps1 -Desktop -Tcps` no PowerShell. O script cria servidores descartáveis com portas aleatórias em loopback, testa também uma conta sem privilégios de monitoramento, verifica exportação e restauração, abre o DBear em dois tamanhos e testa TCPS com uma CA temporária. A opção `-Xe` usa o Oracle XE 21c. O script remove os próprios contêineres e restaura as variáveis de ambiente. As imagens ficam no cache local do Docker. Docker e as ferramentas de compilação são usados para os testes de desenvolvimento.
+Para testar a integração Oracle e a coexistência dos bancos, use Docker Desktop com contêineres Linux e execute `./scripts/test-oracle.ps1 -Desktop -Tcps` no PowerShell. O script cria servidores descartáveis com portas aleatórias em loopback, testa também uma conta sem privilégios de monitoramento, verifica exportação e restauração, abre o DBear em dois tamanhos e testa TCPS com uma CA temporária. A opção `-Xe` usa o Oracle XE 21c. Para testar o XE 11g com o Instant Client instalado, use [`-LegacyClient` com a pasta do cliente](docs/oracle-legado.md#reproduzir-os-testes). O script remove os próprios contêineres e restaura as variáveis de ambiente. As imagens ficam no cache local do Docker. Docker e as ferramentas de compilação são usados para os testes de desenvolvimento.
 
 No Windows, defina `$env:DBADMIN_TEST_VAULT = '1'` antes de executar o script com `-Desktop` para incluir a reconexão automática ao Oracle. O teste salva uma credencial temporária, verifica que um perfil PostgreSQL com o mesmo destino não pode usá-la e a remove. Ao concluir, use `Remove-Item Env:DBADMIN_TEST_VAULT`.
 
@@ -398,6 +436,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Falha na integração PostgreSQL.' }
     cargo test --locked -p explorer -- --ignored
     if ($LASTEXITCODE -ne 0) { throw 'Falha na inspeção ou recriação de objetos.' }
+    cargo test --locked -p dbear --bin DBear postgres_workspace -- --ignored
+    if ($LASTEXITCODE -ne 0) { throw 'Falha ao reabrir a área de trabalho.' }
     cargo run --locked --example smoke
     if ($LASTEXITCODE -ne 0) { throw 'Falha na interface nativa.' }
 } finally {

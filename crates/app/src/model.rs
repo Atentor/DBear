@@ -12,7 +12,29 @@ use std::{
 use ui::{ConnectAction, ConnectionForm};
 use zeroize::Zeroizing;
 
+#[path = "recovery.rs"]
+pub(crate) mod recovery;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "update/mod.rs"]
+mod update;
+
 pub type Id = u64;
+
+pub(crate) fn profile_driver(profile: &Profile) -> &'static str {
+    if profile.engine == database::Engine::Oracle && profile.oracle_legacy {
+        "Oracle legado"
+    } else {
+        profile.engine.label()
+    }
+}
+
+pub(crate) fn target_kind(profile: &Profile) -> &'static str {
+    match profile.engine {
+        database::Engine::PostgreSql => "Banco",
+        database::Engine::Oracle if profile.oracle_sid => "SID",
+        database::Engine::Oracle => "Serviço",
+    }
+}
 
 pub fn milliseconds(duration: Duration) -> String {
     format!("{:.1} ms", duration.as_secs_f64() * 1000.)
@@ -25,6 +47,7 @@ pub struct Connection {
     pub connecting: Option<Session>,
     pub live: Option<Live>,
     pub open: bool,
+    pub tree: Tree,
 }
 
 pub struct Live {
@@ -33,18 +56,18 @@ pub struct Live {
     pub session: Session,
     pub info: ServerInfo,
     pub catalog: Catalog,
-    pub tree: Tree,
     pub loading: bool,
     pub designing: Option<Id>,
     pub running: Option<Id>,
 }
 
 impl Live {
-    fn new(session: Session, info: ServerInfo) -> Self {
+    fn new(session: Session, info: ServerInfo, profile: &Profile) -> Self {
         Self {
             session_password: None,
             catalog: Catalog {
                 engine: session.engine,
+                oracle_legacy: profile.engine == database::Engine::Oracle && profile.oracle_legacy,
                 ..Default::default()
             },
             session,
@@ -52,7 +75,6 @@ impl Live {
             loading: false,
             designing: None,
             running: None,
-            tree: Tree::default(),
         }
     }
 
@@ -224,10 +246,13 @@ pub enum Dialog {
     ForgetPassword(Id),
     Forget(Id),
     Exit,
+    ExitWithoutSaving(String),
 }
 
 pub struct App {
     pub(crate) ctx: egui::Context,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub(crate) updater: Option<update::Updater>,
     pub(crate) logo: crate::brand::Logo,
     pub connections: Vec<Connection>,
     pub selected: Option<Id>,
@@ -240,6 +265,8 @@ pub struct App {
     pub(crate) postgres_bin: Option<PathBuf>,
     pub filter: String,
     pub sidebar: bool,
+    pub(crate) layout: recovery::LayoutState,
+    recovery: Option<recovery::Workspace>,
     pub reveal_tab: bool,
     pub exit: bool,
     pub history: Vec<(Option<Id>, String)>,
@@ -269,10 +296,13 @@ impl App {
                 connecting: None,
                 live: None,
                 open: false,
+                tree: Tree::default(),
             })
             .collect();
         Self {
             ctx: ctx.clone(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            updater: update::Updater::for_release(),
             logo: crate::brand::Logo::new(ctx),
             next_id: connections.len() as Id,
             next_sql: 1,
@@ -289,6 +319,8 @@ impl App {
             postgres_bin: settings.postgres_bin,
             filter: String::new(),
             sidebar: true,
+            layout: Default::default(),
+            recovery: None,
             reveal_tab: false,
             exit: false,
             history: Vec::new(),
@@ -368,10 +400,22 @@ impl App {
         connection: Option<Id>,
         object: Option<Box<ObjectState>>,
     ) {
+        let id = self.push_tab(name, sql, connection, object).id;
+        self.activate(Some(id));
+    }
+
+    // Restoring a tab must not start a session or show a login dialog.
+    fn push_tab(
+        &mut self,
+        name: String,
+        sql: String,
+        connection: Option<Id>,
+        object: Option<Box<ObjectState>>,
+    ) -> &mut Tab {
         let id = self.id();
         let mut editor = SqlEditor::new(sql.clone());
         if let Some(c) = self.connection(connection) {
-            editor.set_engine(c.profile.engine);
+            editor.set_dialect(c.profile.engine, c.profile.oracle_legacy);
         }
         self.tabs.push(Tab {
             id,
@@ -393,7 +437,7 @@ impl App {
             collapsed: false,
             refresh_after_success: false,
         });
-        self.activate(Some(id));
+        self.tabs.last_mut().unwrap()
     }
     pub fn activate(&mut self, id: Option<Id>) {
         self.focus_tab(id);
@@ -484,6 +528,23 @@ impl App {
         let Some(tab) = self.tab().filter(|tab| tab.sql_tab()) else {
             return;
         };
+        // A recovered buffer can be older than the file. Check only on an
+        // explicit save, so opening DBear never waits on a network share.
+        if !as_new && let Some(path) = &tab.path {
+            match std::fs::read_to_string(path) {
+                Ok(contents) if contents == tab.original => {}
+                Ok(contents) if contents == tab.editor.text => {
+                    self.tab_mut().unwrap().original = contents;
+                    return;
+                }
+                _ => {
+                    self.notice = Some(
+                        "O arquivo mudou ou está indisponível. Use Salvar como (Ctrl+Shift+S) para guardar o texto desta aba.".into()
+                    );
+                    return;
+                }
+            }
+        }
         let path = tab.path.clone().filter(|_| !as_new).or_else(|| {
             rfd::FileDialog::new()
                 .add_filter("Script SQL", &["sql"])
@@ -527,7 +588,7 @@ impl App {
                 if let Some(c) = self.connection(Some(id)) {
                     self.new_tab(
                         Some(crate::provider::title(query).into()),
-                        crate::provider::quick_sql(c.profile.engine, query).into(),
+                        crate::provider::quick_sql_for(&c.profile, query).into(),
                         Some(id),
                     );
                 }
@@ -624,7 +685,7 @@ impl App {
         self.connections
             .iter()
             .find(|c| {
-                c.profile.engine == origin.profile.engine
+                same_driver(&c.profile, &origin.profile)
                     && c.profile.database == database
                     && c.profile.host == origin.profile.host
                     && c.profile.port == origin.profile.port
@@ -707,7 +768,7 @@ impl App {
                 Event::Connected(info) if purpose == LoginPurpose::Test => {
                     let mut message = format!(
                         "Conexão bem-sucedida com {} {} em {}.",
-                        profile.engine,
+                        profile_driver(&profile),
                         info.version,
                         milliseconds(info.connect_elapsed)
                     );
@@ -738,21 +799,24 @@ impl App {
                             return;
                         }
                     };
-                    let mut live = Live::new(session, info);
+                    let mut live = Live::new(session, info, &profile);
                     live.session_password = session_password;
                     self.notice = live.refresh().err().or(warning);
                     let id = existing.unwrap_or_else(|| self.id());
-                    let entry = Connection {
+                    let mut entry = Connection {
                         id,
                         profile,
                         saved,
                         connecting: None,
                         live: Some(live),
                         open: true,
+                        tree: Tree::default(),
                     };
                     if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
                         if !same_target(&c.profile, &entry.profile) {
                             self.history.retain(|(target, _)| *target != Some(id));
+                        } else {
+                            entry.tree.restore_expansion(c.tree.expansion().clone());
                         }
                         *c = entry;
                     } else {
@@ -788,12 +852,17 @@ impl App {
                     .add_filter("Certificado PEM", &["pem", "crt", "cer"])
                     .pick_file()
                 {
-                    let ca_file = path.to_string_lossy().into_owned();
-                    if ca_file != login.form.profile.ca_file {
-                        login.form.profile.ca_file = ca_file;
-                        login.form.status = None;
-                        login.form.available_databases = None;
-                    }
+                    login.form.set_ca_file(path.to_string_lossy().into_owned());
+                }
+            }
+            Some(ConnectAction::PickOracleClient) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Pasta confiável do Oracle Instant Client x64 com oci.dll")
+                    .pick_folder()
+                {
+                    login
+                        .form
+                        .set_oracle_client_dir(path.to_string_lossy().into_owned());
                 }
             }
             Some(action) => {
@@ -869,9 +938,9 @@ impl App {
     }
 
     pub fn execute(&mut self, all: bool) {
-        let engine = self
+        let (engine, legacy) = self
             .connection(self.tab().and_then(|tab| tab.connection))
-            .map(|c| c.profile.engine)
+            .map(|c| (c.profile.engine, c.profile.oracle_legacy))
             .unwrap_or_default();
         let Some(tab) = self.tab_mut() else { return };
         if tab.running() || !tab.sql_tab() {
@@ -884,7 +953,7 @@ impl App {
             );
             return;
         }
-        tab.editor.set_engine(engine);
+        tab.editor.set_dialect(engine, legacy);
         let sql = if all {
             tab.editor.text.trim().to_owned()
         } else {
@@ -1128,7 +1197,7 @@ impl App {
                 let session = conn.connecting.take().unwrap();
                 match event {
                     Event::Connected(info) => {
-                        let mut live = Live::new(session, info);
+                        let mut live = Live::new(session, info, &conn.profile);
                         if let Err(e) = live.refresh() {
                             self.notice = Some(e);
                         }
@@ -1386,8 +1455,16 @@ fn commit_profile(
     Ok(None)
 }
 
-fn same_target(a: &Profile, b: &Profile) -> bool {
+fn same_driver(a: &Profile, b: &Profile) -> bool {
     a.engine == b.engine
+        && (a.engine != database::Engine::Oracle
+            || (a.oracle_sid == b.oracle_sid
+                && a.oracle_legacy == b.oracle_legacy
+                && (!a.oracle_legacy || a.oracle_client_dir == b.oracle_client_dir)))
+}
+
+fn same_target(a: &Profile, b: &Profile) -> bool {
+    same_driver(a, b)
         && a.host == b.host
         && a.database == b.database
         && a.user == b.user
@@ -1410,6 +1487,27 @@ mod tests {
     fn displays_connection_times_in_milliseconds() {
         assert_eq!(milliseconds(Duration::from_micros(460)), "0.5 ms");
         assert_eq!(milliseconds(Duration::from_millis(1234)), "1234.0 ms");
+    }
+
+    #[test]
+    fn oracle_sid_driver_and_client_path_cannot_retarget_open_tabs() {
+        let mut a = Profile {
+            engine: database::Engine::Oracle,
+            database: "ORCL".into(),
+            ..Default::default()
+        };
+        let mut b = a.clone();
+        b.oracle_sid = true;
+        assert!(!same_target(&a, &b));
+        assert_eq!(target_kind(&b), "SID");
+        b.oracle_sid = false;
+        b.oracle_legacy = true;
+        assert!(!same_target(&a, &b));
+        a.oracle_legacy = true;
+        assert!(same_target(&a, &b));
+        b.oracle_client_dir = r"C:\oracle\instantclient_11_2".into();
+        assert!(!same_target(&a, &b));
+        assert_eq!(profile_driver(&b), "Oracle legado");
     }
 
     fn offline() -> App {

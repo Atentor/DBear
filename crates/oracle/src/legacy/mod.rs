@@ -1,0 +1,265 @@
+//! OCI is used only for profiles which explicitly select the installed Oracle
+//! Client. A failed login is never retried with a different protocol or provider.
+mod catalog;
+mod grid;
+mod query;
+mod sessions;
+pub(super) mod values;
+
+use super::{Failure, Operation, Result};
+use database::{Command, Engine, Event, Profile, ServerInfo, TlsMode};
+use oracle::{Connection, Version, sql_type::OracleType};
+use rustls_pki_types::ServerName;
+use std::{
+    sync::{Arc, atomic::Ordering, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(12);
+
+impl From<oracle::Error> for Failure {
+    fn from(error: oracle::Error) -> Self {
+        Self::Oci(error)
+    }
+}
+
+fn descriptor(profile: &Profile) -> Result<String> {
+    if profile.engine != Engine::Oracle || !profile.oracle_legacy {
+        return Err("Selecione o provedor Oracle com Instant Client.".into());
+    }
+    if profile.tls != TlsMode::Disable {
+        return Err("O provedor legado não oferece TCPS com validação de certificado e host. Use o provedor Oracle nativo para TCPS.".into());
+    }
+    let host = profile.host.trim();
+    let name = profile.database.trim();
+    if host.is_empty() || profile.port == 0 || name.is_empty() || profile.user.trim().is_empty() {
+        return Err("Informe host, porta, serviço ou SID e usuário Oracle.".into());
+    }
+    if ServerName::try_from(host).is_err()
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._$#".contains(&c))
+    {
+        return Err(
+            "Informe o host e o nome de serviço ou SID, sem descritores Oracle Net.".into(),
+        );
+    }
+    let field = if profile.oracle_sid {
+        "SID"
+    } else {
+        "SERVICE_NAME"
+    };
+    Ok(format!(
+        "(DESCRIPTION=(CONNECT_TIMEOUT=12)(TRANSPORT_CONNECT_TIMEOUT=12)(ADDRESS=(PROTOCOL=TCP)(HOST={host})(PORT={}))(CONNECT_DATA=({field}={name})))",
+        profile.port
+    ))
+}
+
+pub(super) fn connect(profile: &Profile, password: &str, monitor: bool) -> Result<Connection> {
+    let address = descriptor(profile)?;
+    crate::legacy_client::initialize(profile)?;
+    let username = profile.user.clone();
+    let secret = Zeroizing::new(password.to_owned());
+    let (sender, receiver) = mpsc::channel();
+    // CONNECT_TIMEOUT does not cover every DNS, driver or authentication stall
+    // on older clients. A late success is dropped without issuing any SQL.
+    thread::Builder::new()
+        .name("oracle-oci-login".into())
+        .spawn(move || {
+            let login = || -> oracle::Result<Connection> {
+                let mut conn = Connection::connect(&username, secret.as_str(), &address)?;
+                drop(secret);
+                conn.set_autocommit(false);
+                conn.set_module(if monitor { "DBear - Sessoes" } else { "DBear" })?;
+                conn.server_version()?;
+                Ok(conn)
+            };
+            let _ = sender.send(login());
+        })
+        .map_err(|e| e.to_string())?;
+    let conn = receiver
+        .recv_timeout(LOGIN_TIMEOUT)
+        .map_err(|err| match err {
+            mpsc::RecvTimeoutError::Timeout => {
+                "Tempo esgotado ao conectar pelo Oracle Instant Client."
+            }
+            mpsc::RecvTimeoutError::Disconnected => {
+                "Falha ao iniciar a conexão pelo Oracle Instant Client."
+            }
+        })??;
+    Ok(conn)
+}
+
+pub(super) fn transaction_open(conn: &Connection) -> Result<bool> {
+    let stmt = conn.execute(
+        "BEGIN :id := SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(FALSE); END;",
+        &[&OracleType::Varchar2(128)],
+    )?;
+    Ok(stmt.bind_value::<_, Option<String>>(1)?.is_some())
+}
+
+pub(super) fn serve(
+    profile: &Profile,
+    password: Zeroizing<String>,
+    monitor: bool,
+    inbox: mpsc::Receiver<(Command, Arc<Operation>)>,
+    emit: &impl Fn(Event),
+) -> Result<()> {
+    let started = Instant::now();
+    let conn = Arc::new(connect(profile, &password, monitor)?);
+    drop(password);
+    let (version, _) = conn.server_version()?;
+    // OCI_ATTR_CALL_TIMEOUT appeared in Oracle Client 18. Older clients use
+    // OCIBreak via the same cancellation path, without an unsupported attribute.
+    let call_timeout = Version::client()?.major() >= 18;
+    emit(Event::Connected(ServerInfo {
+        version: version.to_string(),
+        database: profile.database.clone(),
+        user: profile.user.clone(),
+        connect_elapsed: started.elapsed(),
+    }));
+    let mut cursor: Option<query::Active> = None;
+    loop {
+        let (command, op) = if let Some(c) = &mut cursor {
+            match inbox.recv_timeout(Duration::from_millis(250)) {
+                Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if c.expired() {
+                        cursor.take();
+                    }
+                    continue;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else {
+            let Ok(request) = inbox.recv() else { break };
+            request
+        };
+        if op.interruptible {
+            op.set_oci(&conn);
+        }
+        let timed =
+            call_timeout && !matches!(command, Command::GridQuery(_) | Command::FetchRows(_));
+        if timed {
+            conn.set_call_timeout(Some(Duration::from_secs(60)))?;
+        }
+        let outcome = op.check().and_then(|_| {
+            if !matches!(command, Command::FetchRows(_)) {
+                cursor.take();
+            }
+            match command {
+                Command::LoadCatalog => catalog::load(&conn, &op).map(Event::Catalog),
+                Command::ListDatabases => Err("O Oracle usa o serviço ou SID definido no perfil.".into()),
+                Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_) => {
+                    sessions::run(&conn, command)
+                }
+                Command::Execute(sql) => query::run(&conn, &sql, query::Mode::Execute, &mut cursor, &op),
+                Command::ApplyDdl(sql) => {
+                    if transaction_open(&conn)? {
+                        return Err("Há uma transação aberta. O DDL Oracle pode confirmar alterações pendentes. Execute COMMIT ou ROLLBACK antes de continuar.".into());
+                    }
+                    query::run(&conn, &sql, query::Mode::Designer, &mut cursor, &op)
+                }
+                Command::GridQuery(sql) => query::run(&conn, &sql, query::Mode::Editor, &mut cursor, &op),
+                Command::TableData(sql) => query::run(&conn, &sql, query::Mode::Table, &mut cursor, &op),
+                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, &op),
+                Command::SaveGrid(batch) => grid::apply(&conn, batch, &op).map(Event::GridSaved),
+            }
+        });
+        // Wait out a concurrent OCIBreak before publishing a terminal event.
+        // An old request can never interrupt a new command.
+        *op.finished.lock().unwrap() = true;
+        let reset = if timed {
+            conn.set_call_timeout(None)
+        } else {
+            Ok(())
+        };
+        match outcome {
+            Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {
+                result.notices.push_str("O Oracle concluiu o comando sem confirmar o cancelamento. Confira o resultado antes de repetir.\n");
+                emit(Event::Finished(result));
+            }
+            Ok(event) => emit(event),
+            Err(Failure::Uncertain(msg)) => {
+                emit(Event::GridSaveUncertain(msg));
+                return Err("A gravação não foi confirmada. Reconecte e confira os dados antes de tentar novamente.".into());
+            }
+            Err(err)
+                if err.disconnected()
+                    || matches!(
+                        conn.status(),
+                        Ok(oracle::ConnStatus::Closed | oracle::ConnStatus::NotConnected)
+                    ) =>
+            {
+                return Err(format!("Conexão Oracle encerrada. Confira o resultado antes de executar novamente. {err}").into());
+            }
+            Err(err) => emit(Event::Error(err.to_string())),
+        }
+        reset?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn profile() -> Profile {
+        Profile {
+            engine: Engine::Oracle,
+            oracle_legacy: true,
+            user: "user".into(),
+            host: "example.org".into(),
+            database: "ORCL.world".into(),
+            port: 1521,
+            tls: TlsMode::Disable,
+            ..Profile::default()
+        }
+    }
+
+    #[test]
+    fn service_and_sid_never_guess() {
+        let mut p = profile();
+        let service = descriptor(&p).unwrap();
+        assert!(service.contains("(SERVICE_NAME=ORCL.world)"));
+        assert!(!service.contains("(SID="));
+        p.oracle_sid = true;
+        p.database = "XE".into();
+        let sid = descriptor(&p).unwrap();
+        assert!(sid.contains("(SID=XE)") && !sid.contains("SERVICE_NAME"));
+    }
+
+    #[test]
+    fn reject_untrusted_descriptors_and_tls_downgrades_before_loading_oci() {
+        for p in [
+            Profile {
+                host: "host)(PORT=999".into(),
+                ..profile()
+            },
+            Profile {
+                database: "DB)(HOST=out".into(),
+                ..profile()
+            },
+            Profile {
+                tls: TlsMode::Require,
+                ..profile()
+            },
+            Profile {
+                tls: TlsMode::VerifyFull,
+                ..profile()
+            },
+            Profile {
+                oracle_legacy: false,
+                ..profile()
+            },
+            Profile {
+                engine: Engine::PostgreSql,
+                ..profile()
+            },
+        ] {
+            assert!(descriptor(&p).is_err());
+        }
+    }
+}

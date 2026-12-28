@@ -15,6 +15,24 @@ fn row(pid: i32, state: &str) -> SessionActivity {
 }
 
 #[test]
+fn restored_session_preferences_keep_only_the_view_options() {
+    let mut view = SessionsView {
+        show_idle: false,
+        sort: Some((1, true)),
+        page: InspectorPage::Plan,
+        ..Default::default()
+    };
+    view.replace_rows(vec![row(1234, "active")]);
+    view.select_pid(1234);
+    let saved = serde_json::to_string(&view.preferences()).unwrap();
+    assert!(!saved.contains("1234") && !saved.contains("SELECT"));
+    let restored = SessionsView::reopen(serde_json::from_str(&saved).unwrap());
+    assert!(restored.preferences() == view.preferences());
+    assert!(restored.selected.is_none() && restored.requested_pid.is_none());
+    assert!(restored.rows.is_empty() && restored.plan.is_none() && restored.confirm.is_none());
+}
+
+#[test]
 fn refresh_filter_and_late_plan_follow_backend_and_query_identity() {
     let mut view = SessionsView::default();
     let idle = row(321, "idle");

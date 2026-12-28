@@ -2,7 +2,7 @@ use super::{SqlEditor, completion::Completion};
 use database::{Catalog, Column, DbObject, ObjectKind, Schema};
 use egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, Rect, Shape, vec2};
 
-fn table(name: &str, columns: &[&str]) -> DbObject {
+pub(super) fn table(name: &str, columns: &[&str]) -> DbObject {
     DbObject {
         name: name.into(),
         oid: 1,
@@ -28,7 +28,7 @@ fn table(name: &str, columns: &[&str]) -> DbObject {
     }
 }
 
-fn catalog() -> Catalog {
+pub(super) fn catalog() -> Catalog {
     let mut view = table("resumo", &["total"]);
     view.kind = ObjectKind::View;
     let mut index = table("tb_index", &[]);
@@ -230,7 +230,9 @@ fn frame(
         ..Default::default()
     };
     let catalog = catalog();
-    let mut out = ctx.run_ui(input, |ui| editor.show_with_catalog(ui, Some(&catalog)));
+    let mut out = ctx.run_ui(input, |ui| {
+        editor.show_with_catalog(ui, Some(&catalog));
+    });
     out.textures_delta.clear();
     std::mem::take(&mut out.shapes)
 }
@@ -366,7 +368,7 @@ fn popup_click_keeps_typing_in_the_same_tab() {
     assert_eq!(editor.completion.as_ref().unwrap().items.len(), 2);
 }
 
-fn oracle_catalog() -> Catalog {
+pub(super) fn oracle_catalog() -> Catalog {
     let mut pkg = table("PKG_VENDAS", &[]);
     pkg.kind = ObjectKind::Package;
     pkg.sections.insert(
@@ -444,6 +446,38 @@ fn oracle_defaults_and_quotes_resolve_by_owner_and_alias() {
 }
 
 #[test]
+fn legacy_oracle_completion_avoids_modern_pagination_and_json() {
+    let mut catalog = oracle_catalog();
+    catalog.oracle_legacy = true;
+    let suggestions = |sql: &str| {
+        Completion::suggest(sql, sql.len(), Some(&catalog), true)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|item| item.insert)
+            .collect::<Vec<_>>()
+    };
+    let words = suggestions("SELECT ");
+    assert!(words.iter().any(|s| s == "ROWNUM"));
+    for word in [
+        "JSON_OBJECT",
+        "JSON",
+        "IDENTITY",
+        "LATERAL",
+        "OFFSET",
+        "VECTOR",
+    ] {
+        assert!(!words.iter().any(|s| s == word), "{word}");
+    }
+    let after_table = suggestions("SELECT * FROM pedidos ");
+    assert!(
+        !after_table
+            .iter()
+            .any(|s| matches!(s.as_str(), "OFFSET" | "FETCH"))
+    );
+}
+
+#[test]
 fn oracle_packages_sequences_and_dialect_keywords() {
     assert_eq!(
         oracle_options("BEGIN pkg_vendas.|; END;"),
@@ -486,7 +520,9 @@ fn oracle_accepts_package_then_member_without_losing_focus() {
             events,
             ..Default::default()
         };
-        let mut frame = ctx.run_ui(input, |ui| editor.show_with_catalog(ui, Some(&cat)));
+        let mut frame = ctx.run_ui(input, |ui| {
+            editor.show_with_catalog(ui, Some(&cat));
+        });
         frame.textures_delta.clear();
     };
     step(vec![]);

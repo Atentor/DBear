@@ -50,6 +50,95 @@ fn result(tab: &Tab) -> &QueryResult {
 }
 
 #[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
+fn postgres_workspace_reopens_data_after_reconnection_without_replaying_sql() {
+    let var = |k| env::var(k).unwrap();
+    assert_eq!(var("PGHOST"), "127.0.0.1");
+    assert_eq!(var("PGSSLMODE"), "disable");
+    let profile = Profile {
+        name: "Recuperação".into(),
+        host: var("PGHOST"),
+        port: var("PGPORT").parse().unwrap(),
+        database: var("PGDATABASE"),
+        user: var("PGUSER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = settings::WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let launch = || {
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(Settings {
+                profiles: vec![profile.clone()],
+                ..Default::default()
+            }),
+        );
+        app.resume_workspace(recovery::Workspace::open(file.clone()));
+        app
+    };
+    let connect = |app: &mut App| {
+        app.connections[0].connecting =
+            Some(Session::connect(profile.clone(), var("PGPASSWORD"), || {}));
+        wait(app);
+    };
+    let name = format!("dbear_workspace_{}", std::process::id());
+    let mut app = launch();
+    connect(&mut app);
+    app.new_tab(
+        None,
+        format!("CREATE TABLE public.{name} AS SELECT 42 AS id"),
+        Some(0),
+    );
+    app.tab_mut().unwrap().refresh_after_success = true;
+    app.execute(true);
+    wait(&mut app);
+    result(app.tab().unwrap());
+    let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
+    let table = catalog
+        .schemas
+        .iter()
+        .find(|s| s.name == "public")
+        .unwrap()
+        .objects
+        .iter()
+        .find(|o| o.name == name)
+        .unwrap();
+    let spec = explorer::ObjectSpec::relation(catalog, table.oid).unwrap();
+    app.open_object(0, spec, Some("Dados"));
+    wait(&mut app);
+    assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 1);
+    let draft = format!("INSERT INTO public.{name} VALUES (99)");
+    app.tabs[0].editor.text.clone_from(&draft);
+    app.tabs[0].output = Output::Waiting(draft);
+    app.flush_workspace().unwrap();
+    drop(app);
+
+    let mut app = launch();
+    let ctx = app.ctx.clone();
+    frame(&mut app, &ctx);
+    assert!(app.connections[0].connecting.is_none() && app.connections[0].live.is_none());
+    assert!(
+        app.tabs
+            .iter()
+            .all(|tab| matches!(tab.output, Output::Idle))
+    );
+    connect(&mut app);
+    frame(&mut app, &ctx);
+    wait(&mut app);
+    assert!(app.history.is_empty() && app.tabs[0].dirty());
+    let active = app.tab().unwrap();
+    assert_eq!(active.object.as_ref().unwrap().page_label(), "Dados");
+    let set = &result(active).sets[0];
+    assert_eq!(set.rows.len(), 1);
+    assert_eq!(set.rows[0][0].as_deref(), Some("42"));
+    app.new_tab(None, format!("DROP TABLE public.{name}"), Some(0));
+    app.execute(true);
+    wait(&mut app);
+    result(app.tab().unwrap());
+}
+
+#[test]
 fn equal_addresses_on_different_engines_are_distinct() {
     let a = Profile::default();
     let b = Profile {
@@ -106,6 +195,8 @@ fn concurrent_providers_keep_editor_tabs_catalogs_and_tools_isolated() {
         Profile {
             engine: Engine::Oracle,
             name: "ORA".into(),
+            oracle_legacy: env::var_os("DBEAR_TEST_OCI").is_some(),
+            oracle_client_dir: env::var("DBEAR_TEST_OCI").unwrap_or_default(),
             host: var("ORACLE_HOST"),
             port: var("ORACLE_PORT").parse().unwrap(),
             database: var("ORACLE_SERVICE"),

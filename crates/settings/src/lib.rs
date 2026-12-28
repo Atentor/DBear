@@ -1,4 +1,6 @@
 pub mod credentials;
+mod workspace;
+pub use workspace::WorkspaceFile;
 
 use database::Profile;
 use directories::ProjectDirs;
@@ -42,21 +44,50 @@ impl Settings {
     }
 
     fn write(&self, path: &Path) -> io::Result<()> {
-        let dir = path
-            .parent()
-            .ok_or_else(|| io::Error::other("Caminho inválido"))?;
-        fs::create_dir_all(dir)?;
-        let mut f = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(&mut f, self)?;
-        f.flush()?;
-        f.persist(path)?;
-        Ok(())
+        write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| io::Error::other("Caminho inválido"))?;
+    fs::create_dir_all(dir)?;
+    // NamedTempFile uses mode 0600 on Unix. Keep it on the destination volume.
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_oracle_services_preserve_native_tls_and_legacy_profiles_round_trip() {
+        let old = r#"{"engine":"Oracle","name":"Produção","host":"db","port":2484,"database":"ORCL","user":"dev","tls":"VerifyFull","credential_id":"old"}"#;
+        let mut profile: Profile = serde_json::from_str(old).unwrap();
+        assert!(
+            !profile.oracle_sid && !profile.oracle_legacy && profile.oracle_client_dir.is_empty()
+        );
+        assert_eq!(profile.tls, database::TlsMode::VerifyFull);
+        assert_eq!(profile.credential_id.as_deref(), Some("old"));
+        profile.oracle_sid = true;
+        profile.oracle_legacy = true;
+        profile.oracle_client_dir = r"C:\Oracle\instantclient_11_2".into();
+        profile.tls = database::TlsMode::Disable;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let settings = Settings {
+            profiles: vec![profile],
+            ..Default::default()
+        };
+        settings.write(&file).unwrap();
+        assert_eq!(Settings::read(&file).unwrap().profiles, settings.profiles);
+    }
+
     #[test]
     fn profile_round_trip_without_password() {
         let dir = tempfile::tempdir().unwrap();

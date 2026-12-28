@@ -8,6 +8,7 @@ mod dialect;
 mod edit;
 #[cfg(test)]
 mod highlight_tests;
+mod navigation;
 mod popup;
 mod relations;
 mod search;
@@ -15,13 +16,14 @@ mod sql;
 mod syntax;
 mod tools;
 
+pub use navigation::ObjectLink;
 pub use syntax::{highlight, highlight_for};
 pub use tools::shortcuts;
 
 use database::{Catalog, Engine};
 use egui::{
     Align2, Frame, Id, Layout, ScrollArea, Shape, Stroke, TextEdit, Ui, UiBuilder, pos2,
-    text::{CCursorRange, LayoutJob},
+    text::{CCursor, CCursorRange, LayoutJob},
     vec2,
 };
 use std::sync::{
@@ -35,9 +37,11 @@ const PADDING: i8 = 9;
 pub struct SqlEditor {
     pub text: String,
     engine: Engine,
+    oracle_legacy: bool,
     id: Id,
     focus: bool,
     selection: CCursorRange,
+    restore_cursor: bool,
     position: (usize, usize),
     highlighted: Option<(bool, LayoutJob)>,
     brackets: brackets::Brackets,
@@ -59,9 +63,11 @@ impl SqlEditor {
         Self {
             text,
             engine: Engine::default(),
+            oracle_legacy: false,
             id: Id::unique(("sql-editor", NEXT_ID.fetch_add(1, Ordering::Relaxed))),
             focus: false,
             selection: CCursorRange::default(),
+            restore_cursor: false,
             position: (1, 1),
             highlighted: None,
             brackets: Default::default(),
@@ -73,8 +79,14 @@ impl SqlEditor {
 
     /// Switch the tab's dialect even before its catalog has loaded.
     pub fn set_engine(&mut self, engine: Engine) {
-        if self.engine != engine {
+        self.set_dialect(engine, false);
+    }
+
+    pub fn set_dialect(&mut self, engine: Engine, oracle_legacy: bool) {
+        let oracle_legacy = engine == Engine::Oracle && oracle_legacy;
+        if self.engine != engine || self.oracle_legacy != oracle_legacy {
             self.engine = engine;
+            self.oracle_legacy = oracle_legacy;
             self.tools.search.engine = engine;
             self.dismiss_completion();
             self.highlighted = None;
@@ -101,6 +113,23 @@ impl SqlEditor {
         self.position
     }
 
+    /// Zero-based character offsets in [anchor, caret] order.
+    pub fn selection_indices(&self) -> [usize; 2] {
+        [
+            self.selection.secondary.index.0,
+            self.selection.primary.index.0,
+        ]
+    }
+
+    /// Restore the selection even before this tab has been displayed.
+    pub fn restore_selection(&mut self, indices: [usize; 2]) {
+        let len = self.text.chars().count();
+        let [anchor, caret] = indices.map(|index| CCursor::new(index.min(len)));
+        self.selection = CCursorRange::two(anchor, caret);
+        self.restore_cursor = true;
+        self.reveal_cursor = true;
+    }
+
     pub fn request_focus(&mut self) {
         self.dismiss_completion();
         self.focus = true;
@@ -114,9 +143,14 @@ impl SqlEditor {
         self.show_with_catalog(ui, None);
     }
 
-    pub fn show_with_catalog(&mut self, ui: &mut Ui, catalog: Option<&Catalog>) {
+    /// Returns a borrowed catalog target only when the user follows a link.
+    pub fn show_with_catalog<'a>(
+        &mut self,
+        ui: &mut Ui,
+        catalog: Option<&'a Catalog>,
+    ) -> Option<ObjectLink<'a>> {
         if let Some(catalog) = catalog {
-            self.set_engine(catalog.engine);
+            self.set_dialect(catalog.engine, catalog.oracle_legacy);
         }
         let palette = Palette::new(ui.visuals().dark_mode);
         if std::mem::take(&mut self.focus) {
@@ -128,6 +162,11 @@ impl SqlEditor {
             .is_none_or(|(_, job)| job.text != self.text)
         {
             self.text_changed();
+        }
+        // TextEdit collapses selections whenever it lacks focus. Apply the
+        // range before it processes the first focused frame's keystrokes.
+        if self.restore_cursor && ui.memory(|m| m.has_focus(self.id)) {
+            self.move_to(ui.ctx(), self.selection, None);
         }
         self.show_tools(ui);
         let (_, area) = ui.allocate_space(ui.available_size());
@@ -179,7 +218,7 @@ impl SqlEditor {
                 }
                 out
             });
-        let out = result.inner;
+        let mut out = result.inner;
         if out.response.changed() {
             self.text_changed();
         }
@@ -187,11 +226,18 @@ impl SqlEditor {
         if std::mem::take(&mut self.focus) || (input.on_popup && out.response.lost_focus()) {
             out.response.request_focus();
         }
+        let link = catalog.and_then(|catalog| {
+            navigation::interact(ui, &mut out, result.inner_rect, previous, catalog)
+        });
         if out.response.has_focus()
             && let Some(range) = out.state.cursor.range(&out.galley)
         {
             // Retain the selection while the user clicks the Run button.
             self.selection = range;
+            self.restore_cursor = false;
+        } else if self.restore_cursor && input.scroll {
+            out.state.cursor.set_char_range(Some(self.selection));
+            out.state.clone().store(ui.ctx(), self.id);
         }
         if previous != self.selection {
             self.tools.cursor_moved(self.selection);
@@ -254,6 +300,7 @@ impl SqlEditor {
             );
         }
         self.show_completion(ui, out, input, previous, catalog);
+        link
     }
 }
 
@@ -307,7 +354,7 @@ fn test_context() -> egui::Context {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, Key, Modifiers, RawInput, Rect, text::CCursor};
+    use egui::{Event, Key, Modifiers, RawInput, Rect};
 
     #[test]
     fn operators_render_as_individual_characters() {

@@ -65,6 +65,7 @@ const MENU: &[(Command, &str, &str)] = &[
 
 pub fn shortcuts() -> impl Iterator<Item = (&'static str, &'static str)> {
     MENU.iter().map(|&(_, label, keys)| (label, keys)).chain([
+        ("Abrir objeto no editor SQL", "Ctrl + clique"),
         ("Próxima ocorrência", "F3 ou Ctrl+K"),
         ("Ocorrência anterior", "Shift+F3 ou Ctrl+Shift+K"),
         ("Aumentar ou reduzir recuo", "Tab ou Shift+Tab"),
@@ -223,7 +224,7 @@ impl SqlEditor {
         }
     }
 
-    fn move_to(&mut self, ctx: &Context, selection: CCursorRange, text: Option<String>) {
+    pub(super) fn move_to(&mut self, ctx: &Context, selection: CCursorRange, text: Option<String>) {
         let mut state = TextEditState::load(ctx, self.id).unwrap_or_default();
         if let Some(text) = text
             && text != self.text

@@ -1,6 +1,38 @@
 use super::*;
 use controls::choice;
 
+#[cfg(test)]
+#[test]
+fn legacy_types_reject_identity_boolean_and_extended_lengths() {
+    let catalog = Catalog {
+        engine: database::Engine::Oracle,
+        oracle_legacy: true,
+        server_version_num: 110200,
+        ..Default::default()
+    };
+    let field = Field {
+        ty: "NUMBER".into(),
+        identity: "BY DEFAULT",
+        ..Default::default()
+    };
+    assert!(field.definition(&catalog).is_err());
+    for (ty, max) in [("VARCHAR2", 4000), ("RAW", 2000)] {
+        let mut field = Field {
+            ty: ty.into(),
+            length: max,
+            ..Default::default()
+        };
+        assert!(field.definition(&catalog).is_ok());
+        field.length += 1;
+        assert!(field.definition(&catalog).is_err());
+    }
+    let field = Field {
+        ty: "BOOLEAN".into(),
+        ..Default::default()
+    };
+    assert!(field.definition(&catalog).is_err());
+}
+
 pub(super) struct Field {
     pub name: String,
     pub pk: bool,
@@ -34,6 +66,14 @@ impl Default for Field {
 }
 
 impl Field {
+    fn max_length(&self, catalog: &Catalog) -> u32 {
+        match self.ty.as_str() {
+            "CHAR" | "NCHAR" => 2_000,
+            "RAW" if catalog.oracle_legacy => 2_000,
+            _ if catalog.oracle_legacy => 4_000,
+            _ => 32_767,
+        }
+    }
     // Keep byte/character semantics when resizing a column from the catalog.
     pub(super) fn from_column(column: &Column) -> Self {
         let mut field = Self {
@@ -86,6 +126,13 @@ impl Field {
             }
             return qualified(&self.owner, ty);
         }
+        if matches!(ty, "VARCHAR2" | "NVARCHAR2" | "CHAR" | "NCHAR" | "RAW")
+            && self.length > self.max_length(catalog)
+        {
+            return Err(format!(
+                "Tamanho de {ty} acima do limite para esta conexão."
+            ));
+        }
         Ok(match ty {
             "NUMBER" if self.precision > 0 && self.scale == 0 => {
                 format!("NUMBER({})", self.precision)
@@ -113,7 +160,9 @@ impl Field {
             | "TIMESTAMP WITH LOCAL TIME ZONE"
             | "INTERVAL YEAR TO MONTH"
             | "INTERVAL DAY TO SECOND" => ty.to_owned(),
-            "BOOLEAN" if catalog.server_version_num >= 230000 => ty.to_owned(),
+            "BOOLEAN" if !catalog.oracle_legacy && catalog.server_version_num >= 230000 => {
+                ty.to_owned()
+            }
             _ => return Err("Escolha um tipo Oracle válido.".into()),
         })
     }
@@ -121,6 +170,9 @@ impl Field {
     pub(super) fn definition(&self, catalog: &Catalog) -> Sql {
         let mut sql = self.datatype(catalog)?;
         if !self.identity.is_empty() {
+            if catalog.oracle_legacy {
+                return Err("Use uma sequência e uma trigger no Oracle 10g/11g.".into());
+            }
             if self.ty != "NUMBER" || !self.owner.is_empty() || !self.default_sql.trim().is_empty()
             {
                 return Err("Use NUMBER sem valor padrão para uma identidade.".into());
@@ -129,7 +181,7 @@ impl Field {
         } else if !self.default_sql.trim().is_empty() {
             sql.push_str(&format!(
                 " DEFAULT {}",
-                expression_for(&OracleDialect {}, &self.default_sql)?
+                default_expression(&self.default_sql, catalog)?
             ));
         }
         if !self.nullable && !self.pk && self.identity.is_empty() {
@@ -150,6 +202,9 @@ impl Field {
             .truncate()
             .show_ui(ui, |ui| {
                 for field in &catalog.field_types {
+                    if catalog.oracle_legacy && field.schema.is_empty() && field.name == "BOOLEAN" {
+                        continue;
+                    }
                     let label = if field.schema.is_empty() {
                         field.name.clone()
                     } else {
@@ -180,7 +235,8 @@ impl Field {
         match self.ty.as_str() {
             "CHAR" | "VARCHAR2" | "NCHAR" | "NVARCHAR2" | "RAW" => {
                 ui.label("Tamanho");
-                ui.add(egui::DragValue::new(&mut self.length).range(1..=32767));
+                let max_length = self.max_length(catalog);
+                ui.add(egui::DragValue::new(&mut self.length).range(1..=max_length));
                 if matches!(self.ty.as_str(), "CHAR" | "VARCHAR2") {
                     choice(ui, "unit", &mut self.unit, &["CHAR", "BYTE"]);
                 }
@@ -223,7 +279,7 @@ impl Field {
             });
         });
         ui.horizontal_wrapped(|ui| {
-            if self.ty == "NUMBER" && self.owner.is_empty() {
+            if !catalog.oracle_legacy && self.ty == "NUMBER" && self.owner.is_empty() {
                 ui.label("Identidade");
                 choice(
                     ui,
@@ -303,7 +359,7 @@ impl OracleForm {
                 let default = if self.source.trim().is_empty() {
                     "NULL".into()
                 } else {
-                    expression_for(&OracleDialect {}, &self.source)?
+                    default_expression(&self.source, catalog)?
                 };
                 Ok(format!("{alter} ({id} DEFAULT {default})"))
             }
@@ -367,7 +423,12 @@ impl OracleForm {
                 }
             }
         } else {
-            choices.extend(["Tablespace", "Somente leitura", "Leitura e escrita"]);
+            if !catalog.oracle_legacy {
+                choices.push("Tablespace");
+            }
+            if !catalog.oracle_legacy || catalog.server_version_num >= 110000 {
+                choices.extend(["Somente leitura", "Leitura e escrita"]);
+            }
         }
         ui.horizontal_wrapped(|ui| {
             ui.label("Alterar");

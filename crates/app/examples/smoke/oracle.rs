@@ -7,6 +7,8 @@ struct OracleSmoke {
     start: Instant,
     name: String,
     check_vault: bool,
+    client_dir: Option<String>,
+    sid: bool,
 }
 
 impl Drop for OracleSmoke {
@@ -18,8 +20,21 @@ impl Drop for OracleSmoke {
 }
 
 impl eframe::App for OracleSmoke {
-    fn raw_input_hook(&mut self, _: &Context, raw: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
         raw.focused = true;
+        // A prefilled profile puts keyboard focus on the password near the bottom.
+        // Scroll to the driver options so the small viewport exercises both ends.
+        if (4..=6).contains(&self.tick) {
+            raw.events
+                .push(Event::PointerMoved(ctx.content_rect().center()));
+            raw.events.push(Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                source: egui::MouseWheelSource::Unknown,
+                delta: egui::vec2(0., 1000.),
+                modifiers: Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+            });
+        }
         if self.tick == 9 {
             for pressed in [true, false] {
                 raw.events.push(Event::Key {
@@ -40,6 +55,18 @@ impl eframe::App for OracleSmoke {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let app = &mut self.app;
+        let legacy = self.client_dir.is_some();
+        let prefix = if legacy { "oracle-oci" } else { "oracle" };
+        let capture = |name: &str| screenshot(&ctx, &format!("{prefix}-{name}"));
+        let check_profile = |profile: &Profile| {
+            assert_eq!(profile.engine, Engine::Oracle);
+            assert_eq!(profile.oracle_legacy, legacy);
+            assert_eq!(profile.oracle_sid, self.sid);
+            assert_eq!(
+                profile.oracle_client_dir,
+                self.client_dir.as_deref().unwrap_or_default()
+            );
+        };
         app.ui(ui, frame);
         ctx.request_repaint_after_secs(0.04);
         assert!(
@@ -77,6 +104,9 @@ impl eframe::App for OracleSmoke {
                         port: env::var("ORACLE_PORT").unwrap().parse().unwrap(),
                         user: env::var("ORACLE_USER").unwrap(),
                         database: env::var("ORACLE_SERVICE").unwrap(),
+                        oracle_legacy: legacy,
+                        oracle_sid: self.sid,
+                        oracle_client_dir: self.client_dir.clone().unwrap_or_default(),
                         tls: TlsMode::Disable,
                         ..Profile::default()
                     },
@@ -86,9 +116,36 @@ impl eframe::App for OracleSmoke {
                 l.form.remember = self.check_vault;
                 l.form.remember_password = self.check_vault;
             }
-            7 => screenshot(&ctx, "oracle-profile"),
+            7 => {
+                editor_label(
+                    &ctx,
+                    if legacy {
+                        "Legado · 10g e 11g"
+                    } else {
+                        "Nativo"
+                    },
+                );
+                editor_label(&ctx, if self.sid { "SID" } else { "Service Name" });
+                if legacy {
+                    editor_label(&ctx, "Conectar por TCP sem TCPS");
+                }
+                editor_label(&ctx, "Testar");
+                editor_label(&ctx, "Conectar");
+                capture("profile");
+            }
             12 => {
-                assert_eq!(app.connections[0].profile.engine, Engine::Oracle);
+                check_profile(&app.connections[0].profile);
+                let live = app.connections[0].live.as_ref().unwrap();
+                assert_eq!(live.catalog.oracle_legacy, legacy);
+                assert!(
+                    !live.catalog.default_schema.is_empty(),
+                    "Catalog failed: {:?}",
+                    app.notice
+                );
+                println!(
+                    "OK Oracle login and catalog in {:.2?}",
+                    self.start.elapsed()
+                );
                 let name = &self.name;
                 app.new_tab(None, format!("CREATE TABLE {name} (id NUMBER PRIMARY KEY, produto VARCHAR2(80), valor NUMBER(10,2));\nINSERT INTO {name} VALUES (1,'Caderno',35.90);\nINSERT INTO {name} VALUES (2,'Caneta',4.70);\nCOMMIT;"),Some(0));
                 app.tab_mut().unwrap().refresh_after_success = true;
@@ -104,7 +161,7 @@ impl eframe::App for OracleSmoke {
                 };
                 assert!(result.notices.contains("Catálogo de produtos"));
                 assert_eq!(result.sets[0].rows.len(), 2);
-                screenshot(&ctx, "oracle-sql");
+                capture("sql");
             }
             21 | 27 | 33 => {
                 let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
@@ -134,7 +191,7 @@ impl eframe::App for OracleSmoke {
                 };
                 assert_eq!(result.sets[0].rows.len(), 2);
                 assert!(matches!(result.grid, Some(Ok(_))), "{:?}", result.grid);
-                screenshot(&ctx, "oracle-data");
+                capture("data");
             }
             30 => {
                 let Output::Finished(result) = &app.tab().unwrap().output else {
@@ -146,11 +203,11 @@ impl eframe::App for OracleSmoke {
                         .unwrap()
                         .contains("CREATE TABLE")
                 );
-                screenshot(&ctx, "oracle-ddl");
+                capture("ddl");
             }
-            36 => screenshot(&ctx, "oracle-diagram"),
+            36 => capture("diagram"),
             38 => app.open_backup(0, false),
-            42 => screenshot(&ctx, "oracle-pump"),
+            42 => capture("pump"),
             45 => {
                 app.dialog = None;
                 app.new_tab(None, format!("DROP TABLE {} PURGE", self.name), Some(0));
@@ -160,12 +217,23 @@ impl eframe::App for OracleSmoke {
             48 if self.check_vault => {
                 *app = test_app(&ctx);
                 let profile = &app.connections[0].profile;
-                assert_eq!(profile.engine, Engine::Oracle);
+                check_profile(profile);
                 assert!(profile.credential_id.is_some());
                 settings::credentials::check(profile).unwrap();
                 let mut other = profile.clone();
                 other.engine = Engine::PostgreSql;
                 assert!(settings::credentials::load(&other).is_err());
+                other = profile.clone();
+                other.oracle_sid = !other.oracle_sid;
+                assert!(settings::credentials::load(&other).is_err());
+                other = profile.clone();
+                other.oracle_legacy = !other.oracle_legacy;
+                assert!(settings::credentials::load(&other).is_err());
+                if legacy {
+                    other = profile.clone();
+                    other.oracle_client_dir.clear();
+                    assert!(settings::credentials::load(&other).is_err());
+                }
                 app.new_tab(None, "SELECT 321 FROM dual".into(), Some(0));
                 app.execute(true);
             }
@@ -194,6 +262,13 @@ pub(super) fn run() -> eframe::Result {
         "Use Oracle descartável em loopback"
     );
     let small = env::var_os("DBADMIN_SMALL").is_some();
+    let client_dir = env::var_os("DBEAR_TEST_OCI").map(|dir| {
+        assert!(
+            std::path::Path::new(&dir).is_absolute(),
+            "DBEAR_TEST_OCI deve conter o caminho absoluto do Instant Client"
+        );
+        dir.into_string().expect("Caminho UTF-8 do Instant Client")
+    });
     eframe::run_native(
         "DBear · Oracle",
         eframe::NativeOptions {
@@ -208,6 +283,8 @@ pub(super) fn run() -> eframe::Result {
                 tick: 0,
                 start: Instant::now(),
                 check_vault: cfg!(windows) && env::var("DBADMIN_TEST_VAULT").as_deref() == Ok("1"),
+                client_dir,
+                sid: env::var("ORACLE_SID").as_deref() == Ok("1"),
                 name: format!("PRODUTOS_{}", std::process::id()),
             }))
         }),

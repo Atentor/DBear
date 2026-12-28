@@ -197,6 +197,10 @@ fn plan_uses_existing_cursor() {
 fn export_and_restore_schema() {
     let mut p = profile();
     p.user = "DBEAR_PUMP".into();
+    if let Ok(path) = env::var("DBEAR_TEST_OCI") {
+        p.oracle_legacy = true;
+        p.oracle_client_dir = path;
+    }
     let client = Client::new(&p, false);
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
