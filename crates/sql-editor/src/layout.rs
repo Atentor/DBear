@@ -11,7 +11,8 @@ use crate::{
 use database::Engine;
 use egui::{
     Galley, Rect, TextBuffer, Ui,
-    text::{CharIndex, LayoutJob},
+    epaint::text::cursor::LayoutCursor,
+    text::{CCursor, CCursorRange, CharIndex, LayoutJob},
 };
 use std::{
     collections::HashMap,
@@ -54,6 +55,9 @@ fn scan_lines(text: &str, mut start: usize, mut first_char: usize) -> impl Itera
 
 struct Cached {
     galley: Arc<Galley>,
+    spare: Option<Arc<Galley>>,
+    dirty: Option<Range<usize>>,
+    hidden_width: f32,
     rows: Range<usize>,
     dark: bool,
     colored: bool,
@@ -70,6 +74,13 @@ pub(super) struct Document {
 }
 
 impl Document {
+    pub(super) fn release_rows(&mut self) {
+        self.lines = Vec::new();
+        self.probe = None;
+        self.cache = None;
+        self.analysis = None;
+    }
+
     pub(super) fn sync(
         cache: &mut Option<Self>,
         index: &mut Brackets,
@@ -77,6 +88,12 @@ impl Document {
         text: &str,
     ) -> bool {
         if let Some(doc) = cache {
+            if doc.lines.is_empty() {
+                let changed = doc.job.text != text;
+                *cache = None;
+                Self::sync(cache, index, engine, text);
+                return changed;
+            }
             if doc.job.text == text {
                 return false;
             }
@@ -84,7 +101,6 @@ impl Document {
             doc.update_lines(text, unchanged);
             doc.job = Arc::new(syntax::plain(text.to_owned(), false));
             doc.analysis = None;
-            doc.cache = None;
         } else {
             *index = Brackets::default();
             index.update(engine, "", text);
@@ -126,11 +142,60 @@ impl Document {
             line.bytes.end = text.len() - (old_len - line.bytes.end);
             line.first_char = line.first_char - old_chars + chars;
         }
+        // Only reuse placed rows for a single visible line edit. The lexer
+        // can propagate a change through later lines (comments, quotes,
+        // parentheses), so re-color everything up to its common boundary.
+        if let Some(cache) = &mut self.cache {
+            if cache.dirty.is_none()
+                && stop == first + 1
+                && next == stop
+                && cache.rows.contains(&first)
+                && cache.colored
+            {
+                let from = self.lines[..first]
+                    .partition_point(|l| l.bytes.end <= unchanged.rescanned.start);
+                let end = self
+                    .lines
+                    .partition_point(|l| l.bytes.start < unchanged.rescanned.end);
+                cache.dirty = Some(from.max(cache.rows.start)..end.max(next).min(cache.rows.end));
+                cache.passive = None;
+            } else {
+                self.cache = None;
+            }
+        }
     }
 
     fn line_at(&self, character: usize) -> &Line {
         let row = self.lines.partition_point(|l| l.first_char <= character) - 1;
         &self.lines[row]
+    }
+
+    // SQL rows never wrap. Use their character offsets instead of walking
+    // all previous rows to convert each end of a selection on every frame.
+    pub(super) fn layout_cursor(&self, cursor: CCursor) -> LayoutCursor {
+        let row = self
+            .lines
+            .partition_point(|l| l.first_char <= cursor.index.0)
+            - 1;
+        let line = &self.lines[row];
+        LayoutCursor {
+            row,
+            column: CharIndex((cursor.index.0 - line.first_char).min(line.chars)),
+        }
+    }
+
+    pub(super) fn clamp_range(&self, mut range: CCursorRange) -> CCursorRange {
+        for cursor in [&mut range.primary, &mut range.secondary] {
+            let line = self.line_at(cursor.index.0);
+            let end = line.first_char + line.chars;
+            cursor.index.0 = cursor.index.0.min(end);
+            cursor.prefer_next_row = cursor.index.0 < end;
+        }
+        range
+    }
+
+    pub(super) fn first_char(&self, row: usize) -> usize {
+        self.lines[row].first_char
     }
 
     pub(super) fn matches(&self, text: &str) -> bool {
@@ -201,11 +266,36 @@ impl Document {
         let large = scope.len() > LARGE_BLOCK;
         let ready = !large || Analysis::poll(&mut self.analysis, ui, engine, &self.job, &scope);
         if let Some(c) = &self.cache
+            && c.dirty.is_none()
             && c.dark == dark
             && c.colored == ready
             && c.rows.start <= visible.start
             && c.rows.end >= visible.end
         {
+            return Arc::clone(&c.galley);
+        }
+        if !large
+            && let Some(c) = &mut self.cache
+            && c.rows == rows
+            && c.dark == dark
+            && let Some(changed) = c.dirty.take()
+        {
+            let bytes =
+                self.lines[changed.start].bytes.start..self.lines[changed.end - 1].bytes.end;
+            let range = index.scope(bytes, self.job.text.len());
+            let text = &self.job.text[range.clone()];
+            let colors = Colors::parse(engine, text);
+            ui.fonts_mut(|fonts| {
+                for line in &mut self.lines[changed] {
+                    let offsets = line.bytes.start - range.start..line.bytes.end - range.start;
+                    let job = colors.layout(text, offsets, dark);
+                    if line.layout.as_ref().is_none_or(|g| *g.job != job) {
+                        line.layout = Some(fonts.layout_job(job));
+                    }
+                    line.rendered = true;
+                }
+            });
+            c.patch(&self.job, &self.lines);
             return Arc::clone(&c.galley);
         }
         let text = &self.job.text[scope.clone()];
@@ -255,14 +345,74 @@ impl Document {
                 .collect()
         });
         let galley = Arc::new(Galley::concat(Arc::clone(&self.job), &galleys, pixels));
+        let hidden_width = galleys[..rows.start]
+            .iter()
+            .chain(&galleys[rows.end..])
+            .map(|g| g.rect.width())
+            .fold(0., f32::max);
         self.cache = Some(Cached {
             galley: Arc::clone(&galley),
+            spare: None,
+            dirty: None,
+            hidden_width,
             dark,
             rows,
             colored: ready,
             passive: None,
         });
         galley
+    }
+}
+
+impl Cached {
+    /// TextEdit still owns the previous layout during the next layout call.
+    /// Alternate two row vectors so a burst of typing only replaces visible
+    /// rows and leaves offscreen character counts and placement untouched.
+    fn patch(&mut self, job: &Arc<LayoutJob>, lines: &[Line]) {
+        let mut width = self.hidden_width;
+        let mut same_height = true;
+        for i in self.rows.clone() {
+            let old = &self.galley.rows[i];
+            let new = &lines[i].layout.as_ref().unwrap().rows[0];
+            same_height &= old.size.y == new.size.y;
+            width = width.max(new.size.x);
+        }
+        // Keep egui's private intrinsic dimensions accurate, including when
+        // backspacing on the longest line switches to its previous width.
+        let mut next = if same_height
+            && let Some(spare) = self.spare.take().filter(|s| s.rect.width() == width)
+        {
+            spare
+        } else if same_height && self.galley.rect.width() == width {
+            Arc::clone(&self.galley)
+        } else {
+            let galleys: Vec<_> = lines
+                .iter()
+                .map(|l| Arc::clone(l.layout.as_ref().unwrap()))
+                .collect();
+            let new = Arc::new(Galley::concat(
+                Arc::clone(job),
+                &galleys,
+                self.galley.pixels_per_point,
+            ));
+            let old = std::mem::replace(&mut self.galley, new);
+            self.spare = same_height.then_some(old);
+            return;
+        };
+        let galley = Arc::make_mut(&mut next);
+        galley.job = Arc::clone(job);
+        galley.mesh_bounds = Rect::NOTHING;
+        galley.num_vertices = 0;
+        galley.num_indices = 0;
+        for i in self.rows.clone() {
+            let row = &mut galley.rows[i];
+            let new = lines[i].layout.as_ref().unwrap();
+            row.row = Arc::clone(&new.rows[0].row);
+            galley.mesh_bounds |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+            galley.num_vertices += new.num_vertices;
+            galley.num_indices += new.num_indices;
+        }
+        self.spare = Some(std::mem::replace(&mut self.galley, next));
     }
 }
 

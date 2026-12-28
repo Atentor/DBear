@@ -276,6 +276,7 @@ fn autosave_reuses_unmodified_sql_without_aliasing_a_new_edit() {
         panic!()
     };
     let base = Arc::clone(&text.0);
+    assert!(Arc::ptr_eq(&base, &app.tab().unwrap().original));
     app.tab_mut().unwrap().editor.restore_selection([3, 2]);
     let moved = Snapshot::capture(&app);
     let Content::Sql { text, .. } = &moved.tabs[0].content else {
@@ -295,6 +296,47 @@ fn autosave_reuses_unmodified_sql_without_aliasing_a_new_edit() {
     assert!(Arc::ptr_eq(&base, &original.0));
     assert!(!Arc::ptr_eq(&base, &text.0));
     assert!(text.0.ends_with("-- mudança"));
+    app.flush_workspace().unwrap();
+    drop(app);
+    let restored = launch(&file, vec![]);
+    let saved = &restored
+        .recovery
+        .as_ref()
+        .unwrap()
+        .saved
+        .as_ref()
+        .unwrap()
+        .tabs[0]
+        .content;
+    let Content::Sql {
+        original: Some(original),
+        ..
+    } = saved
+    else {
+        panic!()
+    };
+    let tab = restored.tab().unwrap();
+    assert!(Arc::ptr_eq(&original.0, &tab.original));
+    assert_eq!(tab.original.as_str(), base.as_str());
+    assert!(tab.dirty() && tab.editor.text.ends_with("-- mudança"));
+}
+
+#[test]
+fn a_due_snapshot_yields_to_input_but_has_a_deadline() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, vec![]);
+    app.new_tab(None, "select 1".into(), None);
+    app.recovery.as_mut().unwrap().next_check = Instant::now();
+    app.autosave_workspace(true);
+    let workspace = app.recovery.as_mut().unwrap();
+    assert!(workspace.scheduled && workspace.pending.is_none());
+    assert!(workspace.quiet_after.unwrap() <= workspace.next_check + MAX_DEFERRAL);
+    workspace.next_check = Instant::now() - MAX_DEFERRAL;
+    app.autosave_workspace(true);
+    let workspace = app.recovery.as_ref().unwrap();
+    assert!(workspace.pending.is_some());
+    assert!(workspace.quiet_after.is_none());
 }
 
 #[test]
@@ -304,7 +346,7 @@ fn autosave_finishes_without_rearming_and_coalesces_edits_during_a_write() {
     let mut app = launch(&file, vec![]);
     let tick = |app: &mut App| {
         app.recovery.as_mut().unwrap().next_check = Instant::now();
-        app.autosave_workspace();
+        app.autosave_workspace(false);
     };
     app.new_tab(None, "first".into(), None);
     tick(&mut app);
@@ -333,7 +375,7 @@ fn autosave_does_not_rewrite_unchanged_state_and_exit_waits_for_older_writes() {
     let tick = |app: &mut App| {
         app.schedule_workspace();
         app.recovery.as_mut().unwrap().next_check = Instant::now();
-        app.autosave_workspace();
+        app.autosave_workspace(false);
     };
     app.new_tab(None, "primeiro".into(), None);
     tick(&mut app);
@@ -400,6 +442,7 @@ fn concurrent_process_drafts_survive_abrupt_exit() {
         assert_eq!(app.tabs[1].editor.text, "janela dois");
         assert_eq!(app.tabs[1].connection, Some(1));
         assert!(app.tabs.iter().all(|t| t.dirty() && !t.running()));
+        assert!(app.tabs.iter().all(|t| t.dirty_indicator(false)));
     }
 }
 

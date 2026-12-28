@@ -7,6 +7,7 @@ use settings::{Settings, credentials};
 use sql_editor::SqlEditor;
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use ui::{ConnectAction, ConnectionForm};
@@ -183,7 +184,10 @@ pub struct Tab {
     pub design: Option<Box<crate::designer::Designer>>,
     pub editor: SqlEditor,
     pub path: Option<PathBuf>,
-    pub original: String,
+    // The immutable file baseline can also back the persisted workspace.
+    pub original: Arc<String>,
+    // Only the tab strip uses this value. Closing and recovery check the live text.
+    inactive_sql_dirty: bool,
     pub output: Output,
     pub grid: DataGrid,
     pub saving: Option<Saving>,
@@ -235,7 +239,17 @@ impl Tab {
         self.object.is_none() && self.design.is_none() && self.sessions.is_none()
     }
     pub fn dirty(&self) -> bool {
-        self.design.is_some() || self.original != self.editor.text || self.grid.dirty()
+        self.design.is_some() || self.original.as_str() != self.editor.text || self.grid.dirty()
+    }
+    fn refresh_sql_indicator(&mut self) {
+        self.inactive_sql_dirty = self.original.as_str() != self.editor.text;
+    }
+    pub(crate) fn dirty_indicator(&self, active: bool) -> bool {
+        if active {
+            self.dirty()
+        } else {
+            self.design.is_some() || self.inactive_sql_dirty || self.grid.dirty()
+        }
     }
     pub fn running(&self) -> bool {
         self.design.as_ref().is_some_and(|form| form.pending())
@@ -330,8 +344,7 @@ pub enum Dialog {
 
 pub struct App {
     pub(crate) ctx: egui::Context,
-    /// Visible tree row and scroll area, in window pixels, for native pointer events.
-    pub(crate) tree_hover: std::rc::Rc<std::cell::Cell<Option<TreeHover>>>,
+    pub(crate) pointer: std::rc::Rc<PassivePointer>,
     #[cfg(all(windows, target_arch = "x86_64"))]
     pub(crate) updater: Option<update::Updater>,
     pub(crate) logo: crate::brand::Logo,
@@ -343,7 +356,6 @@ pub struct App {
     pub notice: Option<String>,
     pub confirmation: Option<(String, Instant)>,
     pub dark: bool,
-    pub performance: settings::Performance,
     pub(crate) postgres_bin: Option<PathBuf>,
     pub filter: String,
     pub sidebar: bool,
@@ -360,18 +372,25 @@ pub struct App {
     pub(crate) settings_writer: Option<fn(&Settings) -> std::io::Result<()>>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct TreeHover {
-    pub row: egui::Rect,
-    pub area: egui::Rect,
+#[derive(Default)]
+pub(crate) struct PassivePointer {
+    /// The single passive region under the pointer, in window pixels.
+    pub area: std::cell::Cell<Option<PassiveArea>>,
+    pub moving_in_tree: std::cell::Cell<bool>,
 }
 
-impl TreeHover {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum PassiveArea {
+    Tree(egui::Rect),
+    Text(egui::Rect),
+}
+
+impl PassiveArea {
     pub fn in_pixels(self, scale: f32) -> Self {
         let pixels = |r: egui::Rect| egui::Rect::from_min_max(r.min * scale, r.max * scale);
-        Self {
-            row: pixels(self.row),
-            area: pixels(self.area),
+        match self {
+            Self::Tree(r) => Self::Tree(pixels(r)),
+            Self::Text(r) => Self::Text(pixels(r)),
         }
     }
 }
@@ -385,7 +404,6 @@ impl App {
         let settings = settings.unwrap_or_default();
         theme::install(ctx);
         theme::apply(ctx, settings.dark);
-        theme::performance(ctx, settings.performance.legacy());
         let connections: Vec<_> = settings
             .profiles
             .into_iter()
@@ -402,7 +420,7 @@ impl App {
             .collect();
         Self {
             ctx: ctx.clone(),
-            tree_hover: Default::default(),
+            pointer: Default::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
             updater: update::Updater::for_release(),
             logo: crate::brand::Logo::new(ctx),
@@ -420,7 +438,6 @@ impl App {
             notice,
             confirmation: None,
             dark: settings.dark,
-            performance: settings.performance,
             postgres_bin: settings.postgres_bin,
             filter: String::new(),
             sidebar: true,
@@ -477,8 +494,19 @@ impl App {
         connection: Option<Id>,
         object: Option<Box<ObjectState>>,
     ) -> &mut Tab {
+        self.push_tab_with_original(name, sql.clone(), Arc::new(sql), connection, object)
+    }
+
+    fn push_tab_with_original(
+        &mut self,
+        name: String,
+        text: String,
+        original: Arc<String>,
+        connection: Option<Id>,
+        object: Option<Box<ObjectState>>,
+    ) -> &mut Tab {
         let id = self.id();
-        let mut editor = SqlEditor::new(sql.clone());
+        let mut editor = SqlEditor::new(text);
         if let Some(c) = self.connection(connection) {
             editor.set_dialect(c.profile.engine, c.profile.oracle_legacy);
         }
@@ -489,7 +517,8 @@ impl App {
             sessions: None,
             design: None,
             editor,
-            original: sql,
+            original,
+            inactive_sql_dirty: false,
             path: None,
             connection,
             output: Output::Idle,
@@ -517,6 +546,14 @@ impl App {
 
     fn focus_tab(&mut self, id: Option<Id>) {
         self.schedule_workspace();
+        // Only the foreground editor accepts input. Compare its text once as
+        // it leaves the foreground instead of scanning every script per frame.
+        if self.active != id
+            && let Some(tab) = self.tab_mut()
+        {
+            tab.refresh_sql_indicator();
+            tab.editor.release_inactive_view();
+        }
         self.active = id;
         self.reveal_tab = true;
         if let Some(tab) = self.tab_mut().filter(|tab| tab.sql_tab()) {
@@ -1772,6 +1809,23 @@ mod tests {
         assert!(cleared.credential_id.is_none());
         assert!(credentials::load(&new.0).is_err());
     }
+    #[test]
+    fn inactive_sql_indicator_tracks_same_length_edits_and_undo() {
+        let mut app = offline();
+        app.new_tab(None, "SELECT 1".into(), Some(0));
+        let id = app.active.unwrap();
+        app.tab_mut().unwrap().editor.text = "SELECT 2".into();
+        assert!(app.tabs[0].dirty_indicator(true));
+        app.activate(None);
+        assert!(app.tabs[0].dirty_indicator(false));
+
+        app.activate(Some(id));
+        app.tab_mut().unwrap().editor.text = "SELECT 1".into();
+        assert!(!app.tabs[0].dirty_indicator(true));
+        app.activate(None);
+        assert!(!app.tabs[0].dirty_indicator(false));
+    }
+
     #[test]
     fn tabs_follow_their_connection_and_prompt_when_no_password_is_saved() {
         let mut app = offline();

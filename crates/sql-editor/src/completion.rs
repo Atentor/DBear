@@ -7,7 +7,7 @@ use crate::{
     metadata::{Demand, Retry},
 };
 use database::{Catalog, DbObject, Engine, ObjectKind, Schema};
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{ops::Range, sync::Arc};
 
 #[rustfmt::skip]
 const AFTER_TABLE: &[&str] = &[
@@ -42,7 +42,10 @@ pub(super) struct Completion {
     pub replace: Range<usize>,
     pub items: Vec<Item>,
     pub selected: usize,
+    pub limited: bool,
 }
+
+pub(super) const AUTOMATIC_LIMIT: usize = 128;
 
 pub(super) fn relation(object: &DbObject) -> bool {
     matches!(
@@ -124,6 +127,11 @@ struct Matches<'a> {
     prefix: String,
     // Stable buckets for the five priorities, prefix matches before infixes.
     items: [Vec<Item>; 10],
+    // Manual requests expose the complete list. Automatic requests omit
+    // the exact text already present and retain only the highest ranks.
+    omit: Option<&'a str>,
+    count: usize,
+    limited: bool,
 }
 
 impl Matches<'_> {
@@ -151,6 +159,19 @@ impl Matches<'_> {
 
     fn implicit(&self, schema: &str) -> bool {
         schema == self.default_schema || (self.engine == Engine::Oracle && schema == "PUBLIC")
+    }
+
+    /// Later items of equal priority lose ties. Stop before formatting
+    /// insertions or details once even the best possible rank cannot fit.
+    fn saturated(&mut self, rank: usize) -> bool {
+        if self.omit.is_some()
+            && self.count == AUTOMATIC_LIMIT
+            && self.items[rank + 1..].iter().all(Vec::is_empty)
+        {
+            self.limited = true;
+            return true;
+        }
+        false
     }
 
     fn add(&mut self, name: &str, priority: u8, item: impl FnOnce() -> Item) {
@@ -182,7 +203,27 @@ impl Matches<'_> {
                 }
             }
         }
-        self.items[rank].push(item());
+        if self.saturated(rank) {
+            return;
+        }
+        let item = item();
+        if self.omit == Some(item.insert.as_str()) {
+            return;
+        }
+        if self.omit.is_some() && self.count == AUTOMATIC_LIMIT {
+            // A later prefix match or an implicit schema can outrank an
+            // earlier infix match. Evict the least relevant item first.
+            self.items
+                .iter_mut()
+                .rev()
+                .find(|b| !b.is_empty())
+                .unwrap()
+                .pop();
+            self.limited = true;
+        } else {
+            self.count += 1;
+        }
+        self.items[rank].push(item);
     }
 
     fn tables(&mut self, ctx: &Context<'_>, schemas: &[Schema]) {
@@ -193,6 +234,9 @@ impl Matches<'_> {
             String::new()
         };
         for s in schemas {
+            if self.saturated(0) {
+                return;
+            }
             if ctx.qualifier.as_ref().is_some_and(|q| *q != s.name) {
                 continue;
             }
@@ -204,20 +248,31 @@ impl Matches<'_> {
                 });
             }
             let qualify = ctx.qualifier.is_none() && !self.implicit(&s.name);
+            if self.saturated(usize::from(qualify)) {
+                continue;
+            }
             let owner = if qualify {
                 format!("{}.", ident(engine, &s.name))
             } else {
                 String::new()
             };
-            let mut details: HashMap<&str, Arc<str>> = HashMap::new();
-            for obj in s.objects.iter().filter(|o| relation(o)) {
+            // At most five distinct labels per schema, even when FROM
+            // initially matches every table. Share one string per kind.
+            let mut details: [Option<Arc<str>>; 5] = Default::default();
+            for obj in &s.objects {
+                if self.saturated(usize::from(qualify)) {
+                    break;
+                }
+                if !relation(obj) {
+                    continue;
+                }
                 self.add(&obj.name, u8::from(qualify), || {
-                    let (kind, label) = match obj.kind {
-                        ObjectKind::View => (Kind::View, "View"),
-                        ObjectKind::Synonym => (Kind::Table, "Sinônimo"),
-                        ObjectKind::MaterializedView => (Kind::View, "View materializada"),
-                        ObjectKind::ForeignTable => (Kind::Table, "Tabela estrangeira"),
-                        _ => (Kind::Table, "Tabela"),
+                    let (kind, label, slot) = match obj.kind {
+                        ObjectKind::View => (Kind::View, "View", 0),
+                        ObjectKind::Synonym => (Kind::Table, "Sinônimo", 1),
+                        ObjectKind::MaterializedView => (Kind::View, "View materializada", 2),
+                        ObjectKind::ForeignTable => (Kind::Table, "Tabela estrangeira", 3),
+                        _ => (Kind::Table, "Tabela", 4),
                     };
                     let mut insert =
                         String::with_capacity(owner.len() + obj.name.len() + suffix.len() + 2);
@@ -227,9 +282,8 @@ impl Matches<'_> {
                     Item {
                         insert,
                         detail: Arc::clone(
-                            details
-                                .entry(label)
-                                .or_insert_with(|| format!("{} · {label}", s.name).into()),
+                            details[slot]
+                                .get_or_insert_with(|| format!("{} · {label}", s.name).into()),
                         ),
                         kind,
                     }
@@ -241,6 +295,9 @@ impl Matches<'_> {
     fn columns(&mut self, table: &DbObject, qualifier: &str, qualify: bool) {
         let engine = self.engine;
         for col in &table.columns {
+            if self.saturated(1) {
+                break;
+            }
             self.add(&col.name, 1, || {
                 let mut insert = ident(engine, &col.name);
                 if qualify {
@@ -264,6 +321,9 @@ impl Matches<'_> {
             }
             let qualify = ctx.qualifier.is_none() && !self.implicit(&s.name);
             for obj in &s.objects {
+                if self.saturated(3 + usize::from(qualify)) {
+                    break;
+                }
                 if engine == Engine::Oracle
                     && matches!(obj.kind, ObjectKind::Package | ObjectKind::Sequence)
                 {
@@ -332,6 +392,9 @@ impl Matches<'_> {
             }
         } else if let Some(routines) = obj.sections.get("Procedimentos") {
             for member in routines {
+                if self.saturated(1) {
+                    break;
+                }
                 add(self, member);
             }
         }
@@ -454,6 +517,42 @@ impl Matches<'_> {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn saturated_automatic_matches_skip_construction_and_admit_better_ranks() {
+    let mut matches = Matches {
+        engine: Engine::PostgreSql,
+        oracle_legacy: false,
+        default_schema: "public",
+        prefix: String::new(),
+        items: Default::default(),
+        omit: Some(""),
+        count: 0,
+        limited: false,
+    };
+    let item = || Item {
+        insert: "orders".into(),
+        detail: "public".into(),
+        kind: Kind::Table,
+    };
+    for _ in 0..AUTOMATIC_LIMIT {
+        matches.add("orders", 1, item);
+    }
+    for priority in 1..5 {
+        matches.add("orders", priority, || {
+            panic!("built a discarded suggestion")
+        });
+    }
+    matches.add("orders", 0, item);
+    assert!(matches.limited);
+    assert_eq!(matches.items[0].len(), 1);
+    assert_eq!(matches.items[1].len(), AUTOMATIC_LIMIT - 1);
+    assert_eq!(
+        matches.items.iter().map(Vec::len).sum::<usize>(),
+        AUTOMATIC_LIMIT
+    );
+}
+
 impl Completion {
     #[cfg(test)]
     pub fn suggest(
@@ -539,6 +638,9 @@ impl Completion {
                 .replace("\"\"", "\"")
                 .to_lowercase(),
             items: Default::default(),
+            omit: (!manual).then_some(ctx.prefix),
+            count: 0,
+            limited: false,
         };
         match ctx.target {
             Target::Expression => matches.expressions(&ctx, schemas),
@@ -560,16 +662,11 @@ impl Completion {
         for mut bucket in buckets {
             items.append(&mut bucket);
         }
-        if !manual {
-            items.retain(|item| item.insert != ctx.prefix);
-        }
-        if items.is_empty() {
-            return None;
-        }
         Some(Self {
             replace: ctx.replace,
             items,
             selected: 0,
+            limited: matches.limited,
         })
     }
 }

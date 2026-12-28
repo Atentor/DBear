@@ -242,7 +242,7 @@ impl Completion {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 0.;
                 let height = self.items.len().min(VISIBLE) as f32 * ROW;
-                ui.set_height(height);
+                ui.set_height(height + if self.limited { 20. } else { 0. });
                 let mut scroll = ScrollArea::vertical()
                     .animated(false)
                     .max_height(height)
@@ -312,6 +312,16 @@ impl Completion {
                         }
                     }
                 });
+                if self.limited {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("Digite mais ou use Ctrl+Espaço para ver todas")
+                                .weak()
+                                .size(11.),
+                        )
+                        .truncate(),
+                    );
+                }
             });
         clicked
     }

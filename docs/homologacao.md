@@ -2,7 +2,7 @@
 
 ## Desempenho em cada versão
 
-Execute o [roteiro de desempenho](desempenho.md#como-repetir) em release. Registre as medições na mesma máquina e compare com a versão anterior. Inclua o teste com o catálogo bloqueado e a verificação em hardware legado antes de comunicar compatibilidade ou metas de fluidez.
+Execute o [roteiro de desempenho](desempenho.md#como-repetir) em release em um computador de segunda geração com 4 GB e vídeo integrado. Compare com a versão anterior nesse mesmo equipamento, inclusive com o catálogo bloqueado. Use a máquina de desenvolvimento para verificar o comportamento da interface. Reserve as conclusões sobre fluidez para os resultados no equipamento alvo.
 
 ## O que verificar antes da versão estável
 

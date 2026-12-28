@@ -54,6 +54,47 @@ pub(super) fn catalog() -> Catalog {
 }
 
 #[test]
+fn automatic_suggestions_keep_top_ranked_matches_and_manual_can_reach_every_table() {
+    let limit = super::completion::AUTOMATIC_LIMIT;
+    let mut cat = catalog();
+    cat.schemas = vec![
+        Schema {
+            name: "other".into(),
+            objects: (0..500)
+                .map(|n| table(&format!("orders_{n}"), &[]))
+                .collect(),
+        },
+        Schema {
+            name: "public".into(),
+            objects: (0..500)
+                .map(|n| table(&format!("my_orders_{n}"), &[]))
+                .chain((0..500).map(|n| table(&format!("orders_{n}"), &[])))
+                .collect(),
+        },
+    ];
+    let suggest =
+        |sql: &str, manual| Completion::suggest(sql, sql.len(), Some(&cat), manual).unwrap();
+    for sql in [
+        "select * from ",
+        "select * from ord",
+        "select * from other.",
+    ] {
+        let auto = suggest(sql, false);
+        let manual = suggest(sql, true);
+        assert!(auto.limited && !manual.limited);
+        assert_eq!(auto.items.len(), limit);
+        assert!(manual.items.len() >= 500);
+        for (a, b) in auto.items.iter().zip(manual.items) {
+            assert_eq!(a.insert, b.insert);
+            assert_eq!(a.detail, b.detail);
+        }
+    }
+    let narrowed = suggest("select * from orders_499", false);
+    assert_eq!(narrowed.items[0].insert, "orders_499 a");
+    assert!(!narrowed.limited);
+}
+
+#[test]
 #[ignore = "reproducible CPU benchmark for large catalogs"]
 fn large_catalog() {
     let mut cat = catalog();

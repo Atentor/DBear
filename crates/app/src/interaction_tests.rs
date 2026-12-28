@@ -11,7 +11,6 @@ fn workspace(ctx: &Context, lines: usize, tables: u32) -> App {
                 name: "Teste".into(),
                 ..Default::default()
             }],
-            performance: settings::Performance::Legacy,
             ..Default::default()
         }),
     );
@@ -58,7 +57,7 @@ fn workspace(ctx: &Context, lines: usize, tables: u32) -> App {
 }
 
 #[test]
-fn only_passive_tree_rows_are_coalesced_in_window_pixels() {
+fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     let ctx = Context::default();
     ctx.set_pixels_per_point(1.5);
     let mut app = workspace(&ctx, 120, 50);
@@ -74,10 +73,21 @@ fn only_passive_tree_rows_are_coalesced_in_window_pixels() {
     frame(&mut app, vec![]);
     let pos = pos2(152., 401.);
     frame(&mut app, vec![Event::PointerMoved(pos)]);
-    let hover = app.tree_hover.get().expect("visible table under pointer");
-    assert!(hover.row.contains(pos * ctx.pixels_per_point()));
-    assert!(!hover.row.contains(pos));
-    assert!(hover.area.contains_rect(hover.row));
+    let Some(PassiveArea::Tree(area)) = app.pointer.area.get() else {
+        panic!("visible table under pointer")
+    };
+    let row = app.connections[0].tree.hovered_row().unwrap();
+    assert!(row.contains(pos));
+    assert!(area.contains(pos * ctx.pixels_per_point()));
+    assert!(area.contains(row.center() * ctx.pixels_per_point()));
+    let text = pos2(605., 180.);
+    frame(&mut app, vec![Event::PointerMoved(text)]);
+    let Some(PassiveArea::Text(area)) = app.pointer.area.get() else {
+        panic!("visible SQL text under pointer")
+    };
+    assert!(area.contains(text * ctx.pixels_per_point()));
+    assert!(!area.contains(pos * ctx.pixels_per_point()));
+    frame(&mut app, vec![Event::PointerMoved(pos)]);
     frame(&mut app, vec![Event::Text("select 42".into())]);
     assert!(app.tab().unwrap().editor.text.ends_with("select 42"));
     frame(
@@ -89,7 +99,7 @@ fn only_passive_tree_rows_are_coalesced_in_window_pixels() {
             modifiers: egui::Modifiers::NONE,
         }],
     );
-    assert!(app.tree_hover.get().is_none());
+    assert!(app.pointer.area.get().is_none());
     frame(
         &mut app,
         vec![Event::PointerButton {
@@ -101,7 +111,153 @@ fn only_passive_tree_rows_are_coalesced_in_window_pixels() {
     );
     app.dialog = Some(Dialog::Shortcuts);
     frame(&mut app, vec![Event::PointerMoved(pos)]);
-    assert!(app.tree_hover.get().is_none());
+    assert!(app.pointer.area.get().is_none());
+}
+
+#[test]
+fn idle_editor_tree_and_grid_stop_scheduling_visual_repaints_in_both_themes() {
+    for dark in [false, true] {
+        let ctx = Context::default();
+        let mut app = workspace(&ctx, 120, 50);
+        app.dark = dark;
+        theme::apply(&ctx, dark);
+        let mut tick = 0;
+        for pos in [pos2(605., 180.), pos2(152., 401.)] {
+            // Advance only the input clock. Allow layout, tooltip and
+            // deferred egui passes to settle after the pointer stops.
+            for frame in 0..8 {
+                tick += 1;
+                let input = RawInput {
+                    time: Some(f64::from(tick)),
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1366., 768.))),
+                    events: if frame == 0 {
+                        vec![Event::PointerMoved(pos)]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                };
+                let out = ctx.run_ui(input, |ui| app.shell(ui));
+                if frame >= 6 {
+                    assert!(app.pointer.area.get().is_some());
+                    assert_eq!(
+                        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+                        std::time::Duration::MAX,
+                        "dark {dark}, pointer {pos:?}"
+                    );
+                }
+                out.drop_without_applying_deltas();
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wheel_notch_moves_the_full_line_distance_without_a_tail() {
+    use egui::{Modifiers, MouseWheelSource, MouseWheelUnit, TouchPhase};
+    let ctx = Context::default();
+    let wheel = |modifiers, unit, source| Event::MouseWheel {
+        unit,
+        delta: vec2(0., -1.),
+        modifiers,
+        source,
+        phase: TouchPhase::Move,
+    };
+    let step = ctx.options(|o| o.input_options.line_scroll_speed);
+    let scroll = |events| {
+        let mut raw = RawInput {
+            events,
+            ..Default::default()
+        };
+        crate::desktop::direct_wheel_steps(&mut raw);
+        let mut delta = egui::Vec2::ZERO;
+        ctx.run_ui(raw, |ui| delta = ui.input(|i| i.smooth_scroll_delta()))
+            .drop_without_applying_deltas();
+        delta
+    };
+    let notch = wheel(
+        Modifiers::NONE,
+        MouseWheelUnit::Line,
+        MouseWheelSource::Unknown,
+    );
+    assert_eq!(
+        scroll(vec![notch.clone(), notch.clone()]),
+        vec2(0., -2. * step)
+    );
+    assert_eq!(scroll(vec![]), egui::Vec2::ZERO);
+    let shift = wheel(
+        Modifiers::SHIFT,
+        MouseWheelUnit::Line,
+        MouseWheelSource::Wheel,
+    );
+    assert_eq!(scroll(vec![shift]), vec2(-step, 0.));
+    assert_eq!(scroll(vec![notch]), vec2(0., -step));
+    assert_eq!(scroll(vec![]), egui::Vec2::ZERO);
+    let untouched = vec![
+        wheel(
+            Modifiers::CTRL,
+            MouseWheelUnit::Line,
+            MouseWheelSource::Wheel,
+        ),
+        wheel(
+            Modifiers::NONE,
+            MouseWheelUnit::Point,
+            MouseWheelSource::Trackpad,
+        ),
+    ];
+    let mut raw = RawInput {
+        events: untouched.clone(),
+        ..Default::default()
+    };
+    crate::desktop::direct_wheel_steps(&mut raw);
+    assert_eq!(raw.events, untouched);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a Windows desktop and a working OpenGL driver"]
+fn native_graphics_fallback_creates_one_workspace() {
+    use eframe::{Renderer, egui_wgpu::WgpuSetup, wgpu::DeviceType};
+    use std::sync::Arc;
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    let mut events = winit::event_loop::EventLoop::with_user_event()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let mut options = eframe::NativeOptions {
+        renderer: Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default().with_active(false),
+        persist_window: false,
+        ..Default::default()
+    };
+    // Reproduce a Windows machine where WGPU only has a software adapter.
+    // If none is installed, exercise failed adapter selection instead.
+    let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup else {
+        unreachable!();
+    };
+    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
+        let cpu = adapters.iter().find(|a| {
+            a.get_info().device_type == DeviceType::Cpu
+                && surface.is_none_or(|s| a.is_surface_supported(s))
+        });
+        println!("CPU adapter: {:?}", cpu.map(|a| a.get_info().name));
+        cpu.cloned().ok_or_else(|| "No CPU adapter".into())
+    }));
+    let mut starts = 0;
+    crate::native::run(&mut events, options, |cc| {
+        starts += 1;
+        assert!(cc.gl.is_some());
+        let mut app = App::new(&cc.egui_ctx, Ok(Default::default()));
+        app.settings_writer = None;
+        cc.egui_ctx.on_end_pass(
+            "close smoke window",
+            Arc::new(|ctx| ctx.send_viewport_cmd(egui::ViewportCommand::Close)),
+        );
+        app
+    })
+    .unwrap();
+    assert_eq!(starts, 1);
 }
 
 #[test]

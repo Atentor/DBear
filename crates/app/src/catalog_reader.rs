@@ -95,7 +95,7 @@ impl Connection {
         ctx: &egui::Context,
         sidebar: bool,
         tabs: &mut [Tab],
-        active: Option<Id>,
+        active_index: Option<usize>,
     ) -> Result<Option<Action>, String> {
         let Some(live) = self.live.as_mut() else {
             return Ok(None);
@@ -122,9 +122,8 @@ impl Connection {
             return Ok(None);
         }
         let visible = sidebar && self.open;
-        let restored = tabs.iter_mut().find(|t| {
-            Some(t.id) == active
-                && t.connection == Some(self.id)
+        let restored = active_index.and_then(|i| tabs.get_mut(i)).filter(|t| {
+            t.connection == Some(self.id)
                 && matches!(t.output, Output::Idle)
                 && t.object.as_ref().is_some_and(|o| o.needs_metadata())
         });
@@ -195,6 +194,11 @@ fn action_scope(action: &Action, catalog: &Catalog) -> Option<CatalogScope> {
 impl App {
     pub(super) fn poll_catalogs(&mut self) {
         let mut actions = Vec::new();
+        // No tabs are added or removed until the collected actions run.
+        // Resolve the active inspector once, not once per connection.
+        let active_index = self
+            .active
+            .and_then(|id| self.tabs.iter().position(|t| t.id == id));
         for conn in &mut self.connections {
             if let Some((id, _)) = self.pending_relation
                 && id == conn.id
@@ -204,7 +208,7 @@ impl App {
             {
                 live.reader.editor = Some(CatalogScope::Names);
             }
-            match conn.advance_metadata(&self.ctx, self.sidebar, &mut self.tabs, self.active) {
+            match conn.advance_metadata(&self.ctx, self.sidebar, &mut self.tabs, active_index) {
                 Ok(Some(action)) => actions.push((conn.id, action)),
                 Ok(None) => {}
                 Err(e) => {

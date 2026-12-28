@@ -197,7 +197,7 @@ impl App {
                             if hit.hovered() {
                                 ui.painter().rect_filled(hit.rect, 0, p.hover);
                             }
-                            if tab.running() || (tab.dirty() && !hit.hovered()) {
+                            if tab.running() || (!hit.hovered() && tab.dirty_indicator(active)) {
                                 ui.painter().circle_filled(
                                     at,
                                     3.5,
@@ -728,17 +728,17 @@ impl Tab {
                 p.accent,
             ),
             Output::Running(start) => {
+                // A provider response wakes the window immediately. The
+                // timer is only needed when the visible second changes.
+                let elapsed = start.elapsed();
+                let seconds = elapsed.as_secs();
                 ui.ctx()
-                    .request_repaint_after_secs(if ui.style().animation_time == 0. {
-                        0.5
-                    } else {
-                        0.1
-                    });
+                    .request_repaint_after(std::time::Duration::from_secs(seconds + 1) - elapsed);
                 placeholder(
                     ui,
                     Icon::Clock,
                     "Consulta em execução",
-                    &format!("{:.1} s", start.elapsed().as_secs_f32()),
+                    &format!("{seconds} s"),
                     p.accent,
                 );
             }

@@ -4,7 +4,8 @@
 use super::{Group, Tree, group};
 use database::{Catalog, CatalogScope, DbObject, Engine, ObjectKind as Kind};
 use egui::Id;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 #[derive(Clone, Copy)]
 pub(super) struct ObjectAt {
@@ -59,6 +60,7 @@ impl Folder {
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Row {
     Database { open: bool, multiple: bool },
     Other(usize),
@@ -73,6 +75,112 @@ pub(super) enum Row {
     PendingObject(ObjectAt),
     PendingSection(usize),
     NoMatches,
+}
+
+// Keep the starting row of each contiguous run. The scroll area still sees
+// the full logical height, but only the viewport needs individual rows.
+#[derive(Default)]
+pub(super) struct Rows {
+    runs: Vec<(usize, Row)>,
+    len: usize,
+}
+
+impl Rows {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, row: Row) {
+        self.run(row, 1);
+    }
+
+    fn run(&mut self, row: Row, count: usize) {
+        if count > 0 {
+            self.runs.push((self.len, row));
+            self.len += count;
+        }
+    }
+
+    pub fn range(&self, range: Range<usize>) -> impl Iterator<Item = Row> {
+        let mut run = self
+            .runs
+            .partition_point(|(start, _)| *start <= range.start);
+        range.map(move |i| {
+            while self.runs.get(run).is_some_and(|(start, _)| *start <= i) {
+                run += 1;
+            }
+            let (start, row) = self.runs[run - 1];
+            let offset = i - start;
+            match row {
+                Row::Object(mut at, false) => {
+                    at.object += offset;
+                    Row::Object(at, false)
+                }
+                Row::Column(at, col) => Row::Column(at, col + offset),
+                Row::Item(folder, item) => Row::Item(folder, item + offset),
+                _ => {
+                    debug_assert_eq!(offset, 0);
+                    row
+                }
+            }
+        })
+    }
+}
+
+// Retain the provider order even for mixed kinds. A contiguous group of
+// tables costs one range plus the positions of explicitly expanded objects.
+#[derive(Default)]
+struct SchemaIndex {
+    groups: BTreeMap<Kind, Vec<(Range<usize>, bool)>>,
+    expanded: BTreeSet<usize>,
+}
+
+#[derive(Default)]
+pub(super) struct ObjectIndex {
+    database: String,
+    schemas: BTreeMap<usize, SchemaIndex>,
+}
+
+impl ObjectIndex {
+    pub fn toggle(&mut self, at: ObjectAt) {
+        if let Some(schema) = self.schemas.get_mut(&at.schema)
+            && !schema.expanded.remove(&at.object)
+        {
+            schema.expanded.insert(at.object);
+        }
+    }
+}
+
+impl SchemaIndex {
+    fn build(tree: &Tree, schema: &database::Schema, schema_id: Id, schema_match: bool) -> Self {
+        let mut index = Self::default();
+        let needle = tree.search.active.as_str();
+        for (i, obj) in schema.objects.iter().enumerate() {
+            let all = schema_match || contains(&obj.name, needle);
+            if !all
+                && !obj.columns.iter().any(|c| contains(&c.name, needle))
+                && !obj.sections.values().flatten().any(|s| contains(s, needle))
+            {
+                continue;
+            }
+            let ranges = index.groups.entry(obj.kind).or_default();
+            if let Some((range, previous)) = ranges.last_mut()
+                && range.end == i
+                && *previous == all
+            {
+                range.end += 1;
+            } else {
+                ranges.push((i..i + 1, all));
+            }
+            if !tree.toggled.is_empty()
+                && expandable(obj.kind)
+                && tree.expanded(schema_id.with(obj.kind).with(obj.oid), false)
+            {
+                index.expanded.insert(i);
+            }
+        }
+        index
+    }
 }
 
 impl Row {
@@ -93,9 +201,10 @@ impl Row {
 
 pub(super) struct Projection {
     pub database: String,
-    pub rows: Vec<Row>,
+    pub rows: Rows,
     pub folders: Vec<Folder>,
     pub request: Option<CatalogScope>,
+    pub viewport: Option<Range<usize>>,
 }
 
 pub(super) fn schema_key(name: &str) -> Id {
@@ -132,12 +241,17 @@ fn contains(value: &str, needle: &str) -> bool {
 }
 
 impl Projection {
-    pub fn build(tree: &Tree, database: &str, catalog: &Catalog) -> Self {
+    pub fn build(tree: &mut Tree, database: &str, catalog: &Catalog) -> Self {
+        if tree.index.database != database {
+            tree.index.database = database.into();
+            tree.index.schemas.clear();
+        }
         let mut view = Self {
             database: database.into(),
-            rows: Vec::new(),
+            rows: Rows::default(),
             folders: Vec::new(),
             request: None,
+            viewport: None,
         };
         let needle = tree.search.active.as_str();
         let search = !needle.is_empty();
@@ -172,7 +286,9 @@ impl Projection {
             view.rows.push(Row::Database { open, multiple });
             if open {
                 if view.folder(tree, 3, db.with("schemas"), "Esquemas", true, search) {
-                    found |= view.schemas(tree, catalog);
+                    let mut index = std::mem::take(&mut tree.index);
+                    found |= view.schemas(tree, catalog, &mut index);
+                    tree.index = index;
                 }
                 if !oracle {
                     for name in [
@@ -298,27 +414,38 @@ impl Projection {
             if items.is_empty() {
                 self.rows.push(Row::Empty(depth + 1, None));
             }
-            self.rows.extend(matches.map(|(i, _)| Row::Item(index, i)));
+            if all {
+                self.rows.run(Row::Item(index, 0), items.len());
+            } else {
+                for (i, _) in matches {
+                    self.rows.push(Row::Item(index, i));
+                }
+            }
         }
         true
     }
 
-    fn schemas(&mut self, tree: &Tree, catalog: &Catalog) -> bool {
+    fn schemas(&mut self, tree: &Tree, catalog: &Catalog, index: &mut ObjectIndex) -> bool {
         let needle = tree.search.active.as_str();
         let searching = !needle.is_empty();
-        // Restored expansions may greatly outnumber loaded details. Borrow
-        // their identifiers instead of cloning a request per expanded row.
-        let loaded_details = catalog.partial.as_ref().map(|scopes| {
-            scopes
-                .iter()
-                .filter_map(|scope| match scope {
-                    CatalogScope::Object(owner, kind, oid, name) => {
-                        Some((owner.as_str(), *kind, *oid, name.as_str()))
-                    }
-                    _ => None,
-                })
-                .collect::<HashSet<_>>()
-        });
+        // Look up open objects directly in the catalog's set. Reuse both
+        // strings across checks, including a workspace with many open tables.
+        let mut lookup = CatalogScope::Object(String::new(), Kind::Table, 0, String::new());
+        let mut has_details = |owner: &str, obj: &DbObject| {
+            let Some(loaded) = &catalog.partial else {
+                return true;
+            };
+            let CatalogScope::Object(schema, kind, oid, name) = &mut lookup else {
+                unreachable!()
+            };
+            schema.clear();
+            schema.push_str(owner);
+            *kind = obj.kind;
+            *oid = obj.oid;
+            name.clone_from(&obj.name);
+            loaded.contains(&lookup)
+        };
+        let all_names = catalog.loaded(&CatalogScope::Names);
         // A column search can expand every table. Match the static labels
         // once, and skip absent sections without building a folder for each.
         let sections = [
@@ -341,20 +468,12 @@ impl Projection {
                 self.rows.push(Row::Schema(i, false));
                 continue;
             }
-            // Providers and partial refreshes need not agree on object ordering.
-            // Group and match each object only once, keeping the provider order.
             let schema_match = contains(&schema.name, needle);
-            let mut groups = BTreeMap::<Kind, Vec<(usize, bool)>>::new();
-            for (index, obj) in schema.objects.iter().enumerate() {
-                let all = schema_match || contains(&obj.name, needle);
-                if all
-                    || obj.columns.iter().any(|c| contains(&c.name, needle))
-                    || obj.sections.values().flatten().any(|s| contains(s, needle))
-                {
-                    groups.entry(obj.kind).or_default().push((index, all));
-                }
-            }
-            if !schema_match && groups.is_empty() {
+            let indexed = index
+                .schemas
+                .entry(i)
+                .or_insert_with(|| SchemaIndex::build(tree, schema, schema_id, schema_match));
+            if !schema_match && indexed.groups.is_empty() {
                 continue;
             }
             found = true;
@@ -385,13 +504,13 @@ impl Projection {
                 if !supported {
                     continue;
                 }
-                let objects = groups.get(&kind).map_or(&[][..], Vec::as_slice);
+                let objects = indexed.groups.get(&kind).map_or(&[][..], Vec::as_slice);
                 if searching && objects.is_empty() {
                     continue;
                 }
                 let key = schema_id.with(kind);
-                let pending = CatalogScope::Group(schema.name.clone(), kind);
-                let loaded = catalog.loaded(&pending);
+                let loaded =
+                    all_names || catalog.loaded(&CatalogScope::Group(schema.name.clone(), kind));
                 let default = kind == Kind::Table && (!loaded || !objects.is_empty());
                 if !self.add_folder(Folder {
                     key,
@@ -408,26 +527,40 @@ impl Projection {
                 } else if objects.is_empty() {
                     self.rows.push(Row::Empty(6, Some(kind)));
                 }
-                for &(object, all) in objects {
-                    let at = ObjectAt { schema: i, object };
-                    let obj = &schema.objects[object];
-                    let key = key.with(obj.oid);
-                    let open = expandable(kind) && (!all || tree.expanded(key, false));
-                    self.rows.push(Row::Object(at, open));
-                    if open {
-                        if loaded_details.as_ref().is_some_and(|loaded| {
-                            !loaded.contains(&(
-                                schema.name.as_str(),
-                                kind,
-                                obj.oid,
-                                obj.name.as_str(),
-                            ))
-                        }) {
-                            self.rows.push(Row::PendingObject(at));
+                for (range, all) in objects {
+                    let mut first = range.start;
+                    let open = |object: usize| {
+                        let start = ObjectAt {
+                            schema: i,
+                            object: first,
+                        };
+                        self.rows.run(Row::Object(start, false), object - first);
+                        first = object + 1;
+                        let at = ObjectAt { schema: i, object };
+                        let obj = &schema.objects[object];
+                        self.rows.push(Row::Object(at, true));
+                        if has_details(&schema.name, obj) {
+                            self.children(tree, catalog, at, key.with(obj.oid), *all, &sections);
                         } else {
-                            self.children(tree, catalog, at, key, all, &sections);
+                            self.rows.push(Row::PendingObject(at));
+                        }
+                    };
+                    if expandable(kind) {
+                        if *all {
+                            indexed
+                                .expanded
+                                .range(range.clone())
+                                .copied()
+                                .for_each(open);
+                        } else {
+                            range.clone().for_each(open);
                         }
                     }
+                    let start = ObjectAt {
+                        schema: i,
+                        object: first,
+                    };
+                    self.rows.run(Row::Object(start, false), range.end - first);
                 }
             }
         }
@@ -473,7 +606,13 @@ impl Projection {
                 forced: !all,
             })
         {
-            self.rows.extend(cols.map(|(i, _)| Row::Column(at, i)));
+            if all {
+                self.rows.run(Row::Column(at, 0), obj.columns.len());
+            } else {
+                for (i, _) in cols {
+                    self.rows.push(Row::Column(at, i));
+                }
+            }
         }
         for &(name, label_match) in sections {
             if !all && !label_match && !obj.sections.contains_key(name) {
@@ -484,5 +623,39 @@ impl Projection {
             }
             self.section(tree, catalog, 7, key.with(name), name, owner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compact_runs_keep_virtual_offsets_across_expanded_objects() {
+        let at = ObjectAt {
+            schema: 7,
+            object: 3,
+        };
+        let mut rows = Rows::default();
+        rows.run(Row::Object(at, false), 100_000);
+        rows.push(Row::Object(at, true));
+        rows.run(Row::Column(at, 0), 400);
+        rows.run(Row::Item(2, 0), 80_000);
+        assert_eq!(rows.len(), 180_401);
+        assert_eq!(rows.runs.len(), 4);
+        let mut boundary = rows.range(99_999..100_002);
+        assert!(
+            matches!(boundary.next(), Some(Row::Object(last, false)) if last.object == 100_002 && last.schema == 7)
+        );
+        assert!(matches!(boundary.next(), Some(Row::Object(_, true))));
+        assert!(matches!(boundary.next(), Some(Row::Column(_, 0))));
+        assert!(matches!(
+            rows.range(100_400..100_401).next(),
+            Some(Row::Column(_, 399))
+        ));
+        assert!(matches!(
+            rows.range(180_400..180_401).next(),
+            Some(Row::Item(2, 79_999))
+        ));
     }
 }

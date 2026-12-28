@@ -70,7 +70,6 @@ impl App {
         let pos = slot.unwrap_or(profiles.len());
         (
             Settings {
-                performance: self.performance,
                 dark: self.dark,
                 profiles,
                 postgres_bin: self.postgres_bin.clone(),
@@ -295,7 +294,6 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use settings::Performance;
 
     fn finish(app: &mut App) {
         let start = Instant::now();
@@ -307,30 +305,27 @@ mod tests {
     }
 
     #[test]
-    fn successive_writes_keep_the_latest_mode_and_run_off_the_ui_thread() {
-        static WRITES: std::sync::Mutex<Vec<(Performance, std::thread::ThreadId)>> =
+    fn successive_writes_keep_the_latest_path_and_run_off_the_ui_thread() {
+        static WRITES: std::sync::Mutex<Vec<(Option<PathBuf>, std::thread::ThreadId)>> =
             std::sync::Mutex::new(Vec::new());
         let mut app = App::new(&egui::Context::default(), Ok(Settings::default()));
         app.settings_writer = Some(|s| {
             WRITES
                 .lock()
                 .unwrap()
-                .push((s.performance, std::thread::current().id()));
+                .push((s.postgres_bin.clone(), std::thread::current().id()));
             Ok(())
         });
-        for mode in [
-            Performance::Automatic,
-            Performance::High,
-            Performance::Legacy,
-        ] {
-            app.performance = mode;
+        for bin in ["15/bin", "16/bin", "18/bin"] {
+            app.postgres_bin = Some(bin.into());
             app.persist();
         }
         assert!(!app.request_exit());
         finish(&mut app);
         let writes = std::mem::take(&mut *WRITES.lock().unwrap());
         assert_eq!(writes.len(), 2);
-        assert_eq!(writes[1].0, Performance::Legacy);
+        assert_eq!(writes[0].0, Some("15/bin".into()));
+        assert_eq!(writes[1].0, Some("18/bin".into()));
         assert!(
             writes
                 .iter()

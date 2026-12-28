@@ -44,7 +44,7 @@ impl DataGrid {
                     out,
                     selected.cols.iter().map(|&c| {
                         if self.in_range(r, c) {
-                            set.rows[self.order[r]][c].as_deref()
+                            set.rows[self.order.row(r)][c].as_deref()
                         } else {
                             Some("")
                         }
@@ -63,7 +63,7 @@ impl DataGrid {
             if scope == CsvScope::Visible {
                 self.order
                     .iter()
-                    .map(|&i| &set.rows[i])
+                    .map(|i| &set.rows[i])
                     .try_for_each(write)?;
             } else {
                 set.rows.iter().try_for_each(write)?;
@@ -115,7 +115,7 @@ mod tests {
         };
         let mut grid = DataGrid::default();
         grid.prepare(&set);
-        grid.order.reverse();
+        grid.order = crate::RowOrder::Indexed(vec![1, 0]);
         grid.select((0, 0), false);
         grid.pick((1, 1), crate::selection::Axis::Cell, false, true);
         let mut out = Vec::new();

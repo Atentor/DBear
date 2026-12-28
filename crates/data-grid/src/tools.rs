@@ -178,7 +178,7 @@ impl DataGrid {
                 {
                     ui.ctx().copy_text(clipboard::tsv(
                         set,
-                        &self.order,
+                        self.order.iter(),
                         0..=set.columns.len() - 1,
                         true,
                     ));
@@ -290,9 +290,9 @@ impl DataGrid {
             self.request = Some(GridRequest::Export(CsvScope::Selection));
         }
         if item(ui, Icon::Rows3, "Copiar linhas", "") {
-            let rows: Vec<_> = self.selection.rows.iter().map(|&i| self.order[i]).collect();
+            let rows = self.selection.rows.iter().map(|&i| self.order.row(i));
             ui.ctx()
-                .copy_text(clipboard::tsv(set, &rows, 0..=set.columns.len() - 1, false));
+                .copy_text(clipboard::tsv(set, rows, 0..=set.columns.len() - 1, false));
         }
         if editable && item(ui, Icon::ClipboardPaste, "Colar", "Ctrl+V") {
             self.reveal = true;

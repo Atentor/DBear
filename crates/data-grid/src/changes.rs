@@ -1,12 +1,16 @@
 use database::{GridBatch, GridChange, GridSaved, GridTarget, ResultSet};
 use std::collections::{BTreeMap, BTreeSet};
 
-type Row = Vec<Option<String>>;
-
 enum Edit {
     // A new cell not in "assigned" is DEFAULT, even for a column without a default.
-    Insert { assigned: BTreeSet<usize> },
-    Existing { original: Row, deleted: bool },
+    Insert {
+        assigned: BTreeSet<usize>,
+    },
+    // Untouched values stay in the result, even when a row is marked for deletion.
+    Existing {
+        original: Vec<(usize, Option<String>)>,
+        deleted: bool,
+    },
 }
 
 /// Indexed by physical result row, never by display position after a sort/filter.
@@ -42,10 +46,12 @@ impl Changes {
         matches!(self.0.get(&row), Some(Edit::Insert {assigned}) if !assigned.contains(&col))
     }
 
-    pub fn changed(&self, set: &ResultSet, row: usize, col: usize) -> bool {
+    pub fn changed(&self, row: usize, col: usize) -> bool {
         match self.0.get(&row) {
             Some(Edit::Insert { assigned }) => assigned.contains(&col),
-            Some(Edit::Existing { original, .. }) => original[col] != set.rows[row][col],
+            Some(Edit::Existing { original, .. }) => {
+                original.binary_search_by_key(&col, |v| v.0).is_ok()
+            }
             None => false,
         }
     }
@@ -73,23 +79,28 @@ impl Changes {
     }
 
     pub fn put(&mut self, set: &mut ResultSet, row: usize, col: usize, value: Option<String>) {
-        let cells = &mut set.rows[row];
+        let cell = &mut set.rows[row][col];
         let edit = self.0.entry(row).or_insert_with(|| Edit::Existing {
-            original: cells.clone(),
+            original: Vec::with_capacity(1),
             deleted: false,
         });
-        cells[col] = value;
+        let previous = std::mem::replace(cell, value);
         match edit {
             Edit::Insert { assigned } => {
                 assigned.insert(col);
             }
-            Edit::Existing {
-                original,
-                deleted: false,
-            } if original == cells => {
-                self.0.remove(&row);
+            Edit::Existing { original, deleted } => {
+                match original.binary_search_by_key(&col, |v| v.0) {
+                    Ok(i) if original[i].1 == *cell => {
+                        original.remove(i);
+                    }
+                    Err(i) if previous != *cell => original.insert(i, (col, previous)),
+                    _ => {}
+                }
+                if !*deleted && original.is_empty() {
+                    self.0.remove(&row);
+                }
             }
-            _ => {}
         }
     }
 
@@ -99,9 +110,13 @@ impl Changes {
                 assigned.remove(&col);
                 set.rows[row][col] = None;
             }
-            Some(Edit::Existing { original, .. }) => {
-                let old = original[col].clone();
-                self.put(set, row, col, old);
+            Some(Edit::Existing { original, deleted }) => {
+                if let Ok(i) = original.binary_search_by_key(&col, |v| v.0) {
+                    set.rows[row][col] = original.remove(i).1;
+                }
+                if !*deleted && original.is_empty() {
+                    self.0.remove(&row);
+                }
             }
             _ => {}
         }
@@ -117,15 +132,14 @@ impl Changes {
                 .extend(tail.into_iter().map(|(r, edit)| (r - 1, edit)));
             return;
         }
-        let cells = &set.rows[row];
         if let Edit::Existing { original, deleted } =
             self.0.entry(row).or_insert_with(|| Edit::Existing {
-                original: cells.clone(),
+                original: Vec::new(),
                 deleted: false,
             })
         {
             *deleted = !*deleted;
-            if !*deleted && original == cells {
+            if !*deleted && original.is_empty() {
                 self.0.remove(&row);
             }
         }
@@ -137,7 +151,11 @@ impl Changes {
                 Edit::Insert { .. } => {
                     set.rows.remove(row);
                 }
-                Edit::Existing { original, .. } => set.rows[row] = original,
+                Edit::Existing { original, .. } => {
+                    for (col, value) in original {
+                        set.rows[row][col] = value;
+                    }
+                }
             }
         }
     }
@@ -147,29 +165,28 @@ impl Changes {
             .0
             .iter()
             .map(|(&r, edit)| {
-                let values = || {
-                    set.rows[r]
-                        .iter()
-                        .enumerate()
-                        .filter(|(c, _)| self.changed(set, r, *c))
-                        .map(|(c, v)| (c, v.clone()))
-                        .collect()
-                };
+                let value = |&c: &usize| (c, set.rows[r][c].clone());
                 match edit {
-                    Edit::Insert { .. } => GridChange::Insert { values: values() },
-                    Edit::Existing {
-                        original,
-                        deleted: false,
-                    } => GridChange::Update {
-                        original: original.clone(),
-                        values: values(),
+                    Edit::Insert { assigned } => GridChange::Insert {
+                        values: assigned.iter().map(value).collect(),
                     },
-                    Edit::Existing {
-                        original,
-                        deleted: true,
-                    } => GridChange::Delete {
-                        original: original.clone(),
-                    },
+                    Edit::Existing { original, deleted } => {
+                        // The database still needs the complete pre-edit row for conflict checks.
+                        let mut old = original.iter().peekable();
+                        let before = set.rows[r]
+                            .iter()
+                            .enumerate()
+                            .map(|(c, v)| old.next_if(|x| x.0 == c).map_or(v, |x| &x.1).clone())
+                            .collect();
+                        if *deleted {
+                            GridChange::Delete { original: before }
+                        } else {
+                            GridChange::Update {
+                                original: before,
+                                values: original.iter().map(|(c, _)| value(c)).collect(),
+                            }
+                        }
+                    }
                 }
             })
             .collect();
@@ -200,5 +217,30 @@ impl Changes {
         }
         self.0.clear();
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wide_row_keeps_only_the_original_of_the_edited_cell() {
+        let mut set = ResultSet {
+            rows: vec![vec![Some("x".repeat(4096)); 512]],
+            ..Default::default()
+        };
+        let old = set.rows[0][365].as_ref().unwrap().as_ptr();
+        let mut changes = Changes::default();
+        changes.put(&mut set, 0, 365, None);
+        let Edit::Existing { original, .. } = &changes.0[&0] else {
+            unreachable!()
+        };
+        assert_eq!(original.len(), 1);
+        assert_eq!(original[0].1.as_ref().unwrap().as_ptr(), old);
+        changes.revert(&mut set);
+        assert_eq!(set.rows[0][365].as_ref().unwrap().as_ptr(), old);
+        changes.toggle_delete(&mut set, 0);
+        assert!(matches!(&changes.0[&0], Edit::Existing { original, .. } if original.is_empty()));
     }
 }

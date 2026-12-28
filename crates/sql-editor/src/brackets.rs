@@ -32,10 +32,12 @@ struct Boundary {
 pub(super) struct Unchanged {
     pub prefix: usize,
     pub suffix: usize,
+    /// From a safe lexer restart through the first common boundary.
+    pub rescanned: std::ops::Range<usize>,
 }
 
 impl Unchanged {
-    fn between(old: &str, new: &str) -> Self {
+    fn between(old: &str, new: &str) -> (usize, usize) {
         const BLOCK: usize = 1024;
         let (a, b) = (old.as_bytes(), new.as_bytes());
         let common = a.len().min(b.len());
@@ -56,7 +58,7 @@ impl Unchanged {
         while suffix < common - prefix && a[a.len() - suffix - 1] == b[b.len() - suffix - 1] {
             suffix += 1;
         }
-        Self { prefix, suffix }
+        (prefix, suffix)
     }
 }
 
@@ -88,7 +90,7 @@ impl Brackets {
     }
 
     pub(super) fn update(&mut self, engine: database::Engine, old: &str, text: &str) -> Unchanged {
-        let Unchanged { prefix, suffix } = Unchanged::between(old, text);
+        let (prefix, suffix) = Unchanged::between(old, text);
         let first = self.1.partition_point(|b| b.byte <= prefix);
         let start = self.1[..first].last().copied().unwrap_or_default();
         let mut entries: Vec<Bracket> = Vec::new();
@@ -168,7 +170,11 @@ impl Brackets {
         };
         self.0.splice(start.entries..end, entries);
         self.1.splice(first..stop, boundaries);
-        Unchanged { prefix, suffix }
+        Unchanged {
+            prefix,
+            suffix,
+            rescanned: start.byte..current.byte,
+        }
     }
 
     pub(super) fn adjacent(&self, cursor: usize) -> Option<(usize, Option<usize>)> {

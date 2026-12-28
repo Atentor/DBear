@@ -19,7 +19,7 @@ pub(super) enum Edit {
 impl Edit {
     #[cfg(test)]
     fn apply(self, text: &str, selection: CCursorRange) -> Option<(String, CCursorRange)> {
-        self.apply_for(database::Engine::PostgreSql, text, selection)
+        self.apply_for(database::Engine::PostgreSql, text, selection, None)
     }
 
     pub(super) fn apply_for(
@@ -27,9 +27,13 @@ impl Edit {
         engine: database::Engine,
         text: &str,
         selection: CCursorRange,
+        document: Option<&crate::layout::Document>,
     ) -> Option<(String, CCursorRange)> {
         let [start, end] = selection.sorted_cursors().map(|c| {
-            let pos = text.byte_index_from_char_index(c.index).0;
+            let pos = document.map_or_else(
+                || text.byte_index_from_char_index(c.index).0,
+                |doc| doc.cursor_byte(c.index.0),
+            );
             // Do not insert text in the middle of a Windows line ending.
             pos - usize::from(text[..pos].ends_with('\r') && text[pos..].starts_with('\n'))
         });
@@ -49,7 +53,8 @@ impl Edit {
                 "\n"
             };
         let lines = lines.strip_suffix('\r').unwrap_or(lines);
-        let mut out = text.to_owned();
+        let mut out = String::with_capacity(text.len() + 128);
+        out.push_str(text);
         match self {
             Self::Indent if range.is_empty() => return None, // ordinary Tab is handled by egui
             Self::LineComment | Self::Indent | Self::Outdent => {

@@ -11,34 +11,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Performance {
-    #[default]
-    Automatic,
-    High,
-    Legacy,
-}
-
-impl Performance {
-    pub fn legacy(self) -> bool {
-        match self {
-            Self::High => false,
-            Self::Legacy => true,
-            Self::Automatic => {
-                #[cfg(target_arch = "x86_64")]
-                if !std::is_x86_feature_detected!("avx2") {
-                    return true;
-                }
-                std::thread::available_parallelism().is_ok_and(|n| n.get() <= 4)
-            }
-        }
-    }
-}
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    pub performance: Performance,
     pub dark: bool,
     pub profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -91,15 +66,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_settings_default_to_automatic_and_explicit_modes_round_trip() {
-        let mut s: Settings = serde_json::from_str("{}").unwrap();
-        assert_eq!(s.performance, Performance::Automatic);
-        for mode in [Performance::High, Performance::Legacy] {
-            s.performance = mode;
-            let restored: Settings =
-                serde_json::from_slice(&serde_json::to_vec(&s).unwrap()).unwrap();
-            assert_eq!(restored.performance, mode);
-            assert_eq!(mode.legacy(), mode == Performance::Legacy);
+    fn retired_performance_setting_is_ignored_and_dropped_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        let current = serde_json::to_value(Settings {
+            dark: true,
+            profiles: vec![Profile {
+                name: "Produção".into(),
+                credential_id: Some("saved".into()),
+                ..Default::default()
+            }],
+            postgres_bin: Some("PostgreSQL 18/bin".into()),
+        })
+        .unwrap();
+        for mode in ["Automatic", "High", "Legacy"] {
+            let mut old = current.clone();
+            old["performance"] = mode.into();
+            fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+            Settings::read(&file).unwrap().write(&file).unwrap();
+            let saved: serde_json::Value =
+                serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved, current);
+            assert!(saved.get("performance").is_none());
         }
     }
 

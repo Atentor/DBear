@@ -1,5 +1,5 @@
 //! Run with cargo test -p sql-editor --release --test performance -- --ignored --nocapture --test-threads=1
-use egui::{Context, Event, RawInput, Rect, pos2, vec2};
+use egui::{Context, Event, Key, Modifiers, RawInput, Rect, pos2, vec2};
 use sql_editor::SqlEditor;
 use std::{fmt::Write, time::Instant};
 
@@ -68,6 +68,50 @@ fn script_frames(lines: usize) {
     let settle = (0..10)
         .map(|_| frame(&mut editor, vec![]))
         .fold(0., f64::max);
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    };
+    let mut cycle = Vec::new();
+    for _ in 0..15 {
+        for (letter, text) in [(Key::A, "a"), (Key::Backspace, "")] {
+            let mut down = vec![key(letter)];
+            if !text.is_empty() {
+                down.push(Event::Text(text.into()));
+            }
+            let mut up = key(letter);
+            if let Event::Key { pressed, .. } = &mut up {
+                *pressed = false;
+            }
+            cycle.push(
+                frame(&mut editor, down)
+                    + frame(&mut editor, vec![up])
+                    + frame(&mut editor, vec![]),
+            );
+        }
+    }
+    assert!(editor.text.ends_with("\nselect 1234567890;"));
+    let mut enter = Vec::new();
+    for _ in 0..24 {
+        frame(&mut editor, vec![Event::Text("select 7;".into())]);
+        enter.push(frame(&mut editor, vec![key(Key::Enter)]));
+    }
+    let half = editor.text.floor_char_boundary(editor.text.len() / 2);
+    let middle = editor.text[..half].rfind('\n').unwrap() + 1;
+    let pos = editor.text[..middle].chars().count();
+    editor.restore_selection([pos; 2]);
+    for _ in 0..3 {
+        frame(&mut editor, vec![]);
+    }
+    let mut edits = Vec::new();
+    for _ in 0..20 {
+        edits.push(frame(&mut editor, vec![Event::Text("ç".into())]));
+        edits.push(frame(&mut editor, vec![key(Key::Backspace)]));
+    }
+    assert!(editor.text[middle..].starts_with("select"));
     let mut jump = Vec::new();
     for index in [0, end / 2, end, end / 3, 0] {
         editor.restore_selection([index; 2]);
@@ -86,6 +130,9 @@ fn script_frames(lines: usize) {
         ("warm", &mut warm),
         ("pointer", &mut pointer),
         ("typing", &mut typing),
+        ("cycle", &mut cycle),
+        ("enter", &mut enter),
+        ("middle", &mut edits),
         ("jump", &mut jump),
         ("selection", &mut selection),
     ] {

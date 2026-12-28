@@ -24,7 +24,7 @@ Para voltar à versão anterior, feche o DBear e execute `.\DBear.exe --rollback
 
 ### Desempenho
 
-Na barra inferior, abra **Desempenho** pelo ícone do velocímetro. **Automático** é o padrão. **Hardware legado** reduz animações e prioriza OpenGL na próxima abertura. **Alto desempenho** prioriza WGPU. Veja [medições, limites, testes e compatibilidade gráfica](docs/desempenho.md).
+O DBear prioriza a aceleração gráfica disponível e usa a mesma configuração de interface em todos os computadores. A rolagem com a roda do mouse é direta e as dicas do Explorador aguardam uma pausa do ponteiro. O editor oferece até 128 sugestões automáticas. Use **Ctrl+Espaço** para ver a lista completa. Scripts maiores podem ter menos etapas de desfazer para poupar memória. Veja o [roteiro de validação em computadores de segunda geração](docs/desempenho.md#como-repetir).
 
 ### Compilar localmente
 

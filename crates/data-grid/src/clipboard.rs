@@ -3,15 +3,12 @@ use std::ops::RangeInclusive;
 
 pub(super) fn tsv(
     set: &ResultSet,
-    order: &[usize],
+    mut order: impl ExactSizeIterator<Item = usize>,
     cols: RangeInclusive<usize>,
     headers: bool,
 ) -> String {
-    if !headers
-        && let [row] = order
-        && cols.start() == cols.end()
-    {
-        return set.rows[*row][*cols.start()]
+    if !headers && order.len() == 1 && cols.start() == cols.end() {
+        return set.rows[order.next().unwrap()][*cols.start()]
             .as_deref()
             .unwrap_or("NULL")
             .to_owned();
@@ -25,7 +22,7 @@ pub(super) fn tsv(
             '\t',
         );
     }
-    for (i, &row) in order.iter().enumerate() {
+    for (i, row) in order.enumerate() {
         if headers || i > 0 {
             text.push('\n');
         }
@@ -128,7 +125,7 @@ mod tests {
 
     fn csv(set: &ResultSet, order: &[usize]) -> String {
         let grid = crate::DataGrid {
-            order: order.to_vec(),
+            order: crate::RowOrder::Indexed(order.to_vec()),
             ..Default::default()
         };
         let mut bytes = Vec::new();
@@ -172,15 +169,21 @@ mod tests {
 
     #[test]
     fn tsv_copies_one_cell_verbatim() {
-        assert_eq!(tsv(&sample(), &[1], 2..=2, false), "a\tb\r\nc\nd");
-        assert_eq!(tsv(&sample(), &[1], 1..=1, false), "João, \"Jô\"");
-        assert_eq!(tsv(&sample(), &[0], 1..=1, false), "NULL");
-        assert_eq!(tsv(&sample(), &[0], 2..=2, false), "");
+        assert_eq!(
+            tsv(&sample(), [1].into_iter(), 2..=2, false),
+            "a\tb\r\nc\nd"
+        );
+        assert_eq!(
+            tsv(&sample(), [1].into_iter(), 1..=1, false),
+            "João, \"Jô\""
+        );
+        assert_eq!(tsv(&sample(), [0].into_iter(), 1..=1, false), "NULL");
+        assert_eq!(tsv(&sample(), [0].into_iter(), 2..=2, false), "");
     }
 
     #[test]
     fn tsv_round_trips_a_rectangle_with_headers_in_display_order() {
-        let text = tsv(&sample(), &[1, 0], 1..=2, true);
+        let text = tsv(&sample(), [1, 0].into_iter(), 1..=2, true);
         assert_eq!(
             text,
             "nome, completo\t\"a\"\"b\"\n\"João, \"\"Jô\"\"\"\t\"a\tb\r\nc\nd\"\nNULL\t"
@@ -193,7 +196,7 @@ mod tests {
                 ["NULL", ""]
             ]
         );
-        let column = tsv(&sample(), &[1, 0], 2..=2, false);
+        let column = tsv(&sample(), [1, 0].into_iter(), 2..=2, false);
         assert_eq!(parse(&column).unwrap(), [["a\tb\r\nc\nd"], [""]]);
     }
 

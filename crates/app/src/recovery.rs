@@ -18,6 +18,8 @@ const VERSION: u32 = 1;
 #[path = "instances.rs"]
 mod instances;
 const INTERVAL: Duration = Duration::from_secs(5);
+const INPUT_PAUSE: Duration = Duration::from_millis(80);
+const MAX_DEFERRAL: Duration = Duration::from_millis(250);
 
 #[cfg(test)]
 #[path = "recovery_tests.rs"]
@@ -155,19 +157,23 @@ impl Snapshot {
         for tab in &app.tabs {
             let profile = index(tab.connection);
             let content = if tab.sql_tab() {
-                let (old_text, old_original) = match previous
-                    .and_then(|snapshot| snapshot.tabs.get(tabs.len()))
-                    .map(|saved| &saved.content)
-                {
-                    Some(Content::Sql { text, original, .. }) => {
-                        (Some(text), Some(original.as_ref().unwrap_or(text)))
-                    }
-                    _ => (None, None),
+                // The original is immutable and can outlive the tab, including
+                // while a background write is still serializing this snapshot.
+                let base = SavedText(Arc::clone(&tab.original));
+                let (text, original) = if tab.editor.text == base.0.as_str() {
+                    (base, None)
+                } else {
+                    let old_text = previous
+                        .and_then(|snapshot| snapshot.tabs.get(tabs.len()))
+                        .and_then(|saved| match &saved.content {
+                            Content::Sql { text, .. } => Some(text),
+                            _ => None,
+                        });
+                    (SavedText::capture(&tab.editor.text, old_text), Some(base))
                 };
                 Content::Sql {
-                    text: SavedText::capture(&tab.editor.text, old_text),
-                    original: (tab.editor.text != tab.original)
-                        .then(|| SavedText::capture(&tab.original, old_original)),
+                    text,
+                    original,
                     path: tab.path.clone(),
                     selection: tab.editor.selection_indices(),
                     collapsed: tab.collapsed,
@@ -252,9 +258,15 @@ impl Snapshot {
                     messages,
                     refresh_after_success,
                 } => {
-                    let tab = app.push_tab(name, text.0.as_ref().clone(), connection, None);
-                    if let Some(base) = original {
-                        tab.original.clone_from(base.0.as_ref());
+                    let tab = app.push_tab_with_original(
+                        name,
+                        text.0.as_ref().clone(),
+                        Arc::clone(&original.as_ref().unwrap_or(text).0),
+                        connection,
+                        None,
+                    );
+                    if original.is_some() {
+                        tab.refresh_sql_indicator();
                     }
                     tab.path.clone_from(path);
                     tab.editor.restore_selection(*selection);
@@ -301,6 +313,7 @@ pub(crate) struct Workspace {
     saved: Option<Snapshot>,
     pending: Option<JoinHandle<io::Result<Snapshot>>>,
     next_check: Instant,
+    quiet_after: Option<Instant>,
     scheduled: bool,
 }
 
@@ -313,6 +326,7 @@ impl Workspace {
             saved,
             pending: None,
             next_check: Instant::now() + INTERVAL,
+            quiet_after: None,
             scheduled: false,
         })
     }
@@ -389,7 +403,7 @@ impl App {
         }
     }
 
-    pub(crate) fn autosave_workspace(&mut self) {
+    pub(crate) fn autosave_workspace(&mut self, interacted: bool) {
         let Some(workspace) = &mut self.recovery else {
             return;
         };
@@ -397,10 +411,22 @@ impl App {
             return;
         }
         let now = Instant::now();
-        if now < workspace.next_check {
-            self.ctx.request_repaint_after(workspace.next_check - now);
+        // Capture copies the changed SQL before handing off to the writer.
+        // Give the key that triggered this pass a chance to reach the
+        // screen first. Continuous typing cannot starve periodic recovery.
+        if interacted && workspace.scheduled {
+            workspace.quiet_after =
+                Some((now + INPUT_PAUSE).min(workspace.next_check + MAX_DEFERRAL));
+        }
+        let due = workspace
+            .quiet_after
+            .unwrap_or(workspace.next_check)
+            .max(workspace.next_check);
+        if now < due {
+            self.ctx.request_repaint_after(due - now);
             return;
         }
+        workspace.quiet_after = None;
         workspace.next_check = now + INTERVAL;
         if workspace.pending.as_ref().is_some_and(|w| !w.is_finished()) {
             self.ctx.request_repaint_after(INTERVAL);

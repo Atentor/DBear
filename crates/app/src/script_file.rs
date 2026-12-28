@@ -3,7 +3,7 @@ use std::{
     fs,
     io::{self, BufRead, Write},
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
 
 enum Completed {
@@ -14,7 +14,7 @@ enum Completed {
         selected: Option<Id>,
         active: Option<Id>,
     },
-    Save(PathBuf, String, Id),
+    Save(PathBuf, Arc<String>, Id),
 }
 
 pub(super) struct Task {
@@ -100,13 +100,16 @@ impl App {
             self.notice = Some("Este arquivo já está aberto em outra aba.".into());
             return;
         }
-        let existing = !as_new && tab.path.is_some();
-        let original = (existing && tab.original != tab.editor.text).then(|| tab.original.clone());
+        let original = (!as_new && tab.path.is_some()).then(|| Arc::clone(&tab.original));
         let id = tab.id;
-        let text = tab.editor.text.clone();
+        let text = if tab.original.as_str() == tab.editor.text {
+            Arc::clone(&tab.original)
+        } else {
+            Arc::new(tab.editor.text.clone())
+        };
         self.script_job(Some(id), move || {
             // Compare before staging and once more before the atomic replace.
-            let expected = existing.then_some(original.as_deref().unwrap_or(&text));
+            let expected = original.as_deref().map(String::as_str);
             if let Some(expected) = expected {
                 match compare_file(&path, expected, Some(&text)) {
                     Ok((_, true)) => return Ok(Completed::Save(path, text, id)),
@@ -146,10 +149,9 @@ impl App {
                 let foreground =
                     self.active == active && self.selected == selected && self.dialog.is_none();
                 let selected = self.connection(selected).map(|c| c.id);
-                let tab = self.push_tab(name, String::new(), selected, None);
+                let tab =
+                    self.push_tab_with_original(name, text, Arc::new(original), selected, None);
                 tab.path = Some(path);
-                tab.editor.text = text;
-                tab.original = original;
                 let id = tab.id;
                 // A slow disk must not redirect typing from another tab.
                 if !foreground {
@@ -164,6 +166,7 @@ impl App {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     // Edits made since Ctrl+S must remain dirty.
                     tab.original = text;
+                    tab.refresh_sql_indicator();
                     tab.name = path
                         .file_name()
                         .unwrap_or_default()
@@ -258,9 +261,15 @@ pub(crate) mod tests {
         app.new_tab(None, "other".into(), None);
         wait(&mut app);
         assert_eq!(fs::read_to_string(path).unwrap(), "saved");
-        assert_eq!(app.tabs[0].original, "saved");
+        assert_eq!(app.tabs[0].original.as_str(), "saved");
         assert!(app.tabs[0].dirty());
+        assert!(app.tabs[0].dirty_indicator(false));
         assert_eq!(app.tab().unwrap().editor.text, "other");
+        app.activate(Some(app.tabs[0].id));
+        app.save_file(false);
+        app.activate(None);
+        wait(&mut app);
+        assert!(!app.tabs[0].dirty_indicator(false));
     }
     #[test]
     fn failed_write_and_concurrent_edit_keep_the_last_valid_file() {

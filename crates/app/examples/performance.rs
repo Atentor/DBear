@@ -117,11 +117,7 @@ fn main() -> eframe::Result {
         "DBear Performance",
         options,
         Box::new(move |cc| {
-            let mut settings = settings::Settings::default();
-            if std::env::args().nth(3).as_deref() == Some("legacy") {
-                settings.performance = settings::Performance::Legacy;
-            }
-            let mut app = App::new(&cc.egui_ctx, Ok(settings));
+            let mut app = App::new(&cc.egui_ctx, Ok(settings::Settings::default()));
             app.settings_writer = None;
             for i in 0..200 {
                 app.new_tab(None, format!("select {i} as id;"), None);

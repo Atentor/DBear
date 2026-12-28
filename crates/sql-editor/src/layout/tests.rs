@@ -81,6 +81,139 @@ fn edits_reuse_unchanged_rows_but_refresh_multiline_syntax() {
 }
 
 #[test]
+fn indexed_cursors_and_reversed_selections_match_egui_before_and_after_edits() {
+    let ctx = test_context();
+    let mut index = Brackets::default();
+    let mut cache = None;
+    let engine = Engine::PostgreSql;
+    let viewport = Rect::from_min_size(pos2(0., 60.), vec2(520., 150.));
+    ctx.run_ui(Default::default(), |ui| {
+        for edit in ["", "a", "👨‍👩‍👧", "\r\n", "ç"] {
+            let text = format!(
+                "\r\n\nselect\t'{edit}🐻';\r\nselect '\u{301}';\n\n{}",
+                "a\n".repeat(30)
+            );
+            Document::sync(&mut cache, &mut index, engine, &text);
+            let doc = cache.as_mut().unwrap();
+            let galley = doc.layout(ui, engine, &index, viewport);
+            for i in 0..text.chars().count() + 3 {
+                for prefer_next_row in [false, true] {
+                    let cursor = CCursor {
+                        index: CharIndex(i),
+                        prefer_next_row,
+                    };
+                    assert_eq!(doc.layout_cursor(cursor), galley.layout_from_cursor(cursor));
+                    let range = CCursorRange::two(cursor, CCursor::new(2));
+                    let got = doc.clamp_range(range);
+                    let expected = galley.clamp_cursor(&cursor);
+                    assert_eq!(got.secondary.index, expected.index);
+                    assert_eq!(got.secondary.prefer_next_row, expected.prefer_next_row);
+                }
+            }
+        }
+    })
+    .drop_without_applying_deltas();
+}
+
+#[test]
+fn patched_view_matches_a_fresh_layout_for_both_dialects() {
+    for engine in [Engine::PostgreSql, Engine::Oracle] {
+        let ctx = test_context();
+        let mut cache = None;
+        let mut index = Brackets::default();
+        let head = "select 'ç';\r\n".repeat(80);
+        let tail = "\tselect 5;\n".repeat(80);
+        let wide = "x".repeat(120);
+        for scale in [1., 1.25, 1.37] {
+            ctx.set_pixels_per_point(scale);
+            ctx.run_ui(Default::default(), |ui| {
+                let area = Rect::from_min_size(pos2(0., 1500.), vec2(520., 330.));
+                for edit in [
+                    "f", "alias", "b", "/*", "q'[", "a", "🐻", "a", &wide, "a", &wide, "a",
+                    "/*\n*/",
+                ] {
+                    let text = format!("{head}select a.id\nfrom t {edit};\nselect 'á';\n{tail}");
+                    Document::sync(&mut cache, &mut index, engine, &text);
+                    let actual = cache.as_mut().unwrap().layout(ui, engine, &index, area);
+                    let mut fresh_index = Brackets::default();
+                    let mut fresh = None;
+                    Document::sync(&mut fresh, &mut fresh_index, engine, &text);
+                    let expected = fresh
+                        .as_mut()
+                        .unwrap()
+                        .layout(ui, engine, &fresh_index, area);
+                    assert_eq!(actual.rect, expected.rect, "{scale} {edit}");
+                    assert_eq!(actual.intrinsic_size(), expected.intrinsic_size());
+                    assert_eq!(actual.mesh_bounds, expected.mesh_bounds);
+                    assert_eq!(actual.num_vertices, expected.num_vertices);
+                    assert_eq!(actual.num_indices, expected.num_indices);
+                    assert_eq!(actual.rows.len(), expected.rows.len());
+                    for (i, (a, b)) in actual.rows.iter().zip(&expected.rows).enumerate() {
+                        assert!(a == b, "{engine:?} scale {scale} edit {edit} row {i}");
+                    }
+                }
+            })
+            .drop_without_applying_deltas();
+        }
+    }
+}
+
+#[test]
+fn key_release_preserves_text_ime_and_native_undo_after_incremental_typing() {
+    let ctx = test_context();
+    let text = "select 'ação';\r\n".repeat(350);
+    let end = text.chars().count();
+    let mut editor = SqlEditor::new(&text);
+    editor.restore_selection([end; 2]);
+    editor.request_focus();
+    let frame = |editor: &mut SqlEditor, events| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(820., 160.))),
+                ..Default::default()
+            },
+            |ui| editor.show(ui),
+        );
+        out.textures_delta.clear();
+        out.platform_output.ime
+    };
+    for _ in 0..4 {
+        frame(&mut editor, vec![]);
+    }
+    let key = |key, pressed, modifiers| Event::Key {
+        key,
+        physical_key: None,
+        pressed,
+        repeat: false,
+        modifiers,
+    };
+    for _ in 0..3 {
+        let down = frame(
+            &mut editor,
+            vec![
+                key(Key::Num1, true, Modifiers::NONE),
+                Event::Text("1".into()),
+            ],
+        );
+        let up = frame(&mut editor, vec![key(Key::Num1, false, Modifiers::NONE)]);
+        assert!(down.is_some());
+        assert_eq!(down, up);
+        let cache = editor.highlighted.as_ref().unwrap().cache.as_ref().unwrap();
+        assert!(cache.spare.is_some() && cache.passive.is_some());
+    }
+    assert_eq!(editor.selection_indices(), [end + 3; 2]);
+    frame(&mut editor, vec![key(Key::Z, true, Modifiers::COMMAND)]);
+    assert_eq!(editor.text, text);
+    frame(&mut editor, vec![key(Key::Y, true, Modifiers::COMMAND)]);
+    assert_eq!(editor.text, format!("{text}111"));
+    frame(&mut editor, vec![key(Key::Enter, true, Modifiers::NONE)]);
+    assert_eq!(editor.text, format!("{text}111\r\n"));
+    frame(&mut editor, vec![key(Key::Z, true, Modifiers::COMMAND)]);
+    assert_eq!(editor.text, format!("{text}111"));
+}
+
+#[test]
 fn pointer_redraws_clip_selection_without_changing_copy_edit_undo_or_hit_targets() {
     for scale in [1., 1.25, 1.5] {
         let ctx = test_context();

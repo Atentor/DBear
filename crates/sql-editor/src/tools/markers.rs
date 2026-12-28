@@ -25,10 +25,10 @@ impl SqlEditor {
             return Shape::Noop;
         }
         let rows = &out.galley.rows;
-        let mut offset: usize = rows[..start]
-            .iter()
-            .map(|r| r.char_count_including_newline().0)
-            .sum();
+        if start >= rows.len() {
+            return Shape::Noop;
+        }
+        let mut offset = self.highlighted.as_ref().unwrap().first_char(start);
         let mut shapes = Vec::new();
         for row in &rows[start..] {
             let bounds = row.rect().translate(out.galley_pos.to_vec2());

@@ -83,6 +83,10 @@ pub(super) struct Tools {
 }
 
 impl Tools {
+    pub(super) fn needs_text_snapshot(&self) -> bool {
+        self.panel.is_some() || self.jump_back.is_some()
+    }
+
     pub(super) fn cursor_moved(&mut self, selection: CCursorRange) {
         self.jump_back = None;
         if self.search.selection() != Some(selection) {
@@ -124,6 +128,7 @@ impl SqlEditor {
     }
 
     pub(super) fn text_changed(&mut self) {
+        self.undo.text_changed();
         self.dismiss_completion();
         self.demand = Default::default();
         self.tools.jump_back = None;
@@ -230,6 +235,7 @@ impl SqlEditor {
         if let Some(text) = text
             && text != self.text
         {
+            self.undo.text_changed();
             let mut undo = state.undoer();
             undo.add_undo(&(self.selection, std::mem::replace(&mut self.text, text)));
             state.set_undoer(undo);
@@ -362,9 +368,12 @@ impl SqlEditor {
                         }
                     }
                     Command::Edit(edit) => {
-                        if let Some((text, range)) =
-                            edit.apply_for(self.engine, &self.text, self.selection)
-                        {
+                        if let Some((text, range)) = edit.apply_for(
+                            self.engine,
+                            &self.text,
+                            self.selection,
+                            self.highlighted.as_ref(),
+                        ) {
                             self.move_to(ctx, range, Some(text));
                             self.text_changed();
                         }

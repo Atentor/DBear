@@ -28,6 +28,34 @@ fn advance_until(grid: &mut DataGrid, set: &ResultSet, done: impl Fn(&DataGrid) 
 }
 
 #[test]
+fn unfiltered_results_keep_only_a_count_across_pages_and_after_filtering() {
+    let (mut grid, mut set) = numbers(vec![one("1"), one("2")]);
+    assert_eq!(grid.order, RowOrder::Natural(2));
+    grid.search = "2".into();
+    grid.reorder(&set);
+    assert_eq!(grid.order, RowOrder::Indexed(vec![1]));
+    grid.search.clear();
+    grid.reorder(&set);
+    grid.select((1, 0), false);
+    grid.append(&mut set, vec![vec![None]; 50_000]);
+    assert_eq!(grid.order, RowOrder::Natural(50_002));
+    assert_eq!(grid.selected_row(), Some(1));
+    grid.select((50_001, 0), false);
+    assert_eq!(grid.selected_row(), Some(50_001));
+    assert_eq!(grid.selection_text(&set, false, '\t'), "NULL");
+    assert_eq!(grid.csv_count(crate::CsvScope::Visible), 50_002);
+}
+
+#[test]
+fn equal_text_and_nulls_follow_sql_order_in_both_directions() {
+    let (mut grid, set) = numbers(vec![one("b"), vec![None], one("a"), one("b"), vec![None]]);
+    grid.sort(&set, 0);
+    assert_eq!(grid.order.to_vec(), [2, 0, 3, 1, 4]);
+    grid.sort(&set, 0);
+    assert_eq!(grid.order.to_vec(), [1, 4, 0, 3, 2]);
+}
+
+#[test]
 fn cursor_merge_is_stable_for_nulls_equal_decimals_and_incomplete_input() {
     for direction in [Direction::Ascending, Direction::Descending] {
         let (mut grid, mut set) = numbers(vec![one("12"), one("2"), vec![None], one("2.0")]);
@@ -89,16 +117,16 @@ fn later_search_discards_pending_reply_and_preserves_unicode_and_null_semantics(
     grid.search = "café".into();
     grid.reorder(&set);
     advance_until(&mut grid, &set, |g| g.ordering.is_none());
-    assert_eq!(grid.order, [DIRECT_ROWS + 1]);
+    assert_eq!(grid.order.to_vec(), [DIRECT_ROWS + 1]);
     grid.search = "null".into();
     grid.reorder(&set);
     advance_until(&mut grid, &set, |g| g.ordering.is_none());
-    assert_eq!(grid.order, [DIRECT_ROWS + 2]);
+    assert_eq!(grid.order.to_vec(), [DIRECT_ROWS + 2]);
     grid.append(&mut set, vec![one("x"), one("NULL"), vec![None]]);
     // Literal NULL makes a previously all-null numeric subset a text view.
     advance_until(&mut grid, &set, |g| g.ordering.is_none());
     assert_eq!(
-        grid.order,
+        grid.order.to_vec(),
         [DIRECT_ROWS + 4, DIRECT_ROWS + 2, DIRECT_ROWS + 5]
     );
 }
@@ -119,10 +147,10 @@ fn pages_delivered_while_worker_runs_merge_into_the_returned_order() {
     advance_until(&mut grid, &set, |g| g.ordering.is_none());
     assert_eq!(grid.order.len(), set.rows.len());
     assert_eq!(
-        grid.order[..3],
+        grid.order.to_vec()[..3],
         [DIRECT_ROWS + 1, DIRECT_ROWS, DIRECT_ROWS + 2]
     );
-    assert_eq!(grid.order.last(), Some(&(DIRECT_ROWS + 3)));
+    assert_eq!(grid.order.to_vec().last(), Some(&(DIRECT_ROWS + 3)));
     assert!(grid.numeric_sort);
 }
 
@@ -159,11 +187,11 @@ fn pages_received_before_and_after_detail_closes_merge_once_and_keep_the_selecti
     grid.detail_page = Some(0);
     grid.append(&mut set, vec![one("2")]);
     grid.prepare(&set);
-    assert_eq!(grid.order, [1, 0]);
+    assert_eq!(grid.order.to_vec(), [1, 0]);
     grid.detail_page = None;
     grid.append(&mut set, vec![one("3")]);
     grid.prepare(&set);
-    assert_eq!(grid.order, [1, 2, 3, 0]);
+    assert_eq!(grid.order.to_vec(), [1, 2, 3, 0]);
     assert_eq!(grid.selected_row(), Some(0));
     assert_eq!(grid.selected, Some((3, 0)));
 }
@@ -189,6 +217,6 @@ fn wide_filtered_pages_scan_only_the_tail_and_preserve_selection_while_more_arri
     assert!(matches!(grid.ordering.as_ref(), Some(Task::Scan(scan)) if scan.next == 2));
     grid.append(&mut set, vec![row("YES")]);
     advance_until(&mut grid, &set, |g| g.ordering.is_none());
-    assert_eq!(grid.order, [1, 1002]);
+    assert_eq!(grid.order.to_vec(), [1, 1002]);
     assert_eq!(grid.selected_row(), Some(1));
 }

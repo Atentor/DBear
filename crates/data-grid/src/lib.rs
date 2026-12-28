@@ -19,6 +19,7 @@ use egui::{
     text::{LayoutJob, TextWrapping},
     vec2,
 };
+use order::RowOrder;
 use selection::{Axis, Selection};
 use theme::{Icon, Palette, icon_font};
 
@@ -44,7 +45,7 @@ enum DeferredOrder {
 pub struct DataGrid {
     widths: Vec<f32>,
     edges: Vec<f32>,
-    order: Vec<usize>,
+    order: RowOrder,
     ordering: Option<order::Task>,
     numeric_sort: bool,
     view_dirty: bool,
@@ -86,8 +87,8 @@ impl DataGrid {
             // them on completion, including pages received between frames.
             return;
         }
-        if self.sorting.is_none() && self.search.is_empty() && self.exact.is_none() {
-            self.order.extend(start..self.row_count);
+        if self.sorting.is_none() && self.search.trim().is_empty() && self.exact.is_none() {
+            self.order = RowOrder::Natural(self.row_count);
         } else if self.editor.is_some() || self.detail_page.is_some() {
             // A multi-cell edit still needs its original selection.
             self.deferred_order = Some(DeferredOrder::AppendFrom(start));
@@ -126,7 +127,7 @@ impl DataGrid {
                 widths: (0..set.columns.len())
                     .map(|col| suggested_width(set, col))
                     .collect(),
-                order: (0..set.rows.len()).collect(),
+                order: RowOrder::Natural(set.rows.len()),
                 row_count: set.rows.len(),
                 ..Self::default()
             };
@@ -280,12 +281,13 @@ impl DataGrid {
             // A closed context menu has no per-cell state. Keep calling egui
             // for an open popup and for secondary clicks (also long presses).
             let popup_open = egui::Popup::is_any_open(ui.ctx());
+            let has_edits = self.changes.len() != 0;
             for row in first..end.min(self.order.len()) {
                 let y = ui.max_rect().top() + HEADER + row as f32 * ROW;
                 let row_rect = Rect::from_x_y_ranges(body.x_range(), y..=y + ROW);
-                let source = self.order[row];
-                let added = self.changes.added(source);
-                let deleted = self.changes.deleted(source);
+                let source = self.order.row(row);
+                let added = has_edits && self.changes.added(source);
+                let deleted = has_edits && self.changes.deleted(source);
                 let gutter = row_rect.with_max_x(content.left());
                 let number = ui
                     .interact(
@@ -366,7 +368,7 @@ impl DataGrid {
                     if popup_open || cell.secondary_clicked() {
                         cell.context_menu(|ui| self.cell_menu(ui, set, target));
                     }
-                    let changed = self.changes.changed(set, source, col);
+                    let changed = has_edits && self.changes.changed(source, col);
                     let in_range = self.in_range(row, col);
                     let fill = if deleted {
                         Some(p.danger.gamma_multiply(0.14))
@@ -379,10 +381,9 @@ impl DataGrid {
                     } else {
                         None
                     };
-                    // A different clip per cell prevents batching the visible rows.
-                    // Keep exact edges for decorations and the column behind the gutter.
-                    let local = (fill.is_some() || rect.left() < content.left())
-                        .then(|| ui.painter_at(clipped));
+                    // Share the body clip even with whole rows selected. The fixed
+                    // gutter still needs a separate clip while scrolling horizontally.
+                    let local = (rect.left() < content.left()).then(|| ui.painter_at(clipped));
                     let painter = local.as_ref().unwrap_or(&painter);
                     if let Some(fill) = fill {
                         painter.rect_filled(rect, 0, fill);
@@ -408,7 +409,7 @@ impl DataGrid {
                     if self.inline(ui, rect, clipped, source, col, p.text) {
                         continue;
                     }
-                    if self.changes.default_value(source, col) {
+                    if added && !changed {
                         draw_text(painter, rect, "DEFAULT", FontId::monospace(11.), p.muted);
                     } else if boolean && matches!(value, Some("t" | "f" | "true" | "false")) {
                         let checked = matches!(value, Some("t" | "true"));
@@ -533,7 +534,9 @@ impl DataGrid {
             Axis::Column,
             ui.make_persistent_id("grid-focus"),
         );
-        title.context_menu(|ui| self.cell_menu(ui, set, target));
+        if title.secondary_clicked() || egui::Popup::is_any_open(ui.ctx()) {
+            title.context_menu(|ui| self.cell_menu(ui, set, target));
+        }
         let sort = ui
             .interact(
                 rect.with_min_x(rect.right() - 27.)
@@ -748,7 +751,9 @@ impl DataGrid {
         let (Some((row, col)), Some(page)) = (self.selected, self.detail_page) else {
             return;
         };
-        let value = set.rows[self.order[row]][col].as_deref().unwrap_or("NULL");
+        let value = set.rows[self.order.row(row)][col]
+            .as_deref()
+            .unwrap_or("NULL");
         let pages = value.len().div_ceil(PAGE_BYTES).max(1);
         let bounds = ui.ctx().content_rect().size();
         let modal = ui::dialog(
@@ -955,15 +960,15 @@ mod tests {
             set.column_types = vec![ty.into()];
             let mut grid = DataGrid::default();
             grid.sort(&set, 0);
-            assert_eq!(grid.order, [4, 3, 8, 7, 1, 6, 5, 0, 2]);
+            assert_eq!(grid.order.to_vec(), [4, 3, 8, 7, 1, 6, 5, 0, 2]);
             grid.sort(&set, 0);
-            assert_eq!(grid.order, [2, 0, 5, 6, 1, 7, 8, 3, 4]);
+            assert_eq!(grid.order.to_vec(), [2, 0, 5, 6, 1, 7, 8, 3, 4]);
         }
         set.column_types = vec!["varchar".into()];
         set.rows.truncate(2);
         let mut grid = DataGrid::default();
         grid.sort(&set, 0);
-        assert_eq!(grid.order, [0, 1]);
+        assert_eq!(grid.order.to_vec(), [0, 1]);
     }
 
     #[test]
@@ -986,11 +991,11 @@ mod tests {
             .collect(),
         };
         grid.sort(&set, 0);
-        assert_eq!(grid.order, [3, 2, 0, 5, 4, 1]);
+        assert_eq!(grid.order.to_vec(), [3, 2, 0, 5, 4, 1]);
         grid.sort(&set, 0);
-        assert_eq!(grid.order, [1, 4, 5, 0, 2, 3]);
+        assert_eq!(grid.order.to_vec(), [1, 4, 5, 0, 2, 3]);
         grid.sort(&set, 0);
-        assert_eq!(grid.order, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(grid.order.to_vec(), [0, 1, 2, 3, 4, 5]);
     }
 
     #[test]
@@ -1189,6 +1194,14 @@ mod tests {
         let meshes = ctx.tessellate(std::mem::take(&mut before.shapes), before.pixels_per_point);
         assert!(cells >= 30 && meshes.len() < cells / 2);
         before.drop_without_applying_deltas();
+        grid.select_all();
+        let mut selected = render(&mut grid);
+        let meshes = ctx.tessellate(
+            std::mem::take(&mut selected.shapes),
+            selected.pixels_per_point,
+        );
+        assert!(meshes.len() < cells / 2);
+        selected.drop_without_applying_deltas();
         frame(
             &ctx,
             &mut grid,

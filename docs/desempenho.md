@@ -1,28 +1,47 @@
 # Desempenho do DBear
 
-Relatório local de 28/12/2026. A revisão de digitação e movimento do mouse usa `3c6707b` como referência. As comparações anteriores usam `d968de0`. A meta de 16,7 ms por quadro durante interações continua em aberto no Core i3-2100, com 4 GB e vídeo integrado. As medições abaixo foram feitas em Windows x64, Ryzen 7 8700F com 16 processadores lógicos, 31,38 GiB utilizáveis e GeForce RTX 3060. O Windows informou 179 Hz. O computador de teste tem mais recursos que o alvo.
+## Critério de validação
 
-## Como escolher o modo
+O alvo é um PC com processador de segunda geração, como o Core i3-2100, 4 GB de RAM e vídeo integrado. A validação da fluidez nesse equipamento está pendente. Os testes funcionais permitem verificar o trabalho que a IDE evita, mas só o uso no equipamento alvo permite avaliar a demora entre a tecla e a exibição da letra. Os tempos da máquina de desenvolvimento ficam fora desse critério.
 
-Abra o velocímetro na barra inferior. A preferência fica salva no perfil de configurações da aplicação. Os efeitos mudam imediatamente. Reabra o DBear para mudar o renderizador.
+## Resposta da interface
 
-| Modo | Preferência gráfica | Atualizações secundárias |
-| --- | --- | --- |
-| Automático, padrão inclusive ao ler configurações antigas | Usa a opção legada quando há até quatro processadores lógicos disponíveis ou quando um x86-64 não anuncia AVX2. Nos demais casos prioriza WGPU. | Segue a opção selecionada automaticamente. |
-| Alto desempenho | WGPU | Animações, cursor piscando e indicador de atividade limitado a 12 Hz. |
-| Hardware legado | Glow com OpenGL | Sem transições e sem piscar o cursor. Indicador estático e atualização mais espaçada do tempo decorrido. |
+Todos os computadores usam a mesma configuração. A preferência de desempenho de versões anteriores é ignorada e deixa de ser gravada ao salvar as configurações. A escolha do driver Oracle continua independente.
 
-A heurística não identifica a GPU nem mede a qualidade do driver. Para isolar um problema gráfico, inicie com `DBear.exe --glow` ou `DBear.exe --wgpu`. O parâmetro só altera a primeira tentativa gráfica nessa execução. O DBear preserva a sincronização vertical padrão do eframe e não força um adaptador por software. Se a inicialização devolver erro antes de criar a aplicação, tenta o outro renderizador uma vez. Não há repetição da área de trabalho ou de comandos após a inicialização. Uma falha fatal do driver, a ausência de ambos os backends e um travamento do processo ficam fora dessa recuperação.
+- Ao atravessar as linhas do Explorador sem clicar, a janela encaminha o início do movimento para fechar uma dica e a posição mais recente após uma pausa de 100 ms. Enquanto o ponteiro se move, a árvore dispensa o destaque por linha e as dicas. Uma ação como clique, tecla ou rolagem recebe a posição atual imediatamente.
+- Na área de texto SQL, o sistema desenha o cursor do mouse. Com o ponteiro em forma de I, sem ações ou sobreposições, a janela guarda a posição mais recente sem agendar um desenho. Seleção, menus e atalhos com modificadores continuam recebendo os movimentos necessários.
+- Cada passo discreto da roda move a área de uma vez. Os gestos em pixels do touchpad e o zoom continuam com o tratamento próprio. As barras de rolagem têm largura fixa. O cursor de texto e o indicador de atividade ficam estáticos. A duração da consulta é atualizada em segundos e a chegada da resposta desperta a interface.
+- A janela processa cada letra ao pressionar a tecla. Quando a soltura de uma tecla de caractere não altera o texto, a janela a entrega junto com o próximo evento ou desenho, antes de processá-lo.
 
-## Digitação com a árvore e os resultados abertos
+O DBear pede ao WGPU um adaptador de alto desempenho, com fila de apresentação de um quadro e sincronização vertical. Se a inicialização falhar ou o adaptador identificado pelo driver for uma CPU, tenta OpenGL. Quando o WGPU só conseguiu renderização por software e o OpenGL falha, o DBear aceita o adaptador por software para permitir a abertura. Essas tentativas ocorrem antes de criar a área de trabalho. O DBear não repete a abertura de arquivos ou comandos após iniciar a sessão. Não existe classificação por quantidade de núcleos ou suporte a AVX2.
 
-Em todos os modos, a janela agrupa movimentos sem botões pressionados sobre a árvore. Dentro da mesma linha, conserva a última posição por até 100 ms. Ao cruzar linhas, a aplicação amostra a posição até 60 vezes por segundo. O cursor do sistema continua livre. A aplicação entrega a posição pendente antes de processar um clique, a roda do mouse ou uma tecla. Arrastar, editar e usar menus ficam fora desse agrupamento. Com WGPU, o DBear solicita uma fila de apresentação de um quadro e mantém a sincronização vertical.
+### Digitação e abas abertas
 
-O editor reaproveita as métricas das linhas que não mudaram e usa o índice de caracteres para localizar a edição em UTF-8. No PostgreSQL, as sugestões podem começar no último limite seguro de instrução. No Oracle, a análise mantém o contexto completo dos blocos PL/SQL. Em quadros sem edição, o editor pode reaproveitar a geometria da seleção e pintar apenas as linhas visíveis. A árvore e a grade compartilham o recorte de textos que cabem em suas células.
+Em edições de uma linha visível que preservam as dimensões do texto, o editor reaproveita as posições das linhas e atualiza a coloração até o próximo limite seguro de instrução. Mudanças de estrutura, zoom ou altura podem provocar uma recomposição completa. Os indicadores de alteração nas abas inativas são atualizados ao mudar de aba, restaurar a sessão ou terminar de salvar. A verificação ao fechar continua usando o conteúdo real.
+
+As sugestões automáticas guardam até 128 opções por vez. Digite mais para restringir as opções ou pressione **Ctrl+Espaço** para abrir a lista completa. Uma busca com poucos resultados ainda pode examinar o catálogo inteiro.
+
+O histórico de desfazer tem uma meta de 8 MiB por aba para as cópias do SQL. Arquivos maiores podem reter menos etapas de desfazer. O editor mantém espaço para pelo menos duas cópias, de modo que arquivos muito grandes e cópias temporárias podem ultrapassar essa meta. Ao sair de uma aba grande, o editor libera os cálculos de desenho, preservando o texto, a seleção, a rolagem e o histórico. A primeira exibição ao voltar à aba pode exigir novo cálculo.
+
+A recuperação de sessão compartilha o original imutável com a aba. O texto alterado ainda precisa ser copiado antes da gravação em segundo plano. Se houver entrada do usuário perto da verificação periódica de cinco segundos, a captura aguarda uma pausa de 80 ms, com adiamento de até 250 ms em relação ao prazo. Fechar a IDE continua solicitando a gravação final.
+
+### Catálogos e resultados
+
+O Explorador agrupa sequências de objetos fechados em intervalos e desenha as linhas visíveis. A grade na ordem original do SQL dispensa um vetor com todos os números de linha. Ordenar e filtrar podem exigir esse índice. A edição guarda os valores originais das células alteradas e recompõe o registro original ao salvar para conferir conflitos. Marcar uma exclusão conserva a linha na página sem duplicá-la.
+
+### Verificação funcional
+
+Os testes exercitam mil movimentos consecutivos dentro de cada área passiva. No texto, nenhuma posição precisa ser encaminhada até a ação seguinte. Na árvore, o teste encaminha a primeira e a última. Essas contagens descrevem eventos enviados à interface. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros. Também são verificados o alvo do clique, a seleção, a rolagem, a preservação do histórico e a recuperação de scripts alterados.
+
+Com o editor, a árvore e a grade visíveis, um teste avança o relógio simulado da interface após o último movimento. Ele verifica nos temas claro e escuro que os elementos visuais em repouso param de solicitar novos desenhos. A recuperação periódica e os eventos dos servidores são independentes desse teste.
+
+## Histórico de medições anteriores
+
+Os registros abaixo descrevem versões anteriores em Windows x64, Ryzen 7 8700F e GeForce RTX 3060. As referências eram `3c6707b` e `d968de0`. A janela então amostrava o movimento entre linhas em até 60 posições por segundo. Essa política foi substituída. Os resultados históricos não indicam a fluidez da versão atual em hardware de segunda geração.
 
 ### Medições da interface completa
 
-O teste `typing_and_hover` usa 1366 × 768, modo Hardware legado, 50 mil tabelas sintéticas com tamanho e uma grade de 100 linhas × 8 colunas. Em cada rodada há 12 quadros de aquecimento, 240 movimentos sobre a árvore e 95 entradas de texto no fim do script. A tabela mostra a mediana dos p50 e p95 em cinco comparações alternadas em release. O tempo inclui o processamento de eventos da sessão simulada, a interface e a tesselação em CPU. Cada evento produz um quadro no teste, sem o agrupamento da janela nativa, a GPU ou a espera pelo monitor.
+O teste `typing_and_hover` usa 1366 × 768, efeitos desativados, 50 mil tabelas sintéticas com tamanho e uma grade de 100 linhas × 8 colunas. Em cada rodada há 12 quadros de aquecimento, 240 movimentos sobre a árvore e 95 entradas de texto no fim do script. A tabela mostra a mediana dos p50 e p95 em cinco comparações alternadas em release. O tempo inclui o processamento de eventos da sessão simulada, a interface e a tesselação em CPU. Cada evento produz um quadro no teste, sem o agrupamento da janela nativa, a GPU ou a espera pelo monitor.
 
 | Linhas SQL | Digitação antes, p50 / p95 (ms) | Digitação depois | Mouse antes, p50 / p95 (ms) | Mouse depois | Lotes de desenho antes → depois |
 | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -42,7 +61,7 @@ cargo test --locked --release -p explorer --test navigation hover_and_tessellate
 
 ### Movimento na janela nativa
 
-Em um ensaio separado no Windows, uma janela de teste do DBear em release exibiu o cenário de 10 mil linhas com os efeitos do modo Hardware legado. Foram enviados 125 movimentos por segundo à janela durante três segundos em cada percurso. O ensaio manteve o mouse físico fora da janela e suprimiu os eventos de saída gerados por essa condição apenas no executável de medição. A CPU corresponde ao tempo de processador consumido pelo processo dividido pelo tempo decorrido, com 100% equivalente a um processador lógico.
+Em um ensaio separado no Windows, uma janela de teste do DBear em release exibiu o cenário de 10 mil linhas com os efeitos desativados. Foram enviados 125 movimentos por segundo à janela durante três segundos em cada percurso. O ensaio manteve o mouse físico fora da janela e suprimiu os eventos de saída gerados por essa condição apenas no executável de medição. A CPU corresponde ao tempo de processador consumido pelo processo dividido pelo tempo decorrido, com 100% equivalente a um processador lógico.
 
 | Percurso na árvore | CPU com WGPU antes → depois | Passagens do egui por segundo antes → depois |
 | --- | ---: | ---: |
@@ -51,10 +70,6 @@ Em um ensaio separado no Windows, uma janela de teste do DBear em release exibiu
 | Avanço de 19 px por movimento | 37,06% → 12,00% | 180 → 58 |
 
 Os valores de WGPU são de uma comparação por percurso. As passagens são contagens de um segundo no meio de cada percurso e podem incluir vários redesenhos para uma única posição do mouse. Com Glow, a versão nova também ficou perto de 30 passagens por segundo na mesma linha e 60 no percurso rápido. A taxa de referência com Glow variou entre execuções. Esses ensaios medem o processamento da interface, sem medir a apresentação física dos quadros ou o tempo entre a tecla e a exibição do caractere.
-
-### Verificação em hardware legado
-
-Abra o mesmo script e a mesma grade em cada versão. Mova o mouse dentro de uma linha, depois atravesse várias linhas lentamente e por fim rapidamente. Repita com o script inteiro selecionado. Registre a CPU do processo, a taxa do monitor, a escala, o renderizador, os quadros apresentados e o tempo até a tecla aparecer. Clique com o botão direito durante o movimento, confira o objeto do menu e teste a roda do mouse, seleção de texto, digitação e desfazer. Faça a comparação com os mesmos dados e a mesma resolução.
 
 ## Primeira rodada de otimizações
 
@@ -125,7 +140,7 @@ A tabela mostra as últimas execuções de cada configuração. Os tempos de qua
 | Referência WGPU | 358,47 | 0,750 / 1,052 | 0,799 / 1,229 | 41 |
 | Atual WGPU | 440,44 | 0,451 / 0,612 | 0,473 / 0,975 | 41 |
 | Atual Glow, efeitos normais | 151,67 | 0,744 / 1,131 | 0,567 / 1,193 | 41 |
-| Atual Glow, Hardware legado | 261,95 | 0,525 / 0,729 | 0,508 / 1,121 | 9 |
+| Glow da época, sem efeitos | 261,95 | 0,525 / 0,729 | 0,508 / 1,121 | 9 |
 | ThinLTO com WGPU | 565,04 | 0,530 / 0,694 | 0,464 / 0,884 | 41 |
 
 | Configuração | CPU ociosa | CPU em navegação | Maior amostra de GPU 3D | Memória residente ociosa | Pico residente |
@@ -133,12 +148,12 @@ A tabela mostra as últimas execuções de cada configuração. Os tempos de qua
 | Referência WGPU | 0% | 19,7–27,3% | 10% | 158,0–158,4 MiB | 183,8 MiB |
 | Atual WGPU | 0–1,51% | 13,6–24,2% | 9% | 197,4–197,5 MiB | 223,5 MiB |
 | Glow, efeitos normais | 0% | 19,6–34,3% | 52% | 71,6–72,1 MiB | 79,1 MiB |
-| Glow, Hardware legado | 0–1,51% | 12,0–24,0% | 25% | 130,7–131,1 MiB | 137,8 MiB |
+| Glow, sem efeitos | 0–1,51% | 12,0–24,0% | 25% | 130,7–131,1 MiB | 137,8 MiB |
 | ThinLTO com WGPU | 0–1,49% | 19,6–22,6% | 3% | 198,5–198,8 MiB | 225,0 MiB |
 
 A CPU é o tempo do processo dividido pelo tempo transcorrido e expresso em percentual de um processador lógico. O script amostra o processo a cada 750 ms mais o tempo de consulta ao Windows. A tabela considera a faixa de 2 a 7 segundos para ociosidade e de 9 a 15 segundos para navegação. A GPU é a maior leitura inteira de um mecanismo 3D atribuído ao processo pelo Windows. O pico de memória vem de `PeakWorkingSet64`. As amostras não medem VRAM, energia, atraso físico do clique ou apresentação pelo monitor.
 
-Houve variação entre execuções, inclusive com outros testes e compilações em paralelo. Em outro par WGPU, os picos residentes foram 183,9 e 184,5 MiB. Em um par anterior, ambos chegaram a 224,1 MiB. A referência já tinha baixo consumo ocioso. Não há evidência consistente de economia de RAM nem de inicialização mais rápida com WGPU. Glow abriu com menos memória nas execuções observadas, mas chegou a exigir mais GPU na navegação. Isso motivou manter os dois caminhos e permitir escolha manual.
+Houve variação entre execuções, inclusive com outros testes e compilações em paralelo. Em outro par WGPU, os picos residentes foram 183,9 e 184,5 MiB. Em um par anterior, ambos chegaram a 224,1 MiB. A referência já tinha baixo consumo ocioso. Não há evidência consistente de economia de RAM nem de inicialização mais rápida com WGPU. Glow abriu com menos memória nas execuções observadas, mas chegou a exigir mais GPU na navegação. Os dois renderizadores continuam disponíveis internamente.
 
 Em cinco ciclos WGPU, cerca de 95 s, as últimas amostras de memória residente em cada ciclo foram 162,8, 162,7, 162,6, 162,1 e 162,9 MiB. O pico foi 184,1 MiB. É um ensaio curto. Falta acompanhar uma jornada completa com conexões, edições, cancelamentos e reaberturas.
 
@@ -154,16 +169,28 @@ Uma repetição final dos testes isolados registrou p50 / p95 de 0,066 / 0,106 m
 
 O executável local cresceu 1.254.912 bytes em relação à referência. Mantive o perfil release padrão. ThinLTO produziu um binário maior e não mostrou vantagem uniforme em CPU ou memória. O eframe 0.38.1 continua com recursos padrão desativados e recebeu a opção Glow junto de WGPU. Fontes, integração de área de transferência e suporte a janelas existentes continuam disponíveis. O aplicativo conserva o carregamento de fontes e da textura da marca uma vez por contexto.
 
-O alvo inspecionado foi `x86_64-pc-windows-msvc` com CRT estático e CPU x86-64 genérica. A inspeção de `rustc`, da configuração Cargo e das opções dos compiladores nativos não encontrou AVX2 obrigatório. O script de build da aplicação rejeita `target-cpu=native` e extensões obrigatórias como AVX, AVX2 e AVX-512 no release desse alvo. A detecção de AVX2 em Automático apenas escolhe um modo de funcionamento. As bibliotecas ring e AWS-LC incluem rotinas especializadas escolhidas em execução. O ODPI-C é compilado como C. A inspeção não cobre todo código gerado nem substitui o teste físico com CPU sem AVX2. O cliente OCI x64 e os utilitários externos PostgreSQL também precisam ser compatíveis com a máquina em uso.
+O alvo inspecionado foi `x86_64-pc-windows-msvc` com CRT estático e CPU x86-64 genérica. A inspeção de `rustc`, da configuração Cargo e das opções dos compiladores nativos não encontrou AVX2 obrigatório. O script de build da aplicação rejeita `target-cpu=native` e extensões obrigatórias como AVX, AVX2 e AVX-512 no release desse alvo. As bibliotecas ring e AWS-LC incluem rotinas especializadas escolhidas em execução. O ODPI-C é compilado como C. A inspeção não cobre todo código gerado nem substitui o teste físico com CPU sem AVX2. O cliente OCI x64 e os utilitários externos PostgreSQL também precisam ser compatíveis com a máquina em uso.
 
 ## Como repetir
 
-Use uma cópia da mesma base e a mesma resolução, escala, taxa de atualização e política de energia. Separe medições com cache frio e aquecido. Para comparar versões, mantenha duas árvores Git com diretórios de build separados. Use o mesmo roteiro nas duas versões e alterne a ordem das execuções. Para repetir a referência anterior à existência dos benchmarks, copie somente os cenários de medição, adaptando as chamadas de teste ao contrato anterior. A grade antiga termina a ordenação de forma síncrona. O exemplo anterior não tem a escolha de modo nem Glow.
+### Validação na máquina de segunda geração
+
+Use a compilação release em uma máquina física com 4 GB e vídeo integrado. Registre modelo da CPU, memória disponível, sistema, driver, renderizador, escala, resolução e taxa do monitor. Repita as ações com a versão anterior e a atual.
+
+1. Com o catálogo e a grade abertos, mova o ponteiro dentro de uma linha e depois atravesse várias linhas lenta e rapidamente. Clique com o botão direito durante o movimento e confira o objeto selecionado. Verifique também a janela parada.
+2. Digite no início, no meio e no fim de scripts curtos e de 10 mil linhas. Inclua acentos, repetição de teclas, Enter, apagar, colar, selecionar, arrastar, desfazer e refazer. Teste sugestões com um catálogo grande, inclusive com Ctrl+Espaço.
+3. Mantenha várias abas grandes abertas. Alterne entre elas, role com a roda e digite durante mais de um ciclo de recuperação. Verifique a restauração ao reabrir. Repita durante a leitura do catálogo e a chegada de resultados. Teste também o catálogo bloqueado.
+4. Observe o tempo até a letra aparecer, as pausas mais longas, a CPU do processo, o uso de memória e a paginação. Confira que o texto e os comandos chegam uma só vez, na ordem esperada. Registre separadamente a falta de aceleração gráfica.
+
+### Reprodução dos ensaios
+
+Use uma cópia da mesma base e a mesma resolução, escala, taxa de atualização e política de energia. Separe medições com cache frio e aquecido. Para comparar versões, mantenha duas árvores Git com diretórios de build separados. Use o mesmo roteiro nas duas versões e alterne a ordem das execuções. Para repetir a referência anterior à existência dos benchmarks, copie somente os cenários de medição, adaptando as chamadas de teste ao contrato anterior. A grade antiga termina a ordenação de forma síncrona. O exemplo anterior não tem Glow.
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+cargo test --locked --release -p dbear --bin DBear native_graphics_fallback_creates_one_workspace -- --ignored --nocapture
 cargo test --locked -p explorer --release --test navigation -- --ignored --nocapture
 cargo test --locked -p sql-editor --release --test performance -- --ignored --nocapture
 cargo test --locked -p sql-editor --release --lib large_catalog -- --ignored --nocapture
@@ -171,7 +198,6 @@ cargo test --locked -p data-grid --release grid_workload -- --ignored --nocaptur
 cargo build --locked --release --bin DBear --example performance
 .\scripts\measure-ui.ps1 -Renderer wgpu
 .\scripts\measure-ui.ps1 -Renderer glow
-.\scripts\measure-ui.ps1 -Renderer glow -Legacy
 .\scripts\measure-ui.ps1 -Renderer wgpu -Repeat 5
 ```
 
@@ -204,7 +230,7 @@ $env:DBADMIN_TEST_COMPLETION = '1'
 cargo run --locked --release --example smoke
 ```
 
-### Cobertura executada
+### Cobertura histórica das integrações
 
 A suíte padrão passou com 292 testes. Os 64 casos opcionais foram executados por grupo, com bancos e ferramentas adequados, em diferentes etapas da implementação. Os logs de aprovação foram conferidos pelo nome de cada teste. A checagem de formatação, o Clippy em todos os alvos com avisos tratados como erros e a compilação release passaram.
 

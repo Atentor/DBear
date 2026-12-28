@@ -247,7 +247,7 @@ impl DataGrid {
                 &mut text,
                 s.cols.iter().map(|&c| {
                     if self.in_range(r, c) {
-                        set.rows[self.order[r]][c].as_deref()
+                        set.rows[self.order.row(r)][c].as_deref()
                     } else {
                         Some("")
                     }
@@ -270,7 +270,7 @@ mod tests {
     fn common_selections_never_allocate_a_mask_per_cell() {
         let mut grid = DataGrid {
             widths: vec![95.; 1000],
-            order: (0..10_000).collect(),
+            order: RowOrder::Natural(10_000),
             ..Default::default()
         };
         grid.select((5000, 500), false);
@@ -287,7 +287,7 @@ mod tests {
     fn ordinary_click_releases_large_disjoint_selection_buffers() {
         let mut grid = DataGrid {
             widths: vec![95.; 100],
-            order: (0..1000).collect(),
+            order: RowOrder::Natural(1000),
             ..Default::default()
         };
         grid.select((2, 2), false);

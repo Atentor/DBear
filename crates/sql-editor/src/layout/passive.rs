@@ -24,11 +24,15 @@ pub(super) struct Passive {
 impl Document {
     pub(crate) fn remember_view(&mut self, ui: &Ui, viewport: Rect, out: &TextEditOutput) {
         let Some(cache) = &mut self.cache else { return };
+        // Retain the spare row positions, not a second full script.
+        if let Some(spare) = cache.spare.as_mut().and_then(Arc::get_mut) {
+            spare.job = Arc::clone(&self.job);
+        }
         cache.passive = None;
         // A native selection changes the galley. Leave preedit text,
         // unfocused tabs, accessibility and short scripts to TextEdit.
         if !out.response.has_focus()
-            || out.response.changed()
+            || !Arc::ptr_eq(&cache.galley.job, &out.galley.job)
             || cache.rows.len() == self.lines.len()
             || ui.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_))))
         {
@@ -62,6 +66,7 @@ impl Document {
         viewport: Rect,
         range: CCursorRange,
     ) -> Option<TextEditOutput> {
+        let primary = self.layout_cursor(range.primary);
         let cache = self.cache.as_mut()?;
         let saved = cache.passive.as_mut()?;
         if saved.range != range
@@ -75,7 +80,10 @@ impl Document {
                     && i.events.iter().all(|e| {
                         matches!(
                             e,
-                            Event::PointerMoved(_) | Event::MouseMoved(_) | Event::PointerGone
+                            Event::PointerMoved(_)
+                                | Event::MouseMoved(_)
+                                | Event::PointerGone
+                                | Event::Key { pressed: false, .. }
                         )
                     })
             })
@@ -122,7 +130,7 @@ impl Document {
         painter.galley(saved.pos, Arc::clone(galley), ui.visuals().text_color());
         if ui.input(|i| i.focused) {
             let caret = galley
-                .pos_from_cursor(range.primary)
+                .pos_from_layout_cursor(&primary)
                 .translate(saved.pos.to_vec2());
             paint_text_cursor(ui, &painter, caret, ui.input(|i| i.time) - saved.since);
         }

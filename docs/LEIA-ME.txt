@@ -10,10 +10,13 @@ consulte o modo legado abaixo.
 
 Desempenho
 
-No velocímetro da barra inferior, Automático escolhe a preferência
-gráfica. Hardware legado reduz animações e prioriza OpenGL. Alto
-desempenho prioriza WGPU. Reabra o DBear para mudar o renderizador.
-Se houver falha gráfica, tente DBear.exe --glow ou DBear.exe --wgpu.
+O DBear prioriza a aceleração gráfica disponível ao iniciar.
+Não é necessário configurar o desempenho da interface.
+As sugestões automáticas mostram até 128 opções. Digite mais para
+restringir a busca ou use Ctrl+Espaço para ver a lista completa.
+Para poupar memória, o editor pode manter menos etapas de desfazer
+em scripts grandes.
+
 O Explorador pode usar uma sessão adicional por perfil. Se o servidor
 recusar essa sessão, use F5 após o aviso para carregar o catálogo.
 

@@ -10,22 +10,7 @@ pub fn busy(ui: &mut Ui) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let color = palette(ui).accent;
-    if ui.style().animation_time == 0. {
-        glyph(ui, rect.center(), Icon::Clock, 15., color);
-        return;
-    }
-    let t = ui.input(|i| (i.time * 12.).floor() as f32);
-    let radius = size.min(20.) * 0.37;
-    for i in 0..10 {
-        let r = egui::Vec2::angled((t + i as f32) * std::f32::consts::TAU / 12.) * radius;
-        ui.painter().circle_filled(
-            rect.center() + r,
-            1.3,
-            color.gamma_multiply((i + 1) as f32 / 10.),
-        );
-    }
-    ui.ctx().request_repaint_after_secs(1. / 12.);
+    glyph(ui, rect.center(), Icon::Clock, 15., palette(ui).accent);
 }
 
 pub fn dialog<R>(
@@ -46,8 +31,6 @@ pub fn dialog<R>(
             let style = ui.style_mut();
             style.spacing.item_spacing = vec2(14., 10.);
             style.spacing.interact_size.y = 32.;
-            style.spacing.scroll = egui::style::ScrollStyle::solid();
-            style.spacing.scroll.foreground_color = true;
             for role in [egui::TextStyle::Body, egui::TextStyle::Button] {
                 style.text_styles.insert(role, FontId::proportional(14.));
             }

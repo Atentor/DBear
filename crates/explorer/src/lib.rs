@@ -39,9 +39,11 @@ pub struct Tree {
     toggled: HashSet<u64>,
     selected: Option<Id>,
     hovered_row: Option<Rect>,
+    pointer_moving: bool,
     action: Option<Action>,
     scope: u64,
     projection: Option<Projection>,
+    index: projection::ObjectIndex,
     dirty: bool,
     search: Search,
     menu_request: Option<CatalogScope>,
@@ -133,24 +135,30 @@ fn row_text(
     rect
 }
 
-fn tooltip_ready(ui: &Ui, resp: &Response) -> bool {
-    if !resp.hovered() {
-        return false;
-    }
-    // egui normally asks for consecutive frames to check pointer velocity.
-    // Our hints contain only text, so wake once at the tooltip deadline.
-    let style = &ui.style().interaction;
-    if style.show_tooltips_only_when_still
-        && ui.input(|i| i.pointer.is_moving())
-        && !resp.is_tooltip_open()
-    {
-        ui.ctx().request_repaint_after_secs(style.tooltip_delay);
-        return false;
-    }
-    true
-}
-
 impl Tree {
+    /// The native event loop may coalesce motion while egui still sees an
+    /// earlier position. Suppress tips until the latest position is delivered.
+    pub fn set_pointer_moving(&mut self, moving: bool) {
+        self.pointer_moving = moving;
+    }
+
+    fn tooltip_ready(&self, ui: &Ui, resp: &Response) -> bool {
+        if self.pointer_moving || !resp.hovered() {
+            return false;
+        }
+        // egui normally asks for consecutive frames to check pointer velocity.
+        // Our hints contain only text, so wake once at the tooltip deadline.
+        let style = &ui.style().interaction;
+        if style.show_tooltips_only_when_still
+            && ui.input(|i| i.pointer.is_moving())
+            && !resp.is_tooltip_open()
+        {
+            ui.ctx().request_repaint_after_secs(style.tooltip_delay);
+            return false;
+        }
+        true
+    }
+
     fn row(
         &mut self,
         ui: &mut Ui,
@@ -172,7 +180,7 @@ impl Tree {
                 self.hovered_row = Some(visible);
             }
         }
-        if resp.hovered() || resp.has_focus() {
+        if resp.has_focus() || resp.is_pointer_button_down_on() {
             ui.painter().rect_filled(r, 5, p.hover);
         }
         let at = r.left_center() + vec2(9. + depth as f32 * 13., 0.);
@@ -230,7 +238,8 @@ impl Tree {
             },
             p.text,
         );
-        if (label_rect.right() > right || suffix_width > max_width) && tooltip_ready(ui, &resp) {
+        if (label_rect.right() > right || suffix_width > max_width) && self.tooltip_ready(ui, &resp)
+        {
             resp.on_hover_ui(|ui| {
                 ui.label(format!("{label}  {suffix}"));
             })
@@ -239,7 +248,7 @@ impl Tree {
         }
     }
 
-    /// Visible bounds of the highlighted row under the pointer in the latest
+    /// Visible bounds of the row under the pointer in the latest
     /// `show` pass. Keyboard focus alone doesn't mark a row as hovered.
     pub fn hovered_row(&self) -> Option<Rect> {
         self.hovered_row
@@ -273,6 +282,7 @@ impl Tree {
     pub fn invalidate_catalog(&mut self) {
         self.hovered_row = None;
         self.projection = None;
+        self.index = Default::default();
         self.menu_request = None;
         self.visible_request = None;
         self.size_request = None;
@@ -298,7 +308,7 @@ impl Tree {
 
     // Coalesce rapid scrolling into one bounded request for the viewport at
     // rest. More than 64 visible relations are served by successive batches.
-    fn visible_sizes(&mut self, ui: &Ui, catalog: &Catalog, rows: &[Row]) {
+    fn visible_sizes(&mut self, ui: &Ui, catalog: &Catalog, rows: impl Iterator<Item = Row>) {
         let mut ids = [0; 64];
         let mut count = 0;
         if catalog.engine == Engine::PostgreSql
@@ -359,7 +369,7 @@ impl Tree {
             .take()
             .filter(|view| view.database == database);
         let rebuilt = cached.is_none();
-        let view = cached.unwrap_or_else(|| Projection::build(self, database, catalog));
+        let mut view = cached.unwrap_or_else(|| Projection::build(self, database, catalog));
         self.dirty = false;
 
         // This is one of several trees in the same ScrollArea. Reserve the
@@ -371,24 +381,38 @@ impl Tree {
         let end = (((clip.bottom() - top) / height).ceil() as usize).clamp(start, view.rows.len());
         ui.add_space(start as f32 * height);
         ui.skip_ahead_auto_ids(start);
-        for node in &view.rows[start..end] {
-            self.render(ui, catalog, &view, node);
+        let moved = view.viewport.as_ref() != Some(&(start..end));
+        view.viewport = Some(start..end);
+        for node in view.rows.range(start..end) {
+            self.render(ui, catalog, &view, &node);
         }
-        self.visible_sizes(ui, catalog, &view.rows[start..end]);
+        // Sizes may arrive without invalidating this view. Only rescan until
+        // the viewport is satisfied. A pending filter cancels the size timer.
+        if moved || self.size_request.is_some() {
+            self.visible_sizes(ui, catalog, view.rows.range(start..end));
+        }
+        if self.search.deadline.is_some() {
+            view.viewport = None;
+        }
         // Restoring a workspace can expand thousands of objects. Read only
         // visible placeholders, including the child of the last visible row.
-        let previous_demand = self.visible_request.take();
-        if start < end && view.request.is_none() {
-            self.visible_request = view.rows[start..(end + 1).min(view.rows.len())]
-                .iter()
-                .find_map(|row| row.demand(catalog));
+        let mut new_demand = false;
+        if moved {
+            let previous_demand = self.visible_request.take();
+            if start < end && view.request.is_none() {
+                self.visible_request = view
+                    .rows
+                    .range(start..(end + 1).min(view.rows.len()))
+                    .find_map(|row| row.demand(catalog));
+            }
+            new_demand = self.visible_request.is_some() && self.visible_request != previous_demand;
         }
         ui.add_space((view.rows.len() - end) as f32 * height);
         // The application dispatches requests in logic(), before drawing. Wake
         // it once for newly discovered demand, never poll while waiting for I/O.
         if self.dirty
             || (rebuilt && view.request.is_some())
-            || (self.visible_request.is_some() && self.visible_request != previous_demand)
+            || new_demand
             || (self.menu_request.is_some() && self.menu_request != previous_menu)
         {
             ui.ctx().request_repaint();
@@ -431,7 +455,7 @@ impl Tree {
                 if resp.clicked() {
                     self.action = Some(Action::OpenDatabase(name.clone()));
                 }
-                if tooltip_ready(ui, &resp) {
+                if self.tooltip_ready(ui, &resp) {
                     resp.on_hover_text("Abrir uma conexão com este banco de dados");
                 }
             }
@@ -469,7 +493,7 @@ impl Tree {
                         self.toggle(folder.key);
                     }
                 }
-                if sessions && tooltip_ready(ui, &resp) {
+                if sessions && self.tooltip_ready(ui, &resp) {
                     resp.on_hover_text("Abrir o gerenciador de sessões.");
                 }
             }
@@ -489,7 +513,7 @@ impl Tree {
                     Target::Item(group, item),
                     catalog,
                 );
-                if tooltip_ready(ui, &resp) {
+                if self.tooltip_ready(ui, &resp) {
                     resp.on_hover_text("Duplo clique para abrir  ·  Ctrl+C para copiar");
                 }
             }
@@ -515,8 +539,9 @@ impl Tree {
                 self.context(&resp, key, Target::Object(schema, obj), catalog);
                 if expandable && resp.clicked() && !resp.double_clicked() {
                     self.toggle(key);
+                    self.index.toggle(at);
                 }
-                if tooltip_ready(ui, &resp) {
+                if self.tooltip_ready(ui, &resp) {
                     resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
                 }
             }
@@ -531,7 +556,7 @@ impl Tree {
                 };
                 let resp = self.row(ui, 8, None, icon, &col.name, &col.data_type);
                 self.context(&resp, key, Target::Column(schema, obj, col), catalog);
-                if tooltip_ready(ui, &resp) {
+                if self.tooltip_ready(ui, &resp) {
                     resp.on_hover_ui(|ui| {
                         ui.label(format!(
                             "{}  ·  {}{}\nDuplo clique para abrir a coluna",

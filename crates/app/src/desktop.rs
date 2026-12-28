@@ -10,7 +10,34 @@ use ui::{Kind, action, bar, glyph, palette, tool};
 const HEADER_HEIGHT: f32 = 42.;
 const STATUS_HEIGHT: f32 = 24.;
 
+/// Treat a discrete wheel notch as a complete movement in this frame.
+/// egui otherwise interpolates line deltas across many repaints. Marking
+/// the start keeps egui's normal line distance, axis modifiers and nested
+/// scroll handling. Pixel input and gestures from the OS are untouched.
+pub(crate) fn direct_wheel_steps(input: &mut egui::RawInput) {
+    use egui::{Event, MouseWheelSource, MouseWheelUnit, TouchPhase};
+    let Some(first) = input.events.iter().position(|e| {
+        matches!(e, Event::MouseWheel {
+            unit: MouseWheelUnit::Line, phase: TouchPhase::Move,
+            source: MouseWheelSource::Wheel | MouseWheelSource::Unknown,
+            modifiers, ..
+        } if !modifiers.command && !modifiers.ctrl)
+    }) else {
+        return;
+    };
+    let mut start = input.events[first].clone();
+    if let Event::MouseWheel { phase, delta, .. } = &mut start {
+        *phase = TouchPhase::Start;
+        *delta = egui::Vec2::ZERO;
+    }
+    input.events.insert(first, start);
+}
+
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        direct_wheel_steps(input);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         if self.exit {
             return;
@@ -47,7 +74,7 @@ impl eframe::App for App {
             }
             return;
         }
-        self.autosave_workspace();
+        self.autosave_workspace(interacted);
         if interacted || self.layout != old_layout {
             self.schedule_workspace();
         }
@@ -288,7 +315,7 @@ impl App {
     }
 
     pub fn shell(&mut self, ui: &mut Ui) {
-        self.tree_hover.set(None);
+        self.pointer.area.set(None);
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         Panel::bottom("status")
@@ -389,13 +416,21 @@ impl App {
             });
         self.grid_request();
         self.dialogs(ui.ctx());
-        if self.tree_hover.get().is_some()
+        if self.pointer.area.get().is_none()
+            && let Some(tab) = self.tab().filter(|tab| tab.sql_tab())
+            && let Some(rect) = tab.editor.passive_text_rect()
+        {
+            self.pointer.area.set(Some(
+                PassiveArea::Text(rect).in_pixels(ui.pixels_per_point()),
+            ));
+        }
+        if self.pointer.area.get().is_some()
             && (self.dialog.is_some()
                 || egui::Popup::is_any_open(ui.ctx())
                 || ui.memory(|m| m.top_modal_layer().is_some())
-                || ui.input(|i| i.pointer.any_down() || i.smooth_scroll_delta != egui::Vec2::ZERO))
+                || ui.input(|i| i.pointer.any_down() || !i.modifiers.is_none() || i.is_scrolling()))
         {
-            self.tree_hover.set(None);
+            self.pointer.area.set(None);
         }
     }
 
@@ -512,27 +547,8 @@ impl App {
             }
             let driver = conn.map_or("SQL", |c| profile_driver(&c.profile));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                use settings::Performance;
-                if self.script_pending() { ui::busy(ui); }
-                let previous = self.performance;
-                ui.menu_button(theme::icon(Icon::Gauge, 14., p.muted), |ui| {
-                    ui.label("Desempenho");
-                    for (mode, name) in [
-                        (Performance::Automatic, "Automático"),
-                        (Performance::High, "Alto desempenho"),
-                        (Performance::Legacy, "Hardware legado"),
-                    ] {
-                        if ui.selectable_value(&mut self.performance, mode, name).clicked() {
-                            ui.close();
-                        }
-                    }
-                    ui.separator();
-                    ui.set_max_width(240.);
-                    ui.label("O modo legado reduz animações. A troca do renderizador vale na próxima abertura.");
-                }).response.on_hover_text("Desempenho");
-                if previous != self.performance {
-                    theme::performance(ui.ctx(), self.performance.legacy());
-                    self.persist();
+                if self.script_pending() {
+                    ui::busy(ui);
                 }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 if let Some(updater) = &mut self.updater {
@@ -834,6 +850,8 @@ impl App {
                                 return;
                             }
                             let top = ui.next_widget_position().y;
+                            conn.tree
+                                .set_pointer_moving(self.pointer.moving_in_tree.get());
                             if let Some(action) =
                                 conn.tree
                                     .show(ui, &live.info.database, &live.catalog, &self.filter)
@@ -845,8 +863,8 @@ impl App {
                                     top..=ui.next_widget_position().y,
                                 )
                                 .intersect(ui.clip_rect());
-                                self.tree_hover.set(Some(
-                                    TreeHover { row, area }.in_pixels(ui.pixels_per_point()),
+                                self.pointer.area.set(Some(
+                                    PassiveArea::Tree(area).in_pixels(ui.pixels_per_point()),
                                 ));
                             }
                         });

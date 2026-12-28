@@ -76,15 +76,6 @@ pub fn bold(size: f32) -> FontId {
 
 const SCRIPT_FONT: &str = "JetBrains Mono NL";
 
-pub fn performance(ctx: &egui::Context, legacy: bool) {
-    for theme in [egui::Theme::Dark, egui::Theme::Light] {
-        ctx.style_mut_of(theme, |style| {
-            style.animation_time = if legacy { 0. } else { 0.2 };
-            style.visuals.text_cursor.blink = !legacy;
-        });
-    }
-}
-
 pub fn script_font() -> FontId {
     FontId::new(13.0, FontFamily::Name(SCRIPT_FONT.into()))
 }
@@ -143,6 +134,18 @@ pub fn install(ctx: &egui::Context) {
         let p = Palette::new(theme == egui::Theme::Dark);
         ctx.style_mut_of(theme, |s| {
             use egui::{Stroke, TextStyle, vec2};
+            s.animation_time = 0.;
+            s.scroll_animation = egui::style::ScrollAnimation::none();
+            s.interaction.tooltip_grace_time = 0.;
+            s.visuals.text_cursor.blink = false;
+            s.visuals.text_cursor.preview = false;
+            s.spacing.scroll = egui::style::ScrollStyle::solid();
+            s.spacing.scroll.bar_width = 8.;
+            s.spacing.scroll.bar_inner_margin = 2.;
+            s.spacing.scroll.foreground_color = true;
+            s.spacing.scroll.fade.strength = 0.;
+            s.spacing.scroll.kinetic.decay_time = 0.;
+            s.spacing.scroll.kinetic.rubber_band = false;
             s.text_styles
                 .insert(TextStyle::Body, FontId::proportional(13.));
             s.text_styles

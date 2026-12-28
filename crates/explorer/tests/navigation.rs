@@ -153,7 +153,8 @@ fn hover_batches_rows_and_keeps_clipped_names_readable() {
     let long = "pedidos_com_um_nome_extremamente_longo_que_nao_cabe";
     catalog.schemas[0].objects[0].name = long.into();
     let mut tree = Tree::default();
-    let mut render = |time, events| {
+    let mut render = |time, events, moving| {
+        tree.set_pointer_moving(moving);
         ctx.run_ui(
             RawInput {
                 time: Some(time),
@@ -167,7 +168,7 @@ fn hover_batches_rows_and_keeps_clipped_names_readable() {
             },
         )
     };
-    let mut initial = render(0., vec![]);
+    let mut initial = render(0., vec![], false);
     let find = |name: &str| {
         initial
             .shapes
@@ -196,17 +197,33 @@ fn hover_batches_rows_and_keeps_clipped_names_readable() {
 
     for i in 0..5 {
         let pointer = pos + vec2(20. + i as f32 * 3., 6.);
-        render(0.01 * (i + 1) as f64, vec![Event::PointerMoved(pointer)])
-            .drop_without_applying_deltas();
+        render(
+            0.01 * (i + 1) as f64,
+            vec![Event::PointerMoved(pointer)],
+            false,
+        )
+        .drop_without_applying_deltas();
     }
     // After egui's input passes, the tooltip timer should let the UI sleep.
-    render(0.06, vec![]).drop_without_applying_deltas();
-    let waiting = render(0.07, vec![]);
+    render(0.06, vec![], false).drop_without_applying_deltas();
+    let waiting = render(0.07, vec![], false);
     let delay = waiting.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
     assert!(!delay.is_zero() && delay.as_secs_f64() <= 0.5, "{delay:?}");
     waiting.drop_without_applying_deltas();
-    render(0.65, vec![]).drop_without_applying_deltas();
-    let hovered = render(0.66, vec![]);
+    // Native motion may continue without a new position reaching egui.
+    render(0.65, vec![], true).drop_without_applying_deltas();
+    let moving = render(0.66, vec![], true);
+    let hover = theme::Palette::new(ctx.global_style().visuals.dark_mode).hover;
+    assert!(!moving.shapes.iter().any(|shape| match &shape.shape {
+        egui::Shape::Text(t) =>
+            t.galley.text().contains("F4 para propriedades")
+                || t.galley.text().contains(&format!("{long}  16 MB")),
+        egui::Shape::Rect(r) => r.fill == hover,
+        _ => false,
+    }));
+    moving.drop_without_applying_deltas();
+    render(0.7, vec![], false).drop_without_applying_deltas();
+    let hovered = render(0.71, vec![], false);
     for expected in [
         &format!("{long}  16 MB")[..],
         "Duplo clique para abrir o objeto  ·  F4 para propriedades",
@@ -392,6 +409,50 @@ fn virtual_scroll_keeps_height_identity_and_keyboard_focus() {
     tree.invalidate_catalog();
     let refreshed = frame(&ctx, &mut tree, &catalog, 5., 0., "", vec![]);
     assert!(refreshed.has("pedidos_10000") && refreshed.has("código"));
+}
+
+#[test]
+fn mixed_groups_preserve_positions_after_expansion_collapse_and_filter() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut catalog = catalog(7);
+    for i in [2, 4] {
+        catalog.schemas[0].objects[i].kind = ObjectKind::View;
+    }
+    let mut tree = Tree::default();
+    let mut now = 0.;
+    let mut draw = |events, filter: &str| {
+        now += 1.;
+        frame(&ctx, &mut tree, &catalog, now, 0., filter, events)
+    };
+    let mut screen = draw(vec![], "");
+    assert!(!screen.has("pedidos_00003"));
+    for (label, show_column) in [
+        ("pedidos_00004", true),
+        ("pedidos_00004", false),
+        ("Views", false),
+        ("pedidos_00005", true),
+    ] {
+        draw(screen.click(label, PointerButton::Primary), "");
+        screen = draw(vec![], "");
+        assert_eq!(screen.has("código"), show_column);
+    }
+    let order: Vec<_> = screen
+        .text
+        .iter()
+        .filter_map(|(s, _)| s.strip_prefix("pedidos_"))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "00001", "00002", "00004", "00006", "00007", "00003", "00005"
+        ]
+    );
+    draw(vec![], "00004");
+    let filtered = draw(vec![], "00004");
+    assert!(filtered.has("pedidos_00004") && !filtered.has("código"));
+    let cleared = draw(vec![], "");
+    assert!(cleared.has("pedidos_00005") && cleared.has("código"));
 }
 
 #[test]

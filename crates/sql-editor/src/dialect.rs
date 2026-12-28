@@ -62,13 +62,39 @@ pub fn keywords(engine: Engine) -> &'static [&'static str] {
     }
 }
 
+/// Filter by length and final letter before copying and comparing a name
+/// against the keyword list. This matters on broad catalog completions.
+const fn endings(words: &[&str]) -> [u128; 32] {
+    let mut masks = [0; 32];
+    let mut i = 0;
+    while i < words.len() {
+        let bytes = words[i].as_bytes();
+        masks[bytes.len() - 1] |= 1 << bytes[bytes.len() - 1];
+        i += 1;
+    }
+    masks
+}
+
 pub fn keyword(engine: Engine, raw: &str) -> bool {
+    const PG: [u128; 32] = endings(crate::KEYWORDS);
+    const ORACLE: [u128; 32] = endings(ORACLE_KEYWORDS);
+    let masks = match engine {
+        Engine::PostgreSql => &PG,
+        Engine::Oracle => &ORACLE,
+    };
+    let Some(last) = raw.as_bytes().last() else {
+        return false;
+    };
+    if raw.len() > masks.len()
+        || !last.is_ascii()
+        || masks[raw.len() - 1] & (1 << last.to_ascii_uppercase()) == 0
+    {
+        return false;
+    }
     // All keywords are short ASCII words. Avoid allocating one uppercase
     // String for each candidate table in a broad completion request.
     let mut bytes = [0u8; 32];
-    let Some(buf) = bytes.get_mut(..raw.len()) else {
-        return false;
-    };
+    let buf = &mut bytes[..raw.len()];
     buf.copy_from_slice(raw.as_bytes());
     buf.make_ascii_uppercase();
     keywords(engine)
@@ -91,6 +117,19 @@ fn oracle_lists_are_sorted() {
         assert!(list.windows(2).all(|pair| pair[0] < pair[1]));
     }
     for engine in [Engine::PostgreSql, Engine::Oracle] {
-        assert!(keywords(engine).iter().all(|word| keyword(engine, word)));
+        for &word in keywords(engine) {
+            assert!(keyword(engine, word));
+            assert!(keyword(engine, &word.to_ascii_lowercase()));
+        }
+        for name in [
+            "",
+            "tabela_5",
+            "órgão",
+            "SELECT1",
+            "tiny🐻",
+            &"x".repeat(33),
+        ] {
+            assert!(!keyword(engine, name));
+        }
     }
 }

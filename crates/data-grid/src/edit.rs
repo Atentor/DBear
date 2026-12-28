@@ -85,8 +85,7 @@ impl DataGrid {
         // Saved deletes and discarded inserts can invalidate physical indices
         // while a new filter is still being computed.
         if set.rows.len() < self.row_count {
-            self.order.clear();
-            self.order.extend(0..set.rows.len());
+            self.order = RowOrder::Natural(set.rows.len());
         }
         self.row_count = set.rows.len();
         self.reorder(set);
@@ -157,7 +156,7 @@ impl DataGrid {
 
     pub(super) fn cell(&self) -> Option<(usize, usize)> {
         let (r, c) = self.selected?;
-        Some((*self.order.get(r)?, c))
+        (r < self.order.len()).then(|| (self.order.row(r), c))
     }
 
     fn handle(
@@ -187,7 +186,7 @@ impl DataGrid {
             if duplicate {
                 cell.ok_or("Selecione as linhas que deseja duplicar.")?;
                 for &index in &self.selection.rows {
-                    self.changes.add(set, target, Some(self.order[index]));
+                    self.changes.add(set, target, Some(self.order.row(index)));
                 }
             } else {
                 self.changes.add(set, target, None);
@@ -212,7 +211,7 @@ impl DataGrid {
             if s.axis == Axis::Column {
                 return Err("Para excluir registros, selecione as linhas pelo número.".into());
             }
-            let mut selected: Vec<_> = s.rows.iter().map(|&i| self.order[i]).collect();
+            let mut selected: Vec<_> = s.rows.iter().map(|&i| self.order.row(i)).collect();
             selected.sort_unstable();
             for row in selected.into_iter().rev() {
                 self.changes.toggle_delete(set, row);
@@ -226,7 +225,7 @@ impl DataGrid {
         match intent {
             Intent::Toggle => {
                 for &i in &s.rows {
-                    let row = self.order[i];
+                    let row = self.order.row(i);
                     for &col in &s.cols {
                         if self.in_range(i, col)
                             && !target.columns[col].generated
@@ -255,7 +254,7 @@ impl DataGrid {
                     && s.rows.iter().any(|&i| {
                         s.cols
                             .iter()
-                            .any(|&j| self.in_range(i, j) && !valid(self.order[i], j))
+                            .any(|&j| self.in_range(i, j) && !valid(self.order.row(i), j))
                     })
                 {
                     return Err(
@@ -280,7 +279,7 @@ impl DataGrid {
             Intent::Reset | Intent::Null => {
                 let mut applied = false;
                 for &i in &s.rows {
-                    let row = self.order[i];
+                    let row = self.order.row(i);
                     for &col in &s.cols {
                         if !self.in_range(i, col) {
                             continue;
@@ -322,7 +321,7 @@ impl DataGrid {
                     for &i in &s.rows {
                         if s.cols
                             .iter()
-                            .any(|&j| self.in_range(i, j) && !valid(self.order[i], j))
+                            .any(|&j| self.in_range(i, j) && !valid(self.order.row(i), j))
                         {
                             return Err("A seleção contém uma célula protegida.".into());
                         }
@@ -331,7 +330,8 @@ impl DataGrid {
                         for (x, &j) in s.cols.iter().enumerate() {
                             if self.in_range(i, j) {
                                 let value = if scalar { &values[0][0] } else { &values[y][x] };
-                                self.changes.put(set, self.order[i], j, Some(value.clone()));
+                                self.changes
+                                    .put(set, self.order.row(i), j, Some(value.clone()));
                             }
                         }
                     }
@@ -340,9 +340,10 @@ impl DataGrid {
                 let (top, left) = self.selected.unwrap();
                 // Validate the whole rectangle before changing even one cell.
                 for (dy, line) in values.iter().enumerate() {
-                    let Some(&row) = self.order.get(top + dy) else {
+                    if top + dy >= self.order.len() {
                         return Err("A colagem ultrapassa as linhas carregadas.".into());
-                    };
+                    }
+                    let row = self.order.row(top + dy);
                     if left + line.len() > target.columns.len()
                         || (left..left + line.len()).any(|col| !valid(row, col))
                     {
@@ -354,7 +355,7 @@ impl DataGrid {
                 for (dy, line) in values.into_iter().enumerate() {
                     for (dx, value) in line.into_iter().enumerate() {
                         self.changes
-                            .put(set, self.order[top + dy], left + dx, Some(value));
+                            .put(set, self.order.row(top + dy), left + dx, Some(value));
                     }
                 }
             }
@@ -483,7 +484,7 @@ impl DataGrid {
                         for &j in &self.selection.cols {
                             if self.in_range(i, j) {
                                 self.changes
-                                    .put(set, self.order[i], j, Some(e.text.clone()));
+                                    .put(set, self.order.row(i), j, Some(e.text.clone()));
                             }
                         }
                     }
@@ -622,6 +623,35 @@ mod tests {
         (grid, set, target)
     }
     #[test]
+    fn edits_keep_original_values_for_conflict_checks_and_deletion() {
+        let (mut grid, mut set, target) = sample();
+        let before = set.rows[1].clone();
+        grid.changes.put(&mut set, 1, 2, Some("t".into()));
+        grid.changes.put(&mut set, 1, 1, Some("primeiro".into()));
+        grid.changes.put(&mut set, 1, 1, Some("segundo".into()));
+        let batch = grid.batch(&set, &target).unwrap();
+        let GridChange::Update { original, values } = &batch.changes[0] else {
+            panic!("expected updated row");
+        };
+        assert_eq!(*original, before);
+        assert_eq!(
+            *values,
+            [(1, Some("segundo".into())), (2, Some("t".into()))]
+        );
+        grid.changes.toggle_delete(&mut set, 1);
+        let batch = grid.batch(&set, &target).unwrap();
+        assert!(
+            matches!(&batch.changes[..], [GridChange::Delete { original }] if *original == before)
+        );
+        grid.changes.toggle_delete(&mut set, 1);
+        grid.changes.reset_cell(&mut set, 1, 1);
+        assert!(grid.dirty());
+        grid.changes.put(&mut set, 1, 2, Some("f".into()));
+        assert!(!grid.dirty());
+        assert_eq!(set.rows[1], before);
+    }
+
+    #[test]
     fn appending_preserves_edits_widths_and_the_local_view() {
         let (mut g, mut set, t) = sample();
         g.widths[0] = 175.;
@@ -631,7 +661,7 @@ mod tests {
         g.append(&mut set, vec![vec![Some("3".into()), None, None]]);
         assert!(!g.prepare(&set));
         assert_eq!(g.widths[0], 175.);
-        assert_eq!(g.order, [0, 1, 2]);
+        assert_eq!(g.order.to_vec(), [0, 1, 2]);
         g.select((2, 1), true);
         assert_eq!(g.selection.count, 3);
         g.search = "ana".into();
@@ -640,7 +670,7 @@ mod tests {
             &mut set,
             vec![vec![Some("0".into()), Some("Ana".into()), None]],
         );
-        assert_eq!(g.order, [3, 0]);
+        assert_eq!(g.order.to_vec(), [3, 0]);
         assert_eq!(g.batch(&set, &t).unwrap().changes.len(), 1);
         assert_eq!(set.rows[0][1].as_deref(), Some("Ana Maria"));
     }
@@ -662,7 +692,7 @@ mod tests {
             .drop_without_applying_deltas();
         grid.append(&mut set, vec![vec![Some("-1".into()), None, None]]);
         grid.prepare(&set);
-        assert_eq!(grid.order, [3, 2, 1, 0]);
+        assert_eq!(grid.order.to_vec(), [3, 2, 1, 0]);
         assert_eq!(grid.selected_row(), Some(0));
         assert_eq!(grid.selected, Some((3, 1)));
         assert!(!grid.dirty());
@@ -679,7 +709,7 @@ mod tests {
             &mut set,
             vec![vec![Some("3".into()), Some("Amy".into()), None]],
         );
-        assert_eq!(grid.order, [1, 2, 0]);
+        assert_eq!(grid.order.to_vec(), [1, 2, 0]);
         assert_eq!(grid.batch(&set, &target).unwrap().changes.len(), 1);
     }
 
@@ -758,7 +788,7 @@ mod tests {
         assert_eq!(set.rows[0][1].as_deref(), Some("Nome B"));
         grid.search = "Nome A".into();
         grid.reorder(&set);
-        assert_eq!(grid.order, [1]);
+        assert_eq!(grid.order.to_vec(), [1]);
         grid.select((0, 1), false);
         grid.handle(&mut set, Some(&t), Intent::Delete).unwrap();
         let batch = grid.batch(&set, &t).unwrap();

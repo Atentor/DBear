@@ -17,6 +17,7 @@ mod search;
 mod sql;
 mod syntax;
 mod tools;
+mod undo;
 
 pub use metadata::CatalogRequest;
 pub use navigation::ObjectLink;
@@ -33,23 +34,9 @@ use egui::{
 use layout::Document;
 use std::sync::atomic::{AtomicU64, Ordering};
 use theme::Palette;
+use undo::UndoOwner;
 
 const PADDING: i8 = 9;
-
-/// egui keeps persisted TextEditState entries after a widget disappears.
-/// State clones share the undo stack, which can retain many full scripts.
-/// Clear just this editor's stack when the tab is dropped, without taking
-/// a Context lock or touching any other editor.
-#[derive(Default)]
-struct UndoOwner(Option<egui::text_edit::TextEditState>);
-
-impl Drop for UndoOwner {
-    fn drop(&mut self) {
-        if let Some(state) = &mut self.0 {
-            state.clear_undoer();
-        }
-    }
-}
 
 pub struct SqlEditor {
     pub text: String,
@@ -68,6 +55,7 @@ pub struct SqlEditor {
     demand: metadata::Demand,
     complete_after: Option<f64>,
     reveal_cursor: bool,
+    passive_text_rect: Option<egui::Rect>,
 }
 
 impl Default for SqlEditor {
@@ -97,6 +85,7 @@ impl SqlEditor {
             demand: Default::default(),
             complete_after: None,
             reveal_cursor: false,
+            passive_text_rect: None,
         }
     }
 
@@ -157,7 +146,33 @@ impl SqlEditor {
 
     pub fn request_focus(&mut self) {
         self.dismiss_completion();
+        self.passive_text_rect = None;
         self.focus = true;
+    }
+
+    /// Logical screen coordinates of the visible text body when pointer
+    /// movement alone cannot change the UI. Recomputed on every display.
+    pub fn passive_text_rect(&self) -> Option<egui::Rect> {
+        self.passive_text_rect
+    }
+
+    /// Keep the native editing state, selection and scroll position. Small
+    /// tabs retain their layouts so switching between them remains cheap.
+    pub fn release_inactive_view(&mut self) {
+        self.passive_text_rect = None;
+        self.dismiss_completion();
+        if let Some(doc) = &mut self.highlighted
+            && (self.text.len() >= 128 * 1024 || doc.count() >= 2048)
+        {
+            self.brackets = Default::default();
+            if self.tools.needs_text_snapshot() {
+                // Preserve scoped search when re-opening the tab. An external
+                // edit while inactive must still invalidate the old scope.
+                doc.release_rows();
+            } else {
+                self.highlighted = None;
+            }
+        }
     }
 
     pub fn dismiss_completion(&mut self) {
@@ -176,6 +191,8 @@ impl SqlEditor {
         ui: &mut Ui,
         catalog: Option<&'a Catalog>,
     ) -> Option<ObjectLink<'a>> {
+        self.passive_text_rect = None;
+        self.undo.prepare(ui.ctx(), self.id, &self.text);
         if let Some(catalog) = catalog {
             self.set_dialect(catalog.engine, catalog.oracle_legacy);
         }
@@ -276,10 +293,10 @@ impl SqlEditor {
                 out
             });
         let mut out = result.inner;
-        self.undo.0 = Some(out.state.clone());
         if out.response.changed() {
             self.text_changed();
         }
+        self.undo.remember(ui.ctx(), &mut out.state, &self.text);
         out.response.context_menu(|ui| self.tools_menu(ui));
         if std::mem::take(&mut self.focus) || (input.on_popup && out.response.lost_focus()) {
             out.response.request_focus();
@@ -310,11 +327,12 @@ impl SqlEditor {
                 &mut self.demand,
             )
         });
+        let doc = self.highlighted.as_ref().unwrap();
         if out.response.has_focus()
-            && let Some(range) = out.state.cursor.range(&out.galley)
+            && let Some(range) = out.state.cursor.char_range()
         {
             // Retain the selection while the user clicks the Run button.
-            self.selection = range;
+            self.selection = doc.clamp_range(range);
             self.restore_cursor = false;
         } else if self.restore_cursor && input.scroll {
             out.state.cursor.set_char_range(Some(self.selection));
@@ -324,14 +342,14 @@ impl SqlEditor {
             self.demand = Default::default();
             self.tools.cursor_moved(self.selection);
         }
-        let caret = out.galley.layout_from_cursor(self.selection.primary);
+        let caret = doc.layout_cursor(self.selection.primary);
         self.position = (caret.row + 1, caret.column.0 + 1);
         let divider = Stroke::new(1.0, palette.line);
         painter.line_segment([body.left_top(), body.left_bottom()], divider);
         let blurred = (!out.response.has_focus() && !self.selection.is_empty()).then(|| {
             self.selection
                 .sorted_cursors()
-                .map(|c| out.galley.layout_from_cursor(c))
+                .map(|c| doc.layout_cursor(c))
         });
         let rows = &out.galley.rows;
         let y = out.galley_pos.y;
@@ -381,7 +399,31 @@ impl SqlEditor {
                 },
             );
         }
+        let mut text_rect = out
+            .text_clip_rect
+            .intersect(out.response.interact_rect)
+            .intersect(result.inner_rect)
+            .intersect(ui.clip_rect());
+        let scroll = &ui.spacing().scroll;
+        // Floating bars can overlay the inner rect even while faded out.
+        let reserve = scroll.bar_width + scroll.bar_inner_margin + scroll.bar_outer_margin;
+        text_rect.max.x = text_rect.max.x.min(result.inner_rect.right() - reserve);
+        text_rect.max.y = text_rect.max.y.min(result.inner_rect.bottom() - reserve);
+        let passive = out.response.hovered()
+            && !ui.visuals().text_cursor.preview
+            && ui.input(|i| {
+                i.modifiers.is_none()
+                    && !i.pointer.any_down()
+                    && i.pointer.hover_pos().is_some_and(|p| text_rect.contains(p))
+            });
         self.show_completion(ui, out, input, previous, catalog);
+        if passive
+            && self.completion.is_none()
+            && self.complete_after.is_none()
+            && ui.output(|o| o.cursor_icon == egui::CursorIcon::Text)
+        {
+            self.passive_text_rect = Some(text_rect);
+        }
         link
     }
 }
@@ -420,6 +462,91 @@ fn test_context() -> egui::Context {
 mod tests {
     use super::*;
     use egui::{Event, Key, Modifiers, RawInput, Rect};
+
+    #[test]
+    fn passive_pointer_area_excludes_gutter_controls_scrollbars_and_popup() {
+        let ctx = test_context();
+        let mut editor = SqlEditor::new("select 1;\n".repeat(120));
+        editor.request_focus();
+        let run = |editor: &mut SqlEditor, pos, modifiers, key| {
+            let mut events = vec![Event::PointerMoved(pos), Event::ModifiersChanged(modifiers)];
+            if let Some(key) = key {
+                events.push(Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                });
+            }
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(640., 260.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.show(ui),
+            )
+            .drop_without_applying_deltas();
+            editor.passive_text_rect()
+        };
+        let body = pos2(100., 120.);
+        run(&mut editor, body, Modifiers::NONE, None);
+        let rect = run(&mut editor, body, Modifiers::NONE, None).unwrap();
+        assert!(rect.contains(body));
+        for pos in [pos2(10., 60.), pos2(638., 80.), pos2(250., 258.)] {
+            assert!(!rect.contains(pos));
+            assert!(run(&mut editor, pos, Modifiers::NONE, None).is_none());
+        }
+        assert!(run(&mut editor, body, Modifiers::CTRL, None).is_none());
+        assert!(run(&mut editor, body, Modifiers::CTRL, Some(Key::Space)).is_none());
+        assert!(editor.completion.is_some());
+        editor.dismiss_completion();
+        editor.open_search();
+        run(&mut editor, body, Modifiers::NONE, None);
+        let search = run(&mut editor, body, Modifiers::NONE, None).unwrap();
+        assert!(search.top() > rect.top());
+        editor.release_inactive_view();
+        assert!(editor.passive_text_rect().is_none());
+        assert!(editor.highlighted.is_some());
+    }
+
+    #[test]
+    fn suspending_a_large_tab_releases_layout_and_keeps_paste_undo_redo() {
+        let ctx = test_context();
+        let mut editor = SqlEditor::new("select 1;");
+        editor.restore_selection([9; 2]);
+        editor.request_focus();
+        let frame = |editor: &mut SqlEditor, events| {
+            ctx.run_ui(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.show(ui),
+            )
+            .drop_without_applying_deltas();
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        frame(&mut editor, vec![]);
+        let pasted = "\r\nselect 'água';".repeat(8500);
+        frame(&mut editor, vec![Event::Paste(pasted.clone())]);
+        assert_eq!(editor.text, format!("select 1;{pasted}"));
+        editor.release_inactive_view();
+        assert!(editor.highlighted.is_none());
+        assert_eq!(editor.selection_indices(), [editor.text.chars().count(); 2]);
+        editor.request_focus();
+        frame(&mut editor, vec![key(Key::Z)]);
+        assert_eq!(editor.text, "select 1;");
+        frame(&mut editor, vec![key(Key::Y)]);
+        assert_eq!(editor.text, format!("select 1;{pasted}"));
+    }
 
     #[test]
     fn dropping_a_tab_releases_its_persisted_undo_stack() {

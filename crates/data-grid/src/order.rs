@@ -14,6 +14,51 @@ const DIRECT_ROWS: usize = 8192;
 const DIRECT_CELLS: usize = 32_768;
 const SCAN_SLICE: Duration = Duration::from_millis(2);
 
+/// SQL order needs only a count. Build physical indices for local filters and sorts.
+#[derive(Debug, PartialEq)]
+pub(super) enum RowOrder {
+    Natural(usize),
+    Indexed(Vec<usize>),
+}
+
+impl Default for RowOrder {
+    fn default() -> Self {
+        Self::Natural(0)
+    }
+}
+
+impl RowOrder {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Natural(n) => *n,
+            Self::Indexed(rows) => rows.len(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub(super) fn row(&self, index: usize) -> usize {
+        match self {
+            Self::Natural(n) => {
+                debug_assert!(index < *n);
+                index
+            }
+            Self::Indexed(rows) => rows[index],
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl ExactSizeIterator<Item = usize> + '_ {
+        (0..self.len()).map(|i| self.row(i))
+    }
+
+    #[cfg(test)]
+    pub(super) fn to_vec(&self) -> Vec<usize> {
+        self.iter().collect()
+    }
+}
+
 #[derive(Default)]
 struct Filter {
     needle: String,
@@ -89,7 +134,8 @@ fn sort<'a>(
             return true;
         }
     }
-    rows.sort_by(|&a, &b| compare(value(a), value(b), direction));
+    // Break ties in SQL order so that text sorting can run in place too.
+    rows.sort_unstable_by(|&a, &b| compare(value(a), value(b), direction).then_with(|| a.cmp(&b)));
     false
 }
 
@@ -222,8 +268,7 @@ impl DataGrid {
         let mut filter = Filter::new(&self.search);
         let n = set.rows.len();
         if self.sorting.is_none() && self.exact.is_none() && filter.needle.is_empty() {
-            self.order.clear();
-            self.order.extend(0..n);
+            self.order = RowOrder::Natural(n);
             return;
         }
         if n > DIRECT_ROWS
@@ -232,14 +277,18 @@ impl DataGrid {
             self.ordering = Some(Task::Scan(Scan::new(filter, None)));
             return;
         }
-        self.order.clear();
-        self.order
-            .extend((0..n).filter(|&r| filter.matches(&set.rows[r], &self.exact)));
+        let mut rows = match std::mem::take(&mut self.order) {
+            RowOrder::Indexed(rows) => rows,
+            RowOrder::Natural(_) => Vec::new(),
+        };
+        rows.clear();
+        rows.extend((0..n).filter(|&r| filter.matches(&set.rows[r], &self.exact)));
         if let Some((col, direction)) = self.sorting {
-            self.numeric_sort = sort(&mut self.order, direction, numeric_column(set, col), |i| {
+            self.numeric_sort = sort(&mut rows, direction, numeric_column(set, col), |i| {
                 set.rows[i][col].as_deref()
             });
         }
+        self.order = RowOrder::Indexed(rows);
     }
 
     pub(super) fn advance_order(&mut self, ctx: &Context, set: &ResultSet) {
@@ -250,7 +299,7 @@ impl DataGrid {
             Task::Sort(pending) => {
                 match pending.reply.try_recv() {
                     Ok((rows, numeric, through)) => {
-                        self.order = rows;
+                        self.order = RowOrder::Indexed(rows);
                         self.numeric_sort = numeric;
                         if through < set.rows.len() {
                             self.merge_page(set, through);
@@ -290,10 +339,12 @@ impl DataGrid {
             }
         }
         let Some((col, direction)) = self.sorting else {
-            if scan.append {
-                self.order.extend(scan.rows);
+            if scan.append
+                && let RowOrder::Indexed(rows) = &mut self.order
+            {
+                rows.extend(scan.rows);
             } else {
-                self.order = scan.rows;
+                self.order = RowOrder::Indexed(scan.rows);
             }
             return;
         };
@@ -342,10 +393,14 @@ impl DataGrid {
     /// Sort only the appended rows. Binary search the insertion points, then
     /// move contiguous runs backwards in-place. Existing rows win ties.
     pub(super) fn merge_page(&mut self, set: &ResultSet, start: usize) {
+        let RowOrder::Indexed(rows) = &mut self.order else {
+            self.reorder(set);
+            return;
+        };
         let incoming_rows = set.rows.len() - start;
         if self.view_dirty
             || incoming_rows > DIRECT_ROWS
-            || (self.sorting.is_some() && incoming_rows > 1024 && self.order.len() > DIRECT_ROWS)
+            || (self.sorting.is_some() && incoming_rows > 1024 && rows.len() > DIRECT_ROWS)
             || (!self.search.is_empty()
                 && incoming_rows.saturating_mul(set.columns.len()) > DIRECT_CELLS)
         {
@@ -363,7 +418,7 @@ impl DataGrid {
         let matches =
             (start..set.rows.len()).filter(|&r| filter.matches(&set.rows[r], &self.exact));
         let Some((col, direction)) = self.sorting else {
-            self.order.extend(matches);
+            rows.extend(matches);
             return;
         };
         let mut incoming: Vec<_> = matches.collect();
@@ -373,8 +428,8 @@ impl DataGrid {
             self.reorder(set);
             return;
         }
-        let mut end = self.order.len();
-        self.order.resize(end + incoming.len(), 0);
+        let mut end = rows.len();
+        rows.resize(end + incoming.len(), 0);
         let mut insert_before = Vec::new();
         for (i, row) in incoming.into_iter().enumerate().rev() {
             let key = value(row);
@@ -383,7 +438,7 @@ impl DataGrid {
             } else {
                 None
             };
-            let at = self.order[..end].partition_point(|&old| {
+            let at = rows[..end].partition_point(|&old| {
                 let ordering = if self.numeric_sort {
                     let n = value(old).and_then(numeric::parse);
                     compare(n.as_ref(), number.as_ref(), direction)
@@ -392,8 +447,8 @@ impl DataGrid {
                 };
                 !ordering.is_gt()
             });
-            self.order.copy_within(at..end, at + i + 1);
-            self.order[at + i] = row;
+            rows.copy_within(at..end, at + i + 1);
+            rows[at + i] = row;
             if self.selection.anchored() {
                 insert_before.push(at);
             }
