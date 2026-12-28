@@ -73,6 +73,7 @@ pub struct Live {
     pub session: Session,
     pub info: ServerInfo,
     pub catalog: Catalog,
+    oracle_context: Option<Result<database::OracleContext, String>>,
     reader: catalog_reader::Reader,
     pub loading: bool,
     pub activity: Activity,
@@ -86,6 +87,7 @@ impl Live {
             editor_used: false,
             session_password: session.manual_password.take(),
             reader: Default::default(),
+            oracle_context: None,
             catalog: Catalog {
                 partial: Some(Default::default()),
                 engine: session.engine,
@@ -103,7 +105,9 @@ impl Live {
 
     pub fn busy(&self) -> bool {
         self.running.is_some()
-            || self.loading && !self.reader.active()
+            || self.loading
+                && self.session.engine == database::Engine::PostgreSql
+                && !self.reader.active()
             || self.activity.pending.is_some()
             || self.designing.is_some()
     }
@@ -122,8 +126,12 @@ impl Live {
     }
 
     pub fn refresh(&mut self) -> Result<(), String> {
-        // Explicit DDL completion must see the editor's own transaction,
-        // temporary state, SET ROLE, search_path and ALTER SESSION changes.
+        if self.session.engine == database::Engine::Oracle {
+            self.queue_oracle_refresh(true);
+            return Ok(());
+        }
+        // PostgreSQL DDL may be uncommitted or depend on local temporary
+        // objects, SET ROLE or search_path on the editor connection.
         self.session.send(Command::LoadCatalog)?;
         self.reader = Default::default();
         self.loading = true;
@@ -133,6 +141,9 @@ impl Live {
 
 impl Connection {
     pub(crate) fn disconnect(&mut self, tabs: &mut [Tab]) {
+        if let Some(live) = &mut self.live {
+            live.fail_refreshing_design(tabs, "Conexão encerrada.");
+        }
         self.live = None;
         self.tree.invalidate_catalog();
         self.open = false;
@@ -280,6 +291,10 @@ impl Tab {
             || self.fetch.is_some()
             || self.object.as_ref().is_some_and(|o| o.fetching)
             || matches!(self.output, Output::Waiting { .. } | Output::Running(_))
+    }
+
+    pub(crate) fn occupies_editor(&self) -> bool {
+        self.running() && !self.design.as_ref().is_some_and(|form| form.refreshing())
     }
 }
 
@@ -1007,7 +1022,7 @@ impl App {
         if self
             .tabs
             .iter()
-            .any(|t| t.connection == Some(id) && t.running())
+            .any(|t| t.connection == Some(id) && t.occupies_editor())
         {
             self.notice = Some("Aguarde a consulta em andamento nesta conexão.".into());
             return;
@@ -1127,6 +1142,18 @@ impl App {
         }
     }
     pub fn refresh(&mut self, id: Id) {
+        if let Some(live) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.id == id)
+            .and_then(|c| c.live.as_mut())
+            && live.session.engine == database::Engine::Oracle
+        {
+            live.queue_oracle_refresh(false);
+            self.notice = None;
+            self.ctx.request_repaint();
+            return;
+        }
         // Before the first editor command there can be no local SET/ROLE or
         // temporary DDL to reconcile. Refresh only expanded branches on F5.
         if let Some(conn) = self.connections.iter_mut().find(|c| c.id == id)
@@ -1304,6 +1331,18 @@ impl App {
                 {
                     continue;
                 }
+                let change = live.session.take_catalog_change();
+                let mut invalidate = change.ddl;
+                if let Some(context) = change.context
+                    && live.oracle_context.as_ref() != Some(&context)
+                {
+                    live.oracle_context = Some(context);
+                    live.reader.reset_session();
+                    invalidate = true;
+                }
+                if invalidate && !matches!(event, Event::Disconnected(_)) {
+                    live.queue_oracle_refresh(true);
+                }
                 if let Some(request) = live.activity.pending.take() {
                     if let Err(error) = live.transaction_response(request, &event) {
                         if request != TxRequest::Inspect {
@@ -1421,6 +1460,7 @@ impl App {
                                 Output::Finished(result)
                             };
                             if tab.refresh_after_success
+                                && !invalidate
                                 && let Err(error) = live.refresh()
                             {
                                 self.notice = Some(error);
@@ -1581,6 +1621,15 @@ impl App {
             }
             let id = tab.id;
             let conn = self.connection(tab.connection);
+            // Rebind unsent inspector SQL against the new object identity.
+            // User SQL remains independent of the auxiliary reader.
+            if tab.object.is_some()
+                && conn
+                    .and_then(|c| c.live.as_ref())
+                    .is_some_and(Live::reconciling_oracle)
+            {
+                continue;
+            }
             if conn
                 .is_some_and(|c| c.connecting.is_some() || c.live.as_ref().is_some_and(Live::busy))
             {

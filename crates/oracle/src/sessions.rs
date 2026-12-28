@@ -1,8 +1,6 @@
 //! Instance-local monitoring. Never run another session's SQL to display a plan.
 use crate::dictionary::Row;
-use database::{
-    Catalog, Command, Event, OracleSession, SessionAction, SessionActivity, SessionTarget,
-};
+use database::{Command, Event, OracleSession, SessionAction, SessionActivity, SessionTarget};
 use oracledb::Connection;
 
 pub(crate) const STALE: &str =
@@ -63,25 +61,6 @@ fn list(conn: &Connection) -> Result<Vec<SessionActivity>, String> {
         .map_err(crate::Failure::from)
         .and_then(|rows| rows.map(|r| activity(Row::Native(r?), false)).collect())
         .map_err(|e| format!("Não foi possível consultar V$SESSION e V$SQL nesta instância. {e}"))
-}
-
-// Catalog access must continue to work for logins without monitoring privileges.
-pub(super) fn sections(conn: &Connection, catalog: &mut Catalog) {
-    for (name, condition) in [
-        ("Sessões", "1=1"),
-        ("Bloqueios", "blocking_session IS NOT NULL"),
-    ] {
-        let sql = format!("SELECT sid || ' · ' || username || ' · ' || status FROM sys.v_$session
-            WHERE type = 'USER' AND username IS NOT NULL AND con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))
-              AND {condition} ORDER BY sid FETCH FIRST 500 ROWS ONLY");
-        if let Ok(rows) = conn.query(&sql, &[])
-            && let Ok(names) = rows
-                .map(|r| r?.get::<String>(0))
-                .collect::<Result<Vec<_>, _>>()
-        {
-            catalog.sections.insert(name.into(), names);
-        }
-    }
 }
 
 pub(crate) fn control_sql(

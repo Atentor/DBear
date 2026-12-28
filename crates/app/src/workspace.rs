@@ -369,7 +369,7 @@ impl App {
         let busy = self
             .tabs
             .iter()
-            .any(|t| t.connection == conn && t.running());
+            .any(|t| t.connection == conn && t.occupies_editor());
         let can_run =
             profile.is_some_and(|c| c.live.is_some() || c.profile.credential_id.is_some());
         let mut target = conn;

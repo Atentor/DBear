@@ -67,8 +67,7 @@ impl Search {
             self.requested.clear();
             self.requested.push_str(filter);
             if filter.is_empty() {
-                self.deadline = None;
-                let changed = !self.active.is_empty();
+                let changed = self.deadline.take().is_some() || !self.active.is_empty();
                 self.active.clear();
                 return changed;
             }
@@ -95,7 +94,7 @@ fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn group(kind: ObjectKind) -> (&'static str, Icon) {
+pub fn group(kind: ObjectKind) -> (&'static str, Icon) {
     match kind {
         ObjectKind::Table => ("Tabelas", Icon::Table2),
         ObjectKind::View => ("Views", Icon::Eye),
@@ -293,6 +292,11 @@ impl Tree {
     /// open branches. A context menu takes precedence over restored branches.
     pub fn request(&self) -> Option<&CatalogScope> {
         self.menu_request.as_ref().or_else(|| {
+            // The user is still typing. Do not queue a dictionary scan for
+            // the previous text or expand its pending matching rows.
+            if self.dialect.engine == Engine::Oracle && self.search.deadline.is_some() {
+                return None;
+            }
             self.projection
                 .as_ref()?
                 .request

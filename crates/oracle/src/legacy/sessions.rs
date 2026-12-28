@@ -3,7 +3,7 @@ use crate::{
     dictionary::{Dictionary, Row},
     sessions::{LIST, STALE, activity, control_sql},
 };
-use database::{Catalog, Command, Event, SessionAction, SessionActivity};
+use database::{Command, Event, SessionAction, SessionActivity};
 use oracle::Connection;
 
 fn list_sql(major: i32, minor: i32) -> String {
@@ -44,26 +44,6 @@ fn container_predicate(major: i32) -> &'static str {
         "AND con_id = TO_NUMBER(SYS_CONTEXT('USERENV','CON_ID'))"
     } else {
         ""
-    }
-}
-
-pub(super) fn sections(conn: &Connection, cat: &mut Catalog) {
-    let container = container_predicate((cat.server_version_num / 10000) as i32);
-    for (name, condition) in [
-        ("Sessões", "1=1"),
-        ("Bloqueios", "blocking_session IS NOT NULL"),
-    ] {
-        let sql = format!(
-            "SELECT label FROM (SELECT sid || ' · ' || username || ' · ' || status AS label FROM sys.v_$session
-            WHERE type='USER' AND username IS NOT NULL {container} AND {condition} ORDER BY sid) WHERE ROWNUM <= 500"
-        );
-        if let Ok(rows) = conn.query(&sql, &[])
-            && let Ok(labels) = rows
-                .map(|r| r?.get::<_, String>(0))
-                .collect::<oracle::Result<Vec<_>>>()
-        {
-            cat.sections.insert(name.into(), labels);
-        }
     }
 }
 

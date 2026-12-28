@@ -4,6 +4,7 @@
 param(
     [switch]$Desktop,
     [switch]$ReleaseChecks,
+    [switch]$CatalogScale,
     [switch]$Tcps,
     [switch]$Xe,
     [string]$LegacyClient,
@@ -103,11 +104,12 @@ exit
         Invoke-DbearCargo test --locked -p dbear --bin DBear oracle_debugger_desktop_roundtrip '--' --ignored
     }
     Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --include-ignored 'designer::oracle::' 'model::provider_tests::' --test-threads=1
+    Invoke-DbearCargo test --locked -p dbear --bin DBear oracle_reader_roundtrip '--' --ignored --test-threads=1 --show-output
     if ($ReleaseChecks) {
         # Reuse the loopback-only test cluster. These tests are opt-in locally.
         Invoke-DbearCargo test --locked -p restgo-postgres --test native --test grid --test sessions '--' --ignored --test-threads=1
         Invoke-DbearCargo test --locked -p explorer '--' --ignored --test-threads=1
-        Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --ignored 'designer::' 'model::csv_export::' 'model::catalog_reader::' --skip 'designer::oracle::' --test-threads=1
+        Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --ignored 'designer::' 'model::csv_export::' 'model::catalog_reader::' --skip 'designer::oracle::' --skip oracle_reader_roundtrip --test-threads=1
     }
     if ($Desktop) {
         $env:DBEAR_TEST_ORACLE = '1'
@@ -116,6 +118,36 @@ exit
         $env:DBADMIN_SMALL = '1'
         if ($LegacyClient) { $env:ORACLE_SID = '1' }
         Invoke-DbearCargo run --release --locked --example smoke
+    }
+    if ($CatalogScale) {
+        # Keep the volume fixture out of the other tests. The container and
+        # all DDL committed by Oracle are discarded in the finally block.
+        $schema = if ($LegacyClient) { '' } else { "alter session set container=$env:ORACLE_SERVICE;" }
+        $sql = @"
+whenever sqlerror exit failure
+$schema
+alter user DBEAR quota 600m on users;
+connect DBEAR_PUMP/"$env:APP_USER_PASSWORD"@//localhost:1521/$env:ORACLE_SERVICE
+create table DBEAR_SCALE_PAIR (a number, b number, val number, primary key (a,b));
+comment on column DBEAR_SCALE_PAIR.val is 'shared';
+grant select on DBEAR_SCALE_PAIR to DBEAR;
+connect DBEAR/"$env:APP_USER_PASSWORD"@//localhost:1521/$env:ORACLE_SERVICE
+begin
+    for n in 1..2000 loop
+        execute immediate 'create table DBEAR_SCALE_T' || n ||
+            ' (id number primary key, label varchar2(80 char), amount number(10,2) default 12, updated_at date)';
+        execute immediate 'create procedure DBEAR_SCALE_P' || n || ' is begin null; end;';
+        execute immediate 'create trigger DBEAR_SCALE_R' || n ||
+            ' before insert on DBEAR_SCALE_T' || n ||
+            ' for each row begin :new.updated_at := sysdate; end;';
+    end loop;
+end;
+/
+exit
+"@
+        $sql | docker exec -i $ora sqlplus -s / as sysdba | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Could not prepare the catalog scale fixture.' }
+        Invoke-DbearCargo test --locked -p dbear-oracle --test catalog_scale '--' --ignored --test-threads=1 --show-output
     }
 } finally {
     Pop-Location

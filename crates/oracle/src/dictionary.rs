@@ -1,7 +1,7 @@
 //! Dictionary queries use the same strongly typed row decoding for both transports.
 //! No conversion of keys, numeric IDs or timestamps via session NLS settings.
 use crate::Result;
-use oracle::sql_type::{FromSql, ToSql};
+use oracle::sql_type::{FromSql, OracleType, ToSql};
 use oracledb::{FromDbValue, ToDbValue};
 
 #[derive(Clone, Copy)]
@@ -36,19 +36,53 @@ impl Dictionary<'_> {
         sql: &str,
         params: &[&str],
     ) -> Result<Box<dyn Iterator<Item = Result<Row>>>> {
+        self.query_rows(sql, params, None)
+    }
+
+    pub(crate) fn query_rows(
+        self,
+        sql: &str,
+        params: &[&str],
+        catalog_batch: Option<u32>,
+    ) -> Result<Box<dyn Iterator<Item = Result<Row>>>> {
         match self {
             Self::Native(conn) => {
                 let args = params
                     .iter()
                     .map(|p| p as &dyn ToDbValue)
                     .collect::<Vec<_>>();
-                Ok(Box::new(
-                    conn.query(sql, &args)?.map(|r| Ok(Row::Native(r?))),
-                ))
+                let rows = if let Some(batch) = catalog_batch {
+                    conn.statement(sql)?
+                        .fetch_array_size(batch)
+                        .prefetch_rows(batch)
+                        .build()?
+                        .query(&args)?
+                } else {
+                    conn.query(sql, &args)?
+                };
+                Ok(Box::new(rows.map(|r| Ok(Row::Native(r?)))))
             }
             Self::Oci(conn) => {
-                let args = params.iter().map(|p| p as &dyn ToSql).collect::<Vec<_>>();
-                Ok(Box::new(conn.query(sql, &args)?.map(|r| Ok(Row::Oci(r?)))))
+                let rows = if let Some(batch) = catalog_batch {
+                    // rust-oracle defaults to NVARCHAR2. Matching the dictionary's
+                    // VARCHAR2 columns avoids charset conversions on indexed names.
+                    let varchar = OracleType::Varchar2(if params.iter().any(|p| p.len() > 128) {
+                        4000
+                    } else {
+                        128
+                    });
+                    let values = params.iter().map(|p| (p, &varchar)).collect::<Vec<_>>();
+                    let args = values.iter().map(|v| v as &dyn ToSql).collect::<Vec<_>>();
+                    conn.statement(sql)
+                        .fetch_array_size(batch)
+                        .prefetch_rows(batch)
+                        .build()?
+                        .into_result_set(&args)?
+                } else {
+                    let args = params.iter().map(|p| p as &dyn ToSql).collect::<Vec<_>>();
+                    conn.query(sql, &args)?
+                };
+                Ok(Box::new(rows.map(|r| Ok(Row::Oci(r?)))))
             }
         }
     }
@@ -57,12 +91,21 @@ impl Dictionary<'_> {
 // There are no identity columns before 12c or virtual columns in 10g.
 // Keep these fragments identical for catalog display and save-time verification.
 pub(crate) fn columns_sql(template: &str, major: i32) -> String {
+    scoped_columns_sql(template, major, false)
+}
+
+pub(crate) fn scoped_columns_sql(template: &str, major: i32, own: bool) -> String {
     let virtual_col = if major >= 11 {
         "c.virtual_column"
     } else {
         "'NO'"
     };
-    let (identity, join) = if major >= 12 {
+    let (identity, join) = if major >= 12 && own {
+        (
+            "i.generation_type",
+            "LEFT JOIN sys.user_tab_identity_cols i ON i.table_name = c.table_name AND i.column_name = c.column_name",
+        )
+    } else if major >= 12 {
         (
             "i.generation_type",
             "LEFT JOIN sys.all_tab_identity_cols i ON i.owner = c.owner AND i.table_name = c.table_name AND i.column_name = c.column_name",

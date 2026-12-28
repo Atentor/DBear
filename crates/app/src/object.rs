@@ -262,10 +262,14 @@ impl Tab {
         None
     }
 
-    pub(crate) fn bind_object(&mut self, spec: Box<ObjectSpec>) {
+    pub(crate) fn bind_object(&mut self, spec: Box<ObjectSpec>, reload: bool) {
         self.name.clone_from(&spec.title);
         self.object = Some(Box::new(ObjectState::new(spec)));
-        self.reload_properties();
+        if reload {
+            self.reload_properties();
+        } else {
+            self.output = Output::Idle;
+        }
     }
 
     pub(crate) fn reload_properties(&mut self) {
@@ -378,7 +382,7 @@ impl App {
             && self
                 .connection(Some(id))
                 .and_then(|c| c.live.as_ref())
-                .is_some_and(|l| l.catalog.partial.is_some())
+                .is_some_and(|l| !l.catalog.loaded(&o.spec.scope(&l.catalog)))
         {
             let request = explorer::Action::Inspect {
                 spec: o.spec.clone(),
@@ -536,6 +540,7 @@ impl App {
             Some(Task::Menu(explorer::Action::Refresh)) => self.reload_object(),
             Some(Task::Menu(cmd)) => self.object_action(ui.ctx(), connection, cmd),
             Some(Task::Relation(oid)) => self.open_relation(connection, oid),
+            Some(Task::Metadata(scope)) => self.request_scope(connection, scope),
             Some(Task::Editor(sql, ddl)) => {
                 self.new_tab(None, sql, Some(connection));
                 self.tab_mut().unwrap().refresh_after_success = ddl;
@@ -546,6 +551,7 @@ impl App {
 }
 
 enum Task {
+    Metadata(database::CatalogScope),
     Load(Page),
     More,
     Cancel,
@@ -716,6 +722,12 @@ impl Tab {
                     let set = if o.spec.oracle_legacy()
                         && let Some(catalog) = catalog
                     {
+                        if o.legacy_diagram.is_none()
+                            && let Some(scope) = diagram::legacy_scope(set, catalog)
+                        {
+                            ui.weak("O diagrama precisa dos metadados das tabelas relacionadas.");
+                            return task.or(Some(Task::Metadata(scope)));
+                        }
                         o.legacy_diagram.get_or_insert_with(|| {
                             diagram::legacy_rows(set, catalog, o.spec.diagram.unwrap())
                         })
@@ -1114,6 +1126,36 @@ mod tests {
     }
 
     #[test]
+    fn oracle_failed_refresh_never_dispatches_a_waiting_inspector_by_stale_name() {
+        let mut catalog = tables();
+        catalog.engine = database::Engine::Oracle;
+        let profile = Profile {
+            engine: catalog.engine,
+            ..Default::default()
+        };
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(settings::Settings {
+                profiles: vec![profile],
+                ..Default::default()
+            }),
+        );
+        let spec = ObjectSpec::relation(&catalog, 10).unwrap();
+        // This fixture has no password for a second login and rejects any
+        // SQL dispatched to the editor. The original catalog remains usable.
+        app.connections[0].connecting = Some(crate::provider::Session::with_catalog(catalog));
+        app.poll();
+        app.refresh(0);
+        app.open_object(0, spec, Some("Dados"));
+        assert!(matches!(app.tab().unwrap().output, Output::Waiting { .. }));
+        app.poll();
+        assert!(matches!(&app.tab().unwrap().output, Output::Error(e) if e.contains("identidade")));
+        let live = app.connections[0].live.as_ref().unwrap();
+        assert!(live.catalog_failed() && !live.busy());
+        assert!(ObjectSpec::relation(&live.catalog, 10).is_some());
+    }
+
+    #[test]
     fn restored_inspector_waits_for_catalog_and_visibility_then_requests_a_limited_page() {
         let ctx = egui::Context::default();
         let profile = Profile::default();
@@ -1438,6 +1480,16 @@ mod tests {
         assert_eq!(diagram.rows[3][7].as_deref(), Some("11"));
         assert_eq!(diagram.rows[4][7].as_deref(), Some("10"));
         assert_eq!(diagram.rows[4][9].as_deref(), Some("self"));
+        catalog.partial = Some([database::CatalogScope::Roots].into());
+        for _ in 0..4 {
+            let scope = diagram::legacy_scope(&edges, &catalog).unwrap();
+            assert!(matches!(
+                scope,
+                database::CatalogScope::Group(..) | database::CatalogScope::Object(..)
+            ));
+            assert!(catalog.partial.as_mut().unwrap().insert(scope));
+        }
+        assert!(diagram::legacy_scope(&edges, &catalog).is_none());
     }
 
     #[test]

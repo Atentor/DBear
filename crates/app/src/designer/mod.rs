@@ -344,6 +344,55 @@ impl Designer {
     pub(crate) fn pending(&self) -> bool {
         matches!(self.phase, Phase::Running | Phase::Refreshing)
     }
+    pub(crate) fn refreshing(&self) -> bool {
+        self.phase == Phase::Refreshing
+    }
+
+    pub(crate) fn catalog_failed(&mut self, error: &str) {
+        self.phase = Phase::Uncertain;
+        self.error = Some(format!(
+            "Comando aplicado. Falha ao atualizar o catálogo. {error}"
+        ));
+    }
+
+    /// Oracle validates selected columns and target keys against actual
+    /// table descriptors. Other schemas need only a list of names and types.
+    pub(crate) fn oracle_scope(&self, catalog: &Catalog) -> Option<database::CatalogScope> {
+        use database::CatalogScope as Scope;
+        if catalog.engine != Engine::Oracle {
+            return None;
+        }
+        if !catalog.loaded(&Scope::Names) {
+            return Some(Scope::Names);
+        }
+        if self.refreshing()
+            && let Some(created) =
+                ObjectSpec::created(catalog, self.spec.kind, &self.schema, &self.name)
+        {
+            let scope = created.scope(catalog);
+            if !catalog.loaded(&scope) {
+                return Some(scope);
+            }
+        }
+        if let Some(obj) = self.parent(catalog) {
+            let scope = Scope::Object(self.schema.clone(), obj.kind, obj.oid, obj.name.clone());
+            if !catalog.loaded(&scope) {
+                return Some(scope);
+            }
+        }
+        if self.spec.kind == "FOREIGN KEY"
+            && let Form::Oracle(form) = &self.form
+        {
+            return form.target_scope(catalog).filter(|s| !catalog.loaded(s));
+        }
+        if self.spec.kind == "EDIT TABLE"
+            && !catalog.oracle_legacy
+            && !catalog.loaded(&Scope::Sections)
+        {
+            return Some(Scope::Sections);
+        }
+        None
+    }
 
     fn table_target<'a>(&'a self, catalog: &'a Catalog) -> Option<(&'a str, &'a DbObject)> {
         if catalog.engine != Engine::PostgreSql {
@@ -401,11 +450,10 @@ pub(crate) fn receive(live: &mut Live, form: &mut Designer, event: &Event) -> bo
     match event {
         Event::Finished(_) if form.phase == Phase::Running => {
             form.phase = Phase::Refreshing;
-            if let Err(e) = live.refresh() {
-                form.phase = Phase::Uncertain;
-                form.error = Some(format!(
-                    "Comando aplicado. Falha ao atualizar o catálogo. {e}"
-                ));
+            if live.session.engine == Engine::Oracle {
+                live.refresh_oracle_design();
+            } else if let Err(e) = live.refresh() {
+                form.catalog_failed(&e);
                 live.designing = None;
             }
         }
@@ -415,10 +463,7 @@ pub(crate) fn receive(live: &mut Live, form: &mut Designer, event: &Event) -> bo
         }
         Event::Error(e) => {
             if form.phase == Phase::Refreshing {
-                form.phase = Phase::Uncertain;
-                form.error = Some(format!(
-                    "Comando aplicado. Falha ao atualizar o catálogo. {e}"
-                ));
+                form.catalog_failed(e);
             } else {
                 form.phase = Phase::Draft;
                 form.error = Some(e.clone());

@@ -2,6 +2,7 @@
 mod autocommit;
 mod catalog;
 mod connect;
+mod context;
 pub mod debug;
 mod dictionary;
 mod grid;
@@ -15,7 +16,10 @@ mod sessions;
 mod values;
 
 use connect::ClientConfig;
-use database::{Command, DatabaseSession, Event, Profile, ServerInfo};
+use database::{
+    CatalogChange, Command, DatabaseSession, Event, OracleContext, Profile, ServerInfo,
+    SessionPurpose,
+};
 use oracledb::{Connection, ErrorKind};
 use std::{
     cell::{Cell, RefCell},
@@ -30,6 +34,11 @@ use std::{
 use zeroize::Zeroizing;
 
 type Result<T> = std::result::Result<T, Failure>;
+
+/// Also cap the lifetime of a reader request if a driver fails to acknowledge a break.
+pub fn catalog_timeout() -> Duration {
+    interrupt::timeout()
+}
 
 #[derive(Debug)]
 enum Failure {
@@ -121,6 +130,10 @@ struct Target {
 
 #[derive(Default)]
 struct Operation {
+    metadata_query: Mutex<Option<&'static str>>,
+    metadata_deadline: Option<Instant>,
+    context: Option<OracleContext>,
+    changes: context::Changes,
     autocommit: bool,
     cancelled: AtomicBool,
     cancel_issue: OnceLock<String>,
@@ -169,7 +182,9 @@ pub struct Session {
     requests: mpsc::Sender<(Command, Arc<Operation>)>,
     events: mpsc::Receiver<Event>,
     state: Cell<State>,
-    monitor: bool,
+    purpose: SessionPurpose,
+    change: RefCell<CatalogChange>,
+    context_unknown: Cell<bool>,
     target: Arc<OnceLock<Target>>,
     current: RefCell<Option<Arc<Operation>>>,
 }
@@ -180,7 +195,7 @@ impl Session {
         password: String,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::start(profile, password, false, wake)
+        Self::start(profile, password, SessionPurpose::Editor, wake)
     }
 
     pub fn connect_monitor(
@@ -188,15 +203,16 @@ impl Session {
         password: String,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        Self::start(profile, password, true, wake)
+        Self::start(profile, password, SessionPurpose::Monitor, wake)
     }
 
     fn start(
         profile: Profile,
         password: String,
-        monitor: bool,
+        purpose: SessionPurpose,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        let monitor = purpose == SessionPurpose::Monitor;
         let (requests, inbox) = mpsc::channel();
         let (sender, events) = mpsc::channel();
         let target = Arc::new(OnceLock::new());
@@ -242,7 +258,9 @@ impl Session {
             requests,
             events,
             state: Cell::new(State::Connecting),
-            monitor,
+            purpose,
+            change: RefCell::default(),
+            context_unknown: Cell::new(false),
             target,
             current: RefCell::default(),
         }
@@ -266,11 +284,13 @@ impl Session {
             State::Running => return Err("Aguarde o término da operação atual.".into()),
             State::Ready => {}
         }
-        if self.monitor
+        if (self.purpose == SessionPurpose::Monitor)
             != matches!(
                 command,
                 Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_)
             )
+            || matches!(self.purpose, SessionPurpose::Catalog(_))
+                && !matches!(command, Command::LoadMetadata(_))
         {
             return Err("Operação incompatível com o tipo de conexão.".into());
         }
@@ -285,6 +305,12 @@ impl Session {
         // Saves check cancellation between rows and before commit. Never send a
         // network break while a rollback or commit is in progress.
         let op = Arc::new(Operation {
+            metadata_deadline: matches!(command, Command::LoadCatalog | Command::LoadMetadata(_))
+                .then(|| Instant::now() + catalog_timeout()),
+            context: match &self.purpose {
+                SessionPurpose::Catalog(context) => context.clone(),
+                _ => None,
+            },
             autocommit: autocommit
                 && matches!(
                     command,
@@ -294,6 +320,9 @@ impl Session {
             saving: matches!(command, Command::SaveGrid(_)).then(Mutex::default),
             ..Default::default()
         });
+        if self.context_unknown.get() && matches!(command, Command::CheckTransaction) {
+            op.changes.request_probe();
+        }
         self.requests
             .send((command, op.clone()))
             .map_err(|_| "A conexão foi encerrada.".to_string())?;
@@ -310,7 +339,15 @@ impl Session {
             }
             Err(_) => return None,
         };
-        if let Some(op) = self.current.take()
+        let current = self.current.take();
+        let change = current
+            .as_ref()
+            .map_or_else(CatalogChange::default, |op| op.changes.result());
+        if let Some(context) = &change.context {
+            self.context_unknown.set(context.is_err());
+        }
+        self.change.replace(change);
+        if let Some(op) = current
             && let Some(issue) = op.cancel_issue.get()
         {
             match &mut event {
@@ -367,12 +404,7 @@ impl database::DatabaseProvider for Provider {
         purpose: database::SessionPurpose,
         wake: database::Wake,
     ) -> Box<dyn database::DatabaseSession> {
-        Box::new(Session::start(
-            profile,
-            password,
-            purpose == database::SessionPurpose::Monitor,
-            wake,
-        ))
+        Box::new(Session::start(profile, password, purpose, wake))
     }
 
     fn quick_sql(&self, query: database::QuickQuery) -> &'static str {
@@ -407,6 +439,9 @@ impl DatabaseSession for Session {
     fn operation_status(&self) -> Option<database::OperationStatus> {
         self.current.borrow().as_ref()?.status()
     }
+    fn take_catalog_change(&self) -> CatalogChange {
+        self.change.take()
+    }
 }
 
 impl Drop for Session {
@@ -421,6 +456,7 @@ fn serve(
     emit: &impl Fn(Event),
 ) -> Result<()> {
     let mut cursor: Option<query::Active> = None;
+    let mut configured = false;
     conn.set_call_timeout(Some(interrupt::timeout()))?;
     loop {
         let request = if let Some(c) = &mut cursor {
@@ -440,9 +476,10 @@ fn serve(
         };
         let (command, op) = request;
         let result = op.check().and_then(|_| {
-            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction) {
+            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog) {
                 cursor.take();
             }
+            op.configure_catalog(dictionary::Dictionary::Native(conn), &mut configured)?;
             match command {
                 Command::LoadCatalog => catalog::load(conn, &op, database::CatalogScope::Full).map(Event::Catalog),
                 Command::LoadMetadata(scope) => catalog::load(conn, &op, scope).map(Event::Catalog),
@@ -474,6 +511,8 @@ fn serve(
                 Command::SaveGrid(batch) => grid::apply(conn, batch, &op).map(Event::GridSaved),
             }
         });
+        op.changes
+            .capture(dictionary::Dictionary::Native(conn), &op);
         *op.finished.lock().unwrap() = true;
         match result {
             Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {

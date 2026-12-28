@@ -90,7 +90,7 @@ impl Operation {
         } else if cancelled {
             ("Cancelamento solicitado. Aguardando o Oracle…", false)
         } else {
-            return None;
+            ((*self.metadata_query.lock().unwrap())?, true)
         };
         Some(OperationStatus {
             message: message.into(),
@@ -101,12 +101,16 @@ impl Operation {
     /// Clients before OCI 18 have no per-call timeout. Bound interruptible
     /// operations there using the same break path as an explicit cancellation.
     pub(super) fn watch_legacy(self: &Arc<Self>) -> Result<mpsc::Sender<()>> {
+        self.watch_legacy_for(timeout())
+    }
+
+    fn watch_legacy_for(self: &Arc<Self>, limit: Duration) -> Result<mpsc::Sender<()>> {
         let (alive, end) = mpsc::channel();
         let op = self.clone();
         std::thread::Builder::new()
             .name("oci-timeout".into())
             .spawn(move || {
-                if matches!(end.recv_timeout(timeout()), Err(mpsc::RecvTimeoutError::Timeout))
+                if matches!(end.recv_timeout(limit), Err(mpsc::RecvTimeoutError::Timeout))
                     && op.request_stop()
                 {
                     op.cancel_issue.get_or_init(|| "Tempo limite da operação Oracle excedido. Confira o resultado antes de repetir.".into());
@@ -122,6 +126,34 @@ impl Operation {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+
+    #[test]
+    fn legacy_watchdog_expires_only_the_current_operation() {
+        let op = Arc::new(Operation {
+            interruptible: true,
+            ..Default::default()
+        });
+        let _alive = op.watch_legacy_for(Duration::ZERO).unwrap();
+        let start = std::time::Instant::now();
+        while op.cancel_issue.get().is_none() {
+            assert!(start.elapsed() < Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(op.check().is_err());
+        assert!(
+            op.cancel_issue
+                .get()
+                .unwrap()
+                .contains("Tempo limite da operação Oracle")
+        );
+        assert!(!op.request_stop());
+        let next = Arc::new(Operation {
+            interruptible: true,
+            ..Default::default()
+        });
+        drop(next.watch_legacy().unwrap());
+        assert!(next.check().is_ok());
+    }
 
     #[test]
     fn cancel_and_commit_cannot_both_claim_a_save() {

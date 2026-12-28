@@ -2,6 +2,329 @@ use super::*;
 use database::TlsMode;
 use std::env;
 
+fn current(app: &App) -> &Live {
+    app.connections[0].live.as_ref().unwrap()
+}
+
+#[derive(Clone, Default)]
+struct Probe {
+    commands: std::rc::Rc<std::cell::RefCell<Vec<CatalogScope>>>,
+    replies: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Event>>>,
+    stopped: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl database::DatabaseSession for Probe {
+    fn send(&self, command: Command) -> Result<(), String> {
+        let Command::LoadMetadata(scope) = command else {
+            panic!("unexpected SQL on the catalog connection")
+        };
+        self.commands.borrow_mut().push(scope);
+        Ok(())
+    }
+    fn send_with_autocommit(&self, _: Command, _: bool) -> Result<(), String> {
+        panic!("unexpected user command");
+    }
+    fn try_recv(&self) -> Option<Event> {
+        self.replies.borrow_mut().pop_front()
+    }
+    fn cancel(&self) {
+        self.stopped.set(true);
+    }
+}
+
+#[test]
+fn oracle_ddl_invalidates_an_already_queued_catalog_reply() {
+    let worker = Probe::default();
+    let reader = Reader {
+        session: Some(Session::fixture(database::Engine::Oracle, worker.clone())),
+        outstanding: Some(CatalogScope::Roots),
+        refresh: Some(Refresh::default()),
+        ..Default::default()
+    };
+    worker
+        .replies
+        .borrow_mut()
+        .push_back(Event::Catalog(Catalog::default()));
+    let editor = Session::with_catalog(Catalog {
+        engine: database::Engine::Oracle,
+        ..Default::default()
+    });
+    let Some(Event::Connected(info)) = editor.try_recv() else {
+        panic!()
+    };
+    let mut live = Live::new(editor, info, &Profile::default());
+    live.reader = reader;
+    live.queue_oracle_refresh(true);
+    assert!(worker.stopped.get());
+    assert!(
+        live.reader
+            .receive(&egui::Context::default())
+            .unwrap()
+            .is_none()
+    );
+    assert!(!live.reader.active() && live.reader.session.is_none());
+    assert!(live.reader.refresh.is_none() && live.reader.refresh_requested);
+}
+
+#[test]
+fn oracle_f5_is_atomic_coalesced_and_recoverable_after_timeout() {
+    use database::{Engine::Oracle, Schema};
+    let profile = Profile {
+        engine: Oracle,
+        ..Default::default()
+    };
+    let mut app = App::new(
+        &egui::Context::default(),
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    let schema = |name: &str| Schema {
+        name: name.into(),
+        ..Default::default()
+    };
+    let mut old = Catalog {
+        engine: Oracle,
+        default_schema: "APP".into(),
+        schemas: vec![schema("APP"), schema("OLD")],
+        ..Default::default()
+    };
+    let roots = Catalog {
+        schemas: vec![schema("APP")],
+        ..old.clone()
+    };
+    old.partial = Some([CatalogScope::Roots].into());
+    app.sidebar = true;
+    app.connections[0].open = true;
+    app.connections[0].connecting = Some(Session::with_catalog(old));
+    app.poll();
+    let group = CatalogScope::Group("APP".into(), ObjectKind::Table);
+    for attempt in 0..3 {
+        let worker = Probe::default();
+        let live = app.connections[0].live.as_mut().unwrap();
+        live.editor_used = true;
+        live.activity.transaction = Transaction::Open;
+        live.reader.session = Some(Session::fixture(Oracle, worker.clone()));
+        app.refresh(0);
+        app.poll();
+        assert!(!current(&app).busy());
+        worker
+            .replies
+            .borrow_mut()
+            .push_back(Event::Catalog(roots.clone()));
+        app.poll();
+        for _ in 0..5 {
+            app.refresh(0);
+            app.poll();
+        }
+        assert_eq!(
+            *worker.commands.borrow(),
+            [CatalogScope::Roots, group.clone()]
+        );
+        assert_eq!(current(&app).catalog.schemas.len(), 2);
+        assert!(
+            current(&app)
+                .catalog_progress()
+                .unwrap()
+                .contains("Tabelas")
+        );
+        match attempt {
+            0 => {
+                app.connections[0].live.as_mut().unwrap().reader.deadline = Some(Instant::now());
+            }
+            1 => {
+                app.connections[0].live.as_mut().unwrap().cancel_catalog();
+                assert!(worker.stopped.get());
+                // Even a racing success must not replace the previous view.
+                worker
+                    .replies
+                    .borrow_mut()
+                    .push_back(Event::Catalog(roots.clone()));
+            }
+            _ => worker
+                .replies
+                .borrow_mut()
+                .push_back(Event::Catalog(roots.clone())),
+        }
+        app.poll();
+        let live = current(&app);
+        assert!(!live.busy() && !live.loading);
+        assert_eq!(live.activity.transaction, Transaction::Open);
+        assert_eq!(live.catalog_failed(), attempt < 2);
+        assert_eq!(live.reader.session.is_none(), attempt < 2);
+        assert_eq!(worker.stopped.get(), attempt < 2);
+        assert_eq!(live.catalog.schemas.len(), if attempt < 2 { 2 } else { 1 });
+        for _ in 0..3 {
+            app.poll();
+        }
+        assert_eq!(worker.commands.borrow().len(), 2);
+    }
+    assert!(current(&app).catalog.loaded(&group));
+}
+
+fn run_sql(app: &mut App, sql: &str) {
+    app.send_sql(app.active.unwrap(), sql.into(), true);
+    assert!(matches!(app.tab().unwrap().output, Output::Running(_)));
+    wait(app, |l| {
+        !l.busy() && !l.loading && !l.reader.refresh_requested
+    });
+    if let Output::Error(e) = &app.tab().unwrap().output {
+        panic!("{sql}: {e}");
+    }
+    assert!(matches!(app.tab().unwrap().output, Output::Finished(_)));
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback Oracle service with ORACLE_* settings"]
+fn oracle_reader_roundtrip() {
+    let var = |k| env::var(k).unwrap();
+    let client = env::var("DBEAR_TEST_OCI").ok();
+    let profile = Profile {
+        engine: database::Engine::Oracle,
+        autocommit: false,
+        oracle_legacy: client.is_some(),
+        oracle_client_dir: client.unwrap_or_default(),
+        host: var("ORACLE_HOST"),
+        port: var("ORACLE_PORT").parse().unwrap(),
+        database: var("ORACLE_SERVICE"),
+        user: var("ORACLE_USER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    assert_eq!(profile.host, "127.0.0.1");
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &ctx,
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    app.sidebar = true;
+    app.connections[0].open = true;
+    app.connections[0].connecting = Some(Session::connect(profile, var("ORACLE_PASSWORD"), || {}));
+    wait(&mut app, |l| {
+        !l.loading && l.catalog.loaded(&CatalogScope::Roots)
+    });
+    assert!(
+        current(&app)
+            .catalog
+            .schemas
+            .iter()
+            .all(|s| s.objects.is_empty())
+    );
+    let owner = current(&app).catalog.default_schema.clone();
+    let table = format!("DBEAR_READER_{}", std::process::id());
+    let find = |app: &App| {
+        current(app)
+            .catalog
+            .schemas
+            .iter()
+            .find(|s| s.name == owner)
+            .and_then(|s| s.objects.iter().find(|o| o.name == table))
+            .map(|o| (o.oid, o.columns.len()))
+    };
+    app.new_tab(None, String::new(), Some(0));
+    run_sql(
+        &mut app,
+        &format!("CREATE TABLE {table} (id NUMBER PRIMARY KEY)"),
+    );
+    let (oid, cols) = find(&app).unwrap();
+    assert_eq!(cols, 0);
+    assert!(!current(&app).catalog.loaded(&CatalogScope::Names));
+    let scope = CatalogScope::Object(owner.clone(), ObjectKind::Table, oid, table.clone());
+    app.connections[0]
+        .begin_metadata(scope.clone(), &ctx)
+        .unwrap();
+    wait(&mut app, |l| !l.loading);
+    assert_eq!(find(&app), Some((oid, 1)));
+    let spec = explorer::ObjectSpec::relation(&current(&app).catalog, oid).unwrap();
+    app.open_object(0, spec, None);
+    wait(&mut app, |l| !l.busy() && !l.loading);
+    app.new_tab(None, String::new(), Some(0));
+    run_sql(
+        &mut app,
+        &format!("ALTER TABLE {table} ADD extra VARCHAR2(50)"),
+    );
+    assert_eq!(find(&app), Some((oid, 2)));
+    run_sql(&mut app, &format!("INSERT INTO {table} (id) VALUES (1)"));
+    assert_eq!(current(&app).activity.transaction, Transaction::Open);
+    let start = Instant::now();
+    app.refresh(0);
+    app.poll();
+    assert!(current(&app).reader.active() && !current(&app).busy());
+    for _ in 0..10 {
+        app.refresh(0);
+    }
+    assert!(!current(&app).reader.refresh_requested);
+    app.tab_mut().unwrap().editor =
+        sql_editor::SqlEditor::new("SELECT LEVEL FROM dual CONNECT BY LEVEL <= 300");
+    app.execute(false);
+    assert!(matches!(app.tab().unwrap().output, Output::Running(_)));
+    wait(&mut app, |l| !l.busy());
+    println!(
+        "SQL during F5 {:?}, reader active={}",
+        start.elapsed(),
+        current(&app).reader.active()
+    );
+    wait(&mut app, |l| !l.loading);
+    assert!(current(&app).catalog.loaded(&scope));
+    assert!(!current(&app).catalog.loaded(&CatalogScope::Full));
+    assert!(matches!(&app.tab().unwrap().output, Output::Finished(r) if r.cursor.is_some()));
+    app.refresh(0);
+    wait(&mut app, |l| !l.loading && !l.reader.refresh_requested);
+    app.tab_mut().unwrap().fetch = Some(Fetch::Next);
+    wait(&mut app, |l| !l.busy());
+    assert!(
+        matches!(&app.tab().unwrap().output, Output::Finished(r) if r.sets[0].rows.len() == 200)
+    );
+    assert_eq!(current(&app).activity.transaction, Transaction::Open);
+    run_sql(&mut app, "ROLLBACK");
+    run_sql(&mut app, &format!("SELECT COUNT(*) FROM {table}"));
+    assert!(
+        matches!(&app.tab().unwrap().output, Output::Finished(r) if r.sets[0].rows[0][0].as_deref() == Some("0"))
+    );
+    app.refresh(0);
+    app.poll();
+    app.connections[0].live.as_mut().unwrap().cancel_catalog();
+    let start = Instant::now();
+    while !current(&app).reader.failed {
+        app.poll();
+        assert!(start.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(find(&app), Some((oid, 2)));
+    assert!(current(&app).reader.session.is_none());
+    app.refresh(0);
+    wait(&mut app, |l| !l.loading && !l.reader.refresh_requested);
+    assert!(current(&app).catalog.loaded(&scope));
+    run_sql(&mut app, "ALTER SESSION SET CURRENT_SCHEMA = SYSTEM");
+    assert_eq!(current(&app).catalog.default_schema, "SYSTEM");
+    run_sql(
+        &mut app,
+        &format!("ALTER SESSION SET CURRENT_SCHEMA = {owner}"),
+    );
+    assert_eq!(current(&app).catalog.default_schema, owner);
+    run_sql(&mut app, &format!("DROP TABLE {table} PURGE"));
+    assert!(find(&app).is_none());
+    app.refresh(0);
+    wait(&mut app, |l| !l.loading && !l.reader.refresh_requested);
+    assert!(!current(&app).catalog.loaded(&CatalogScope::Names));
+    run_sql(&mut app, "SET ROLE NONE");
+    app.connections[0]
+        .begin_metadata(CatalogScope::Sections, &ctx)
+        .unwrap();
+    wait(&mut app, |l| !l.loading);
+    assert!(
+        current(&app)
+            .catalog
+            .sections
+            .get("Papéis")
+            .is_none_or(Vec::is_empty)
+    );
+}
+
 fn wait(app: &mut App, ready: impl Fn(&Live) -> bool) {
     let start = Instant::now();
     loop {

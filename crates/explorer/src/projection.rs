@@ -4,7 +4,7 @@
 use super::{Group, Tree, group};
 use database::{Catalog, CatalogScope, DbObject, Engine, ObjectKind as Kind};
 use egui::Id;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
 
 #[derive(Clone, Copy)]
@@ -152,7 +152,13 @@ impl ObjectIndex {
 }
 
 impl SchemaIndex {
-    fn build(tree: &Tree, schema: &database::Schema, schema_id: Id, schema_match: bool) -> Self {
+    fn build(
+        tree: &Tree,
+        schema: &database::Schema,
+        schema_id: Id,
+        schema_match: bool,
+        parents: Option<&HashSet<String>>,
+    ) -> Self {
         let mut index = Self::default();
         let needle = tree.search.active.as_str();
         for (i, obj) in schema.objects.iter().enumerate() {
@@ -160,6 +166,7 @@ impl SchemaIndex {
             if !all
                 && !obj.columns.iter().any(|c| contains(&c.name, needle))
                 && !obj.sections.values().flatten().any(|s| contains(s, needle))
+                && !(expandable(obj.kind) && parents.is_some_and(|p| p.contains(&obj.name)))
             {
                 continue;
             }
@@ -226,6 +233,147 @@ pub(super) fn details(schema: &str, obj: &DbObject) -> CatalogScope {
     CatalogScope::Object(schema.into(), obj.kind, obj.oid, obj.name.clone())
 }
 
+fn kinds(engine: Engine) -> impl Iterator<Item = Kind> {
+    [
+        Kind::Table,
+        Kind::ForeignTable,
+        Kind::View,
+        Kind::MaterializedView,
+        Kind::Index,
+        Kind::Function,
+        Kind::Procedure,
+        Kind::Sequence,
+        Kind::DataType,
+        Kind::Aggregate,
+        Kind::Package,
+        Kind::PackageBody,
+        Kind::Synonym,
+        Kind::Trigger,
+    ]
+    .into_iter()
+    .filter(move |kind| match engine {
+        Engine::PostgreSql => !matches!(
+            kind,
+            Kind::Package | Kind::PackageBody | Kind::Synonym | Kind::Trigger
+        ),
+        Engine::Oracle => !matches!(kind, Kind::ForeignTable | Kind::Aggregate),
+    })
+}
+
+fn default_schema(catalog: &Catalog, name: &str) -> bool {
+    name == catalog.default_schema
+        || (catalog.engine == Engine::PostgreSql && name == "public")
+        || catalog.schemas.len() == 1
+}
+
+impl Tree {
+    /// Resolve a staged Oracle refresh against its fresh identities. The
+    /// displayed projection may still refer to the previous catalog.
+    pub fn search_scope(&self, catalog: &Catalog) -> Option<CatalogScope> {
+        if catalog.engine != Engine::Oracle
+            || self.search.deadline.is_some()
+            || !catalog.loaded(&CatalogScope::Roots)
+        {
+            return None;
+        }
+        request(catalog, &self.search.active)
+    }
+
+    /// Refresh the user's expansion, not the temporary expansion forced by a
+    /// filter. A restored off-screen branch still waits for viewport demand.
+    pub fn expanded_scopes(&self, catalog: &Catalog) -> Vec<CatalogScope> {
+        let root = Id::unique("server");
+        let db = root.with(("db", self.index.database.as_str()));
+        if catalog.engine != Engine::Oracle
+            || !self.expanded(root.with("dbs"), true)
+            || !self.expanded(db, true)
+            || !self.expanded(db.with("schemas"), true)
+        {
+            return Vec::new();
+        }
+        let mut visible = HashSet::new();
+        if self.search.active.is_empty()
+            && let Some(view) = &self.projection
+            && let Some(viewport) = &view.viewport
+            && !viewport.is_empty()
+        {
+            visible.extend(
+                view.rows
+                    .range(viewport.start..(viewport.end + 1).min(view.rows.len()))
+                    .filter_map(|r| r.demand(catalog)),
+            );
+        }
+        let mut scopes = Vec::new();
+        for schema in &catalog.schemas {
+            let id = schema_key(&schema.name);
+            if !self.expanded(id, default_schema(catalog, &schema.name)) {
+                continue;
+            }
+            let mut open = BTreeSet::new();
+            for kind in kinds(catalog.engine) {
+                let table = kind == Kind::Table;
+                let expanded = self.expanded(id.with(kind), table);
+                if !expanded && !table {
+                    continue;
+                }
+                let group = CatalogScope::Group(schema.name.clone(), kind);
+                let loaded = catalog.loaded(&group);
+                // A previously empty Tables folder can gain its first object
+                // after a CREATE, even though it was collapsed by default.
+                let empty = table && loaded && !schema.objects.iter().any(|o| o.kind == kind);
+                if (empty || expanded)
+                    && (loaded || visible.contains(&group) || table && self.projection.is_none())
+                {
+                    scopes.push(group);
+                    open.insert(kind);
+                }
+            }
+            if !self.toggled.is_empty() && !open.is_empty() {
+                for obj in &schema.objects {
+                    if expandable(obj.kind)
+                        && open.contains(&obj.kind)
+                        && self.expanded(id.with(obj.kind).with(obj.oid), false)
+                    {
+                        let scope = details(&schema.name, obj);
+                        if catalog.loaded(&scope) || visible.contains(&scope) {
+                            scopes.push(scope);
+                        }
+                    }
+                }
+            }
+        }
+        scopes
+    }
+}
+
+fn request(catalog: &Catalog, needle: &str) -> Option<CatalogScope> {
+    if !catalog.loaded(&CatalogScope::Roots) {
+        return Some(CatalogScope::Roots);
+    }
+    if needle.is_empty() || catalog.loaded(&CatalogScope::Full) {
+        return None;
+    }
+    if catalog.engine == Engine::PostgreSql {
+        return Some(CatalogScope::Full);
+    }
+    if !catalog.loaded(&CatalogScope::Names) {
+        return Some(CatalogScope::Names);
+    }
+    let owners: Vec<_> = catalog
+        .schemas
+        .iter()
+        .filter(|s| s.objects.iter().any(|o| expandable(o.kind)))
+        .map(|s| s.name.clone())
+        .collect();
+    if !owners.is_empty() {
+        let search = CatalogScope::Search(needle.into(), owners);
+        if !catalog.loaded(&search) {
+            return Some(search);
+        }
+    }
+    (!catalog.loaded(&CatalogScope::Sections)).then_some(CatalogScope::Sections)
+}
+
 fn contains(value: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -255,11 +403,7 @@ impl Projection {
         };
         let needle = tree.search.active.as_str();
         let search = !needle.is_empty();
-        if search && !catalog.loaded(&CatalogScope::Full) {
-            view.request = Some(CatalogScope::Full);
-        } else if !catalog.loaded(&CatalogScope::Roots) {
-            view.request = Some(CatalogScope::Roots);
-        }
+        view.request = request(catalog, needle);
         let mut found = false;
         let oracle = catalog.engine == Engine::Oracle;
         let root = Id::unique("server");
@@ -446,6 +590,11 @@ impl Projection {
             loaded.contains(&lookup)
         };
         let all_names = catalog.loaded(&CatalogScope::Names);
+        // Never use a previous filter's hits while its replacement is pending.
+        let parents = catalog
+            .search_parents
+            .as_ref()
+            .filter(|_| searching && matches!(self.request, None | Some(CatalogScope::Sections)));
         // A column search can expand every table. Match the static labels
         // once, and skip absent sections without building a folder for each.
         let sections = [
@@ -461,49 +610,27 @@ impl Projection {
         let mut found = false;
         for (i, schema) in catalog.schemas.iter().enumerate() {
             let schema_id = schema_key(&schema.name);
-            let default = schema.name == catalog.default_schema
-                || (catalog.engine == Engine::PostgreSql && schema.name == "public")
-                || catalog.schemas.len() == 1;
+            let default = default_schema(catalog, &schema.name);
             if !searching && !tree.expanded(schema_id, default) {
                 self.rows.push(Row::Schema(i, false));
                 continue;
             }
             let schema_match = contains(&schema.name, needle);
-            let indexed = index
-                .schemas
-                .entry(i)
-                .or_insert_with(|| SchemaIndex::build(tree, schema, schema_id, schema_match));
+            let indexed = index.schemas.entry(i).or_insert_with(|| {
+                SchemaIndex::build(
+                    tree,
+                    schema,
+                    schema_id,
+                    schema_match,
+                    parents.and_then(|p| p.get(&schema.name)),
+                )
+            });
             if !schema_match && indexed.groups.is_empty() {
                 continue;
             }
             found = true;
             self.rows.push(Row::Schema(i, true));
-            for kind in [
-                Kind::Table,
-                Kind::ForeignTable,
-                Kind::View,
-                Kind::MaterializedView,
-                Kind::Index,
-                Kind::Function,
-                Kind::Procedure,
-                Kind::Sequence,
-                Kind::DataType,
-                Kind::Aggregate,
-                Kind::Package,
-                Kind::PackageBody,
-                Kind::Synonym,
-                Kind::Trigger,
-            ] {
-                let supported = match catalog.engine {
-                    Engine::PostgreSql => !matches!(
-                        kind,
-                        Kind::Package | Kind::PackageBody | Kind::Synonym | Kind::Trigger
-                    ),
-                    Engine::Oracle => !matches!(kind, Kind::ForeignTable | Kind::Aggregate),
-                };
-                if !supported {
-                    continue;
-                }
+            for kind in kinds(catalog.engine) {
                 let objects = indexed.groups.get(&kind).map_or(&[][..], Vec::as_slice);
                 if searching && objects.is_empty() {
                     continue;

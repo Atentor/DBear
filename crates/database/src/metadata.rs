@@ -10,8 +10,12 @@ pub enum CatalogScope {
     Object(String, ObjectKind, u32, String),
     Sizes(Vec<u32>),
     Names,
+    /// Parents of matching children, limited to owners visible in Names.
+    Search(String, Vec<String>),
     Full,
 }
+
+pub type SearchParents = HashMap<String, HashSet<String>>;
 
 /// A batch response carries only the labels. The merged snapshot uses a
 /// lazy OID index and remembers negative answers until the next refresh.
@@ -132,6 +136,18 @@ impl Catalog {
     /// Merge only the requested branch. Empty results are authoritative, too.
     /// A relation that was dropped and recreated must never inherit old details.
     pub fn merge(&mut self, scope: CatalogScope, update: Self) {
+        // Keep at most one filter. A new list of identities invalidates hits
+        // even if a table has been recreated with the very same name.
+        if self.search_parents.is_some()
+            && matches!(
+                scope,
+                CatalogScope::Names | CatalogScope::Group(..) | CatalogScope::Search(..)
+            )
+            && let Some(loaded) = &mut self.partial
+        {
+            loaded.retain(|s| !matches!(s, CatalogScope::Search(..)));
+            self.search_parents = None;
+        }
         match &scope {
             CatalogScope::Full => {
                 *self = update;
@@ -142,7 +158,15 @@ impl Catalog {
                 self.partial = Some(Default::default());
             }
             CatalogScope::Sections => self.sections = update.sections,
-            CatalogScope::Names => self.merge_names(update.schemas),
+            CatalogScope::Names => {
+                if self.engine == Engine::Oracle {
+                    self.field_types = update.field_types;
+                }
+                self.merge_names(update.schemas);
+            }
+            CatalogScope::Search(..) => {
+                self.search_parents = Some(update.search_parents.unwrap_or_default())
+            }
             CatalogScope::Sizes(oids) => {
                 self.merge_sizes(oids, update);
                 // Never cache overlapping batches as independent scopes.

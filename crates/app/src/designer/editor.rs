@@ -292,7 +292,11 @@ impl App {
             }
             return;
         };
-        if live.busy() || matches!(tab.output, Output::Waiting { .. } | Output::Running(_)) {
+        if live.busy()
+            || live.refreshing_design()
+            || form.oracle_scope(&live.catalog).is_some()
+            || matches!(tab.output, Output::Waiting { .. } | Output::Running(_))
+        {
             self.notice = Some("Aguarde a conexão ficar disponível e salve novamente.".into());
             return;
         }
@@ -345,6 +349,14 @@ impl App {
             return;
         };
         let catalog = &live.catalog;
+        // A SQL tab can start a paged read while Oracle refreshes the
+        // designer. Do not replace its cursor with an automatic inspector SQL.
+        let reload = profile.engine != Engine::Oracle
+            || (live.running.is_none() && !self.tabs.iter().any(|t| {
+                t.connection == Some(connection)
+                    && (t.occupies_editor()
+                        || matches!(&t.output, Output::Finished(result) if result.cursor.is_some()))
+            }));
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) else {
             return;
         };
@@ -373,7 +385,7 @@ impl App {
             if let Some(spec) =
                 ObjectSpec::created(catalog, form.spec.kind, &form.schema, &form.name)
             {
-                tab.bind_object(spec);
+                tab.bind_object(spec, reload);
             } else {
                 close.push(id);
             }
@@ -397,7 +409,7 @@ impl App {
                 if let Some(name) = form.rename_to()
                     && let Some(spec) = source.renamed(catalog, name)
                 {
-                    t.bind_object(spec);
+                    t.bind_object(spec, reload);
                     continue;
                 }
             }
@@ -408,7 +420,9 @@ impl App {
                     && !o.data_page())
             {
                 t.sync_object(catalog);
-                t.reload_properties();
+                if reload {
+                    t.reload_properties();
+                }
             }
         }
         for id in close {

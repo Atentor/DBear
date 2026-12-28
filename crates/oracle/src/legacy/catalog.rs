@@ -1,3 +1,4 @@
+use crate::catalog::trace::{CatalogReader, catalog_log};
 use crate::{Operation, Result, catalog, dictionary::Dictionary};
 use database::{Catalog, Engine};
 use oracle::Connection;
@@ -8,7 +9,16 @@ pub(super) fn load(
     scope: database::CatalogScope,
 ) -> Result<Catalog> {
     let (version, _) = conn.server_version()?;
-    let info = conn.query_row("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), SYS_CONTEXT('USERENV','SESSION_USER'), SYS_CONTEXT('USERENV','SERVICE_NAME'), SESSIONTIMEZONE FROM sys.dual", &[])?;
+    let log = catalog_log();
+    let mut reader = CatalogReader {
+        conn: Dictionary::Oci(conn),
+        op,
+        user: "",
+        log: log.as_ref(),
+    };
+    let info = reader.context("SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), SYS_CONTEXT('USERENV','SESSION_USER'), SYS_CONTEXT('USERENV','SERVICE_NAME'), SESSIONTIMEZONE FROM sys.dual")?;
+    let user = info.get::<String>(1)?;
+    reader.user = &user;
     let mut catalog = Catalog {
         engine: Engine::Oracle,
         oracle_legacy: true,
@@ -22,7 +32,7 @@ pub(super) fn load(
         vec![
             format!(
                 "Serviço · {}",
-                info.get::<_, Option<String>>(2)?.unwrap_or_default()
+                info.get::<Option<String>>(2)?.unwrap_or_default()
             ),
             format!("Esquema · {}", catalog.default_schema),
         ],
@@ -32,17 +42,11 @@ pub(super) fn load(
         vec![
             format!("Oracle · {version}"),
             format!("Instant Client · {}", oracle::Version::client()?),
-            format!("Usuário · {}", info.get::<_, String>(1)?),
-            format!("Fuso horário · {}", info.get::<_, String>(3)?),
+            format!("Usuário · {user}"),
+            format!("Fuso horário · {}", info.get::<String>(3)?),
         ],
     );
-    catalog::populate(Dictionary::Oci(conn), op, &mut catalog, &scope)?;
-    if matches!(
-        scope,
-        database::CatalogScope::Full | database::CatalogScope::Sections
-    ) {
-        super::sessions::sections(conn, &mut catalog);
-    }
+    catalog::populate(reader, &mut catalog, &scope)?;
     op.check()?;
     Ok(catalog)
 }

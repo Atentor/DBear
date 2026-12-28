@@ -483,6 +483,149 @@ fn debounce_defers_full_search_and_clearing_restores_collapsed_groups() {
 }
 
 #[test]
+fn oracle_filter_loads_identities_and_only_visible_matching_children() {
+    for legacy in [false, true] {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut tree = Tree::default();
+        let mut snapshot = Catalog {
+            engine: Engine::Oracle,
+            oracle_legacy: legacy,
+            partial: Some([CatalogScope::Roots].into()),
+            ..catalog(0)
+        };
+        frame(&ctx, &mut tree, &snapshot, 0., 0., "CÓD", vec![]);
+        frame(&ctx, &mut tree, &snapshot, 0.2, 0., "CÓD", vec![]);
+        assert_eq!(tree.request(), Some(&CatalogScope::Names));
+        assert_eq!(tree.search_scope(&snapshot), Some(CatalogScope::Names));
+        let mut names = catalog(10_000);
+        for object in &mut names.schemas[0].objects {
+            object.columns.clear();
+        }
+        let mut procedure = names.schemas[0].objects[0].clone();
+        procedure.kind = ObjectKind::Procedure;
+        procedure.name = "CÓDIGO".into();
+        names.schemas.push(Schema {
+            name: "routines".into(),
+            objects: vec![procedure],
+        });
+        names.field_types.push(database::FieldType {
+            name: "VARCHAR2".into(),
+            ..Default::default()
+        });
+        snapshot.merge(CatalogScope::Names, names);
+        assert_eq!(snapshot.field_types[0].name, "VARCHAR2");
+        tree.invalidate_catalog();
+        let initial = frame(&ctx, &mut tree, &snapshot, 0.3, 0., "CÓD", vec![]);
+        assert!(initial.has("CÓDIGO"));
+        let search = CatalogScope::Search("cód".into(), vec!["public".into()]);
+        assert_eq!(tree.request(), Some(&search));
+        assert_eq!(tree.search_scope(&snapshot), Some(search.clone()));
+
+        let mut matches = Catalog::default();
+        matches.search_parents.get_or_insert_default().insert(
+            "public".into(),
+            (1..=10_000).map(|i| format!("pedidos_{i:05}")).collect(),
+        );
+        snapshot.merge(search.clone(), matches);
+        assert_eq!(tree.search_scope(&snapshot), Some(CatalogScope::Sections));
+        tree.invalidate_catalog();
+        frame(&ctx, &mut tree, &snapshot, 0.4, 0., "CÓD", vec![]);
+        assert_eq!(tree.request(), Some(&CatalogScope::Sections));
+        snapshot.merge(CatalogScope::Sections, Catalog::default());
+        assert_eq!(tree.search_scope(&snapshot), None);
+        tree.invalidate_catalog();
+        let matches = frame(&ctx, &mut tree, &snapshot, 0.5, 0., "CÓD", vec![]);
+        assert!(matches.has("pedidos_00001") && !matches.has("pedidos_10000"));
+        let details = tree.request().cloned().unwrap();
+        assert!(matches!(
+            details,
+            CatalogScope::Object(_, ObjectKind::Table, 1, _)
+        ));
+        assert!(!snapshot.loaded(&details));
+        snapshot.merge(details, catalog(1));
+        tree.invalidate_catalog();
+        let loaded = frame(&ctx, &mut tree, &snapshot, 0.6, 0., "CÓD", vec![]);
+        assert!(loaded.has("código"));
+        frame(&ctx, &mut tree, &snapshot, 0.7, 160_000., "CÓD", vec![]);
+        assert!(matches!(
+            tree.request(),
+            Some(CatalogScope::Object(_, _, 3_990..=4_010, _))
+        ));
+
+        frame(&ctx, &mut tree, &snapshot, 1., 0., "XYZ", vec![]);
+        assert_eq!(tree.request(), None);
+        let new_filter = frame(&ctx, &mut tree, &snapshot, 1.3, 0., "XYZ", vec![]);
+        assert!(!new_filter.has("pedidos_00001"));
+        let empty = CatalogScope::Search("xyz".into(), vec!["public".into()]);
+        assert_eq!(tree.request(), Some(&empty));
+        snapshot.merge(empty.clone(), Catalog::default());
+        assert!(!snapshot.loaded(&search) && snapshot.loaded(&empty));
+        tree.invalidate_catalog();
+        let done = frame(&ctx, &mut tree, &snapshot, 1.4, 0., "XYZ", vec![]);
+        assert!(done.has("Nenhum objeto encontrado"));
+        assert_eq!(tree.request(), None);
+        snapshot.merge(CatalogScope::Names, catalog(1));
+        assert!(!snapshot.loaded(&empty) && snapshot.search_parents.is_none());
+    }
+}
+
+#[test]
+fn oracle_manual_refresh_respects_user_expansion_and_pending_viewport() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut tree = Tree::default();
+    let mut snapshot = Catalog {
+        engine: Engine::Oracle,
+        oracle_legacy: true,
+        partial: Some([CatalogScope::Roots].into()),
+        ..catalog(0)
+    };
+    let group = |kind| CatalogScope::Group("public".into(), kind);
+    let tables = group(ObjectKind::Table);
+    assert_eq!(
+        tree.expanded_scopes(&snapshot),
+        std::slice::from_ref(&tables)
+    );
+    snapshot.merge(tables.clone(), catalog(0));
+    assert_eq!(
+        tree.expanded_scopes(&snapshot),
+        std::slice::from_ref(&tables)
+    );
+    snapshot.merge(tables.clone(), catalog(3_000));
+    let views = group(ObjectKind::View);
+    snapshot.merge(views.clone(), catalog(0));
+    let detail = |id| {
+        CatalogScope::Object(
+            "public".into(),
+            ObjectKind::Table,
+            id,
+            format!("pedidos_{id:05}"),
+        )
+    };
+    snapshot.partial.as_mut().unwrap().insert(detail(2_000));
+    let schema = Id::unique(("schema", "public"));
+    let table = schema.with(ObjectKind::Table);
+    let expanded = [
+        table.with(2_u32).value(),
+        table.with(2_000_u32).value(),
+        table.with(2_999_u32).value(),
+        schema.with(ObjectKind::View).value(),
+        schema.with(ObjectKind::Index).value(),
+    ];
+    tree.restore_expansion(expanded.into());
+    frame(&ctx, &mut tree, &snapshot, 0., 0., "", vec![]);
+    assert_eq!(
+        tree.expanded_scopes(&snapshot),
+        [tables, views.clone(), detail(2), detail(2_000)]
+    );
+    tree.restore_expansion(expanded.into_iter().chain([table.value()]).collect());
+    assert_eq!(tree.expanded_scopes(&snapshot), [views]);
+    tree.restore_expansion(expanded.into_iter().chain([schema.value()]).collect());
+    assert!(tree.expanded_scopes(&snapshot).is_empty());
+}
+
+#[test]
 fn requests_only_open_groups_and_visible_object_details() {
     for (engine, legacy) in [
         (Engine::PostgreSql, false),

@@ -150,6 +150,16 @@ pub(super) struct OracleForm {
 }
 
 impl OracleForm {
+    pub(super) fn target_scope(&self, catalog: &Catalog) -> Option<database::CatalogScope> {
+        let obj = table(catalog, &self.other_schema, &self.other_table, false)?;
+        Some(database::CatalogScope::Object(
+            self.other_schema.clone(),
+            obj.kind,
+            obj.oid,
+            obj.name.clone(),
+        ))
+    }
+
     pub(super) fn new(spec: &Design) -> Self {
         let column = spec.column.as_ref();
         let mode = match spec.kind {

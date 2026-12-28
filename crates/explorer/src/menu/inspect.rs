@@ -25,6 +25,8 @@ pub struct ObjectIdentity {
 pub struct ObjectSpec {
     key: Key,
     dialect: Dialect,
+    // Keep the known owner even if a DROP or a role change hides the OID.
+    oracle_group: Option<(String, Kind)>,
     pub title: String,
     pub path: String,
     pub icon: Icon,
@@ -137,6 +139,15 @@ impl ObjectSpec {
                 .find(|o| o.oid == oid && kind.map_or_else(|| readable(o.kind), |k| k == o.kind))
                 .map(|obj| (schema, obj))
         })
+    }
+
+    /// Refresh the object's identity before requesting any of its details.
+    pub fn group_scope(&self, catalog: &Catalog) -> Option<CatalogScope> {
+        if let Some((owner, kind)) = &self.oracle_group {
+            return Some(CatalogScope::Group(owner.clone(), *kind));
+        }
+        let (schema, object) = self.parent(catalog)?;
+        Some(CatalogScope::Group(schema.name.clone(), object.kind))
     }
 
     fn item_kind(&self) -> Option<Kind> {
@@ -283,6 +294,7 @@ impl ObjectSpec {
         Self {
             key,
             dialect,
+            oracle_group: None,
             title,
             path,
             icon,
@@ -338,6 +350,16 @@ impl ObjectSpec {
         };
         let mut spec = Self::empty(dialect, key, title.to_owned(), path);
         if dialect.engine == Engine::Oracle {
+            spec.oracle_group = match target {
+                Target::Object(owner, obj) | Target::Column(owner, obj, _) => {
+                    Some((owner.to_owned(), obj.kind))
+                }
+                Target::Item(group, _) => group
+                    .schema
+                    .zip(group.parent)
+                    .map(|(owner, obj)| (owner.to_owned(), obj.kind)),
+                _ => None,
+            };
             oracle::populate(&mut spec, target);
             return spec;
         }

@@ -127,10 +127,24 @@ impl fmt::Display for Engine {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleContext {
+    pub schema: String,
+    pub roles: Vec<String>,
+    pub container: Option<String>,
+}
+
+#[derive(Default)]
+pub struct CatalogChange {
+    pub ddl: bool,
+    pub context: Option<Result<OracleContext, String>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionPurpose {
     Editor,
     Monitor,
+    Catalog(Option<OracleContext>),
 }
 
 #[derive(Clone, Copy)]
@@ -169,6 +183,11 @@ pub trait DatabaseSession {
     fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String>;
     fn try_recv(&self) -> Option<Event>;
     fn cancel(&self);
+    /// Changes observed by the driver, including DDL committed before a
+    /// later statement of the same script failed.
+    fn take_catalog_change(&self) -> CatalogChange {
+        CatalogChange::default()
+    }
     fn operation_status(&self) -> Option<OperationStatus> {
         None
     }

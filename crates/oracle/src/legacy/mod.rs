@@ -131,6 +131,7 @@ pub(super) fn serve(
         connect_elapsed: started.elapsed(),
     }));
     let mut cursor: Option<query::Active> = None;
+    let mut configured = false;
     loop {
         let (command, op) = if let Some(c) = &mut cursor {
             match inbox.recv_timeout(Duration::from_millis(250)) {
@@ -154,9 +155,10 @@ pub(super) fn serve(
             .then(|| op.watch_legacy())
             .transpose()?;
         let outcome = op.check().and_then(|_| {
-            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction) {
+            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog) {
                 cursor.take();
             }
+            op.configure_catalog(crate::dictionary::Dictionary::Oci(&conn), &mut configured)?;
             match command {
                 Command::LoadCatalog => catalog::load(&conn, &op, database::CatalogScope::Full).map(Event::Catalog),
                 Command::LoadMetadata(scope) => catalog::load(&conn, &op, scope).map(Event::Catalog),
@@ -182,6 +184,8 @@ pub(super) fn serve(
                 Command::SaveGrid(batch) => grid::apply(&conn, batch, &op).map(Event::GridSaved),
             }
         });
+        op.changes
+            .capture(crate::dictionary::Dictionary::Oci(&conn), &op);
         // Wait out a concurrent OCIBreak before publishing a terminal event.
         // An old request can never interrupt a new command.
         *op.finished.lock().unwrap() = true;

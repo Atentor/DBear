@@ -215,6 +215,7 @@ pub(super) fn run(
                 Ok(done) => done,
                 Err(err) => {
                     if plsql {
+                        op.changes.executed(sql, false, true);
                         let _ = conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[]);
                     }
                     let error = crate::Failure::from(err);
@@ -224,6 +225,7 @@ pub(super) fn run(
                     return Err(format!("Falha no comando {} de {}. Os comandos anteriores podem ter sido executados. {error}", index+1, statements.len()).into());
                 }
             };
+            op.changes.executed(sql, stmt.is_ddl(), plsql);
             if stmt.is_dml() {
                 result.affected = result.affected.saturating_add(done.rows_affected());
                 dml_pending = true;

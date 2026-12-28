@@ -85,8 +85,9 @@ Os valores de WGPU são de uma comparação por percurso. As passagens são cont
 ### Limites de sessão e de memória
 
 - O explorador usa até uma sessão auxiliar de leitura por perfil quando precisa de metadados. Mantém um pedido em execução por vez e dispensa a sessão após 60 s ociosa. O monitor de sessões continua separado. Isso aumenta a necessidade de conexões no servidor. Se a auxiliar falhar, o editor continua disponível e o aviso orienta usar F5.
-- O SQL, os cursores, as operações de escrita e as consultas das páginas do inspetor continuam na sessão do usuário. A auxiliar enxerga o estado confirmado acessível ao login. Ela não herda `SET ROLE`, tabelas temporárias, alterações locais de sessão nem transações abertas. O F5 após uso do editor ou com inspetores abertos e a reconciliação após DDL usam a sessão original. Nesses casos, outro comando da mesma sessão pode aguardar a leitura. O F5 antes do primeiro comando, sem inspetores, volta às raízes sob demanda.
-- A busca global também encontra colunas e itens internos. Pode solicitar o catálogo completo, assim como designers com dependências entre esquemas e diagramas do Oracle legado. O custo de construir a primeira projeção continua proporcional ao conteúdo solicitado. O SQL de definição de um objeto é consultado na página correspondente.
+- O SQL, os cursores, as escritas e as páginas do inspetor continuam na sessão do usuário. No PostgreSQL, o F5 após uso do editor ou com inspetores abertos e a reconciliação após DDL usam essa sessão para enxergar mudanças ainda sem commit, objetos temporários e configurações locais. Outro comando da mesma sessão pode aguardar essa leitura.
+- No Oracle, o F5 e a atualização após DDL usam a auxiliar mesmo com uma transação aberta. A árvore mantém o catálogo anterior até receber as raízes, os grupos expandidos e os detalhes solicitados pelas abas e pelo Explorador. Durante essa troca, as duas versões ocupam memória. O [diagnóstico do catálogo Oracle](oracle-legado.md#catálogo-do-explorador) explica como medir cada consulta.
+- A busca global também encontra colunas e itens internos. No Oracle, ela consulta nomes e identifica os objetos com filhos correspondentes. Só pede os detalhes necessários à área visível. O designer carrega os tipos e as tabelas escolhidas e o diagrama legado usa as tabelas envolvidas nas relações. No PostgreSQL, a busca e o designer podem solicitar o catálogo completo.
 - A consulta de detalhes de uma relação reúne colunas, chaves, restrições, índices e outros itens relacionados. Os demais objetos permanecem sem detalhes. Os tamanhos PostgreSQL também podem vir na consulta de um objeto individual.
 - A grade conserva a paginação, a exportação CSV e os limites existentes de 32 MiB por consulta e 256 MiB somados, ajustáveis por `DBEAR_QUERY_LIMIT_MIB` e `DBEAR_RESULTS_LIMIT_MIB`. Esses valores contabilizam linhas e células. A memória do processo inclui ainda driver, catálogos, scripts, histórico, fontes, texturas e estruturas auxiliares de ordenação. A grade reutiliza os valores textuais das páginas. Não há uma segunda cópia integral permanente de células formatadas.
 
@@ -128,6 +129,39 @@ O teste da grade consumiu 1,37 MiB a mais no pico com as estruturas temporárias
 Em um PostgreSQL 18 descartável em loopback, o teste criou mil tabelas com cinco colunas cada e chave primária. Uma execução em release levou 12,15 ms para as raízes com a abertura da auxiliar, 32,22 ms para o grupo de mil tabelas, 2,45 ms para um lote com um tamanho e 11,76 ms para o detalhe de uma tabela. O pedido de nomes levou 107,14 ms, o de seções 9,84 ms e a leitura completa 283,28 ms. São demandas diferentes medidas na mesma implementação.
 
 Outra sessão manteve um bloqueio exclusivo na tabela. O teste verificou a espera em `pg_locks` e `pg_blocking_pids` e conferiu a resposta `42` no editor antes de liberar o bloqueio. A operação do editor terminou em 6,23 e 5,81 ms em duas execuções. A segunda incluiu abertura de relação com metadados incompletos e verificação da dispensa da conexão auxiliar com relógio de inatividade antecipado. A versão anterior usava a mesma fila para carregar o catálogo e executar o comando. Não há cronômetro comparável para o bloqueio anterior.
+
+## Catálogo Oracle com 8.000 objetos
+
+Comparei a revisão `eb7454b` com a leitura por escopo nos mesmos bancos descartáveis em Docker local. O esquema tinha 2.000 tabelas, 8.000 colunas, 2.000 índices de chave primária, 2.000 procedures e 2.000 triggers. Os tempos abaixo medem o provedor em modo debug, do envio até a resposta, sem login ou desenho da janela. São medianas de três leituras, exceto pela única tentativa de leitura completa que expirou no XE.
+
+| Banco e leitura | Antes | Depois |
+|---|---:|---:|
+| XE 11.2.0.2 com OCI 19.33, esquemas | 80,70 ms | 79,57 ms |
+| XE, grupo de 2.000 tabelas | 26,21 ms | 18,85 ms |
+| XE, detalhes de uma tabela | 1.322,68 ms | 109,82 ms |
+| XE, nomes de todos os objetos | 256,23 ms | 261,37 ms |
+| XE, catálogo completo | Expirou em 61,16 s | 4,17 s |
+| Free 23.26.4 com driver nativo, catálogo completo | 42,58 s | 379 ms |
+
+No XE, `V$SQL` registrou 60,323 s e zero linhas para a consulta que verificava a chave primária com um `EXISTS` correlacionado por coluna. A versão atual lê as chaves junto com as restrições. A mediana da consulta das 8.000 colunas em `USER_TAB_COLS`, incluindo a decodificação, caiu para 827 ms. A consulta global de nomes continuou com custo semelhante e só é solicitada quando necessária.
+
+Na execução de 4,17 s no XE, o log registrou os seguintes tempos para as principais consultas. As restrições foram a parte mais cara dessa leitura. Abrir a pasta **Tabelas** dispensa todas as consultas de detalhes abaixo.
+
+| Consulta | Linhas | Execução | Leitura e decodificação | Total |
+|---|---:|---:|---:|---:|
+| `ALL_USERS` | 5 | 102,03 ms | 0,03 ms | 102,05 ms |
+| `ALL_OBJECTS` | 8.000 | 51,18 ms | 81,14 ms | 132,32 ms |
+| `USER_TABLES` e `USER_TAB_COMMENTS` | 2.000 | 658,97 ms | 173,26 ms | 832,23 ms |
+| `USER_TAB_COLS` e comentários | 8.000 | 0,85 ms | 826,65 ms | 827,49 ms |
+| `USER_CONSTRAINTS` e `USER_CONS_COLUMNS` | 2.000 | 1.456,37 ms | 19,64 ms | 1.476,01 ms |
+| `ALL_INDEXES` | 2.000 | 476,38 ms | 15,28 ms | 491,67 ms |
+| `ALL_TRIGGERS` | 2.000 | 284,34 ms | 16,37 ms | 300,70 ms |
+
+Os tempos de catálogo completo servem para comparar as consultas. O F5 do Explorador pede os esquemas, os grupos expandidos e os detalhes necessários. No teste `oracle_reader_roundtrip` com transação aberta, o editor obteve a primeira página de um `SELECT` em 3,08 ms no XE e em 4,37 ms no Free, com a atualização ainda em curso. São medições pontuais. O teste executou um segundo F5 com o cursor aberto, leu a página seguinte e confirmou o efeito do `ROLLBACK`.
+
+Para provocar uma falha de leitura no XE, um processo de teste usou o limite de 1 s por chamada. O editor manteve a transação aberta e avançou para a linha 101. O catálogo anterior preservou as 2.000 tabelas e uma nova leitura retornou quatro colunas em 84 ms. O limite padrão continua em 60 s.
+
+O [roteiro de integração](oracle-legado.md#reproduzir-os-testes) inclui uma tabela adicional com chave composta, concedida por outro esquema. Essa variante também exercita as views `ALL_*` para obter os detalhes da tabela compartilhada. Na última execução, a leitura completa levou 6,90 s no XE e 5,55 s no Free. Durante a leitura das colunas, o cancelamento levou 12 ms e 89 ms, respectivamente. O ambiente usado não incluiu o patch 11.2.0.4 nem uma máquina física de baixo desempenho.
 
 ## Janela nativa, CPU, GPU e memória
 

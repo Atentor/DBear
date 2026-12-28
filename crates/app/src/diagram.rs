@@ -42,6 +42,37 @@ ORDER BY e.owner, e.table_name, e.constraint_name, sc.position"#
     )
 }
 
+/// Fetch the tables named by the diagram edges, one missing branch at a time.
+pub(crate) fn legacy_scope(edges: &ResultSet, catalog: &Catalog) -> Option<database::CatalogScope> {
+    use database::CatalogScope;
+    let mut related = HashMap::<&str, HashSet<&str>>::new();
+    for row in &edges.rows {
+        if let [Some(owner), Some(table), _, Some(other), Some(target), _, _] = row.as_slice() {
+            related.entry(owner).or_default().insert(table);
+            related.entry(other).or_default().insert(target);
+        }
+    }
+    for schema in &catalog.schemas {
+        let Some(tables) = related.get(schema.name.as_str()) else {
+            continue;
+        };
+        let group = CatalogScope::Group(schema.name.clone(), ObjectKind::Table);
+        if !catalog.loaded(&group) {
+            return Some(group);
+        }
+        for obj in &schema.objects {
+            if obj.kind == ObjectKind::Table && tables.contains(obj.name.as_str()) {
+                let scope =
+                    CatalogScope::Object(schema.name.clone(), obj.kind, obj.oid, obj.name.clone());
+                if !catalog.loaded(&scope) {
+                    return Some(scope);
+                }
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn legacy_rows(edges: &ResultSet, catalog: &Catalog, root: u32) -> ResultSet {
     let mut related = HashSet::new();
     let mut links = HashMap::new();

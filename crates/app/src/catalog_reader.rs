@@ -4,6 +4,9 @@ use super::*;
 use database::{ObjectKind, SessionPurpose};
 use explorer::Action;
 use sql_editor::CatalogRequest;
+#[path = "catalog_refresh.rs"]
+mod refresh;
+use refresh::Refresh;
 #[cfg(test)]
 #[path = "catalog_reader_tests.rs"]
 mod tests;
@@ -16,7 +19,68 @@ pub(super) struct Reader {
     action: Option<Action>,
     pub(super) failed: bool,
     pub(super) refresh_requested: bool,
+    refresh: Option<Refresh>,
+    designer: Option<Id>,
+    discard: bool,
+    cancelling: bool,
+    started: Option<Instant>,
+    connecting: bool,
+    deadline: Option<Instant>,
     idle_since: Option<Instant>,
+}
+
+fn description(scope: &CatalogScope) -> String {
+    match scope {
+        CatalogScope::Roots => "Esquemas".into(),
+        CatalogScope::Group(schema, kind) => format!("{} · {schema}", explorer::group(*kind).0),
+        CatalogScope::Object(schema, _, _, name) => format!("{schema}.{name}"),
+        CatalogScope::Sections => "Informações do servidor".into(),
+        CatalogScope::Names => "Nomes dos objetos".into(),
+        CatalogScope::Search(..) => "Pesquisa de objetos".into(),
+        CatalogScope::Sizes(_) => "Tamanhos".into(),
+        CatalogScope::Full => "Catálogo completo".into(),
+    }
+}
+
+impl Live {
+    pub(crate) fn catalog_progress(&self) -> Option<String> {
+        let reader = &self.reader;
+        let scope = reader.outstanding.as_ref()?;
+        if reader.cancelling || reader.discard {
+            return Some("Cancelando leitura do catálogo…".into());
+        }
+        let seconds = reader.started?.elapsed().as_secs();
+        if reader.connecting {
+            return Some(format!("Conectando ao catálogo… · {seconds} s"));
+        }
+        let stage = reader
+            .refresh
+            .as_ref()
+            .map_or_else(String::new, |r| format!("Etapa {} · ", r.completed + 1));
+        let query = reader
+            .session
+            .as_ref()
+            .and_then(Session::operation_status)
+            .map_or_else(String::new, |s| format!(" · {}", s.message));
+        Some(format!(
+            "{stage}{} · {seconds} s{query}",
+            description(scope)
+        ))
+    }
+
+    pub(crate) fn catalog_failed(&self) -> bool {
+        self.reader.failed
+    }
+
+    pub(crate) fn cancel_catalog(&mut self) {
+        if let Some(worker) = &self.reader.session
+            && self.reader.active()
+        {
+            self.reader.cancelling = true;
+            self.reader.refresh_requested = false;
+            worker.cancel();
+        }
+    }
 }
 
 impl Reader {
@@ -24,17 +88,69 @@ impl Reader {
         self.outstanding.is_some()
     }
 
-    fn receive(&mut self) -> Result<Option<(CatalogScope, Catalog)>, String> {
+    pub(super) fn reset_session(&mut self) {
+        if !self.active() {
+            self.session = None;
+            self.idle_since = None;
+        }
+    }
+
+    fn arm(&mut self, ctx: &egui::Context, login: bool) {
+        let start = Instant::now();
+        self.connecting = login;
+        self.started = Some(start);
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.engine == database::Engine::Oracle)
+        {
+            let limit = if login {
+                Duration::from_secs(15)
+            } else {
+                dbear_oracle::catalog_timeout()
+            };
+            self.deadline = Some(start + limit);
+            ctx.request_repaint_after(limit);
+        }
+    }
+
+    fn receive(&mut self, ctx: &egui::Context) -> Result<Option<(CatalogScope, Catalog)>, String> {
         let Some(worker) = self.session.as_ref() else {
             return Ok(None);
         };
-        match worker.try_recv() {
+        let event = worker.try_recv();
+        let expired = self
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if event.is_some() || expired {
+            self.deadline = None;
+            if expired && event.is_none() {
+                worker.cancel();
+            }
+            if self.cancelling {
+                return Err("Leitura cancelada.".into());
+            }
+            if self.discard {
+                self.discard = false;
+                self.outstanding = None;
+                self.reset_session();
+                return Ok(None);
+            }
+            if expired && event.is_none() {
+                return Err(format!(
+                    "Tempo limite ao carregar {}.",
+                    description(self.outstanding.as_ref().unwrap())
+                ));
+            }
+        }
+        match event {
             Some(Event::Connected(_)) => {
                 let scope = self
                     .outstanding
                     .as_ref()
                     .ok_or("Pedido de catálogo ausente.")?;
                 worker.send(Command::LoadMetadata(scope.clone()))?;
+                self.arm(ctx, false);
                 Ok(None)
             }
             Some(Event::Error(_)) if matches!(self.outstanding, Some(CatalogScope::Sizes(_))) => {
@@ -58,6 +174,33 @@ impl Reader {
             None => Ok(None),
         }
     }
+
+    fn editor_scope(&mut self, catalog: &Catalog) -> Option<CatalogScope> {
+        let scope = self.editor.as_ref()?;
+        if catalog.loaded(scope) {
+            self.editor = None;
+            return None;
+        }
+        // A pending completion may have outlived a refresh. Resolve its
+        // parent in the new snapshot before marking the details as loaded.
+        if let CatalogScope::Object(owner, kind, oid, name) = scope {
+            let group = CatalogScope::Group(owner.clone(), *kind);
+            if !catalog.loaded(&group) {
+                return Some(group);
+            }
+            if !catalog.schemas.iter().any(|s| {
+                &s.name == owner
+                    && s.objects
+                        .iter()
+                        .any(|obj| obj.kind == *kind && obj.oid == *oid && &obj.name == name)
+            }) {
+                self.editor = None;
+                return None;
+            }
+        }
+        // Keep the request until a matching response has been published.
+        Some(scope.clone())
+    }
 }
 
 impl Connection {
@@ -67,25 +210,34 @@ impl Connection {
         ctx: &egui::Context,
     ) -> Result<(), String> {
         let live = self.live.as_mut().unwrap();
+        if let Some(active) = &live.reader.outstanding {
+            if active == &scope {
+                return Ok(());
+            }
+            return Err("Já existe uma leitura do catálogo em andamento.".into());
+        }
+        let login = live.reader.session.is_none();
         if let Some(worker) = live.reader.session.as_ref() {
             worker.send(Command::LoadMetadata(scope.clone()))?;
         } else {
             let ctx = ctx.clone();
             let wake = move || ctx.request_repaint();
+            let purpose = SessionPurpose::Catalog(live.oracle_context.clone().transpose()?);
             let worker = if self.profile.credential_id.is_some() {
-                Session::saved(self.profile.clone(), SessionPurpose::Editor, wake)
+                Session::saved(self.profile.clone(), purpose, wake)
             } else {
                 let password = live
                     .session_password
                     .as_deref()
                     .cloned()
                     .ok_or("Reconecte o perfil para abrir o catálogo.")?;
-                Session::open(self.profile.clone(), password, wake, SessionPurpose::Editor)
+                Session::open(self.profile.clone(), password, wake, purpose)
             };
             live.reader.session = Some(worker);
         }
         live.reader.idle_since = None;
         live.reader.outstanding = Some(scope);
+        live.reader.arm(ctx, login);
         live.loading = true;
         Ok(())
     }
@@ -103,28 +255,74 @@ impl Connection {
         if live.reader.failed || (live.loading && !live.reader.active()) {
             return Ok(None);
         }
-        let update = live.reader.receive()?;
+        let update = live.reader.receive(ctx)?;
+        live.loading = live.reader.active();
         if let Some((scope, fragment)) = update {
-            live.loading = false;
             let sizes = matches!(scope, CatalogScope::Sizes(_));
-            live.catalog.merge(scope, fragment);
+            let refreshing = live.reader.refresh.is_some();
+            if let Some(refresh) = &mut live.reader.refresh {
+                refresh.catalog.merge(scope, fragment);
+                refresh.completed += 1;
+                if let Some(next) =
+                    refresh.next(self.id, tabs, (sidebar && self.open).then_some(&self.tree))
+                {
+                    self.begin_metadata(next, ctx)?;
+                    return Ok(None);
+                }
+                live.catalog = live.reader.refresh.take().unwrap().catalog;
+            } else {
+                live.catalog.merge(scope, fragment);
+            }
             if !sizes {
                 self.tree.invalidate_catalog();
                 for tab in tabs
                     .iter_mut()
                     .filter(|tab| tab.connection == Some(self.id))
                 {
+                    if refreshing
+                        && tab.object.as_ref().is_some_and(|o| !o.needs_metadata())
+                        && (!tab.running() || matches!(tab.output, Output::Waiting { .. }))
+                    {
+                        tab.sync_object(&live.catalog);
+                    }
                     tab.editor.catalog_updated();
                 }
             }
+            if refreshing && live.reader.designer.is_some() {
+                return Ok(None);
+            }
         }
         if live.reader.active() {
+            // Other repaints can supersede the original timer. The deadline
+            // must also fire when the explorer is hidden or collapsed.
+            if let Some(deadline) = live.reader.deadline {
+                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+            }
             return Ok(None);
         }
         let visible = sidebar && self.open;
+        if live.reader.refresh_requested && live.session.engine == database::Engine::Oracle {
+            if matches!(live.oracle_context, Some(Err(_)))
+                && (live.activity.inspect_after_refresh || live.activity.pending.is_some())
+            {
+                return Ok(None);
+            }
+            live.reader.refresh_requested = false;
+            let refresh = Refresh::new(self, tabs, visible);
+            self.live.as_mut().unwrap().reader.refresh = Some(refresh);
+            self.begin_metadata(CatalogScope::Roots, ctx)?;
+            return Ok(None);
+        }
+        let design = active_index
+            .and_then(|i| tabs.get(i))
+            .filter(|t| t.connection == Some(self.id))
+            .and_then(|tab| tab.design.as_ref())
+            .and_then(|form| form.oracle_scope(&live.catalog));
         let restored = active_index.and_then(|i| tabs.get_mut(i)).filter(|t| {
             t.connection == Some(self.id)
                 && matches!(t.output, Output::Idle)
+                && t.design.is_none()
+                && !t.grid.dirty()
                 && t.object.as_ref().is_some_and(|o| o.needs_metadata())
         });
         let catalog = &live.catalog;
@@ -151,7 +349,9 @@ impl Connection {
                 ctx.request_repaint();
                 None
             }
-        } else if let Some(scope) = live.reader.editor.take().filter(|s| !catalog.loaded(s)) {
+        } else if design.is_some() {
+            design
+        } else if let Some(scope) = live.reader.editor_scope(catalog) {
             Some(scope)
         } else if visible {
             self.tree
@@ -177,15 +377,22 @@ impl Connection {
 
 fn action_scope(action: &Action, catalog: &Catalog) -> Option<CatalogScope> {
     match action {
-        Action::Inspect { spec, page } => {
-            Some(if *page == Some("Diagrama") && spec.oracle_legacy() {
-                CatalogScope::Full
-            } else {
-                spec.scope(catalog)
-            })
+        Action::Inspect { spec, .. } => Some(spec.scope(catalog)),
+        Action::Design(_) | Action::Edit(_)
+            if catalog.engine == database::Engine::Oracle
+                && !catalog.loaded(&CatalogScope::Names) =>
+        {
+            Some(CatalogScope::Names)
         }
-        // Designers require cross-schema references, roles, types and enum
-        // labels. Never validate them against a partially expanded tree.
+        Action::Edit(spec) if catalog.engine == database::Engine::Oracle => {
+            Some(spec.scope(catalog))
+        }
+        Action::Design(spec) if catalog.engine == database::Engine::Oracle => Some(
+            spec.parent
+                .and_then(|id| explorer::ObjectSpec::relation(catalog, id))
+                .map_or(CatalogScope::Roots, |parent| parent.scope(catalog)),
+        ),
+        // PostgreSQL designers also require roles, enum labels and cross-schema references.
         Action::Design(_) | Action::Edit(_) => Some(CatalogScope::Full),
         _ => None,
     }
@@ -194,6 +401,7 @@ fn action_scope(action: &Action, catalog: &Catalog) -> Option<CatalogScope> {
 impl App {
     pub(super) fn poll_catalogs(&mut self) {
         let mut actions = Vec::new();
+        let mut designs = Vec::new();
         // No tabs are added or removed until the collected actions run.
         // Resolve the active inspector once, not once per connection.
         let active_index = self
@@ -213,17 +421,42 @@ impl App {
                 Ok(None) => {}
                 Err(e) => {
                     let live = conn.live.as_mut().unwrap();
+                    if live.reconciling_oracle() {
+                        // Do not issue queued inspector SQL by name when we
+                        // could not revalidate its OID. Never touch user SQL.
+                        for tab in &mut self.tabs {
+                            if tab.connection == Some(conn.id)
+                                && tab.object.is_some()
+                                && matches!(tab.output, Output::Waiting { .. })
+                            {
+                                tab.output = Output::Error(
+                                    "Não foi possível confirmar a identidade do objeto. Atualize o catálogo e tente novamente.".into()
+                                );
+                            }
+                        }
+                    }
+                    live.fail_refreshing_design(&mut self.tabs, &e);
                     live.reader = Reader {
                         failed: true,
                         ..Default::default()
                     };
                     live.loading = false;
                     self.notice = Some(format!(
-                        "{} · Catálogo indisponível. Use F5 para atualizar. {e}",
+                        "{} · Catálogo não atualizado. Tente novamente no Explorador. {e}",
                         conn.profile.name
                     ));
                 }
             }
+            if let Some(live) = &mut conn.live
+                && !live.reader.active()
+                && !live.reader.refresh_requested
+                && let Some(tab) = live.reader.designer.take()
+            {
+                designs.push((conn.id, tab));
+            }
+        }
+        for (id, tab) in designs {
+            self.finish_design(id, tab);
         }
         for (id, action) in actions {
             if self.dialog.is_some() {
@@ -312,7 +545,16 @@ impl App {
                 CatalogScope::Object(s.name.clone(), obj.kind, obj.oid, name)
             }
         };
-        if !live.reader.failed
+        self.request_scope(id, scope);
+    }
+
+    pub(crate) fn request_scope(&mut self, id: Id, scope: CatalogScope) {
+        if let Some(live) = self
+            .connections
+            .iter_mut()
+            .find(|c| c.id == id)
+            .and_then(|c| c.live.as_mut())
+            && !live.reader.failed
             && !live.catalog.loaded(&scope)
             && live.reader.editor.as_ref() != Some(&scope)
             && live.reader.outstanding.as_ref() != Some(&scope)

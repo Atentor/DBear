@@ -2,14 +2,14 @@
 pub mod debug;
 mod engine;
 mod metadata;
-pub use metadata::{CatalogScope, RelationSizes};
+pub use metadata::{CatalogScope, RelationSizes, SearchParents};
 mod read_budget;
 pub use read_budget::ReadBudget;
 pub mod oracle_sql;
 pub mod postgres_sql;
 pub use engine::{
-    Capabilities, DatabaseProvider, DatabaseSession, Engine, OperationStatus, QuickQuery,
-    SessionPurpose, Wake,
+    Capabilities, CatalogChange, DatabaseProvider, DatabaseSession, Engine, OperationStatus,
+    OracleContext, QuickQuery, SessionPurpose, Wake,
 };
 pub use oracle_sql::oracle_statements;
 use serde::{Deserialize, Serialize};
@@ -107,6 +107,8 @@ pub struct Catalog {
     pub partial: Option<std::collections::HashSet<CatalogScope>>,
     /// Only allocated for PostgreSQL snapshots that request size labels.
     pub relation_sizes: Option<Box<RelationSizes>>,
+    /// Search results are hints for lazy expansion, never actual object details.
+    pub search_parents: Option<Box<SearchParents>>,
     pub engine: Engine,
     /// Generate SQL usable by 10g/11g for an Instant Client profile.
     pub oracle_legacy: bool,

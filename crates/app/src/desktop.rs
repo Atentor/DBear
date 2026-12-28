@@ -1014,8 +1014,32 @@ impl App {
                             }
                             if live.loading {
                                 ui::busy(ui);
+                                if conn.profile.engine == database::Engine::Oracle
+                                    && tool(ui, Icon::Square, "Cancelar leitura do catálogo")
+                                {
+                                    live.cancel_catalog();
+                                }
                             }
                         });
+                        if conn.profile.engine == database::Engine::Oracle {
+                            if let Some(progress) = live.catalog_progress() {
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(500));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&progress).size(12.).color(p.muted),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(progress);
+                            } else if live.catalog_failed()
+                                && ui
+                                    .link("Tentar atualizar o catálogo novamente · F5")
+                                    .clicked()
+                            {
+                                nav = Some(Nav::Refresh(id));
+                            }
+                        }
                         ui.push_id(id, |ui| {
                             if !live.catalog.loaded(&database::CatalogScope::Roots) {
                                 return;

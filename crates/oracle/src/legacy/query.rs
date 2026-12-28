@@ -251,9 +251,11 @@ fn execute(
     }
     if let Err(error) = stmt.execute(&[]) {
         if plsql {
+            op.changes.executed(sql, false, true);
             let _ = conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[]);
         }
         if error.oci_code() == Some(24344) {
+            op.changes.executed(sql, true, false);
             compilation(conn, sql)?;
         }
         return Err(error.into());
@@ -261,6 +263,7 @@ fn execute(
     // OCI clears the warning on the next execution. Capture it before
     // querying ALL_ERRORS, reading DBMS_OUTPUT, or preparing another statement.
     let warning = conn.last_warning();
+    op.changes.executed(sql, stmt.is_ddl(), plsql);
     if stmt.is_ddl() && (mode == Mode::Designer || warning.is_some()) {
         compilation(conn, sql)?;
     }

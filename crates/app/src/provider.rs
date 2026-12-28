@@ -75,7 +75,7 @@ impl DatabaseSession for Saved {
                 provider(self.profile.engine).open(
                     self.profile.clone(),
                     std::mem::take(&mut *password),
-                    self.purpose,
+                    self.purpose.clone(),
                     Box::new(move || wake()),
                 )
             })
@@ -100,6 +100,11 @@ impl DatabaseSession for Saved {
     }
     fn operation_status(&self) -> Option<database::OperationStatus> {
         self.worker.get()?.operation_status()
+    }
+    fn take_catalog_change(&self) -> database::CatalogChange {
+        self.worker
+            .get()
+            .map_or_else(Default::default, |w| w.take_catalog_change())
     }
 }
 
@@ -139,6 +144,15 @@ impl Session {
             }),
         }
     }
+    #[cfg(test)]
+    pub(crate) fn fixture(engine: Engine, worker: impl DatabaseSession + 'static) -> Self {
+        Self {
+            engine,
+            manual_password: None,
+            worker: Box::new(worker),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn with_catalog(catalog: database::Catalog) -> Self {
         use std::{cell::RefCell, collections::VecDeque};
@@ -243,6 +257,10 @@ impl Session {
 
     pub fn cancel(&self) {
         self.worker.cancel()
+    }
+
+    pub fn take_catalog_change(&self) -> database::CatalogChange {
+        self.worker.take_catalog_change()
     }
 
     pub fn operation_status(&self) -> Option<database::OperationStatus> {

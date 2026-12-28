@@ -29,6 +29,20 @@ O editor cancela a própria execução via OCI. O cancelamento de SQL de outra s
 
 Se aparecer `ORA-03134`, confira a compatibilidade do cliente com o servidor. Para `ORA-12505` ou `ORA-12514`, confirme respectivamente o SID ou o serviço registrado no listener. Para `DPI-1047`, verifique a pasta, a arquitetura x64 e as dependências do cliente.
 
+## Catálogo do Explorador
+
+Tanto no Oracle legado quanto no nativo, o DBear abre uma sessão auxiliar com as credenciais do perfil quando precisa dos metadados. Ela é liberada após 60 segundos sem uso. É preciso que a conta aceite uma segunda sessão. Você pode executar SQL e continuar lendo um resultado paginado durante a atualização.
+
+O Explorador começa pelos esquemas. Ao abrir **Tabelas**, recebe os nomes e identificadores do esquema escolhido. Ao expandir uma tabela, solicita colunas, chaves, índices e triggers daquela tabela. A busca e as sugestões podem consultar os nomes de vários esquemas acessíveis. O DBear usa as views `USER_*` para o proprietário autenticado e as `ALL_*` para consultar outros proprietários e vínculos entre esquemas.
+
+Use **Atualizar catálogo** no Explorador ou **F5** na aba SQL após mudanças externas. A atualização também ocorre ao executar DDL pelo editor ou designer. A barra mostra a etapa, o tempo e a consulta atual. O botão **Cancelar leitura do catálogo** interrompe apenas a leitura auxiliar. Se ela falhar, os metadados anteriores continuam disponíveis e você pode clicar em **Tentar atualizar o catálogo novamente**. Se um DDL já foi aplicado, repita somente a leitura.
+
+Após `ALTER SESSION SET CURRENT_SCHEMA` ou `SET ROLE`, o DBear confere o esquema e os papéis ativos na sessão SQL. A auxiliar tenta reproduzi-los sem repetir o comando do usuário. Se um papel exigir senha ou ativação especial, ou o contêiner for outro, a atualização pode falhar. A transação, os dados temporários e o estado de pacotes PL/SQL permanecem na sessão de origem.
+
+No Windows, consulte `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\logs\oracle-catalog.log`. Cada linha identifica o processo, a thread, o driver, a consulta e o resultado. Os campos `execute_ms`, `fetch_ms` e `total_ms` medem a execução, a leitura com decodificação e o total. `rows` indica quantas linhas foram lidas. O log omite SQL, parâmetros e credenciais. Ao atingir 2 MiB, a versão anterior fica em `oracle-catalog.log.1`.
+
+Se houver timeout, procure a última consulta com resultado `timeout` e confira as linhas anteriores da mesma thread. Com Instant Client anterior ao 18, o DBear mede o comando inteiro e solicita a interrupção via OCI. Várias consultas curtas podem consumir juntas o prazo de uma etapa. Com o cliente 19.33, também há um limite por chamada OCI, que pode gerar `DPI-1067`. O Explorador controla separadamente o prazo de cada etapa, inclusive quando o servidor demora a confirmar o cancelamento.
+
 ## Desempenho do editor
 
 O editor solicita ao Instant Client a leitura antecipada de 100 linhas. A rolagem continua no mesmo cursor. Em consultas de uma única tabela, o DBear busca colunas, chaves e referências em uma consulta ao dicionário. Ao salvar, verifica novamente a estrutura da tabela sob bloqueio.
@@ -45,11 +59,18 @@ Com Docker Desktop, Rust e um cliente compatível já instalado, execute na raiz
 
 O script inicia um XE 11g e um PostgreSQL descartáveis. A opção `-Desktop` inclui as telas com Service Name e SID. O teste usa uma pasta temporária de configuração Oracle Net com `DISABLE_OOB=ON` para o encaminhamento de portas do Docker Desktop. Ao terminar, restaura as variáveis originais.
 
+Para testar o catálogo com 2.000 tabelas, 8.000 colunas, 2.000 índices de chave primária, 2.000 procedures e 2.000 triggers, acrescente `-CatalogScale`. A massa também inclui uma tabela de outro esquema com chave composta. O teste verifica a pesquisa, o cancelamento, a alteração de uma tabela e a paginação SQL com transação aberta.
+
+```powershell
+./scripts/test-oracle.ps1 -LegacyClient 'C:\Oracle\instantclient_19_33' -CatalogScale
+./scripts/test-oracle.ps1 -OracleImage gvenzl/oracle-free:23-full-faststart -CatalogScale
+```
+
 O teste `metrics::editor_round_trips` mostra separadamente a primeira execução e a mediana das sete seguintes. Mede do envio do comando ao recebimento do resultado no provedor, sem incluir a renderização da janela. Uma segunda sessão consulta a estatística `SQL*Net roundtrips to/from client` em `V$SESSTAT` e `V$STATNAME`. Somente a conta de testes do XE descartável precisa dessas permissões para a medição.
 
 ### Idas e voltas registradas pelo Oracle
 
-Comparação local com o DBear em modo release, XE 11g R2 e Instant Client 19.33 x64. Os valores são medianas após aquecimento, com a mesma consulta em cada versão. O tempo total depende também do plano de execução, da rede e do volume de dados.
+Comparação local com XE 11g R2 e Instant Client 19.33 x64. A comparação inicial foi feita em modo release e a contagem atual foi conferida com os testes em modo debug. Os valores são medianas após aquecimento, com a mesma consulta em cada versão. O tempo total depende também do plano de execução, da rede e do volume de dados.
 
 | Cenário | Antes | Depois |
 | --- | ---: | ---: |
@@ -57,7 +78,7 @@ Comparação local com o DBear em modo release, XE 11g R2 e Instant Client 19.33
 | Primeiras 100 linhas de uma tabela com chave primária e referência | 6 | 2 |
 | Todas as 2.105 linhas da mesma tabela | 27 | 23 |
 | 100 CLOBs pequenos | 202 | 2 |
-| Bloco PL/SQL com 200 linhas de saída | 606 | 8 |
+| Bloco PL/SQL com 200 linhas de saída | 606 | 9 |
 | Script de três consultas de uma linha cada | 3 | 3 |
 
-Cada comando do script continua sendo executado uma vez e na ordem original. A redução mais expressiva ocorre quando a saída ou os valores exigiam chamadas individuais ao servidor.
+Cada comando do script continua sendo executado uma vez e na ordem original. A leitura em lote da saída PL/SQL usava oito viagens. A nona confere o contexto após o bloco para detectar mudanças de esquema e papéis na sessão SQL. Consulte também as [medições do catálogo com 8.000 objetos](desempenho.md#catálogo-oracle-com-8000-objetos).
