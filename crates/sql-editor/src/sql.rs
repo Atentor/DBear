@@ -9,6 +9,7 @@ pub enum Kind {
     Identifier,
     Word,
     Number,
+    Parameter,
     Symbol,
 }
 
@@ -89,6 +90,11 @@ pub fn tokens(mut sql: &str) -> impl Iterator<Item = (Kind, &str)> {
             }
             '\'' => (Literal, quoted(sql, b'\'', continued_escape)),
             '"' => (Identifier, quoted(sql, b'"', false)),
+            ':' if sql.starts_with("::") => (Symbol, 2),
+            '$' if sql.as_bytes().get(1).is_some_and(u8::is_ascii_digit) => {
+                let digits = sql[1..].bytes().take_while(u8::is_ascii_digit).count();
+                (Parameter, 1 + digits)
+            }
             '$' => dollar_literal(sql).map_or((Symbol, 1), |n| (Literal, n)),
             c if word_start(c) => {
                 let n = sql.find(|x: char| !word_start(x) && !x.is_ascii_digit() && x != '$');
@@ -120,7 +126,7 @@ pub fn tokens(mut sql: &str) -> impl Iterator<Item = (Kind, &str)> {
 
 /// End of the first line and start of the last line in a whitespace token.
 /// A Windows CRLF counts as a single line break.
-fn blank_lines(space: &str) -> Option<(usize, usize)> {
+pub(super) fn blank_lines(space: &str) -> Option<(usize, usize)> {
     let first = space.find(['\r', '\n'])?;
     let after = first
         + if space[first..].starts_with("\r\n") {

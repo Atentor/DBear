@@ -1,15 +1,25 @@
 //! A PostgreSQL editor with a fixed line-number gutter and independent tab state.
 
+mod brackets;
 mod completion;
 #[cfg(test)]
 mod completion_tests;
+mod edit;
+#[cfg(test)]
+mod highlight_tests;
 mod popup;
+mod relations;
+mod search;
 mod sql;
+mod syntax;
+mod tools;
+
+pub use syntax::highlight;
+pub use tools::shortcuts;
 
 use database::Catalog;
 use egui::{
-    Align2, Color32, Frame, Id, Layout, ScrollArea, Shape, Stroke, TextEdit, TextFormat, Ui,
-    UiBuilder, pos2,
+    Align2, Frame, Id, Layout, ScrollArea, Shape, Stroke, TextEdit, Ui, UiBuilder, pos2,
     text::{CCursorRange, LayoutJob},
     vec2,
 };
@@ -28,8 +38,10 @@ pub struct SqlEditor {
     selection: CCursorRange,
     position: (usize, usize),
     highlighted: Option<(bool, LayoutJob)>,
+    brackets: brackets::Brackets,
+    tools: tools::Tools,
     completion: Option<completion::Completion>,
-    scroll_after_completion: bool,
+    reveal_cursor: bool,
 }
 
 impl Default for SqlEditor {
@@ -49,8 +61,10 @@ impl SqlEditor {
             selection: CCursorRange::default(),
             position: (1, 1),
             highlighted: None,
+            brackets: Default::default(),
+            tools: Default::default(),
             completion: None,
-            scroll_after_completion: false,
+            reveal_cursor: false,
         }
     }
 
@@ -89,6 +103,17 @@ impl SqlEditor {
 
     pub fn show_with_catalog(&mut self, ui: &mut Ui, catalog: Option<&Catalog>) {
         let palette = Palette::new(ui.visuals().dark_mode);
+        if std::mem::take(&mut self.focus) {
+            ui.memory_mut(|m| m.request_focus(self.id));
+        }
+        if self
+            .highlighted
+            .as_ref()
+            .is_none_or(|(_, job)| job.text != self.text)
+        {
+            self.text_changed();
+        }
+        self.show_tools(ui);
         let (_, area) = ui.allocate_space(ui.available_size());
         let galley = layout(ui, &self.text, &mut self.highlighted);
         let digits = galley.rows.len().max(1).ilog10() as f32 + 1.0;
@@ -97,15 +122,14 @@ impl SqlEditor {
         body.min.x += gutter;
         let painter = ui.painter_at(area);
         let line_bg = painter.add(Shape::Noop);
+        let markers = ui.painter_at(body);
+        let marks = markers.add(Shape::Noop);
         let mut child = ui.new_child(
             UiBuilder::new()
                 .max_rect(body)
                 .layout(Layout::top_down(egui::Align::Min)),
         );
         child.shrink_clip_rect(body);
-        if std::mem::take(&mut self.focus) {
-            child.memory_mut(|m| m.request_focus(self.id));
-        }
         let input = self.completion_input(ui);
         let previous = self.selection;
         let result = ScrollArea::both()
@@ -140,7 +164,11 @@ impl SqlEditor {
                 out
             });
         let out = result.inner;
-        if input.on_popup && out.response.lost_focus() {
+        if out.response.changed() {
+            self.text_changed();
+        }
+        out.response.context_menu(|ui| self.tools_menu(ui));
+        if std::mem::take(&mut self.focus) || (input.on_popup && out.response.lost_focus()) {
             out.response.request_focus();
         }
         if out.response.has_focus()
@@ -148,6 +176,9 @@ impl SqlEditor {
         {
             // Retain the selection while the user clicks the Run button.
             self.selection = range;
+        }
+        if previous != self.selection {
+            self.tools.cursor_moved(self.selection);
         }
         let caret = out.galley.layout_from_cursor(self.selection.primary);
         self.position = (caret.row + 1, caret.column.0 + 1);
@@ -161,6 +192,7 @@ impl SqlEditor {
         let rows = &out.galley.rows;
         let y = out.galley_pos.y;
         let start = rows.partition_point(|r| y + r.rect().bottom() < area.top());
+        markers.set(marks, self.markers(&out, start, result.inner_rect, palette));
         for (index, row) in rows.iter().enumerate().skip(start) {
             let mut bounds = row.rect().translate(out.galley_pos.to_vec2());
             if bounds.top() >= result.inner_rect.bottom() {
@@ -219,51 +251,6 @@ fn layout(ui: &Ui, text: &str, cache: &mut Option<(bool, LayoutJob)>) -> Arc<egu
     }
     let job = &cache.as_ref().unwrap().1;
     ui.fonts_mut(|f| f.layout_job(job.clone()))
-}
-
-pub fn highlight(text: &str, dark: bool) -> LayoutJob {
-    use sql::Kind::*;
-    let mut job = LayoutJob {
-        keep_trailing_whitespace: true,
-        ..Default::default()
-    };
-    let tone = |light, night| if dark { night } else { light };
-    let palette = Palette::new(dark);
-    let mut format = TextFormat {
-        font_id: theme::script_font(),
-        line_height: Some(20.0),
-        color: palette.text,
-        ..Default::default()
-    };
-    if text.is_empty() {
-        job.append("", 0.0, format);
-        return job;
-    }
-    for (kind, token) in sql::tokens(text) {
-        let tail = &text[job.text.len() + token.len()..];
-        format.color = match kind {
-            Word if keyword(token) => tone(
-                Color32::from_rgb(87, 67, 191),
-                Color32::from_rgb(184, 157, 250),
-            ),
-            Word if tail.trim_start().starts_with('(') => tone(
-                Color32::from_rgb(0, 112, 168),
-                Color32::from_rgb(97, 196, 242),
-            ),
-            Comment => palette.muted,
-            Literal => tone(
-                Color32::from_rgb(0, 126, 97),
-                Color32::from_rgb(77, 210, 171),
-            ),
-            Number => tone(
-                Color32::from_rgb(177, 81, 21),
-                Color32::from_rgb(248, 179, 114),
-            ),
-            _ => palette.text,
-        };
-        job.append(token, 0.0, format.clone());
-    }
-    job
 }
 
 #[rustfmt::skip]

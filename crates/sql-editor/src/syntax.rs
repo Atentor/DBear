@@ -1,0 +1,301 @@
+//! Syntax colors from the local scanner. No catalog access or complete SQL required.
+use crate::relations::{RelationList, alias, at, identifier, name};
+use crate::sql::{self, Kind};
+use egui::{Color32, TextFormat, text::LayoutJob};
+use std::collections::{HashMap, HashSet};
+use theme::Palette;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    Text,
+    Comment,
+    Keyword,
+    Function,
+    String,
+    Number,
+    Constant,
+    Parameter,
+    Operator,
+    DataType,
+    Table,
+    Column,
+    Alias,
+    Parenthesis(u8),
+}
+
+impl Role {
+    fn color(self, dark: bool, palette: &Palette) -> Color32 {
+        let tone = |light: u32, night: u32| {
+            let c = if dark { night } else { light };
+            Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
+        };
+        match self {
+            Self::Text => palette.text,
+            Self::Comment => palette.muted,
+            Self::Keyword => tone(0x5743bf, 0xb89dfa),
+            Self::Function => tone(0x0070a8, 0x61c4f2),
+            Self::String => tone(0x007e61, 0x4dd2ab),
+            Self::Number => tone(0xb15115, 0xf8b372),
+            Self::Constant => tone(0xac4118, 0xff9966),
+            Self::Parameter => tone(0x916000, 0xffc34e),
+            Self::Operator => tone(0xb02d66, 0xfa8cb8),
+            Self::DataType => tone(0x00757c, 0x53d5d9),
+            Self::Table => tone(0x215dbe, 0x8bbcff),
+            Self::Column => tone(0x695321, 0xeadba5),
+            Self::Alias => tone(0x8c389c, 0xdfa2f3),
+            Self::Parenthesis(depth) => match depth {
+                0 => tone(0x936000, 0xf1c556),
+                1 => tone(0x943d9c, 0xe89fea),
+                _ => tone(0x006c98, 0x67d0fa),
+            },
+        }
+    }
+
+    fn word(raw: &str, previous: &str, next: &str) -> Self {
+        if previous == "::" {
+            return Self::DataType;
+        }
+        if next == "." {
+            return Self::Table;
+        }
+        if previous != "." && !raw.starts_with('"') {
+            let upper = raw.to_ascii_uppercase();
+            let word = upper.as_str();
+            match word {
+                "TRUE" | "FALSE" | "NULL" => return Self::Constant,
+                "PRECISION" if previous.eq_ignore_ascii_case("double") => return Self::DataType,
+                "VARYING"
+                    if ["character", "char", "bit"]
+                        .iter()
+                        .any(|t| previous.eq_ignore_ascii_case(t)) =>
+                {
+                    return Self::DataType;
+                }
+                _ if data_type(word) => return Self::DataType,
+                _ if crate::KEYWORDS.binary_search(&word).is_ok() => return Self::Keyword,
+                _ => {}
+            }
+        }
+        if next == "(" {
+            Self::Function
+        } else {
+            Self::Column
+        }
+    }
+}
+
+#[rustfmt::skip]
+fn data_type(word: &str) -> bool {
+    matches!(word,
+        "SMALLINT" | "INTEGER" | "BIGINT" | "INT" | "INT2" | "INT4" | "INT8" |
+        "SMALLSERIAL" | "SERIAL" | "BIGSERIAL" | "SERIAL2" | "SERIAL4" | "SERIAL8" |
+        "NUMERIC" | "DECIMAL" | "DEC" | "REAL" | "FLOAT" | "FLOAT4" | "FLOAT8" | "DOUBLE" |
+        "MONEY" | "TEXT" | "VARCHAR" | "CHAR" | "CHARACTER" | "BPCHAR" | "BYTEA" |
+        "BOOL" | "BOOLEAN" | "BIT" | "VARBIT" | "DATE" | "TIME" | "TIMETZ" | "TIMESTAMP" |
+        "TIMESTAMPTZ" | "INTERVAL" | "JSON" | "JSONB" | "JSONPATH" | "XML" | "UUID" |
+        "INET" | "CIDR" | "MACADDR" | "MACADDR8" | "TSVECTOR" | "TSQUERY" | "OID" |
+        "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" |
+        "INT4RANGE" | "INT8RANGE" | "NUMRANGE" | "DATERANGE" | "TSRANGE" | "TSTZRANGE" |
+        "INT4MULTIRANGE" | "INT8MULTIRANGE" | "NUMMULTIRANGE" | "DATEMULTIRANGE" |
+        "TSMULTIRANGE" | "TSTZMULTIRANGE" | "RECORD" | "VOID"
+    )
+}
+
+// SELECT can refer to aliases declared later in FROM. Keep only this block's
+// top-level tokens for source detection, plus qualifiers inside expressions.
+#[derive(Default)]
+struct Query<'a> {
+    depth: usize,
+    words: Vec<&'a str>,
+    indices: Vec<usize>,
+    qualifiers: Vec<(usize, &'a str)>,
+}
+
+impl<'a> Query<'a> {
+    // Only stand-alone sort/group keys can reference a SELECT output alias.
+    // In particular, ORDER BY t.total still denotes an input column.
+    fn output_aliases(&self, roles: &mut [Role]) {
+        let mut outputs = HashSet::new();
+        let mut selecting = false;
+        let mut sorting = false;
+        let mut previous = "";
+        for (i, &word) in self.words.iter().enumerate() {
+            let next = at(&self.words, i + 1);
+            if word.eq_ignore_ascii_case("select") {
+                selecting = true;
+            } else if [
+                "from", "into", "where", "group", "order", "limit", "having", "offset",
+            ]
+            .iter()
+            .any(|k| word.eq_ignore_ascii_case(k))
+            {
+                selecting = false;
+                sorting = next.eq_ignore_ascii_case("by");
+            } else if selecting && identifier(word) {
+                let implicit = (matches!(next, "," | ";") || next.eq_ignore_ascii_case("from"))
+                    && (previous == ")" || alias(previous))
+                    && roles[self.indices[i]] == Role::Column;
+                if (previous.eq_ignore_ascii_case("as") && !crate::keyword(word)) || implicit {
+                    outputs.insert(name(word));
+                    roles[self.indices[i]] = Role::Alias;
+                }
+            } else if sorting
+                && (previous == "," || previous.eq_ignore_ascii_case("by"))
+                && !matches!(next, "." | "(")
+                && outputs.contains(&name(word))
+            {
+                roles[self.indices[i]] = Role::Alias;
+            }
+            previous = word;
+        }
+    }
+
+    fn finish(&mut self, roles: &mut [Role], mut parent: Option<&mut Query<'a>>) {
+        self.output_aliases(roles);
+        let mut list = RelationList::default();
+        let mut sources = HashMap::new();
+        let words = &self.words;
+        let mut paint = |i: usize, role| {
+            roles[self.indices[i]] = role;
+        };
+        for (i, &word) in words.iter().enumerate() {
+            if word.eq_ignore_ascii_case("as")
+                && i > 0
+                && at(words, i + 1) == "("
+                && alias(words[i - 1])
+            {
+                paint(i - 1, Role::Table);
+            }
+            let Some(source) = list.source(words, i) else {
+                continue;
+            };
+            let table = at(words, source.table);
+            if let Some(schema) = source.schema {
+                paint(schema, Role::Table);
+            }
+            if alias(table) && !(source.with_alias && at(words, source.table + 1) == "(") {
+                paint(source.table, Role::Table);
+            }
+            let raw = at(words, source.alias);
+            if alias(raw) && (source.with_alias || word.eq_ignore_ascii_case("into")) {
+                sources.insert(name(raw), Role::Alias);
+                paint(source.alias, Role::Alias);
+            } else if parent.is_some() && identifier(table) {
+                sources.insert(name(table), Role::Table);
+            }
+        }
+        // A correlated reference may resolve in an enclosing SELECT. A local
+        // table or alias with the same name takes precedence.
+        if !sources.is_empty() || parent.is_some() {
+            for &(i, raw) in &self.qualifiers {
+                if let Some(role) = sources.get(&name(raw)) {
+                    roles[i] = *role;
+                } else if let Some(outer) = &mut parent {
+                    outer.qualifiers.push((i, raw));
+                }
+            }
+        }
+        self.words.clear();
+        self.indices.clear();
+        self.qualifiers.clear();
+    }
+}
+
+fn classify(tokens: &[(Kind, &str)]) -> Vec<Role> {
+    use Kind::*;
+    let mut roles = vec![Role::Text; tokens.len()];
+    let mut query = Query::default();
+    let mut parents = Vec::new();
+    let mut depth = 0usize;
+    let mut previous = "";
+    for (i, &(kind, raw)) in tokens.iter().enumerate() {
+        if matches!(kind, Space | Comment) {
+            if kind == Space && depth == 0 && sql::blank_lines(raw).is_some() {
+                query.finish(&mut roles, None);
+                previous = "";
+            }
+            roles[i] = if kind == Comment {
+                Role::Comment
+            } else {
+                Role::Text
+            };
+            continue;
+        }
+        let next = tokens[i + 1..]
+            .iter()
+            .find(|(kind, _)| !matches!(kind, Space | Comment))
+            .map_or("", |&(_, raw)| raw);
+        if raw == ")" {
+            if depth == query.depth
+                && let Some(mut parent) = parents.pop()
+            {
+                query.finish(&mut roles, Some(&mut parent));
+                query = parent;
+            }
+            depth = depth.saturating_sub(1);
+        }
+        if depth == query.depth {
+            query.words.push(raw);
+            query.indices.push(i);
+        }
+        if matches!(kind, Word | Identifier) && next == "." {
+            query.qualifiers.push((i, raw));
+        }
+        roles[i] = match kind {
+            Word | Identifier => Role::word(raw, previous, next),
+            Literal => Role::String,
+            Number => Role::Number,
+            Parameter => Role::Parameter,
+            Symbol if matches!(raw, "(" | ")") => Role::Parenthesis((depth % 3) as u8),
+            Symbol if raw == "::" || "+-*/<>=~!@#%^&|`?:".contains(raw) => Role::Operator,
+            _ => Role::Text,
+        };
+        previous = raw;
+        if raw == "(" {
+            depth += 1;
+            if next.eq_ignore_ascii_case("select") || next.eq_ignore_ascii_case("with") {
+                parents.push(std::mem::take(&mut query));
+                query.depth = depth;
+            }
+        } else if raw == ";"
+            || (depth == query.depth
+                && ["union", "intersect", "except"]
+                    .iter()
+                    .any(|k| raw.eq_ignore_ascii_case(k)))
+        {
+            query.finish(&mut roles, parents.last_mut());
+        }
+    }
+    while let Some(mut parent) = parents.pop() {
+        query.finish(&mut roles, Some(&mut parent));
+        query = parent;
+    }
+    query.finish(&mut roles, None);
+    roles
+}
+
+pub fn highlight(text: &str, dark: bool) -> LayoutJob {
+    let palette = Palette::new(dark);
+    let mut job = LayoutJob {
+        keep_trailing_whitespace: true,
+        ..Default::default()
+    };
+    let mut format = TextFormat {
+        font_id: theme::script_font(),
+        line_height: Some(20.0),
+        color: palette.text,
+        ..Default::default()
+    };
+    if text.is_empty() {
+        job.append("", 0.0, format);
+        return job;
+    }
+    let tokens: Vec<_> = sql::tokens(text).collect();
+    let roles = classify(&tokens);
+    // egui can merge adjacent runs. Resolve all roles before appending text.
+    for ((_, raw), role) in tokens.into_iter().zip(roles) {
+        format.color = role.color(dark, &palette);
+        job.append(raw, 0.0, format.clone());
+    }
+    job
+}

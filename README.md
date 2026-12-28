@@ -199,6 +199,15 @@ O serviço que atende a porta do PostgreSQL apresentou um certificado marcado co
 | Abrir ou salvar arquivo SQL em UTF-8 | Ctrl + O ou Ctrl + S |
 | Salvar como | Ctrl + Shift + S |
 | Mostrar sugestões SQL | Ctrl + Espaço |
+| Localizar ou substituir no script | Ctrl + F ou Ctrl + H |
+| Próxima ocorrência ou anterior | F3 ou Shift + F3, também Ctrl + K ou Ctrl + Shift + K |
+| Ir para uma linha ou posição, por exemplo `42:8` | Ctrl + L |
+| Ir ao par correspondente | Ctrl + Shift + [ |
+| Selecionar o conteúdo entre parênteses ou colchetes | Ctrl + Shift + ] |
+| Comentar ou descomentar linhas | Ctrl + / |
+| Comentar ou descomentar um bloco | Ctrl + Shift + / |
+| Duplicar linha ou seleção | Ctrl + D |
+| Aumentar ou reduzir o recuo das linhas selecionadas | Tab ou Shift + Tab |
 | Executar seleção ou comando sob o cursor | Ctrl + Enter |
 | Executar script inteiro | Ctrl + Shift + Enter |
 | Solicitar cancelamento | Ctrl + . |
@@ -214,6 +223,14 @@ O serviço que atende a porta do PostgreSQL apresentou um certificado marcado co
 | Solicitar exclusão de objeto | Delete |
 | Copiar nome ou informações, quando disponíveis | Ctrl + C ou Ctrl + Shift + C |
 | Copiar célula selecionada | Ctrl + C |
+
+Nos temas claro e escuro, o editor diferencia tabelas, colunas, apelidos, tipos, operadores, parâmetros como `$1` e os valores `TRUE`, `FALSE` e `NULL`. Os pares de parênteses alternam entre três cores conforme a profundidade. O destaque usa o contexto do próprio script e funciona mesmo sem conexão. A cor de um nome não confirma que ele existe no banco.
+
+Use a **lupa** na barra da consulta ou clique com o botão direito no script para abrir as ferramentas de edição. Com o cursor junto a um parêntese ou colchete, o editor destaca as duas pontas e marca em vermelho um delimitador sem par. Aspas e comentários protegem os símbolos que fazem parte do texto. **Enter** mantém o recuo da linha e cria um nível adicional após `(` ou `[`.
+
+**Localizar e substituir** funciona por aba. Selecione uma palavra antes de abrir a busca para preencher o campo. Use **Enter** ou **Shift + Enter** para percorrer as ocorrências. A seta à esquerda mostra o campo de substituição. Use **Tab** para alternar entre os campos e **Esc** para voltar ao script. Com o foco na grade, **Ctrl + F** continua filtrando as linhas carregadas.
+
+Por padrão, a busca percorre todo o script, inclusive comentários e textos entre aspas. Para limitar a troca, selecione um trecho antes de abrir a barra e ative **Buscar apenas na seleção original**. Também há opções para diferenciar maiúsculas de minúsculas, exigir palavras inteiras e usar expressões regulares. Por exemplo, com expressão regular ativa, buscar `item_(\d+)` e substituir por `produto_$1` transforma `item_42` em `produto_42`. Para inserir um cifrão literal nesse modo, use `$$`. **Substituir tudo** pode ser desfeito com um único **Ctrl + Z** no editor. As trocas editam o texto local sem executar SQL.
 
 As sugestões aparecem enquanto você digita. Use **Ctrl + Espaço** para abrir a lista, **↑** e **↓** para navegar e **Tab**, **Enter** ou um clique para aceitar. **Esc** fecha a lista. O editor usa o catálogo da conexão escolhida na aba. Após alterações externas, atualize esse perfil no Explorador.
 

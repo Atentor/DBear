@@ -1,5 +1,6 @@
 //! Lightweight context for incomplete SQL. An empty token marks the edit site,
 //! so references on either side of the caret are available (SELECT … FROM …).
+use crate::relations::{RelationList, alias, at, identifier, name};
 use crate::sql::{self, Kind};
 use std::ops::Range;
 
@@ -33,26 +34,6 @@ pub(super) struct Context<'a> {
     pub unqualified: bool,
 }
 
-fn name(raw: &str) -> String {
-    if let Some(q) = raw.strip_prefix('"') {
-        q.strip_suffix('"').unwrap_or(q).replace("\"\"", "\"")
-    } else {
-        raw.to_ascii_lowercase()
-    }
-}
-
-fn identifier(raw: &str) -> bool {
-    raw.starts_with(|c: char| matches!(c, '"' | '_') || c.is_ascii_alphabetic() || !c.is_ascii())
-}
-
-fn alias(raw: &str) -> bool {
-    identifier(raw) && !crate::keyword(raw)
-}
-
-fn at<'a>(tokens: &[&'a str], i: usize) -> &'a str {
-    tokens.get(i).copied().unwrap_or(";")
-}
-
 impl<'a> Context<'a> {
     pub fn parse(text: &'a str, cursor: usize) -> Option<Self> {
         let range = sql::command_range(text, cursor);
@@ -76,7 +57,7 @@ impl<'a> Context<'a> {
                 && !marked;
             if (start < cursor && cursor <= offset) || at_name_start {
                 match kind {
-                    Kind::Comment | Kind::Literal | Kind::Number => return None,
+                    Kind::Comment | Kind::Literal | Kind::Number | Kind::Parameter => return None,
                     Kind::Word | Kind::Identifier => {
                         // An unfinished quote can make the scanner consume the
                         // rest of the script. Never replace that trailing SQL.
@@ -126,46 +107,19 @@ impl<'a> Context<'a> {
     }
 
     fn relations(&mut self, tokens: &[&str]) {
-        let mut in_from = false;
-        let mut set = false;
+        let mut list = RelationList::default();
         for (i, token) in tokens.iter().enumerate() {
             if token.is_empty() {
-                self.unqualified = set;
+                self.unqualified = list.in_set;
             }
-            let with_alias = match token.to_ascii_uppercase().as_str() {
-                "FROM" | "JOIN" => {
-                    in_from = true;
-                    true
-                }
-                "," if in_from => true,
-                "UPDATE" if i == 0 => true,
-                "USING" if !in_from && at(tokens, i + 1) != "(" => true,
-                "INTO" | "TABLE" | "TRUNCATE" | "REFERENCES" => false,
-                "SET" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "WINDOW" | "RETURNING"
-                | "LIMIT" | "OFFSET" | "VALUES" => {
-                    in_from = false;
-                    set = token.eq_ignore_ascii_case("set");
-                    continue;
-                }
-                _ => continue,
+            let Some(source) = list.source(tokens, i) else {
+                continue;
             };
-            let mut j = i + 1;
-            if at(tokens, j).eq_ignore_ascii_case("only")
-                || at(tokens, j).eq_ignore_ascii_case("lateral")
-            {
-                j += 1;
-            }
-            let schema = if identifier(at(tokens, j)) && at(tokens, j + 1) == "." {
-                j += 2;
-                Some(name(tokens[j - 2]))
-            } else {
-                None
-            };
-            let table = at(tokens, j);
-            let next = at(tokens, j + 1);
+            let table = at(tokens, source.table);
+            let next = at(tokens, source.table + 1);
             if table.is_empty() {
                 // Editing a source in place must preserve its authored alias.
-                self.target = if with_alias
+                self.target = if source.with_alias
                     && !alias(next)
                     && !next.eq_ignore_ascii_case("as")
                     && !matches!(next, "(" | ".")
@@ -179,20 +133,12 @@ impl<'a> Context<'a> {
             if !identifier(table) && table != "(" {
                 continue;
             }
-            if next == "(" || table == "(" {
-                // Parenthesized subquery or set-returning function.
-                j += if table == "(" { 1 } else { 2 };
-            }
-            j += 1;
-            if at(tokens, j).eq_ignore_ascii_case("as") {
-                j += 1;
-            }
-            let raw = at(tokens, j);
-            if raw.is_empty() && with_alias {
+            let raw = at(tokens, source.alias);
+            if raw.is_empty() && source.with_alias {
                 self.target = Target::Alias;
             }
             self.sources.push(Source {
-                schema,
+                schema: source.schema.map(|i| name(tokens[i])),
                 name: name(table),
                 alias: alias(raw).then(|| name(raw)),
             });

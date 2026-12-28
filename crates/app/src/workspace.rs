@@ -197,8 +197,7 @@ impl App {
                     let name = self
                         .connection(tab.connection)
                         .map_or("Sem conexão", |c| &c.profile.name);
-                    let entry =
-                        format!("{}  ·  {}", short(&tab.name, 24), short(name, 20));
+                    let entry = format!("{}  ·  {}", short(&tab.name, 24), short(name, 20));
                     if ui
                         .selectable_label(self.active == Some(tab.id), entry)
                         .clicked()
@@ -388,6 +387,22 @@ impl App {
                 })
                 .response
                 .on_hover_text("Histórico desta conexão");
+                if let Some(tab) = self.tab_mut() {
+                    if ui.available_width() >= 60. {
+                        ui.menu_button(theme::icon(Icon::TextCursorInput, 16., p.muted), |ui| {
+                            tab.editor.tools_menu(ui);
+                        })
+                        .response
+                        .on_hover_text("Ferramentas do editor SQL");
+                    }
+                    if tool(
+                        ui,
+                        Icon::Search,
+                        "Localizar e substituir  ·  Ctrl+F / Ctrl+H",
+                    ) {
+                        tab.editor.open_search();
+                    }
+                }
             });
         });
         if login {
@@ -419,6 +434,12 @@ impl App {
             .and_then(|c| c.live.as_ref())
             .map(|live| &live.catalog);
         let h = ui.available_height();
+        // The results grid renders first and has its own Ctrl+F row filter.
+        if tab.editor.has_focus(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
+            tab.editor.open_search();
+        }
         let panel = Panel::bottom(if tab.collapsed {
             "results-collapsed"
         } else {

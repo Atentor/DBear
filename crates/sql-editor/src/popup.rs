@@ -35,7 +35,7 @@ impl SqlEditor {
     // Consume only the popup's keys, leaving modified shortcuts to the editor/app.
     pub(super) fn completion_input(&mut self, ui: &Ui) -> Input {
         let mut keys = Input {
-            scroll: std::mem::take(&mut self.scroll_after_completion),
+            scroll: std::mem::take(&mut self.reveal_cursor),
             ..Default::default()
         };
         if !ui.memory(|m| m.has_focus(self.id)) {
@@ -152,7 +152,7 @@ impl SqlEditor {
         self.selection = CCursorRange::one(CCursor::new(self.text[..end].chars().count()));
         state.cursor.set_char_range(Some(self.selection));
         state.store(ui.ctx(), self.id);
-        self.scroll_after_completion = true;
+        self.reveal_cursor = true;
         if item.insert.ends_with('.') {
             self.completion = Completion::suggest(&self.text, end, catalog, false);
         }

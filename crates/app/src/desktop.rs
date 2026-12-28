@@ -31,6 +31,9 @@ impl eframe::App for App {
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
         let ctrl = Modifiers::COMMAND;
         let shift = ctrl | Modifiers::SHIFT;
+        let in_editor_tool = self
+            .tab()
+            .is_some_and(|tab| tab.sql_tab() && tab.editor.tools_focused(ctx));
         if pressed(shift, Key::N) {
             self.login(None);
         } else if pressed(ctrl, Key::N) {
@@ -50,9 +53,13 @@ impl eframe::App for App {
                 self.close_tab(id, false);
             }
         } else if pressed(shift, Key::Enter) {
-            self.execute(true);
+            if !in_editor_tool {
+                self.execute(true);
+            }
         } else if pressed(ctrl, Key::Enter) {
-            self.execute(false);
+            if !in_editor_tool {
+                self.execute(false);
+            }
         } else if pressed(ctrl, Key::Period) {
             self.cancel();
         } else if pressed(ctrl, Key::B) {
@@ -717,7 +724,7 @@ impl App {
                 ScrollArea::vertical()
                     .max_height(ui::dialog_body_height(ctx))
                     .show(ui, |ui| {
-                        for (name, keys) in SHORTCUTS {
+                        for (name, keys) in SHORTCUTS.into_iter().chain(sql_editor::shortcuts()) {
                             ui.horizontal(|ui| {
                                 ui.label(name);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -825,6 +832,49 @@ mod tests {
     use egui::{Event, PointerButton, RawInput, Rect, Shape};
 
     #[test]
+    fn editor_find_and_grid_filter_share_ctrl_f_by_focus() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        app.new_tab(None, "select 42".into(), None);
+        app.tab_mut().unwrap().output = Output::Finished(database::QueryResult {
+            sets: vec![database::ResultSet {
+                columns: vec!["valor".into()],
+                rows: vec![vec![Some("42".into())]],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            )
+            .drop_without_applying_deltas();
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::COMMAND | Modifiers::CTRL,
+        };
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![key(Key::F)]);
+        assert!(app.tab().unwrap().editor.tools_focused(&ctx));
+        frame(&mut app, vec![Event::Text("42".into())]);
+        assert_eq!(app.tab().unwrap().editor.current_sql(), "42");
+        let input = ctx.memory(|m| m.focused().unwrap());
+        ctx.memory_mut(|m| m.surrender_focus(input));
+        frame(&mut app, vec![key(Key::F)]);
+        assert!(!app.tab().unwrap().editor.has_focus(&ctx));
+        assert!(ctx.memory(|m| m.focused().is_some()));
+    }
+
+    #[test]
     fn tab_menu_meets_new_connection_without_outlines() {
         let ctx = egui::Context::default();
         let mut app = App::new(&ctx, Ok(settings::Settings::default()));
@@ -845,19 +895,23 @@ mod tests {
         let out = frame(&mut app, vec![]);
         let icon_center = |icon: Icon| {
             let glyph = char::from(icon).to_string();
-            out.shapes.iter().find_map(|s| match &s.shape {
-                Shape::Text(t) if t.pos.y < HEADER_HEIGHT && t.galley.text() == glyph => {
-                    Some(Rect::from_min_size(t.pos, t.galley.size()).center())
-                }
-                _ => None,
-            }).unwrap()
+            out.shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.pos.y < HEADER_HEIGHT && t.galley.text() == glyph => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap()
         };
         let arrow = icon_center(Icon::ChevronDown);
         let database = icon_center(Icon::DatabasePlus);
         for s in &out.shapes {
             if let Shape::Rect(r) = &s.shape
                 && (r.rect.contains(arrow) || r.rect.contains(database))
-                && r.rect.height() <= HEADER_HEIGHT && r.rect.width() < 160.
+                && r.rect.height() <= HEADER_HEIGHT
+                && r.rect.width() < 160.
             {
                 assert!(r.stroke.is_empty());
             }
@@ -868,7 +922,10 @@ mod tests {
         let mut events = vec![Event::PointerMoved(pos)];
         for pressed in [true, false] {
             events.push(Event::PointerButton {
-                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
             });
         }
         frame(&mut app, events).drop_without_applying_deltas();

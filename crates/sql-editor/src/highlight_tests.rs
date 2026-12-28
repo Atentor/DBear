@@ -1,0 +1,136 @@
+use crate::highlight;
+use egui::Color32;
+
+// Look up the color at the first byte of a distinctive snippet. The layout
+// may split or coalesce runs of the same color without changing the result.
+fn colors(sql: &str, dark: bool) -> impl Fn(&str) -> Color32 + '_ {
+    let job = highlight(sql, dark);
+    assert_eq!(job.text, sql);
+    move |snippet| {
+        let offset = sql
+            .find(snippet)
+            .unwrap_or_else(|| panic!("{snippet:?} in {sql}"));
+        job.format_at_byte(egui::text::ByteIndex(offset)).color
+    }
+}
+
+#[test]
+fn aliases_match_earlier_references_and_quoted_names() {
+    let sql = r#"SELECT "P"."Preço", c.nome FROM public."Pedidos" AS "P"
+                 JOIN clientes C ON C.id = "P".cliente_id"#;
+    for dark in [false, true] {
+        let color = colors(sql, dark);
+        let alias = color("C ON");
+        let table = color("clientes");
+        let column = color("nome");
+        assert_ne!(alias, table);
+        assert_ne!(alias, column);
+        assert_ne!(table, column);
+        assert_eq!(color("c.nome"), alias);
+        assert_eq!(color(r#""P"."Preço""#), alias);
+        assert_eq!(color("\"P\"\n"), alias);
+        assert_eq!(color("\"Pedidos\""), table);
+        assert_eq!(color("\"Preço\""), column);
+    }
+}
+
+#[test]
+fn aliases_do_not_escape_their_query_block_or_statement() {
+    let sql = "SELECT dados.id, (SELECT dados.f FROM itens dados) FROM dados;
+               SELECT dados.z FROM lista dados; SELECT dados.n FROM dados";
+    for dark in [false, true] {
+        let color = colors(sql, dark);
+        assert_eq!(color("dados.id"), color("dados;"));
+        assert_eq!(color("dados.f"), color("dados)"));
+        assert_ne!(color("dados.id"), color("dados.f"));
+        assert_eq!(color("dados.z"), color("dados.f"));
+        assert_eq!(color("dados.n"), color("dados.id"));
+    }
+}
+
+#[test]
+fn correlated_references_respect_local_tables_and_blank_lines() {
+    let sql = "SELECT (SELECT count(*) FROM pedidos p WHERE p.cliente = c.id),
+                      (SELECT c.nome FROM c)
+               FROM clientes c
+
+               SELECT c.email FROM c;";
+    for dark in [false, true] {
+        let color = colors(sql, dark);
+        assert_eq!(color("c.id"), color("c\n\n"));
+        assert_eq!(color("c.nome"), color("c)"));
+        assert_eq!(color("c.email"), color("c;"));
+        assert_ne!(color("c.nome"), color("c.id"));
+    }
+}
+
+#[test]
+fn casts_parameters_constants_and_operators_have_distinct_colors() {
+    let sql = "SELECT CAST($12 AS varchar(24)), $1::INTEGER, true, FALSE, NULL, n >= 0, sum(n)";
+    for dark in [false, true] {
+        let color = colors(sql, dark);
+        let groups = ["SELECT", "varchar", "$12", "true", "24", ">=", "sum"];
+        for (i, group) in groups.iter().enumerate() {
+            for other in &groups[..i] {
+                assert_ne!(color(group), color(other), "{group} and {other}");
+            }
+        }
+        assert_eq!(color("varchar"), color("INTEGER"));
+        assert_eq!(color("$12"), color("12 AS"));
+        assert_eq!(color("$12"), color("$1::"));
+        assert_eq!(color("true"), color("FALSE"));
+        assert_eq!(color("true"), color("NULL"));
+        assert_eq!(color(">="), color("= 0"));
+        assert_eq!(color(">="), color("::"));
+    }
+}
+
+#[test]
+fn nesting_ignores_literals_and_comments_even_in_unfinished_sql() {
+    let sql = "SELECT (1 + f('(', $q$($q$ /* ( */ -- (\n)) AS total, (3 + \"Área";
+    for dark in [false, true] {
+        let color = colors(sql, dark);
+        assert_ne!(color("(1"), color("('"));
+        assert_eq!(color("('"), color("))"));
+        assert_eq!(color("(1"), color(") AS"));
+        assert_eq!(color("(1"), color("(3"));
+        assert_eq!(color("'('"), color("$q$"));
+        assert_eq!(color("/*"), color("--"));
+    }
+}
+
+#[test]
+fn projection_aliases_match_sort_keys_but_not_input_columns() {
+    let sql = r#"SELECT p.cidade AS localidade, SUM(p.valor) "Total"
+                 FROM pedidos p WHERE p.valor IS DISTINCT FROM desconto
+                 GROUP BY localidade ORDER BY "Total" DESC, p.localidade"#;
+    for dark in [false, true] {
+        let color = colors(sql, dark);
+        let alias = color("p WHERE");
+        assert_eq!(color("localidade,"), alias);
+        assert_eq!(color("localidade ORDER"), alias);
+        assert_eq!(color("\"Total\"\n"), alias);
+        assert_eq!(color("\"Total\" DESC"), alias);
+        assert_eq!(color("desconto"), color("cidade"));
+        assert_ne!(color("cidade"), alias);
+    }
+}
+
+#[test]
+fn table_names_before_parentheses_and_type_modifiers_are_not_functions() {
+    let sql = "CREATE TABLE IF NOT EXISTS arquivo (id INTEGER, ativo BOOLEAN, nome VARCHAR(80));
+               INSERT INTO public.arquivo(id) VALUES ($1);
+               SELECT a.text, a.id::int, length(a.nome) FROM arquivo a";
+    for dark in [false, true] {
+        let color = colors(sql, dark);
+        let table = color("arquivo a");
+        assert_eq!(color("arquivo ("), table);
+        assert_eq!(color("arquivo(id"), table);
+        assert_eq!(color("text"), color("id::"));
+        for ty in ["BOOLEAN", "VARCHAR", "int,"] {
+            assert_eq!(color(ty), color("INTEGER"));
+        }
+        assert_ne!(color("length"), color("VARCHAR"));
+        assert_ne!(color("length"), table);
+    }
+}

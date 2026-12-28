@@ -1,0 +1,100 @@
+//! Source positions in one query block, shared by completion and highlighting.
+//! The caller keeps the opening and closing parentheses but omits their contents.
+
+pub fn name(raw: &str) -> String {
+    if let Some(q) = raw.strip_prefix('"') {
+        q.strip_suffix('"').unwrap_or(q).replace("\"\"", "\"")
+    } else {
+        raw.to_ascii_lowercase()
+    }
+}
+
+pub fn identifier(raw: &str) -> bool {
+    raw.starts_with(|c: char| matches!(c, '"' | '_') || c.is_ascii_alphabetic() || !c.is_ascii())
+}
+
+pub fn alias(raw: &str) -> bool {
+    identifier(raw) && !crate::keyword(raw)
+}
+
+pub fn at<'a>(tokens: &[&'a str], i: usize) -> &'a str {
+    tokens.get(i).copied().unwrap_or(";")
+}
+
+#[derive(Default)]
+pub struct RelationList {
+    in_from: bool,
+    pub in_set: bool,
+}
+
+pub struct Relation {
+    pub schema: Option<usize>,
+    pub table: usize,
+    pub alias: usize,
+    pub with_alias: bool,
+}
+
+impl RelationList {
+    pub fn source(&mut self, tokens: &[&str], i: usize) -> Option<Relation> {
+        let token = tokens[i];
+        if token != "," && !token.starts_with(|c: char| c.is_ascii_alphabetic()) {
+            return None;
+        }
+        let with_alias = match tokens[i].to_ascii_uppercase().as_str() {
+            "FROM" if i > 0 && tokens[i - 1].eq_ignore_ascii_case("distinct") => return None,
+            "FROM" | "JOIN" => {
+                self.in_from = true;
+                true
+            }
+            "," if self.in_from => true,
+            "UPDATE" if i == 0 => true,
+            "USING" if !self.in_from && at(tokens, i + 1) != "(" => true,
+            "INTO" | "TABLE" | "VIEW" | "TRUNCATE" | "REFERENCES" => false,
+            "SET" | "WHERE" | "GROUP" | "ORDER" | "HAVING" | "WINDOW" | "RETURNING" | "LIMIT"
+            | "OFFSET" | "VALUES" => {
+                self.in_from = false;
+                self.in_set = tokens[i].eq_ignore_ascii_case("set");
+                return None;
+            }
+            _ => return None,
+        };
+        let mut j = i + 1;
+        if at(tokens, j).eq_ignore_ascii_case("if") {
+            j += 1;
+            if at(tokens, j).eq_ignore_ascii_case("not") {
+                j += 1;
+            }
+            if at(tokens, j).eq_ignore_ascii_case("exists") {
+                j += 1;
+            }
+        }
+        if at(tokens, j).eq_ignore_ascii_case("only")
+            || at(tokens, j).eq_ignore_ascii_case("lateral")
+        {
+            j += 1;
+        }
+        let schema = if identifier(at(tokens, j)) && at(tokens, j + 1) == "." {
+            j += 2;
+            Some(j - 2)
+        } else {
+            None
+        };
+        let table = j;
+        // A subquery or set-returning function is followed by its alias.
+        if at(tokens, j) == "(" {
+            j += 1;
+        } else if at(tokens, j + 1) == "(" {
+            j += 2;
+        }
+        j += 1;
+        if at(tokens, j).eq_ignore_ascii_case("as") {
+            j += 1;
+        }
+        Some(Relation {
+            schema,
+            table,
+            alias: j,
+            with_alias,
+        })
+    }
+}
