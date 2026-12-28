@@ -62,7 +62,7 @@ impl Routine {
         });
         ui.add(
             TextEdit::multiline(&mut self.body)
-                .font(egui::TextStyle::Monospace)
+                .font(theme::script_font())
                 .desired_rows(7)
                 .desired_width(f32::INFINITY)
                 .hint_text(if self.language == "sql" {

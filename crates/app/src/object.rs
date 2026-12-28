@@ -400,11 +400,18 @@ impl Tab {
             let sidebar = area.with_max_x(area.left() + width);
             let mut child = ui.new_child(UiBuilder::new().max_rect(sidebar));
             child.set_clip_rect(sidebar.intersect(ui.clip_rect()));
-            if let Some(index) =
-                section_nav(&mut child, o.spec.sections.iter().map(|s| s.0), o.detail)
-                && !busy
-            {
-                task = Some(Task::Load(Page::Properties(index)));
+            let labels = o
+                .spec
+                .sections
+                .iter()
+                .map(|s| s.0)
+                .chain(o.spec.is_database().then_some("Sessões"));
+            if let Some(index) = section_nav(&mut child, labels, o.detail) {
+                if index == o.spec.sections.len() {
+                    task = Some(Task::Menu(explorer::Action::Sessions(None)));
+                } else if !busy {
+                    task = Some(Task::Load(Page::Properties(index)));
+                }
             }
             area.min.x += width;
         }
@@ -590,9 +597,11 @@ impl Tab {
                             ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
                                 egui::Frame::NONE.inner_margin(12.).show(ui, |ui| {
                                     ui.add(
-                                        egui::Label::new(RichText::new(sql).monospace())
-                                            .extend()
-                                            .selectable(true),
+                                        egui::Label::new(
+                                            RichText::new(sql).font(theme::script_font()),
+                                        )
+                                        .extend()
+                                        .selectable(true),
                                     );
                                 });
                             });
@@ -741,6 +750,7 @@ pub(crate) fn section_nav<'a>(
                     "Regras" => Icon::List,
                     "Políticas" | "Permissões" => Icon::Lock,
                     "Estatísticas" => Icon::ChartColumn,
+                    "Sessões" => Icon::Activity,
                     "DDL" => Icon::FileCode,
                     "Parâmetros" => Icon::Braces,
                     "Tabelas" | "Objetos" => Icon::Table2,

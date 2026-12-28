@@ -155,7 +155,7 @@ impl ComponentForm {
         });
         if !self.definition.is_empty() {
             ui.collapsing("Definição atual", |ui| {
-                ui.monospace(&self.definition);
+                ui.label(egui::RichText::new(&self.definition).font(theme::script_font()));
             });
         }
         let warning = ui::palette(ui).warning;

@@ -15,11 +15,22 @@ mod home;
 mod model;
 #[path = "../src/object.rs"]
 mod object;
+#[path = "../src/session_monitor.rs"]
+mod session_monitor;
+#[path = "../src/sessions.rs"]
+mod sessions;
 #[path = "../src/workspace.rs"]
 mod workspace;
 use egui::{Context, Event, Key, Modifiers, ViewportCommand};
 use model::{App, Dialog, Output};
-use std::{env, sync::Mutex, time::Instant};
+use std::{
+    env,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
 
 // Isolate the smoke check from the user's settings and clean up the one
 // temporary Windows credential even when an assertion fails.
@@ -59,6 +70,8 @@ impl Drop for Smoke {
         }
     }
 }
+static PENDING_SCREENSHOTS: AtomicUsize = AtomicUsize::new(0);
+
 fn screenshot(ctx: &Context, file: &str) {
     let folder = if env::var_os("DBADMIN_SMALL").is_some() {
         "target/smoke-small"
@@ -69,6 +82,7 @@ fn screenshot(ctx: &Context, file: &str) {
     };
     std::fs::create_dir_all(folder).unwrap();
     let path = format!("{folder}/{file}.png");
+    PENDING_SCREENSHOTS.fetch_add(1, Ordering::Relaxed);
     ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::ScreenshotCallback::new(
         move |im| {
             let pixels: Vec<_> = im.pixels().iter().flat_map(|p| p.to_array()).collect();
@@ -81,6 +95,7 @@ fn screenshot(ctx: &Context, file: &str) {
             )
             .unwrap();
             println!("Captured {path}");
+            PENDING_SCREENSHOTS.fetch_sub(1, Ordering::Relaxed);
         },
     )));
 }
@@ -217,6 +232,11 @@ impl eframe::App for Smoke {
         }
         let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
         let name = match self.tick {
+            1204 => "select * from tb",
+            1216 => " join tb",
+            1224 => " on a.",
+            1232 => "ti",
+            1240 => " = b.titulo limit 0",
             987 => "teste_id",
             995 => "int8",
             953 => "observacao",
@@ -238,6 +258,8 @@ impl eframe::App for Smoke {
             raw.events.push(Event::Paste("Headset\t30".into()));
         }
         let press = match self.tick {
+            1212 | 1236 => Some((Key::Tab, Modifiers::NONE)),
+            1220 => Some((Key::Enter, Modifiers::NONE)),
             949 => Some((Key::F2, Modifiers::NONE)),
             968 => Some((Key::Delete, Modifiers::NONE)),
             956 | 971 | 1011 | 1025 => Some((Key::S, ctrl)),
@@ -337,6 +359,33 @@ impl eframe::App for Smoke {
                 );
                 assert!(PROFILE.lock().unwrap().is_none());
                 screenshot(&ctx, "connection-time");
+            }
+            // A disposable database with public.tbvideos(id integer, titulo text).
+            36 if env::var("DBADMIN_TEST_COMPLETION").as_deref() == Ok("1") => {
+                self.app.dark = true;
+                theme::apply(&ctx, true);
+                self.app.new_tab(None, String::new(), self.app.selected);
+                self.tick = 1200;
+            }
+            1208 => screenshot(&ctx, "completion-table"),
+            1228 => screenshot(&ctx, "completion-columns"),
+            1244 => {
+                assert_eq!(
+                    self.app.tab().unwrap().editor.text,
+                    "select * from tbvideos a join tbvideos b on a.titulo = b.titulo limit 0"
+                );
+                self.app.execute(false);
+            }
+            1248 => {
+                let tab = self.app.tab().unwrap();
+                match &tab.output {
+                    Output::Finished(r) => assert_eq!(r.sets[0].columns.len(), 4),
+                    Output::Error(e) => panic!("{e}"),
+                    _ => panic!("Expected completed SQL to run"),
+                }
+                self.app.close_tab(tab.id, true);
+                println!("OK native SQL completion, aliases, columns and execution");
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             36 => {
                 if let Some(Dialog::Login(l)) = &self.app.dialog {
@@ -1037,6 +1086,10 @@ impl eframe::App for Smoke {
         let waiting = match self.tick {
             52 | 58 if env::var_os("DBADMIN_TEST_TOOLS").is_some() => {
                 matches!(&self.app.dialog, Some(Dialog::Backup(d)) if d.preparing_tools())
+            }
+            1246 => {
+                self.app.tab().unwrap().running()
+                    || PENDING_SCREENSHOTS.load(Ordering::Relaxed) != 0
             }
             816 => self.app.tabs.last().is_some_and(|t| t.running()),
             936 | 963 | 982 => self.app.tab().is_some_and(|t| t.running()),

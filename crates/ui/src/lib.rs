@@ -117,14 +117,20 @@ pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
         ),
     };
     let paint = ui.painter();
-    paint.rect_filled(rect, 5, bg);
+    let radius = ui.visuals().widgets.inactive.corner_radius.at_most(5);
+    paint.rect_filled(rect, radius, bg);
     if kind == Kind::Outline || response.has_focus() {
         let border = if response.has_focus() {
             p.accent
         } else {
             p.line
         };
-        paint.rect_stroke(rect, 5, Stroke::new(1., border), egui::StrokeKind::Inside);
+        paint.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1., border),
+            egui::StrokeKind::Inside,
+        );
     }
     let at = if label.is_empty() {
         rect.center()

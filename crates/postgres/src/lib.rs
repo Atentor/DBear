@@ -4,6 +4,7 @@ mod catalog;
 mod grid_save;
 mod grid_source;
 mod query;
+mod sessions;
 mod tls;
 
 use database::{Command, Event, Profile, ServerInfo, TlsMode};
@@ -40,6 +41,7 @@ pub struct Session {
     requests: channel::UnboundedSender<Request>,
     events: mpsc::Receiver<Event>,
     state: Cell<State>,
+    monitor: bool,
 }
 
 impl Session {
@@ -48,7 +50,30 @@ impl Session {
         password: String,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
+        Self::start(profile, password, false, wake)
+    }
+
+    pub fn connect_monitor(
+        profile: Profile,
+        password: String,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        Self::start(profile, password, true, wake)
+    }
+
+    fn start(
+        profile: Profile,
+        password: String,
+        monitor: bool,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let (requests, inbox) = channel::unbounded_channel();
+        // PostgreSQL escapes non-ASCII characters in application_name.
+        let application = if monitor {
+            "DBear - Sessoes"
+        } else {
+            "DBear"
+        };
         let (sender, events) = mpsc::channel();
         let worker = sender.clone();
         let started = std::thread::Builder::new()
@@ -63,7 +88,9 @@ impl Session {
                     .enable_all()
                     .build()
                     .map_err(|e| e.to_string())
-                    .and_then(|rt| rt.block_on(connect(profile, password, inbox, &emit)));
+                    .and_then(|rt| {
+                        rt.block_on(connect(profile, password, application, inbox, &emit))
+                    });
                 if let Err(error) = result {
                     emit(Event::Disconnected(error));
                 }
@@ -75,6 +102,7 @@ impl Session {
             requests,
             events,
             state: Cell::new(State::Connecting),
+            monitor,
         }
     }
 
@@ -86,6 +114,14 @@ impl Session {
             State::Running => return Err("Aguarde o término da operação atual.".into()),
             State::Cancelling => return Err("Aguarde o término do cancelamento.".into()),
             State::Ready => {}
+        }
+        if self.monitor
+            != matches!(
+                command,
+                Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_)
+            )
+        {
+            return Err("Operação incompatível com o tipo de conexão.".into());
         }
         if let Command::Execute(sql) | Command::GridQuery(sql) = &command
             && sql.contains('\0')
@@ -122,7 +158,7 @@ impl Session {
     }
 }
 
-fn config(profile: &Profile, password: String) -> Result<Config, String> {
+fn config(profile: &Profile, password: String, application: &str) -> Result<Config, String> {
     if profile.host.trim().is_empty()
         || profile.port == 0
         || profile.database.trim().is_empty()
@@ -137,7 +173,7 @@ fn config(profile: &Profile, password: String) -> Result<Config, String> {
         .dbname(&profile.database)
         .user(&profile.user)
         .password(password)
-        .application_name("DBear")
+        .application_name(application)
         .connect_timeout(CONNECT_TIMEOUT)
         .ssl_mode(match profile.tls {
             TlsMode::VerifyFull | TlsMode::Require => SslMode::Require,
@@ -149,10 +185,11 @@ fn config(profile: &Profile, password: String) -> Result<Config, String> {
 async fn connect(
     profile: Profile,
     password: String,
+    application: &str,
     inbox: channel::UnboundedReceiver<Request>,
     emit: &impl Fn(Event),
 ) -> Result<(), String> {
-    let config = config(&profile, password)?;
+    let config = config(&profile, password, application)?;
     let tls = match profile.tls {
         TlsMode::VerifyFull => tls::verify_full(profile.ca_file.trim())?,
         TlsMode::Require => tls::require()?,
@@ -188,7 +225,7 @@ async fn serve<T: MakeTlsConnect<Socket> + Clone>(
         Ok::<_, String>((client, connection, info, tls))
     };
     // Until the first event, closing the window is the only possible input.
-    let (client, mut connection, info, tls) = tokio::select! {
+    let (mut client, mut connection, info, tls) = tokio::select! {
         _ = inbox.recv() => return Ok(()),
         result = timeout(CONNECT_TIMEOUT, login) => {
             result.map_err(|_| "Tempo esgotado ao conectar ao PostgreSQL.".to_owned())??
@@ -221,18 +258,19 @@ async fn serve<T: MakeTlsConnect<Socket> + Clone>(
     };
     tokio::select! {
         result = drive => result,
-        result = process(&client, tls, inbox, emit, &notices, show_all_databases) => result,
+        result = process(&mut client, tls, inbox, emit, &notices, show_all_databases) => result,
     }
 }
 
 async fn process<T: MakeTlsConnect<Socket> + Clone>(
-    client: &Client,
+    client: &mut Client,
     tls: T,
     mut inbox: channel::UnboundedReceiver<Request>,
     emit: &impl Fn(Event),
     notices: &RefCell<String>,
     show_all_databases: bool,
 ) -> Result<(), String> {
+    let token = client.cancel_token();
     while let Some(request) = inbox.recv().await {
         // Discard a cancellation that arrived after completion, before the next command.
         let Request::Run(command) = request else {
@@ -257,6 +295,11 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                     .await
                     .map(Event::Catalog),
                 Command::ListDatabases => catalog::databases(client).await.map(Event::Databases),
+                Command::ListSessions => sessions::list(client).await.map(Event::Sessions),
+                Command::ControlSession(target, action) => {
+                    sessions::control(client, target, action).await
+                }
+                Command::ExplainSession(target) => sessions::explain(client, target).await,
                 Command::Execute(sql) => query::run(client, &sql).await.map(Event::Finished),
                 Command::GridQuery(sql) => {
                     let mut result = query::run(client, &sql).await?;
@@ -282,7 +325,6 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             request = inbox.recv() => {
                 // Cancel through a separate socket, with the original TLS policy. Keep
                 // the session busy until PostgreSQL reports the actual query outcome.
-                let token = client.cancel_token();
                 let result = timeout(CANCEL_TIMEOUT, token.cancel_query(tls.clone())).await;
                 if request.is_none() {
                     return Ok(());
@@ -346,23 +388,27 @@ mod tests {
     #[test]
     fn requires_explicit_database_and_tls_by_default() {
         let mut profile = profile();
-        let config_tls = config(&profile, String::new()).unwrap();
+        let config_tls = config(&profile, String::new(), "DBear").unwrap();
         assert_eq!(config_tls.get_application_name(), Some("DBear"));
         assert_eq!(config_tls.get_ssl_mode(), SslMode::Require);
         assert_eq!(config_tls.get_dbname(), Some("Banco RestGo"));
         assert_eq!(config_tls.get_user(), Some("proprietário"));
         profile.tls = TlsMode::Require;
         assert_eq!(
-            config(&profile, String::new()).unwrap().get_ssl_mode(),
+            config(&profile, String::new(), "DBear")
+                .unwrap()
+                .get_ssl_mode(),
             SslMode::Require
         );
         profile.tls = TlsMode::Disable;
         assert_eq!(
-            config(&profile, String::new()).unwrap().get_ssl_mode(),
+            config(&profile, String::new(), "DBear")
+                .unwrap()
+                .get_ssl_mode(),
             SslMode::Disable
         );
         profile.database.clear();
-        assert!(config(&profile, String::new()).is_err());
+        assert!(config(&profile, String::new(), "DBear").is_err());
     }
 
     #[test]
@@ -373,6 +419,7 @@ mod tests {
             requests,
             events,
             state: Cell::new(State::Ready),
+            monitor: false,
         };
         session.cancel();
         session.send(Command::Execute("SELECT 1".into())).unwrap();

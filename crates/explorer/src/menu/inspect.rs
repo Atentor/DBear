@@ -40,6 +40,10 @@ impl ObjectSpec {
         self.key == other.key
     }
 
+    pub fn is_database(&self) -> bool {
+        matches!(self.key, Key::Database)
+    }
+
     // The tree lists indexes both under their schema and under the indexed table.
     pub(crate) fn resolve_index(&mut self, catalog: &Catalog) {
         if let Key::Item(Some(parent), label, name) = &self.key
@@ -217,7 +221,6 @@ impl ObjectSpec {
                 spec.sections.extend([
                     ("Esquemas", "SELECT schema_name AS esquema, schema_owner AS proprietario FROM information_schema.schemata ORDER BY 1;".into()),
                     ("Tamanho das tabelas", SIZES.into()),
-                    ("Sessões", SESSIONS.into()),
                     ("Bloqueios", LOCKS.into()),
                 ]);
             }
@@ -314,6 +317,11 @@ fn select(schema: &str, obj: &DbObject, projection: &str) -> String {
 
 impl Target<'_> {
     pub(super) fn inspect(self, page: Option<&'static str>) -> Option<Action> {
+        match self {
+            Target::Folder(g) if g.label == "Sessões" => return Some(Action::Sessions(None)),
+            Target::Item(g, name) if g.label == "Sessões" => return Some(session_item(name)),
+            _ => {}
+        }
         if let Target::Folder(g) = self {
             let parent = Target::Object(g.schema?, g.parent?);
             let spec = Box::new(ObjectSpec::new(parent));

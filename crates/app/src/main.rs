@@ -8,6 +8,8 @@ mod diagram;
 mod home;
 mod model;
 mod object;
+mod session_monitor;
+mod sessions;
 mod workspace;
 
 fn main() -> eframe::Result {

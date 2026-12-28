@@ -233,9 +233,76 @@ pub struct GridSaved {
     pub in_transaction: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct SessionActivity {
+    pub pid: i32,
+    pub is_current: bool,
+    pub same_database_and_user: bool,
+    pub user: Option<String>,
+    pub database: Option<String>,
+    pub application: Option<String>,
+    pub state: Option<String>,
+    pub query: Option<String>,
+    pub backend_type: Option<String>,
+    pub client_addr: Option<String>,
+    pub client_hostname: Option<String>,
+    pub client_port: Option<i32>,
+    pub backend_start: Option<String>,
+    pub xact_start: Option<String>,
+    pub query_start: Option<String>,
+    pub state_change: Option<String>,
+    pub wait_event_type: Option<String>,
+    pub wait_event: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionAction {
+    CancelQuery,
+    Terminate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionTarget {
+    pub pid: i32,
+    pub backend_start: String,
+    pub query_start: Option<String>,
+}
+
+impl SessionActivity {
+    pub fn plan_target(&self) -> Option<SessionTarget> {
+        if !self.same_database_and_user || self.query.as_deref().is_none_or(str::is_empty) {
+            return None;
+        }
+        let mut target = self.target(SessionAction::Terminate)?;
+        target.query_start = Some(self.query_start.clone()?);
+        Some(target)
+    }
+
+    pub fn target(&self, action: SessionAction) -> Option<SessionTarget> {
+        if self.is_current || self.backend_type.as_deref() != Some("client backend") {
+            return None;
+        }
+        let query_start = match action {
+            SessionAction::CancelQuery if self.state.as_deref() == Some("active") => {
+                Some(self.query_start.clone()?)
+            }
+            SessionAction::CancelQuery => return None,
+            SessionAction::Terminate => None,
+        };
+        Some(SessionTarget {
+            pid: self.pid,
+            backend_start: self.backend_start.clone()?,
+            query_start,
+        })
+    }
+}
+
 pub enum Command {
     LoadCatalog,
     ListDatabases,
+    ListSessions,
+    ControlSession(SessionTarget, SessionAction),
+    ExplainSession(SessionTarget),
     Execute(String),
     GridQuery(String),
     SaveGrid(GridBatch),
@@ -245,6 +312,9 @@ pub enum Command {
 pub enum Event {
     Connected(ServerInfo),
     Databases(Vec<String>),
+    Sessions(Vec<SessionActivity>),
+    SessionControlled,
+    SessionPlan(Vec<String>),
     Catalog(Catalog),
     Finished(QueryResult),
     GridSaved(GridSaved),

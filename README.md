@@ -19,9 +19,9 @@ cargo build --release --locked
 
 **Para executar em outro computador com Windows x64**, copie `target\release\DBear.exe`. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável no alvo `x86_64-pc-windows-msvc`. O aplicativo usa as bibliotecas do próprio Windows e dispensa a instalação do Visual C++ Redistributable e do Rust. Somente [backup e restauração](#reindexar-gerar-e-restaurar-backups) precisam dos utilitários de linha de comando do PostgreSQL.
 
-O aplicativo usa Segoe UI e Consolas quando disponíveis e dispensa Node.js, WebView, Java, AWP e servidor PostgreSQL local. Se a verificação do servidor depender de uma CA privada ausente no sistema, disponibilize também o certificado PEM no computador de destino.
+Os scripts SQL usam JetBrains Mono NL Light a 13 px (peso 300), incorporada ao executável. Essa variante mantém separados os caracteres de operadores como `<=` e `!=`. As demais áreas usam Segoe UI e Consolas quando disponíveis. O aplicativo dispensa Node.js, WebView, Java, AWP e servidor PostgreSQL local. Se a verificação do servidor depender de uma CA privada ausente no sistema, disponibilize também o certificado PEM no computador de destino.
 
-A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de licença dos ícones](THIRD_PARTY_NOTICES.md).
+A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de licença dos ícones e da fonte](THIRD_PARTY_NOTICES.md).
 
 ## Conectar ao PostgreSQL
 
@@ -30,7 +30,7 @@ A compilação gera os ícones do Windows e as imagens da interface a partir de 
 3. Escolha o modo TLS conforme a política do servidor. A opção padrão é **Verificar certificado e host**.
 4. **Testar** abre uma conexão temporária sem alterar o perfil ou a senha. **Conectar** inicia a sessão e carrega o catálogo. **Salvar perfil** guarda os parâmetros da conexão. No Windows, marque também **Salvar senha** se quiser reutilizá-la nas próximas conexões.
 5. No Explorador, siga **Bancos de dados → banco do perfil → Esquemas → esquema → Tabelas**. Clique uma vez para expandir a estrutura ou duas vezes para abrir a tabela em uma aba. O tamanho inclui índices e armazenamento auxiliar.
-6. Busque objetos e colunas pelo nome. Em **Administrar**, consulte as sessões e os bloqueios do banco. O botão de atualização do Explorador recarrega o catálogo do perfil.
+6. Busque objetos e colunas pelo nome. Em **Administrar**, abra as sessões do servidor ou os bloqueios do banco. O botão de atualização do Explorador recarrega o catálogo do perfil.
 
 Para navegar por vários bancos, marque **Exibir todos os bancos de dados** em **Acesso ao banco**. Preencha o usuário e a senha e clique em **Listar bancos** para escolher o banco inicial, ou clique em **Conectar** para ver a lista no Explorador. Com a opção marcada, o campo de banco vazio usa `postgres` para o primeiro acesso. Se o usuário só puder entrar em outro banco, informe esse nome.
 
@@ -67,6 +67,12 @@ Clique com o botão direito no objeto. As ações são vinculadas ao perfil dess
 **Propriedades** e **Visualizar 200 linhas** abrem a seção correspondente na aba do objeto. Consultas avulsas, como **Contar linhas**, abrem uma aba SQL com o resultado. **Criar** usa uma aba de propriedades. A manutenção mostra o destino e o comando para confirmação dentro da aba. **Gerar SQL** continua disponível para escrever scripts. Os modelos de UPDATE e DELETE começam com `WHERE FALSE`. Substitua essa condição pelo filtro desejado.
 
 **Renomear** e **Excluir** exibem o destino e o SQL na própria aba. Confira o destino e clique em **Excluir** para confirmar. Ctrl + S não confirma exclusões. **Abrir SQL** permite revisar ou editar o comando sem executá-lo. A árvore é atualizada após o sucesso das alterações geradas pelo menu. As permissões do PostgreSQL continuam valendo. Para renomear ou excluir o banco em uso, a IDE gera o SQL. Selecione outro banco do mesmo servidor na aba, desconecte o banco de destino e só então execute.
+
+### Gerenciador de sessões
+
+Abra **Administrar → Sessões** no Explorador. A grade lista os processos que o PostgreSQL expõe ao perfil, inclusive os de outros bancos do servidor. Clique em uma linha para ver o SQL, os dados do cliente, os horários e o evento de espera. Use **F5** para atualizar e **Mostrar ociosas** para incluir ou ocultar conexões em `idle`. As transações ociosas continuam visíveis.
+
+No menu da linha, você pode copiar os dados, abrir o SQL no editor, cancelar a consulta em andamento ou encerrar a conexão. Confira o PID antes de confirmar uma ação. O PostgreSQL aplica as permissões do usuário e pode ocultar o SQL de outras sessões. Em **Plano de execução**, você pode solicitar um plano estimado para um SELECT compatível do mesmo usuário e banco. O cálculo usa os parâmetros da conexão de monitoramento.
 
 ### Reindexar, gerar e restaurar backups
 
@@ -179,6 +185,7 @@ O serviço que atende a porta do PostgreSQL apresentou um certificado marcado co
 | Nova consulta | Ctrl + N |
 | Abrir ou salvar arquivo SQL em UTF-8 | Ctrl + O ou Ctrl + S |
 | Salvar como | Ctrl + Shift + S |
+| Mostrar sugestões SQL | Ctrl + Espaço |
 | Executar seleção ou comando sob o cursor | Ctrl + Enter |
 | Executar script inteiro | Ctrl + Shift + Enter |
 | Solicitar cancelamento | Ctrl + . |
@@ -195,9 +202,13 @@ O serviço que atende a porta do PostgreSQL apresentou um certificado marcado co
 | Copiar nome ou informações, quando disponíveis | Ctrl + C ou Ctrl + Shift + C |
 | Copiar célula selecionada | Ctrl + C |
 
+As sugestões aparecem enquanto você digita. Use **Ctrl + Espaço** para abrir a lista, **↑** e **↓** para navegar e **Tab**, **Enter** ou um clique para aceitar. **Esc** fecha a lista. O editor usa o catálogo da conexão escolhida na aba. Após alterações externas, atualize esse perfil no Explorador.
+
+Ao aceitar uma tabela em `FROM`, após uma vírgula na lista de tabelas ou em `JOIN`, o editor escolhe o primeiro apelido livre em ordem alfabética. Por exemplo, ao completar três tabelas, você obtém `FROM clientes a, pedidos b, itens c`. Digite `a.` para ver as colunas de `clientes`. O editor preserva os apelidos que você escreveu.
+
 O editor reconhece instruções separadas por ponto e vírgula, strings, identificadores entre aspas, comentários e corpos de funções entre delimitadores como `$$`. Para comandos complexos, selecione explicitamente o trecho desejado ou execute o script completo. O editor pressupõe `standard_conforming_strings = on`.
 
-Cada conexão mantém uma única sessão do PostgreSQL. As abas vinculadas a ela compartilham transações, tabelas temporárias e parâmetros da sessão. Só uma operação pode rodar por vez nessa conexão. Para executar consultas independentes em paralelo, abra perfis diferentes. Confira o perfil no seletor antes de executar SQL.
+As abas SQL de um perfil compartilham uma sessão do PostgreSQL, incluindo transações, tabelas temporárias e parâmetros. Uma operação pode rodar por vez nessa sessão. Para executar consultas independentes em paralelo, abra perfis diferentes. O gerenciador de sessões abre uma conexão adicional enquanto sua aba estiver aberta, o que permite acompanhar uma consulta em andamento no editor. Confira o perfil no seletor antes de executar SQL.
 
 Se você pedir uma execução enquanto o perfil está desconectado e a senha estiver salva, a consulta aguarda a conexão na aba de origem. É possível cancelar antes do envio. Se a conexão falhar, a IDE descarta o pedido de execução e mantém o texto no editor. Se a sessão cair após o envio, a IDE não repete o comando. Confira o estado do banco antes de reenviar SQL. A próxima ação que precisar do banco inicia uma nova sessão.
 
@@ -250,7 +261,6 @@ Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruçõ
 - Para inspecionar o valor completo de uma célula sem editá-la, escolha **Ver conteúdo** no menu do botão direito.
 - O histórico guarda na memória até 40 envios de até 256 KiB cada, incluindo comandos que falharam. O histórico e os resultados não são gravados no perfil. Scripts salvos pelo usuário contêm o texto digitado.
 - O editor envia SQL diretamente ao servidor. Metacomandos do `psql` e os fluxos interativos `COPY FROM STDIN` e `COPY TO STDOUT` não são suportados. Estes dois fluxos encerram a sessão se enviados.
-- O autocomplete de catálogo no editor SQL fica para uma próxima etapa.
 
 ## Organização do workspace
 
@@ -260,7 +270,7 @@ Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruçõ
 | `ui`, `theme` | Componentes de interface, conexão, temas e Lucide |
 | `database`, `postgres` | Contratos, driver assíncrono, TLS, catálogo e cancelamento |
 | `explorer` | Navegação, filtro e geração de prévias SQL |
-| `sql-editor` | Edição, realce e identificação de comandos |
+| `sql-editor` | Edição, realce, sugestões do catálogo e identificação de comandos |
 | `data-grid` | Visualização virtualizada, edição, filtros, seleção, cópia e exportação |
 | `settings` | Persistência local de perfis e tema |
 
@@ -305,6 +315,8 @@ try {
 Para testar reindexação, backup e restauração, dentro do bloco `try` acima, defina `$env:DBADMIN_PG_BIN = 'C:\Program Files\PostgreSQL\18\bin'` conforme a instalação local e execute `cargo test --locked -p restgo-postgres --test backup -- --ignored`. O teste cria dois bancos descartáveis e verifica os dados, os índices, o cancelamento, a preservação do arquivo anterior e a reversão de conflitos. O usuário precisa de permissão para criar bancos.
 
 O exemplo `smoke` abre a janela nativa, usa apenas loopback, executa comandos e testa o cancelamento. As capturas ficam em `target/smoke`. Para testar a interface em 800 × 550 ou com a janela maximizada, defina apenas `$env:DBADMIN_SMALL = '1'` ou `$env:DBADMIN_MAXIMIZED = '1'`, respectivamente. As imagens ficam em `target/smoke-small` ou `target/smoke-maximized`.
+
+Para testar o autocomplete, execute `CREATE TABLE public.tbvideos (id integer, titulo text)` no banco descartável e defina `$env:DBADMIN_TEST_COMPLETION = '1'` antes de `cargo run --locked --example smoke`. Nesse modo, o teste usa o tema escuro, aceita sugestões de tabela em `FROM` e `JOIN`, confere os apelidos `a` e `b`, completa uma coluna após `a.` e executa a consulta resultante.
 
 Para validar as abas de criação e edição, defina `$env:DBADMIN_TEST_DESIGN = '1'` antes de executar o exemplo `smoke` no contêiner descartável acima. O teste cria a tabela `public.cadastro_formulario`, adiciona uma coluna e um índice, verifica a recuperação após um nome duplicado e cria o banco `banco_formulario`. Também abre a edição por duplo clique, renomeia e exclui a coluna criada. Por fim, busca `int8`, tenta marcar outra chave primária, verifica o bloqueio de **Valor fixo** vazio com **Ctrl + S** e salva a coluna como `bigint` com identidade.
 

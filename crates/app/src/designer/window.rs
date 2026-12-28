@@ -514,7 +514,7 @@ fn render_sql(ui: &mut Ui, sql: &str) {
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.add(
-                Label::new(RichText::new(sql).monospace())
+                Label::new(RichText::new(sql).font(theme::script_font()))
                     .wrap()
                     .selectable(true),
             );

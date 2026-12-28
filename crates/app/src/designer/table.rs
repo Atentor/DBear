@@ -377,7 +377,10 @@ impl Field {
                     Value::Stored
                 };
                 ui.label(mode.label(false));
-                ui.monospace(d.default_sql.as_deref().unwrap_or_default());
+                ui.label(
+                    egui::RichText::new(d.default_sql.as_deref().unwrap_or_default())
+                        .font(theme::script_font()),
+                );
                 return;
             }
             if identity {

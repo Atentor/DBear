@@ -16,7 +16,11 @@ impl eframe::App for App {
         if !self.exit && ctx.input(|i| i.viewport().close_requested()) {
             if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running()) {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            } else if self.tabs.iter().any(|t| t.dirty() || t.running()) {
+            } else if self
+                .tabs
+                .iter()
+                .any(|t| t.dirty() || t.running() || t.controlling_session())
+            {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.dialog = Some(Dialog::Exit);
             }
@@ -54,7 +58,9 @@ impl eframe::App for App {
         } else if pressed(ctrl, Key::B) {
             self.sidebar = !self.sidebar;
         } else if pressed(Modifiers::NONE, Key::F5) {
-            if self.tab().is_some_and(|tab| tab.object.is_some()) {
+            if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
+                self.refresh_sessions();
+            } else if self.tab().is_some_and(|tab| tab.object.is_some()) {
                 self.reload_object();
             } else if let Some(id) = self.selected {
                 self.refresh(id);
@@ -83,67 +89,38 @@ impl App {
     pub fn shell(&mut self, ui: &mut Ui) {
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
+        Panel::bottom("status")
+            .exact_size(STATUS_HEIGHT)
+            .frame(Frame::NONE.fill(p.subtle))
+            .show_separator_line(true)
+            .show(ui, |ui| self.status(ui));
+        if self.sidebar {
+            Panel::left("explorer")
+                .default_size(328.)
+                .resizable(true)
+                .size_range(196.0..=(ui.available_width() * 0.42).max(196.))
+                .frame(Frame::NONE.fill(p.subtle))
+                .show_separator_line(true)
+                .show(ui, |ui| self.navigator(ui));
+        }
         Panel::top("header")
             .frame(Frame::NONE.fill(p.bg))
             .exact_size(HEADER_HEIGHT)
             .show_separator_line(true)
             .show(ui, |ui| {
-                bar(ui, HEADER_HEIGHT, 11., p.bg, |ui| {
+                bar(ui, HEADER_HEIGHT, 0., p.bg, |ui| {
+                    ui.spacing_mut().interact_size.y = HEADER_HEIGHT;
+                    let widgets = &mut ui.visuals_mut().widgets;
+                    for widget in [
+                        &mut widgets.inactive,
+                        &mut widgets.hovered,
+                        &mut widgets.active,
+                        &mut widgets.open,
+                    ] {
+                        widget.corner_radius = egui::CornerRadius::ZERO;
+                        widget.bg_stroke = egui::Stroke::NONE;
+                    }
                     let width = ui.available_width();
-                    let compact = width < 1050.;
-                    if tool(ui, Icon::PanelLeft, "Alternar explorador  ·  Ctrl+B") {
-                        self.sidebar = !self.sidebar;
-                    }
-                    if action(
-                        ui,
-                        Icon::SquarePlus,
-                        if compact { "" } else { "Nova consulta" },
-                        Kind::Plain,
-                    )
-                    .on_hover_text("Nova consulta  ·  Ctrl+N")
-                    .clicked()
-                    {
-                        self.new_tab(None, String::new(), self.selected);
-                    }
-                    if action(
-                        ui,
-                        Icon::FolderOpen,
-                        if compact { "" } else { "Abrir" },
-                        Kind::Plain,
-                    )
-                    .on_hover_text("Abrir SQL  ·  Ctrl+O")
-                    .clicked()
-                    {
-                        self.open_file();
-                    }
-                    // Keep the strip anchored when switching between Home and an editor.
-                    ui.add_enabled_ui(
-                        self.tab().is_some_and(|tab| {
-                            tab.sql_tab()
-                                || tab.grid.dirty()
-                                || tab.design.as_ref().is_some_and(|f| f.shortcut_save())
-                        }),
-                        |ui| {
-                            if action(
-                                ui,
-                                Icon::Save,
-                                if compact { "" } else { "Salvar" },
-                                Kind::Plain,
-                            )
-                            .on_hover_text(if self.tab().is_some_and(|t| t.grid.dirty()) {
-                                "Revisar alterações da grade  ·  Ctrl+S"
-                            } else if self.tab().is_some_and(|t| t.design.is_some()) {
-                                "Salvar alterações do objeto  ·  Ctrl+S"
-                            } else {
-                                "Salvar  ·  Ctrl+S  ·  Salvar como com Ctrl+Shift+S"
-                            })
-                            .clicked()
-                            {
-                                self.save_active();
-                            }
-                        },
-                    );
-                    ui::spacer(ui);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tool(
                             ui,
@@ -158,27 +135,25 @@ impl App {
                             self.dialog = Some(Dialog::Shortcuts);
                         }
                         ui::spacer(ui);
+                        ui.spacing_mut().item_spacing.x = 0.;
                         if action(
                             ui,
                             Icon::DatabasePlus,
                             if width < 900. { "" } else { "Nova conexão" },
-                            Kind::Outline,
+                            Kind::Plain,
                         )
                         .on_hover_text("Nova conexão  ·  Ctrl+Shift+N")
                         .clicked()
                         {
                             self.login(None);
                         }
-                        ui.add_space(6.);
+                        if self.tabs.len() > 1 {
+                            self.open_tabs_menu(ui);
+                        }
                         self.tabstrip(ui);
                     });
                 });
             });
-        Panel::bottom("status")
-            .exact_size(STATUS_HEIGHT)
-            .frame(Frame::NONE.fill(p.subtle))
-            .show_separator_line(true)
-            .show(ui, |ui| self.status(ui));
         if let Some(msg) = self.notice.clone() {
             let color = p.danger;
             Panel::top("notice")
@@ -193,15 +168,6 @@ impl App {
                             .on_hover_text(&msg);
                     });
                 });
-        }
-        if self.sidebar {
-            Panel::left("explorer")
-                .default_size(328.)
-                .resizable(true)
-                .size_range(196.0..=(ui.available_width() * 0.42).max(196.))
-                .frame(Frame::NONE.fill(p.subtle))
-                .show_separator_line(true)
-                .show(ui, |ui| self.navigator(ui));
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(p.surface))
@@ -283,9 +249,14 @@ impl App {
                 );
                 if ui.available_width() > 420. {
                     ui::spacer(ui);
-                    label(ui, "Sessão compartilhada").on_hover_text(
-                        "As abas desta conexão compartilham transações, SET e tabelas temporárias.",
-                    );
+                    if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
+                        label(ui, "Monitor de sessões")
+                            .on_hover_text("O monitor usa uma conexão própria com o PostgreSQL.");
+                    } else {
+                        label(ui, "Sessão compartilhada").on_hover_text(
+                            "As abas SQL desta conexão compartilham transações, SET e tabelas temporárias.",
+                        );
+                    }
                 }
             } else if conn.is_some_and(|c| c.connecting.is_some()) {
                 label(ui, "Conectando…");
@@ -299,6 +270,9 @@ impl App {
                 } else if let Some(object) = self.tab().and_then(|tab| tab.object.as_ref()) {
                     label(ui, object.page_label());
                     ui.label(theme::icon(object.spec.icon, 14., p.muted));
+                } else if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
+                    label(ui, "Sessões");
+                    ui.label(theme::icon(Icon::Activity, 14., p.muted));
                 } else if let Some(tab) = self.tab() {
                     label(ui, "SQL");
                     ui::spacer(ui);
@@ -580,6 +554,10 @@ impl App {
                         .connection(Some(id))
                         .and_then(|c| c.live.as_ref())
                         .is_some_and(Live::busy)
+                        || self
+                            .tabs
+                            .iter()
+                            .any(|t| t.connection == Some(id) && t.controlling_session())
                     {
                         self.notice = Some(
                             "Aguarde a operação ou cancele a consulta antes de desconectar.".into(),
@@ -591,7 +569,10 @@ impl App {
                 Nav::Forget(id) => {
                     if self.tabs.iter().any(|t| {
                         t.connection == Some(id)
-                            && (t.design.is_some() || t.grid.dirty() || t.running())
+                            && (t.design.is_some()
+                                || t.grid.dirty()
+                                || t.running()
+                                || t.controlling_session())
                     }) {
                         self.notice=Some("Conclua as operações e salve ou reverta as alterações antes de remover o perfil.".into());
                     } else {
@@ -608,6 +589,7 @@ impl App {
         self.selected = Some(id);
         match action {
             Action::Select => {}
+            Action::Sessions(pid) => self.open_sessions(Some(id), pid),
             Action::OpenDatabase(name) => self.open_database(id, &name),
             Action::Design(spec) => self.start_design(id, *spec),
             Action::Change(change) => self.start_change(id, change),
@@ -774,8 +756,7 @@ impl App {
                 Dialog::Discard(id) => self.close_tab(id, true),
                 Dialog::Disconnect(id) => {
                     if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
-                        c.live = None;
-                        c.open = false;
+                        c.disconnect(&mut self.tabs);
                     }
                 }
                 Dialog::ForgetPassword(id) => match self.forget_password(id) {
@@ -788,8 +769,9 @@ impl App {
                         return;
                     }
                     self.connections.retain(|c| c.id != id);
-                    self.tabs
-                        .retain(|t| t.connection != Some(id) || t.object.is_none());
+                    self.tabs.retain(|t| {
+                        t.connection != Some(id) || (t.object.is_none() && t.sessions.is_none())
+                    });
                     if self.tab().is_none() {
                         self.active = None;
                     }
@@ -801,6 +783,7 @@ impl App {
                     }
                     for tab in &mut self.tabs {
                         if tab.connection == Some(id) {
+                            tab.editor.dismiss_completion();
                             tab.connection = None;
                             // Old result rows must never be saved through the next profile.
                             if let Output::Finished(result) = &mut tab.output {
@@ -840,6 +823,89 @@ pub fn short(s: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use egui::{Event, PointerButton, RawInput, Rect, Shape};
+
+    #[test]
+    fn tab_menu_meets_new_connection_without_outlines() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        for _ in 0..2 {
+            app.new_tab(None, String::new(), None);
+        }
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1920., 800.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            )
+        };
+        frame(&mut app, vec![]).drop_without_applying_deltas();
+        let out = frame(&mut app, vec![]);
+        let icon_center = |icon: Icon| {
+            let glyph = char::from(icon).to_string();
+            out.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.pos.y < HEADER_HEIGHT && t.galley.text() == glyph => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            }).unwrap()
+        };
+        let arrow = icon_center(Icon::ChevronDown);
+        let database = icon_center(Icon::DatabasePlus);
+        for s in &out.shapes {
+            if let Shape::Rect(r) = &s.shape
+                && (r.rect.contains(arrow) || r.rect.contains(database))
+                && r.rect.height() <= HEADER_HEIGHT && r.rect.width() < 160.
+            {
+                assert!(r.stroke.is_empty());
+            }
+        }
+        out.drop_without_applying_deltas();
+        // Click one point to the left of the connection button's leading edge.
+        let pos = database - vec2(14., 0.);
+        let mut events = vec![Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(Event::PointerButton {
+                pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+            });
+        }
+        frame(&mut app, events).drop_without_applying_deltas();
+        assert!(egui::Popup::is_any_open(&ctx));
+    }
+
+    #[test]
+    fn home_underline_meets_the_workspace_corner() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        let colors = theme::Palette::new(app.dark);
+        for width in [1280., 800., 1100.] {
+            let frame = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(width, 600.))),
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            );
+            let rects = || {
+                frame.shapes.iter().filter_map(|s| match &s.shape {
+                    Shape::Rect(r) => Some(r),
+                    _ => None,
+                })
+            };
+            let line = rects()
+                .find(|r| r.fill == colors.accent && r.rect.height() == 2.)
+                .unwrap();
+            let workspace = rects()
+                .find(|r| {
+                    r.fill == colors.surface && r.rect.height() > 400. && r.rect.left() > 100.
+                })
+                .unwrap();
+            assert_eq!(line.rect.left_bottom(), workspace.rect.left_top());
+            frame.drop_without_applying_deltas();
+        }
+    }
 
     #[test]
     fn active_tab_stays_in_the_header_after_resizing_and_switching() {

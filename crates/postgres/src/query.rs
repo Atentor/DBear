@@ -1,10 +1,39 @@
 use database::{MAX_ROWS, QueryResult, ResultSet};
 use futures_util::TryStreamExt;
+use sqlparser::{
+    ast::{Query, Statement},
+    dialect::PostgreSqlDialect,
+    parser::Parser,
+    tokenizer::Tokenizer,
+};
 use std::time::Instant;
 use tokio_postgres::{Client, Error, SimpleQueryMessage};
 
 const MAX_SETS: usize = 100;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) fn single_query(sql: &str) -> Option<Box<Query>> {
+    // Bound the work on the session thread, including long left-associative
+    // expressions whose resulting tree can be deeper than the parser stack.
+    if sql.len() > 128 * 1024 {
+        return None;
+    }
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql).tokenize().ok()?;
+    if tokens.len() > 1024 {
+        return None;
+    }
+    let mut statements = Parser::new(&dialect)
+        .with_recursion_limit(12)
+        .with_tokens(tokens)
+        .parse_statements()
+        .ok()?
+        .into_iter();
+    match (statements.next(), statements.next()) {
+        (Some(Statement::Query(query)), None) => Some(query),
+        _ => None,
+    }
+}
 
 /// Shared across the whole script. A large cell is never silently cut in half.
 #[derive(Default)]

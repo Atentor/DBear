@@ -6,6 +6,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+database.workspace = true
 egui.workspace = true
 theme.workspace = true
 

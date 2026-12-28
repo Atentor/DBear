@@ -12,6 +12,7 @@ pub use inspect::ObjectSpec;
 pub enum Action {
     Select,
     OpenDatabase(String),
+    Sessions(Option<i32>),
     Design(Box<Design>),
     Maintenance {
         title: &'static str,
@@ -348,7 +349,6 @@ const DATABASE_KINDS: &[&str] = &[
     "EXTENSION",
     "ROLE",
 ];
-const SESSIONS: &str = "SELECT pid, usename, application_name, state, backend_start, query_start\nFROM pg_catalog.pg_stat_activity\nWHERE datname = current_database() ORDER BY pid;";
 const LOCKS: &str = "SELECT pid, locktype, relation::regclass, mode, granted\nFROM pg_catalog.pg_locks\nWHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) ORDER BY pid;";
 const SIZES: &str = "SELECT schemaname, relname, pg_catalog.pg_size_pretty(pg_catalog.pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nORDER BY pg_catalog.pg_total_relation_size(relid) DESC;";
 
@@ -362,7 +362,12 @@ fn database_menu(menu: &mut Menu, name: &str) {
 FROM pg_catalog.pg_database WHERE datname = current_database();"#);
     let mut tools = Menu::default();
     tools.query(Icon::ChartColumn, "Tamanho das tabelas", SIZES);
-    tools.query(Icon::Users, "Sessões", SESSIONS);
+    tools.add(
+        Icon::Users,
+        "Gerenciador de sessões",
+        "",
+        Action::Sessions(None),
+    );
     tools.query(Icon::KeyRound, "Bloqueios", LOCKS);
     tools.query(
         Icon::Settings,
@@ -867,7 +872,7 @@ fn folder_menu(menu: &mut Menu, group: Group<'_>) {
         }
     } else {
         match group.label {
-            "Administrar"|"Sessões"=>menu.query(Icon::Users,"Sessões",SESSIONS),
+            "Administrar"|"Sessões"=>menu.add(Icon::Users, "Gerenciador de sessões", "", Action::Sessions(None)),
             "Bloqueios"=>menu.query(Icon::KeyRound,"Bloqueios",LOCKS),
             "Armazenamento"=>menu.query(Icon::ChartColumn,"Tamanho das tabelas",SIZES),
             "Esquemas"=>menu.query(Icon::List,"Listar esquemas","SELECT schema_name, schema_owner FROM information_schema.schemata ORDER BY 1;"),
@@ -887,6 +892,11 @@ fn folder_menu(menu: &mut Menu, group: Group<'_>) {
 }
 
 fn item_menu(menu: &mut Menu, group: Group<'_>, name: &str) {
+    if group.label == "Sessões" {
+        menu.add(Icon::Users, "Abrir sessão", "F4", session_item(name));
+        menu.common(name, None, None);
+        return;
+    }
     let q = quote(name);
     let val = literal(name);
     if let (Some(schema), Some(obj)) = (group.schema, group.parent) {
@@ -978,7 +988,6 @@ FROM pg_catalog.pg_roles WHERE rolname={val};"#),
         "Triggers de evento"=>format!("SELECT * FROM pg_catalog.pg_event_trigger WHERE evtname={val};"),
         "Servidores estrangeiros"=>format!("SELECT srvname, srvtype, srvversion, pg_catalog.pg_get_userbyid(srvowner) AS proprietario FROM pg_catalog.pg_foreign_server WHERE srvname={val};"),
         "Espaços de tabelas"=>format!("SELECT spcname, pg_catalog.pg_get_userbyid(spcowner) AS proprietario FROM pg_catalog.pg_tablespace WHERE spcname={val};"),
-        "Sessões"=>format!("SELECT pid, usename, application_name, backend_start, state, wait_event, query_start, query FROM pg_catalog.pg_stat_activity WHERE datname=current_database() AND pid::text=pg_catalog.split_part({val}, ' · ', 1);"),
         "Bloqueios"=>format!("SELECT pid, relation::regclass, mode, granted, pg_catalog.pg_blocking_pids(pid) AS bloqueadores FROM pg_catalog.pg_locks WHERE pid::text=pg_catalog.split_part({val}, ' · ', 1) AND mode=pg_catalog.split_part({val}, ' · ', 2);"),
         _=>"SELECT current_database(), current_user, pg_catalog.version(), pg_catalog.inet_server_addr(), pg_catalog.inet_server_port();".into(),
     };
@@ -1004,6 +1013,11 @@ FROM pg_catalog.pg_roles WHERE rolname={val};"#),
         "Triggers de evento" => menu.ddl("EVENT TRIGGER", name, &q),
         _ => {}
     }
+}
+
+fn session_item(name: &str) -> Action {
+    let pid = name.split(" · ").next().and_then(|s| s.parse::<i32>().ok());
+    Action::Sessions(pid.filter(|pid| *pid > 0))
 }
 
 fn build(target: Target<'_>) -> Menu {
@@ -1245,6 +1259,36 @@ mod tests {
         assert_eq!(spec.title, name);
         assert!(matches!(tool("Gerar backup…"), Action::Backup));
         assert!(matches!(tool("Restaurar backup…"), Action::Restore));
+        assert!(matches!(
+            tool("Gerenciador de sessões"),
+            Action::Sessions(None)
+        ));
+    }
+
+    #[test]
+    fn session_tree_and_context_menu_open_the_same_monitor() {
+        let group = Group::new("Sessões");
+        let folder = Target::Folder(group);
+        for page in [None, Some("Propriedades")] {
+            assert!(matches!(folder.inspect(page), Some(Action::Sessions(None))));
+            let item = Target::Item(group, "123 · monitor · idle");
+            assert!(matches!(
+                item.inspect(page),
+                Some(Action::Sessions(Some(123)))
+            ));
+            assert!(matches!(
+                find(build(item), "Abrir sessão"),
+                Action::Sessions(Some(123))
+            ));
+        }
+        assert!(matches!(
+            find(build(folder), "Gerenciador de sessões"),
+            Action::Sessions(None)
+        ));
+        assert!(matches!(
+            session_item("indisponível"),
+            Action::Sessions(None)
+        ));
     }
 
     #[test]

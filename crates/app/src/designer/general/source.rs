@@ -93,7 +93,7 @@ impl View {
         if self.custom {
             ui.add(
                 TextEdit::multiline(&mut self.query)
-                    .font(egui::TextStyle::Monospace)
+                    .font(theme::script_font())
                     .desired_rows(6)
                     .desired_width(f32::INFINITY)
                     .hint_text("SELECT …"),

@@ -1,0 +1,362 @@
+use super::{SqlEditor, completion::Completion};
+use database::{Catalog, Column, DbObject, ObjectKind, Schema};
+use egui::{Context, Event, Key, Modifiers, PointerButton, RawInput, Rect, Shape, vec2};
+
+fn table(name: &str, columns: &[&str]) -> DbObject {
+    DbObject {
+        name: name.into(),
+        oid: 1,
+        kind: ObjectKind::Table,
+        routine_name: None,
+        return_type: None,
+        routine_args: None,
+        is_domain: false,
+        ordered_set: false,
+        columns: columns
+            .iter()
+            .map(|field| Column {
+                name: (*field).into(),
+                data_type: "text".into(),
+                nullable: true,
+                primary_key: false,
+                details: Default::default(),
+            })
+            .collect(),
+        table_options: None,
+        size: None,
+        sections: Default::default(),
+    }
+}
+
+fn catalog() -> Catalog {
+    let mut view = table("resumo", &["total"]);
+    view.kind = ObjectKind::View;
+    let mut index = table("tb_index", &[]);
+    index.kind = ObjectKind::Index;
+    Catalog {
+        schemas: vec![
+            Schema {
+                name: "public".into(),
+                objects: vec![
+                    table("tbvideos", &["id", "titulo", "Área", "order"]),
+                    table("tbautores", &["id", "nome"]),
+                    view,
+                    index,
+                ],
+            },
+            Schema {
+                name: "Loja 1".into(),
+                objects: vec![table("tbvideos", &["outra"]), table("A\"B", &["Nº"])],
+            },
+        ],
+        ..Default::default()
+    }
+}
+
+// The marker is the caret, not necessarily at the end of the statement.
+fn options(marked: &str, manual: bool) -> Vec<String> {
+    let cursor = marked.find('|').unwrap();
+    let sql = marked.replacen('|', "", 1);
+    let Some(list) = Completion::suggest(&sql, cursor, Some(&catalog()), manual) else {
+        return Vec::new();
+    };
+    list.items.into_iter().map(|i| i.insert).collect()
+}
+
+fn first(marked: &str) -> String {
+    options(marked, false)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| panic!("{marked}"))
+}
+
+#[test]
+fn sequences_join_and_comma_sources_without_rewriting_aliases() {
+    assert_eq!(first("select * from tb|"), "tbvideos a");
+    assert_eq!(first("select * from tbvideos a, tbau|"), "tbautores b");
+    assert_eq!(
+        first("select * from tbvideos a,tbautores b LEFT JOIN public.res|"),
+        "resumo c"
+    );
+    assert_eq!(
+        first("select * from tbvideos AS A JOIN tbvideos c ON a.id = c.id, tb|"),
+        "tbvideos b"
+    );
+    assert_eq!(
+        first("select * from tb| j join tbautores a on a.id=j.id"),
+        "tbvideos"
+    );
+    assert_eq!(first("SELECT * FROM tb| AS \"Autor\""), "tbvideos");
+    assert_eq!(first("select * from tb|, tbautores a"), "tbvideos b");
+    assert_eq!(first("select * from tbvideos a join tbautores as |"), "b");
+    assert_eq!(options("select * from tbvideos |", true)[0], "a");
+    assert!(options("select * from tbvideos a|", false).is_empty());
+    assert!(options("select * from tbvideos as a|", false).is_empty());
+    let full = ('a'..='z')
+        .map(|c| format!("tbvideos {c}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(first(&format!("select * from {full}, tb|")), "tbvideos aa");
+}
+
+#[test]
+fn columns_respect_qualified_names_aliases_and_unicode() {
+    assert_eq!(
+        options("select a.| from tbvideos a join tbautores b on true", false),
+        ["id", "titulo", "\"Área\"", "\"order\""]
+    );
+    assert_eq!(first("select b.no| from public.tbautores as b"), "nome");
+    assert_eq!(first("select count(a.ti|) from tbvideos a"), "titulo");
+    assert_eq!(first("select * from tbvideos a where ti|"), "a.titulo");
+    assert_eq!(first("select * from tbvideos a order by a.ár|"), "\"Área\"");
+    assert_eq!(
+        first("select \"T\".| from \"Loja 1\".tbvideos \"T\""),
+        "outra"
+    );
+    assert_eq!(first("select * from \"Loja 1\".\"A|"), "\"A\"\"B\" a");
+    assert_eq!(first("select * from loja|"), "\"Loja 1\".");
+    assert_eq!(
+        options("select * from tb|", false),
+        ["tbvideos a", "tbautores a", "\"Loja 1\".tbvideos a"]
+    );
+    assert_eq!(first("select * from public.tb|"), "tbvideos a");
+    assert_eq!(first("select id| from tbvideos a, tbautores b"), "a.id");
+    assert_eq!(first("update tbvideos a set ti|"), "titulo");
+    assert_eq!(first("insert into tb|"), "tbvideos");
+    assert_eq!(first("alter table tb|"), "tbvideos");
+}
+
+#[test]
+fn aliases_are_local_to_the_statement_and_query_block() {
+    assert_eq!(
+        first("select ';' from x a; select * from /* x a; */ tb|"),
+        "tbvideos a"
+    );
+    assert_eq!(
+        first("select * from (select * from x a) z join tb|"),
+        "tbvideos a"
+    );
+    assert_eq!(
+        first("select * from x a where exists (select * from tb|)"),
+        "tbvideos a"
+    );
+    assert_eq!(
+        first("select * from x a union all select * from tb|"),
+        "tbvideos a"
+    );
+    assert_eq!(
+        first("select * from (select * from x) a join tb|"),
+        "tbvideos b"
+    );
+    for sql in [
+        "select 'from tb|'",
+        "select E'a\\'tb|'",
+        "-- select * from tb|",
+        "select $$from tb|$$",
+        "/* x /* nested */ tb| */",
+        "select 1.2|",
+    ] {
+        assert!(options(sql, true).is_empty(), "{sql}");
+    }
+    let sql = "select '🍉' from tbvideos as x";
+    let cursor = sql.find("tbv").unwrap() + 2;
+    let list = Completion::suggest(sql, cursor, Some(&catalog()), true).unwrap();
+    assert_eq!(&sql[list.replace], "tbvideos");
+    assert_eq!(list.items[0].insert, "tbvideos");
+    let sql = "select a.id from tbvideos a";
+    let cursor = sql.find("id").unwrap();
+    let list = Completion::suggest(sql, cursor, Some(&catalog()), true).unwrap();
+    assert_eq!(&sql[list.replace], "id");
+    let sql = "select * from \"tb where ativo; select 2";
+    let cursor = sql.find(" where").unwrap();
+    let list = Completion::suggest(sql, cursor, Some(&catalog()), true).unwrap();
+    assert_eq!(&sql[list.replace], "\"tb");
+}
+
+#[test]
+fn keyword_and_function_suggestions_follow_the_available_catalog() {
+    for (sql, expected) in [
+        ("sel", "select"),
+        ("SEL", "SELECT"),
+        ("SELECT cou", "count"),
+    ] {
+        let list = Completion::suggest(sql, sql.len(), None, false).unwrap();
+        assert_eq!(list.items[0].insert, expected);
+    }
+    assert!(Completion::suggest("from tb", 7, None, false).is_none());
+    let mut cat = catalog();
+    for (kind, name) in [
+        (ObjectKind::Function, "ler_dados"),
+        (ObjectKind::Procedure, "ler_fila"),
+    ] {
+        let mut obj = table(&format!("{name}()"), &[]);
+        obj.kind = kind;
+        obj.routine_name = Some(name.into());
+        cat.schemas[0].objects.push(obj);
+    }
+    for (sql, expected) in [
+        ("select ler_", "ler_dados"),
+        ("CALL public.ler_", "ler_fila"),
+    ] {
+        let list = Completion::suggest(sql, sql.len(), Some(&cat), false).unwrap();
+        assert_eq!(list.items.len(), 1);
+        assert_eq!(list.items[0].insert, expected);
+    }
+}
+
+fn key(key: Key, modifiers: Modifiers) -> Event {
+    Event::Key {
+        key,
+        modifiers,
+        pressed: true,
+        physical_key: None,
+        repeat: false,
+    }
+}
+
+fn frame(
+    ctx: &Context,
+    editor: &mut SqlEditor,
+    events: Vec<Event>,
+) -> Vec<egui::epaint::ClippedShape> {
+    let input = RawInput {
+        events,
+        screen_rect: Some(Rect::from_min_size(Default::default(), vec2(620., 280.))),
+        ..Default::default()
+    };
+    let catalog = catalog();
+    let mut out = ctx.run_ui(input, |ui| editor.show_with_catalog(ui, Some(&catalog)));
+    out.textures_delta.clear();
+    std::mem::take(&mut out.shapes)
+}
+
+#[test]
+fn popup_selection_dismissal_shortcuts_and_undo_in_the_real_editor() {
+    let ctx = super::test_context();
+    let mut editor = SqlEditor::default();
+    editor.request_focus();
+    let mut step = |event: Option<Event>| {
+        frame(&ctx, &mut editor, event.into_iter().collect());
+        (
+            editor.text.clone(),
+            editor
+                .completion
+                .as_ref()
+                .map(|l| l.items[l.selected].insert.clone()),
+        )
+    };
+    step(None);
+    let sql = "select 'á' from tb";
+    assert_eq!(
+        step(Some(Event::Text(sql.into()))).1.as_deref(),
+        Some("tbvideos a")
+    );
+    assert_eq!(
+        step(Some(key(Key::Escape, Modifiers::NONE))),
+        (sql.into(), None)
+    );
+    assert_eq!(
+        step(Some(key(Key::Space, Modifiers::CTRL))).1.as_deref(),
+        Some("tbvideos a")
+    );
+    assert_eq!(
+        step(Some(key(Key::ArrowDown, Modifiers::NONE)))
+            .1
+            .as_deref(),
+        Some("tbautores a")
+    );
+    assert_eq!(
+        step(Some(key(Key::Tab, Modifiers::NONE))),
+        ("select 'á' from tbautores a".into(), None)
+    );
+    assert_eq!(
+        step(Some(key(Key::Z, Modifiers::COMMAND))),
+        (sql.into(), None)
+    );
+    step(Some(key(Key::Space, Modifiers::COMMAND)));
+    step(Some(key(Key::Enter, Modifiers::NONE)));
+    step(Some(Event::Text(", tbau".into())));
+    step(Some(key(Key::Tab, Modifiers::NONE)));
+    step(Some(Event::Text(", res".into())));
+    step(Some(key(Key::Enter, Modifiers::NONE)));
+    assert_eq!(
+        editor.current_sql(),
+        "select 'á' from tbvideos a, tbautores b, resumo c"
+    );
+    assert_eq!(editor.cursor(), (1, editor.text.chars().count() + 1));
+}
+
+#[test]
+fn chained_suggestions_and_scrolling_reveal_the_keyboard_selection() {
+    let ctx = super::test_context();
+    let mut editor = SqlEditor::default();
+    editor.request_focus();
+    frame(&ctx, &mut editor, vec![]);
+    frame(&ctx, &mut editor, vec![key(Key::Space, Modifiers::CTRL)]);
+    let shapes = frame(&ctx, &mut editor, vec![key(Key::ArrowUp, Modifiers::NONE)]);
+    let list = editor.completion.as_ref().unwrap();
+    assert_eq!(list.selected, list.items.len() - 1);
+    assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text() == list.items[list.selected].insert && s.clip_rect.contains(t.pos + t.galley.size()*0.5))));
+    frame(&ctx, &mut editor, vec![key(Key::Escape, Modifiers::NONE)]);
+    let prefix = format!("select '{}' from pub", "x".repeat(90));
+    frame(&ctx, &mut editor, vec![Event::Text(prefix)]);
+    frame(&ctx, &mut editor, vec![]);
+    frame(&ctx, &mut editor, vec![key(Key::Tab, Modifiers::NONE)]);
+    frame(&ctx, &mut editor, vec![]);
+    assert!(editor.text.ends_with("from public."));
+    assert_eq!(
+        editor.completion.as_ref().unwrap().items[0].insert,
+        "tbvideos a"
+    );
+    frame(&ctx, &mut editor, vec![key(Key::Enter, Modifiers::NONE)]);
+    frame(&ctx, &mut editor, vec![Event::Text(" where a".into())]);
+    frame(&ctx, &mut editor, vec![key(Key::Tab, Modifiers::NONE)]);
+    frame(&ctx, &mut editor, vec![key(Key::Tab, Modifiers::NONE)]);
+    assert!(
+        editor.text.ends_with("from public.tbvideos a where a.id"),
+        "{}",
+        editor.text
+    );
+}
+
+#[test]
+fn popup_click_keeps_typing_in_the_same_tab() {
+    let ctx = super::test_context();
+    let mut editor = SqlEditor::default();
+    editor.request_focus();
+    frame(&ctx, &mut editor, vec![]);
+    frame(
+        &ctx,
+        &mut editor,
+        vec![Event::Text("select * from tb".into())],
+    );
+    let pos = frame(&ctx, &mut editor, vec![])
+        .into_iter()
+        .find_map(|c| match c.shape {
+            Shape::Text(t) if t.galley.text() == "tbautores a" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        frame(
+            &ctx,
+            &mut editor,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(editor.text, "select * from tbautores a");
+    frame(&ctx, &mut editor, vec![Event::Text(" where a.".into())]);
+    assert_eq!(editor.text, "select * from tbautores a where a.");
+    assert_eq!(editor.completion.as_ref().unwrap().items.len(), 2);
+}

@@ -2879,6 +2879,7 @@ dependencies = [
 name = "sql-editor"
 version = "0.1.0"
 dependencies = [
+ "database",
  "egui",
  "theme",
 ]

@@ -65,6 +65,14 @@ impl Live {
 }
 
 impl Connection {
+    pub(crate) fn disconnect(&mut self, tabs: &mut [Tab]) {
+        self.live = None;
+        self.open = false;
+        for tab in tabs.iter_mut().filter(|t| t.connection == Some(self.id)) {
+            tab.editor.dismiss_completion();
+        }
+    }
+
     pub(crate) fn utility_password(&self) -> Result<String, String> {
         let live = self
             .live
@@ -101,6 +109,7 @@ pub struct Tab {
     pub name: String,
     pub connection: Option<Id>,
     pub object: Option<Box<ObjectState>>,
+    pub sessions: Option<Box<crate::session_monitor::SessionMonitor>>,
     pub design: Option<Box<crate::designer::Designer>>,
     pub editor: SqlEditor,
     pub path: Option<PathBuf>,
@@ -117,7 +126,7 @@ pub struct Tab {
 
 impl Tab {
     pub(crate) fn sql_tab(&self) -> bool {
-        self.object.is_none() && self.design.is_none()
+        self.object.is_none() && self.design.is_none() && self.sessions.is_none()
     }
     pub fn dirty(&self) -> bool {
         self.design.is_some() || self.original != self.editor.text || self.grid.dirty()
@@ -152,6 +161,7 @@ enum LoginPurpose {
 #[derive(Clone, Copy)]
 pub enum ChooseAction {
     Connect,
+    Sessions,
     Refresh,
     Tab,
     Execute(bool),
@@ -317,6 +327,7 @@ impl App {
             id,
             name,
             object,
+            sessions: None,
             design: None,
             editor,
             original: sql,
@@ -373,6 +384,11 @@ impl App {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
+        if self.tabs[index].controlling_session() {
+            self.notice =
+                Some("Aguarde a resposta do PostgreSQL antes de fechar o gerenciador.".into());
+            return;
+        }
         if self.tabs[index].running() {
             self.notice = Some("Cancele a consulta antes de fechar a aba.".into());
             return;
@@ -456,6 +472,7 @@ impl App {
     pub fn use_profile(&mut self, id: Id, action: ChooseAction) {
         self.selected = Some(id);
         match action {
+            ChooseAction::Sessions => self.open_sessions(Some(id), None),
             ChooseAction::Refresh => self.refresh(id),
             ChooseAction::Connect => {
                 self.sidebar = true;
@@ -475,6 +492,7 @@ impl App {
                     return;
                 }
                 if tab.connection != Some(id) {
+                    tab.editor.dismiss_completion();
                     tab.connection = Some(id);
                     tab.output = Output::Idle;
                 }
@@ -539,22 +557,28 @@ impl App {
         })));
     }
 
+    pub(crate) fn database_profile(&self, origin: &Connection, database: &str) -> Option<Id> {
+        if origin.profile.database == database {
+            return Some(origin.id);
+        }
+        self.connections
+            .iter()
+            .find(|c| {
+                c.profile.database == database
+                    && c.profile.host == origin.profile.host
+                    && c.profile.port == origin.profile.port
+                    && c.profile.user == origin.profile.user
+                    && c.profile.tls == origin.profile.tls
+                    && c.profile.ca_file == origin.profile.ca_file
+            })
+            .map(|c| c.id)
+    }
+
     pub(crate) fn open_database(&mut self, source: Id, name: &str) {
         let Some(origin) = self.connection(Some(source)) else {
             return;
         };
-        let mut profile = origin.profile.clone();
-        profile.database = name.to_owned();
-        if let Some(id) = self
-            .connections
-            .iter()
-            .find(|c| {
-                same_target(&c.profile, &profile)
-                    && c.profile.tls == profile.tls
-                    && c.profile.ca_file == profile.ca_file
-            })
-            .map(|c| c.id)
-        {
+        if let Some(id) = self.database_profile(origin, name) {
             if let Some(tab) = self.tabs.iter().find(|tab| tab.connection == Some(id)) {
                 self.activate(Some(tab.id));
             } else {
@@ -564,6 +588,8 @@ impl App {
             return;
         }
         // Vault references are scoped to the original database as well as the server.
+        let mut profile = origin.profile.clone();
+        profile.database = name.to_owned();
         profile.credential_id = None;
         let base = format!("{} / {name}", origin.profile.name);
         profile.name = base.clone();
@@ -781,10 +807,11 @@ impl App {
     }
 
     pub fn execute(&mut self, all: bool) {
-        let Some(tab) = self.tab() else { return };
+        let Some(tab) = self.tab_mut() else { return };
         if tab.running() || !tab.sql_tab() {
             return;
         }
+        tab.editor.dismiss_completion();
         if tab.grid.dirty() {
             self.notice = Some(
                 "Salve ou reverta as alterações da grade antes de executar outra consulta.".into(),
@@ -1034,6 +1061,7 @@ impl App {
                             .iter_mut()
                             .filter(|t| t.connection == Some(conn.id))
                         {
+                            tab.editor.dismiss_completion();
                             tab.sync_object(&cat);
                         }
                         live.catalog = cat;
@@ -1093,14 +1121,17 @@ impl App {
                             "{} · {err} A sessão foi encerrada.",
                             conn.profile.name
                         ));
-                        conn.live = None;
-                        conn.open = false;
+                        conn.disconnect(&mut self.tabs);
                         break;
                     }
                     Event::Connected(_) | Event::Databases(_) => {}
+                    Event::Sessions(_) | Event::SessionControlled | Event::SessionPlan(_) => {
+                        unreachable!("monitor response on the editor connection")
+                    }
                 }
             }
         }
+        self.poll_session_monitors();
         for (conn, tab) in designed {
             self.finish_design(conn, tab);
         }
@@ -1408,6 +1439,30 @@ mod tests {
         assert_eq!(tab.editor.text, sql);
         assert!(tab.refresh_after_success && matches!(tab.output, Output::Idle));
         assert_eq!(app.tabs[0].connection, Some(0));
+        assert!(app.history.is_empty());
+    }
+
+    #[test]
+    fn sessions_reopen_on_the_originating_profile_and_leave_sql_tabs_available() {
+        let mut app = offline();
+        app.new_tab(None, "SELECT 1".into(), Some(0));
+        app.open_sessions(None, None);
+        assert!(matches!(
+            app.dialog.take(),
+            Some(Dialog::Choose(ChooseAction::Sessions))
+        ));
+        app.use_profile(1, ChooseAction::Sessions);
+        let manager = app.active;
+        assert!(
+            matches!(app.dialog.take(), Some(Dialog::Login(login)) if login.existing == Some(1))
+        );
+        app.object_action(&app.ctx.clone(), 0, explorer::Action::Sessions(None));
+        assert_ne!(app.active, manager);
+        app.object_action(&app.ctx.clone(), 1, explorer::Action::Sessions(Some(321)));
+        assert_eq!(app.active, manager);
+        assert_eq!(app.tabs.len(), 3);
+        assert!(!app.tab().unwrap().sql_tab());
+        assert_eq!(app.tabs[0].editor.text, "SELECT 1");
         assert!(app.history.is_empty());
     }
 

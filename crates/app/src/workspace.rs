@@ -39,7 +39,7 @@ fn tab_button(
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
     if active {
         ui.painter().rect_filled(rect, 0, p.surface);
-        let underline = Rect::from_min_size(rect.left_bottom() - vec2(0., 3.), vec2(w, 2.));
+        let underline = Rect::from_min_size(rect.left_bottom() - vec2(0., 2.), vec2(w, 2.));
         ui.painter().rect_filled(underline, 0, p.accent);
     } else if resp.hovered() {
         ui.painter()
@@ -58,6 +58,7 @@ fn tab_button(
                 .as_ref()
                 .map(|o| o.spec.icon)
                 .or_else(|| t.design.as_ref().map(|d| d.icon()))
+                .or_else(|| t.sessions.as_ref().map(|_| Icon::Activity))
                 .unwrap_or(Icon::FileCode)
         }),
         14.,
@@ -87,7 +88,7 @@ impl App {
             let height = ui.available_height();
             ui.spacing_mut().item_spacing.x = 0.;
             let list = self.tabs.len() > 1;
-            let area = ui.available_width() - if list { 66. } else { 32. };
+            let area = ui.available_width() - 32.;
             let home_width = if list && area < 360. { 36. } else { 78. };
             let home = tab_button(ui, None, self.active.is_none(), height, home_width, true);
             if home.on_hover_text("Início").clicked() {
@@ -124,12 +125,12 @@ impl App {
                             let rect = resp.rect;
                             let at = rect.right_center() - vec2(14., 0.);
                             let hit = ui.interact(
-                                Rect::from_center_size(at, vec2(22., 22.)),
+                                Rect::from_center_size(at, vec2(22., height)),
                                 ui.make_persistent_id(("close", tab.id)),
                                 Sense::click(),
                             );
                             if hit.hovered() {
-                                ui.painter().rect_filled(hit.rect, 4, p.hover);
+                                ui.painter().rect_filled(hit.rect, 0, p.hover);
                             }
                             if tab.running() || (tab.dirty() && !hit.hovered()) {
                                 ui.painter().circle_filled(
@@ -154,39 +155,6 @@ impl App {
                     });
                 });
             add = tool(ui, Icon::Plus, "Nova consulta  ·  Ctrl+N");
-            if list {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add_space(8.);
-                    ui.menu_button(theme::icon(Icon::ChevronDown, 15., p.muted), |ui| {
-                        ui.set_width(290.);
-                        ScrollArea::vertical().max_height(340.).show(ui, |ui| {
-                            if ui
-                                .selectable_label(self.active.is_none(), "Início")
-                                .clicked()
-                            {
-                                activate = Some(None);
-                                ui.close();
-                            }
-                            for tab in &self.tabs {
-                                let name = self
-                                    .connection(tab.connection)
-                                    .map_or("Sem conexão", |c| &c.profile.name);
-                                let entry =
-                                    format!("{}  ·  {}", short(&tab.name, 24), short(name, 20));
-                                if ui
-                                    .selectable_label(self.active == Some(tab.id), entry)
-                                    .clicked()
-                                {
-                                    activate = Some(Some(tab.id));
-                                    ui.close();
-                                }
-                            }
-                        });
-                    })
-                    .response
-                    .on_hover_text("Abas abertas  ·  Ctrl+Tab");
-                });
-            }
         });
         if let Some(id) = activate {
             self.activate(id);
@@ -199,7 +167,48 @@ impl App {
         }
     }
 
+    pub(crate) fn open_tabs_menu(&mut self, ui: &mut Ui) {
+        let p = palette(ui);
+        let mut activate = None;
+        ui.menu_button(theme::icon(Icon::ChevronDown, 15., p.muted), |ui| {
+            ui.set_style(ui.ctx().global_style());
+            ui.set_width(290.);
+            ScrollArea::vertical().max_height(340.).show(ui, |ui| {
+                if ui
+                    .selectable_label(self.active.is_none(), "Início")
+                    .clicked()
+                {
+                    activate = Some(None);
+                    ui.close();
+                }
+                for tab in &self.tabs {
+                    let name = self
+                        .connection(tab.connection)
+                        .map_or("Sem conexão", |c| &c.profile.name);
+                    let entry =
+                        format!("{}  ·  {}", short(&tab.name, 24), short(name, 20));
+                    if ui
+                        .selectable_label(self.active == Some(tab.id), entry)
+                        .clicked()
+                    {
+                        activate = Some(Some(tab.id));
+                        ui.close();
+                    }
+                }
+            });
+        })
+        .response
+        .on_hover_text("Abas abertas  ·  Ctrl+Tab");
+        if let Some(id) = activate {
+            self.activate(id);
+        }
+    }
+
     pub fn workspace(&mut self, ui: &mut Ui) {
+        if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
+            self.sessions_workspace(ui);
+            return;
+        }
         if self.tab().is_some_and(|tab| tab.design.is_some()) {
             self.design_workspace(ui);
             return;
@@ -384,7 +393,19 @@ impl App {
         if let Some(sql) = reopen {
             self.new_tab(None, sql, conn);
         }
-        let tab = self.tab_mut().unwrap();
+        // The toolbar can change the active tab or its target in this frame.
+        // The Explorer may have a different profile selected.
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| Some(t.id) == self.active)
+            .unwrap();
+        let catalog = self
+            .connections
+            .iter()
+            .find(|c| Some(c.id) == tab.connection)
+            .and_then(|c| c.live.as_ref())
+            .map(|live| &live.catalog);
         let h = ui.available_height();
         let panel = Panel::bottom(if tab.collapsed {
             "results-collapsed"
@@ -407,7 +428,7 @@ impl App {
         });
         let area = ui.available_rect_before_wrap();
         ui::rule(ui, area.left_top(), area.right_top());
-        tab.editor.show(ui);
+        tab.editor.show_with_catalog(ui, catalog);
     }
 }
 

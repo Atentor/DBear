@@ -74,6 +74,12 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Semibold".into()))
 }
 
+const SCRIPT_FONT: &str = "JetBrains Mono NL";
+
+pub fn script_font() -> FontId {
+    FontId::new(13.0, FontFamily::Name(SCRIPT_FONT.into()))
+}
+
 pub fn install(ctx: &egui::Context) {
     use egui::{FontData, FontDefinitions};
     let mut fonts = FontDefinitions::default();
@@ -108,6 +114,21 @@ pub fn install(ctx: &egui::Context) {
             }
         }
     }
+    fonts.font_data.insert(
+        SCRIPT_FONT.into(),
+        FontData::from_static(include_bytes!(
+            "../../../assets/fonts/JetBrainsMonoNL-Light.ttf"
+        ))
+        // Pixel snapping thickens the Light strokes at editor sizes.
+        .tweak(egui::epaint::text::FontTweak {
+            hinting: Some(false),
+            ..Default::default()
+        })
+        .into(),
+    );
+    let mut scripts = fonts.families[&FontFamily::Monospace].clone();
+    scripts.insert(0, SCRIPT_FONT.into());
+    fonts.families.insert(script_font().family, scripts);
     ctx.set_fonts(fonts);
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         let p = Palette::new(theme == egui::Theme::Dark);

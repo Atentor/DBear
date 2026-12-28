@@ -1,10 +1,15 @@
 //! A PostgreSQL editor with a fixed line-number gutter and independent tab state.
 
+mod completion;
+#[cfg(test)]
+mod completion_tests;
+mod popup;
 mod sql;
 
+use database::Catalog;
 use egui::{
-    Align2, Color32, FontId, Frame, Id, Layout, ScrollArea, Shape, Stroke, TextEdit, TextFormat,
-    Ui, UiBuilder, pos2,
+    Align2, Color32, Frame, Id, Layout, ScrollArea, Shape, Stroke, TextEdit, TextFormat, Ui,
+    UiBuilder, pos2,
     text::{CCursorRange, LayoutJob},
     vec2,
 };
@@ -14,7 +19,6 @@ use std::sync::{
 };
 use theme::Palette;
 
-const TEXT_SIZE: f32 = 15.0;
 const PADDING: i8 = 9;
 
 pub struct SqlEditor {
@@ -24,6 +28,8 @@ pub struct SqlEditor {
     selection: CCursorRange,
     position: (usize, usize),
     highlighted: Option<(bool, LayoutJob)>,
+    completion: Option<completion::Completion>,
+    scroll_after_completion: bool,
 }
 
 impl Default for SqlEditor {
@@ -43,6 +49,8 @@ impl SqlEditor {
             selection: CCursorRange::default(),
             position: (1, 1),
             highlighted: None,
+            completion: None,
+            scroll_after_completion: false,
         }
     }
 
@@ -51,12 +59,14 @@ impl SqlEditor {
         if !self.selection.is_empty() {
             return self.selection.slice_str(&self.text).trim_ascii().to_owned();
         }
-        let cursor = self
-            .text
+        sql::statement(&self.text, self.cursor_byte()).to_owned()
+    }
+
+    fn cursor_byte(&self) -> usize {
+        self.text
             .char_indices()
             .nth(self.selection.primary.index.0)
-            .map_or(self.text.len(), |(byte, _)| byte);
-        sql::statement(&self.text, cursor).to_owned()
+            .map_or(self.text.len(), |(byte, _)| byte)
     }
 
     /// One-based line and column in Unicode scalar values.
@@ -65,10 +75,19 @@ impl SqlEditor {
     }
 
     pub fn request_focus(&mut self) {
+        self.dismiss_completion();
         self.focus = true;
     }
 
+    pub fn dismiss_completion(&mut self) {
+        self.completion = None;
+    }
+
     pub fn show(&mut self, ui: &mut Ui) {
+        self.show_with_catalog(ui, None);
+    }
+
+    pub fn show_with_catalog(&mut self, ui: &mut Ui, catalog: Option<&Catalog>) {
         let palette = Palette::new(ui.visuals().dark_mode);
         let (_, area) = ui.allocate_space(ui.available_size());
         let galley = layout(ui, &self.text, &mut self.highlighted);
@@ -87,6 +106,8 @@ impl SqlEditor {
         if std::mem::take(&mut self.focus) {
             child.memory_mut(|m| m.request_focus(self.id));
         }
+        let input = self.completion_input(ui);
+        let previous = self.selection;
         let result = ScrollArea::both()
             .id_salt(self.id)
             .min_scrolled_height(0.0)
@@ -102,19 +123,26 @@ impl SqlEditor {
                     }
                 };
                 let width = viewport.width().max(galley.size().x + 2.0 * PADDING as f32);
-                TextEdit::multiline(&mut self.text)
+                let out = TextEdit::multiline(&mut self.text)
                     .id(self.id)
                     .code_editor()
-                    .font(FontId::monospace(TEXT_SIZE))
+                    .font(theme::script_font())
                     .frame(Frame::NONE.inner_margin(PADDING))
                     .cursor_at_end(false)
                     .align(Align2::LEFT_TOP)
                     .desired_rows(1)
                     .min_size(vec2(width, viewport.height()))
                     .layouter(&mut layouter)
-                    .show(ui)
+                    .show(ui);
+                if input.scroll {
+                    ui.scroll_to_rect(popup::anchor(&out, self.selection), None);
+                }
+                out
             });
         let out = result.inner;
+        if input.on_popup && out.response.lost_focus() {
+            out.response.request_focus();
+        }
         if out.response.has_focus()
             && let Some(range) = out.state.cursor.range(&out.galley)
         {
@@ -169,7 +197,7 @@ impl SqlEditor {
                 pos2(body.left() - 9.0, bounds.center().y),
                 Align2::RIGHT_CENTER,
                 (index + 1).to_string(),
-                FontId::monospace(13.0),
+                theme::script_font(),
                 if active {
                     palette.accent
                 } else {
@@ -177,6 +205,7 @@ impl SqlEditor {
                 },
             );
         }
+        self.show_completion(ui, out, input, previous, catalog);
     }
 }
 
@@ -192,7 +221,7 @@ fn layout(ui: &Ui, text: &str, cache: &mut Option<(bool, LayoutJob)>) -> Arc<egu
     ui.fonts_mut(|f| f.layout_job(job.clone()))
 }
 
-fn highlight(text: &str, dark: bool) -> LayoutJob {
+pub fn highlight(text: &str, dark: bool) -> LayoutJob {
     use sql::Kind::*;
     let mut job = LayoutJob {
         keep_trailing_whitespace: true,
@@ -201,7 +230,7 @@ fn highlight(text: &str, dark: bool) -> LayoutJob {
     let tone = |light, night| if dark { night } else { light };
     let palette = Palette::new(dark);
     let mut format = TextFormat {
-        font_id: FontId::monospace(TEXT_SIZE),
+        font_id: theme::script_font(),
         line_height: Some(20.0),
         color: palette.text,
         ..Default::default()
@@ -241,20 +270,22 @@ fn highlight(text: &str, dark: bool) -> LayoutJob {
 const KEYWORDS: &[&str] = &[
     "ALL", "ALTER", "ANALYZE", "AND", "ANY", "ARRAY", "AS", "ASC", "AUTHORIZATION", "BEGIN",
     "BETWEEN", "BY", "CALL", "CASCADE", "CASE", "CAST", "CHECK", "CHECKPOINT", "COLLATE",
-    "COLUMN", "COMMIT", "CONFLICT", "CONSTRAINT", "COPY", "CREATE", "CROSS", "CURRENT_DATE",
+    "COLLATION", "COLUMN", "COMMIT", "CONCURRENTLY", "CONFLICT", "CONSTRAINT", "COPY",
+    "CREATE", "CROSS", "CURRENT_CATALOG", "CURRENT_DATE", "CURRENT_ROLE",
     "CURRENT_SCHEMA", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "DATABASE", "DECLARE",
-    "DEFAULT", "DELETE", "DESC", "DESCRIBE", "DISTINCT", "DO", "DOMAIN", "DROP", "ELSE", "END",
+    "DEFAULT", "DEFERRABLE", "DELETE", "DESC", "DESCRIBE", "DISTINCT", "DO", "DOMAIN", "DROP", "ELSE", "END",
     "EXCEPT", "EXCEPTION", "EXECUTE", "EXISTS", "EXPLAIN", "EXTENSION", "FALSE", "FETCH",
-    "FILTER", "FIRST", "FOR", "FOREIGN", "FROM", "FULL", "FUNCTION", "GENERATED", "GRANT",
-    "GROUP", "HAVING", "IDENTITY", "IF", "ILIKE", "IN", "INDEX", "INHERITS", "INNER", "INSERT",
+    "FILTER", "FIRST", "FOR", "FOREIGN", "FREEZE", "FROM", "FULL", "FUNCTION", "GENERATED", "GRANT",
+    "GROUP", "HAVING", "IDENTITY", "IF", "ILIKE", "IN", "INDEX", "INHERITS", "INITIALLY", "INNER", "INSERT",
     "INTERSECT", "INTERVAL", "INTO", "IS", "JOIN", "KEY", "LANGUAGE", "LAST", "LATERAL", "LEFT",
-    "LIKE", "LIMIT", "LISTEN", "LOCK", "MATERIALIZED", "MERGE", "NEXT", "NOT", "NOTHING",
+    "LIKE", "LIMIT", "LISTEN", "LOCALTIME", "LOCALTIMESTAMP", "LOCK", "MATERIALIZED", "MERGE",
+    "NATURAL", "NEXT", "NOT", "NOTHING",
     "NOTIFY", "NULL", "NULLIF", "NULLS", "OFFSET", "ON", "ONLY", "OR", "ORDER", "OUTER", "OVER",
-    "PARTITION", "PREPARE", "PRIMARY", "PROCEDURE", "RAISE", "RECURSIVE", "REFERENCES", "REFRESH",
+    "PARTITION", "PLACING", "PREPARE", "PRIMARY", "PROCEDURE", "RAISE", "RECURSIVE", "REFERENCES", "REFRESH",
     "RENAME", "REPLACE", "RETURNING", "RETURNS", "REVOKE", "RIGHT", "ROLE", "ROLLBACK", "ROW",
     "ROWS", "RULE", "SAVEPOINT", "SCHEMA", "SELECT", "SEQUENCE", "SESSION_USER", "SET", "SHOW",
-    "STORED", "TABLE", "THEN", "TO", "TRANSACTION", "TRIGGER", "TRUE", "TRUNCATE", "TYPE",
-    "UNION", "UNIQUE", "UNLOGGED", "UPDATE", "USER", "USING", "VACUUM", "VALUES", "VIEW",
+    "STORED", "SYMMETRIC", "TABLE", "TABLESAMPLE", "THEN", "TO", "TRANSACTION", "TRIGGER", "TRUE", "TRUNCATE", "TYPE",
+    "UNION", "UNIQUE", "UNLOGGED", "UPDATE", "USER", "USING", "VACUUM", "VALUES", "VARIADIC", "VERBOSE", "VIEW",
     "VIRTUAL", "WHEN", "WHERE", "WINDOW", "WITH", "WITHOUT", "ZONE",
 ];
 
@@ -265,9 +296,34 @@ fn keyword(word: &str) -> bool {
 }
 
 #[cfg(test)]
+fn test_context() -> egui::Context {
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    ctx
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Context, Event, Key, Modifiers, RawInput, Rect, text::CCursor};
+    use egui::{Event, Key, Modifiers, RawInput, Rect, text::CCursor};
+
+    #[test]
+    fn operators_render_as_individual_characters() {
+        let ctx = test_context();
+        ctx.run_ui(Default::default(), |ui| {
+            let glyph = |text: &str, i: usize| {
+                let galley = ui.fonts_mut(|fonts| fonts.layout_job(highlight(text, true)));
+                galley.rows[0].glyphs[i].uv_rect.min
+            };
+            for op in ["<=", ">=", "!=", "<>", "->", "=>", "::", "||", "--", "/*"] {
+                for (i, ch) in op.chars().enumerate() {
+                    let isolated = format!("{}{ch}", " ".repeat(i));
+                    assert_eq!(glyph(op, i), glyph(&isolated, i), "{op} at {i}");
+                }
+            }
+        })
+        .drop_without_applying_deltas();
+    }
 
     #[test]
     fn highlights_preserve_utf8_and_change_with_theme() {
@@ -277,6 +333,14 @@ mod tests {
         assert!(KEYWORDS.windows(2).all(|w| w[0] < w[1]));
         assert_eq!(light.text, sql);
         assert_eq!(dark.text, sql);
+        for job in [&light, &dark] {
+            assert!(
+                job.sections
+                    .iter()
+                    .all(|s| s.format.font_id == theme::script_font()
+                        && s.format.font_id.size == 13.0)
+            );
+        }
         assert_ne!(
             light.sections[0].format.color,
             dark.sections[0].format.color
@@ -304,7 +368,7 @@ mod tests {
 
     #[test]
     fn selecting_in_one_tab_does_not_leak_into_another() {
-        let ctx = Context::default();
+        let ctx = test_context();
         let mut first = SqlEditor::new("select 1; select 2;");
         let mut second = SqlEditor::new("select 3; select 4;");
         let frame = |editor: &mut SqlEditor, events| {
@@ -341,7 +405,7 @@ mod tests {
 
     #[test]
     fn both_axes_scroll_to_cursor_without_moving_the_gutter() {
-        let ctx = Context::default();
+        let ctx = test_context();
         let mut editor = SqlEditor::default();
         editor.request_focus();
         let screen = Rect::from_min_size(Default::default(), vec2(360.0, 140.0));
@@ -383,7 +447,7 @@ mod tests {
 
     #[test]
     fn focused_field_accepts_paste_tab_and_long_lines() {
-        let ctx = Context::default();
+        let ctx = test_context();
         let mut editor = SqlEditor::default();
         let mut frame = |events| {
             let rect = Rect::from_min_size(Default::default(), vec2(360.0, 90.0));

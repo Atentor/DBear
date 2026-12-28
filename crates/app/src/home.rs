@@ -3,11 +3,15 @@ use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, v
 use theme::{Icon, bold};
 use ui::{Kind, action, glyph, palette, text};
 
-pub const SHORTCUTS: [(&str, &str); 13] = [
+pub const SHORTCUTS: [(&str, &str); 17] = [
     ("Nova conexão", "Ctrl + Shift + N"),
     ("Nova consulta", "Ctrl + N"),
     ("Abrir arquivo SQL", "Ctrl + O"),
     ("Salvar objeto, grade ou arquivo", "Ctrl + S"),
+    ("Mostrar sugestões SQL", "Ctrl + Espaço"),
+    ("Percorrer sugestões", "↑ ou ↓"),
+    ("Aceitar sugestão", "Tab ou Enter"),
+    ("Fechar sugestões", "Esc"),
     ("Executar comando ou seleção", "Ctrl + Enter"),
     ("Executar script completo", "Ctrl + Shift + Enter"),
     ("Cancelar consulta", "Ctrl + ."),
@@ -19,24 +23,28 @@ pub const SHORTCUTS: [(&str, &str); 13] = [
     ("Atualizar seção ou catálogo", "F5"),
 ];
 
-const SAMPLES: [(Icon, &str, &str, &str); 3] = [
+const SHORTCUT_CARDS: [(Icon, &str, &str, Option<&str>); 3] = [
     (
         Icon::Table2,
         "Listar tabelas",
         "Schemas e tabelas disponíveis",
-        "SELECT table_schema, table_name\nFROM information_schema.tables\nWHERE table_type = 'BASE TABLE'\n  AND table_schema NOT IN ('pg_catalog', 'information_schema')\nORDER BY table_schema, table_name;",
+        Some(
+            "SELECT table_schema, table_name\nFROM information_schema.tables\nWHERE table_type = 'BASE TABLE'\n  AND table_schema NOT IN ('pg_catalog', 'information_schema')\nORDER BY table_schema, table_name;",
+        ),
     ),
     (
         Icon::ChartColumn,
         "Tamanho das tabelas",
         "Espaço usado por dados e índices",
-        "SELECT schemaname AS schema, relname AS tabela,\n       pg_size_pretty(pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nORDER BY pg_total_relation_size(relid) DESC;",
+        Some(
+            "SELECT schemaname AS schema, relname AS tabela,\n       pg_size_pretty(pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nORDER BY pg_total_relation_size(relid) DESC;",
+        ),
     ),
     (
         Icon::Activity,
-        "Sessões do banco",
-        "Conexões e atividade atual",
-        "SELECT pid, usename, application_name, state, backend_start\nFROM pg_catalog.pg_stat_activity\nWHERE datname = current_database()\nORDER BY backend_start DESC;",
+        "Gerenciador de sessões",
+        "Atividade e consultas do servidor",
+        None,
     ),
 ];
 
@@ -47,7 +55,7 @@ impl App {
         let width = (size.x - 48.).clamp(360., 780.);
         let offset = ((size.x - width) / 2.).max(8.);
         let wide = width >= 690.;
-        let min_h = 362.;
+        let min_h = 404.;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
@@ -110,30 +118,56 @@ impl App {
                             self.choose(ChooseAction::Connect);
                         }
                     }
-                    if action(
-                        &mut buttons,
-                        Icon::SquareTerminal,
-                        "Nova consulta",
-                        Kind::Outline,
-                    )
-                    .clicked()
-                    {
-                        self.new_tab(None, String::new(), self.selected);
-                    }
                     if width >= 400. {
                         let size = (width - 328.).min(138.);
                         let center = hero.right_center() - vec2((width - 288.) * 0.45, 0.);
                         self.logo.paint(ui, center, size);
                     }
                     ui.add_space(18.);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        if ui::tool(ui, Icon::PanelLeft, "Alternar explorador  ·  Ctrl+B") {
+                            self.sidebar = !self.sidebar;
+                        }
+                        if action(ui, Icon::SquarePlus, "Nova consulta", Kind::Outline).clicked() {
+                            self.new_tab(None, String::new(), self.selected);
+                        }
+                        if action(ui, Icon::FolderOpen, "Abrir", Kind::Outline)
+                            .on_hover_text("Abrir arquivo SQL")
+                            .clicked()
+                        {
+                            self.open_file();
+                        }
+                        let can_save = |tab: &crate::model::Tab| {
+                            tab.sql_tab()
+                                || tab.grid.dirty()
+                                || tab.design.as_ref().is_some_and(|f| f.shortcut_save())
+                        };
+                        let mut target = None;
+                        ui.add_enabled_ui(self.tabs.iter().any(can_save), |ui| {
+                            ui.menu_button("Salvar", |ui| {
+                                for tab in self.tabs.iter().filter(|t| can_save(t)) {
+                                    if ui.button(&tab.name).clicked() {
+                                        target = Some(tab.id);
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        });
+                        if let Some(id) = target {
+                            self.activate(Some(id));
+                            self.save_active();
+                        }
+                    });
+                    ui.add_space(12.);
                     ui.horizontal_top(|ui| {
                         let left = if wide { width * 0.54 } else { width };
                         ui.vertical(|ui| {
                             ui.set_width(left);
                             let (r, _) = ui.allocate_exact_size(vec2(left, 28.), Sense::hover());
-                            text(ui, r.left_center(), "Consultas rápidas", bold(16.), p.text);
+                            text(ui, r.left_center(), "Acesso rápido", bold(16.), p.text);
                             ui.add_space(3.);
-                            for (i, (icon, title, hint, sql)) in SAMPLES.iter().enumerate() {
+                            for (i, (icon, title, hint, sql)) in SHORTCUT_CARDS.iter().enumerate() {
                                 let (r, response) =
                                     ui.allocate_exact_size(vec2(left, 49.), Sense::click());
                                 if response.hovered() {
@@ -175,12 +209,21 @@ impl App {
                                     15.,
                                     p.muted,
                                 );
-                                if response.on_hover_text("Abrir SQL em nova aba").clicked() {
-                                    self.new_tab(
-                                        Some(title.to_string()),
-                                        sql.to_string(),
-                                        self.selected,
-                                    );
+                                let tooltip = if sql.is_some() {
+                                    "Abrir SQL em nova aba"
+                                } else {
+                                    "Abrir gerenciador de sessões"
+                                };
+                                if response.on_hover_text(tooltip).clicked() {
+                                    if let Some(sql) = sql {
+                                        self.new_tab(
+                                            Some(title.to_string()),
+                                            sql.to_string(),
+                                            self.selected,
+                                        );
+                                    } else {
+                                        self.open_sessions(self.selected, None);
+                                    }
                                 }
                             }
                         });

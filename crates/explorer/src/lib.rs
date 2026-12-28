@@ -136,11 +136,30 @@ impl Tree {
         force: bool,
     ) -> bool {
         let open = force || (default ^ self.toggled.contains(&key));
-        let icon = if open { Icon::FolderOpen } else { Icon::Folder };
+        let sessions = group.label == "Sessões";
+        let icon = if sessions {
+            Icon::Users
+        } else if open {
+            Icon::FolderOpen
+        } else {
+            Icon::Folder
+        };
         let resp = row(ui, depth, Some(open), icon, group.label, "");
         self.context(&resp, key, Target::Folder(group));
-        if resp.clicked() && !resp.double_clicked() && !force {
-            self.toggle(key);
+        if resp.clicked() && !resp.double_clicked() {
+            let chevron_right = resp.rect.left() + 18. + depth as f32 * 13.;
+            if sessions
+                && resp
+                    .interact_pointer_pos()
+                    .is_some_and(|p| p.x > chevron_right)
+            {
+                self.action = Some(Action::Sessions(None));
+            } else if !force {
+                self.toggle(key);
+            }
+        }
+        if sessions {
+            resp.on_hover_text("Abrir o gerenciador de sessões. Use a seta para listar os PIDs.");
         }
         open
     }
@@ -168,7 +187,12 @@ impl Tree {
                 row(ui, depth + 1, None, Icon::ListOrdered, "Nenhum item", "");
             }
             for item in matches {
-                let resp = row(ui, depth + 1, None, Icon::Braces, item, "");
+                let icon = if group.label == "Sessões" {
+                    Icon::Users
+                } else {
+                    Icon::Braces
+                };
+                let resp = row(ui, depth + 1, None, icon, item, "");
                 self.context(&resp, key.with(item), Target::Item(group, item));
                 resp.on_hover_text("Duplo clique para abrir  ·  Ctrl+C para copiar");
             }

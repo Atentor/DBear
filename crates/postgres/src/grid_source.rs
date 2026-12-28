@@ -1,14 +1,9 @@
 //! Only a single, direct projection can be edited. SQL syntax is a first
 //! filter; PostgreSQL supplies the physical identity of each result column.
 use database::{ColumnKeys, ForeignReference, GridColumn, GridTarget, ResultSet};
-use sqlparser::{
-    ast::{
-        Expr, GroupByExpr, Ident, ObjectNamePart, Query, SelectItem,
-        SelectItemQualifiedWildcardKind, SetExpr, Statement, TableFactor, Visit, Visitor,
-    },
-    dialect::PostgreSqlDialect,
-    parser::Parser,
-    tokenizer::Tokenizer,
+use sqlparser::ast::{
+    Expr, GroupByExpr, Ident, ObjectNamePart, Query, SelectItem, SelectItemQualifiedWildcardKind,
+    SetExpr, TableFactor, Visit, Visitor,
 };
 use std::{collections::HashSet, ops::ControlFlow};
 use tokio_postgres::{Client, types::Type};
@@ -62,28 +57,7 @@ impl Visitor for SingleSelect {
 }
 
 fn single_query(sql: &str) -> Result<Box<Query>, &'static str> {
-    // Bound the work on the session thread, including long left-associative
-    // expressions whose resulting tree can be deeper than the parser stack.
-    if sql.len() > 128 * 1024 {
-        return Err(SIMPLE);
-    }
-    let dialect = PostgreSqlDialect {};
-    let tokens = Tokenizer::new(&dialect, sql)
-        .tokenize()
-        .map_err(|_| SIMPLE)?;
-    if tokens.len() > 1024 {
-        return Err(SIMPLE);
-    }
-    let statements = Parser::new(&dialect)
-        .with_recursion_limit(12)
-        .with_tokens(tokens)
-        .parse_statements()
-        .map_err(|_| SIMPLE)?;
-    let mut statements = statements.into_iter();
-    let (Some(Statement::Query(query)), None) = (statements.next(), statements.next()) else {
-        return Err(SIMPLE);
-    };
-    Ok(query)
+    super::query::single_query(sql).ok_or(SIMPLE)
 }
 
 #[cfg(test)]
