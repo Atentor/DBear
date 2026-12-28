@@ -51,6 +51,109 @@ fn result(tab: &Tab) -> &QueryResult {
 
 #[test]
 #[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
+fn postgres_editor_guards_writes_and_exit() {
+    let var = |k| env::var(k).unwrap();
+    let profile = Profile {
+        name: "Homologação".into(),
+        host: var("PGHOST"),
+        port: var("PGPORT").parse().unwrap(),
+        database: var("PGDATABASE"),
+        user: var("PGUSER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    assert_eq!(profile.host, "127.0.0.1");
+    assert_eq!(var("PGSSLMODE"), "disable");
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &ctx,
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    app.resume_workspace(recovery::Workspace::open(settings::WorkspaceFile::at(
+        dir.path().join("workspace.dat"),
+    )));
+    app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
+    let execute = |app: &mut App, sql: &str, script: bool| {
+        app.new_tab(None, sql.into(), Some(0));
+        app.execute(script);
+        wait(app);
+        assert!(app.dialog.is_none());
+        result(app.tab().unwrap());
+    };
+    // A script enqueued while the profile connects must not switch to paging.
+    execute(&mut app, "SELECT generate_series(1,2000)", true);
+    assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 2000);
+    execute(
+        &mut app,
+        "CREATE TEMP TABLE guard AS SELECT id, true AS enabled FROM generate_series(1,3) id",
+        true,
+    );
+    execute(
+        &mut app,
+        "UPDATE guard SET enabled=false\r\n\r\nWHERE id=2;",
+        false,
+    );
+    execute(&mut app, "SELECT id FROM guard WHERE NOT enabled", false);
+    assert_eq!(
+        result(app.tab().unwrap()).sets[0].rows,
+        [vec![Some("2".into())]]
+    );
+
+    let before = app.history.len();
+    app.new_tab(None, "DELETE FROM guard".into(), Some(0));
+    app.execute(false);
+    frame(&mut app, &ctx);
+    assert_eq!(app.history.len(), before);
+    let Some(Dialog::ConfirmWrite {
+        tab,
+        connection,
+        sql,
+        script,
+    }) = app.dialog.take()
+    else {
+        panic!("unfiltered DELETE must require confirmation");
+    };
+    app.execute_checked(script, Some((tab, connection, &sql)));
+    wait(&mut app);
+    assert_eq!(result(app.tab().unwrap()).affected, 3);
+
+    execute(&mut app, "BEGIN; INSERT INTO guard VALUES (4,true);", true);
+    assert!(!app.request_exit());
+    wait(&mut app);
+    assert!(!app.finish_exit_check());
+    frame(&mut app, &ctx);
+    assert!(
+        matches!(app.dialog.take(), Some(Dialog::ExitTransaction(text)) if text.contains("Homologação"))
+    );
+    assert!(!app.exit);
+    execute(&mut app, "SELECT id FROM guard", false);
+    assert_eq!(
+        result(app.tab().unwrap()).sets[0].rows[0][0].as_deref(),
+        Some("4")
+    );
+    execute(&mut app, "ROLLBACK", true);
+    app.object_action(
+        &ctx,
+        0,
+        explorer::Action::Query {
+            title: "Visualizar".into(),
+            sql: "SELECT generate_series(1,2000)".into(),
+        },
+    );
+    wait(&mut app);
+    assert!(result(app.tab().unwrap()).cursor.is_some());
+    assert!(!app.request_exit());
+    wait(&mut app);
+    assert!(app.finish_exit_check());
+    assert!(app.exit);
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
 fn postgres_workspace_reopens_data_after_reconnection_without_replaying_sql() {
     let var = |k| env::var(k).unwrap();
     assert_eq!(var("PGHOST"), "127.0.0.1");
@@ -110,7 +213,10 @@ fn postgres_workspace_reopens_data_after_reconnection_without_replaying_sql() {
     assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 1);
     let draft = format!("INSERT INTO public.{name} VALUES (99)");
     app.tabs[0].editor.text.clone_from(&draft);
-    app.tabs[0].output = Output::Waiting(draft);
+    app.tabs[0].output = Output::Waiting {
+        sql: draft,
+        script: true,
+    };
     app.flush_workspace().unwrap();
     drop(app);
 

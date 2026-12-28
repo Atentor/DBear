@@ -254,7 +254,10 @@ impl Tab {
             && o.resume_section.is_none()
             && !o.data_page()
         {
-            self.output = Output::Waiting(o.query());
+            self.output = Output::Waiting {
+                sql: o.query(),
+                script: false,
+            };
         }
     }
 
@@ -288,8 +291,8 @@ impl Tab {
                 page => page,
             };
             self.output = Output::Idle;
-        } else if matches!(self.output, Output::Waiting(_)) {
-            self.output = Output::Waiting(o.query());
+        } else if let Output::Waiting { sql, .. } = &mut self.output {
+            *sql = o.query();
         } else if old != o.spec.path {
             o.summary = None;
             self.output = Output::Idle;
@@ -374,7 +377,10 @@ impl App {
             Page::Diagram => {}
         }
         // poll() dispatches this once, even when another tab is still running.
-        tab.output = Output::Waiting(o.query());
+        tab.output = Output::Waiting {
+            sql: o.query(),
+            script: false,
+        };
         self.ctx.request_repaint();
     }
 
@@ -615,12 +621,12 @@ impl Tab {
         body.set_clip_rect(area.intersect(ui.clip_rect()));
         let ui = &mut body;
         match &mut self.output {
-            Output::Waiting(_) | Output::Running(_) => {
+            Output::Waiting { .. } | Output::Running(_) => {
                 bar(ui, 38., 12., p.surface, |ui| {
                     ui.spinner();
                     ui.colored_label(
                         p.muted,
-                        if matches!(self.output, Output::Waiting(_)) {
+                        if matches!(self.output, Output::Waiting { .. }) {
                             "Aguardando a conexão…"
                         } else {
                             "Carregando…"
@@ -1097,7 +1103,7 @@ mod tests {
         app.activate(inspector);
         frame(&mut app);
         assert!(matches!(
-            &app.tabs[0].output, Output::Waiting(sql)
+            &app.tabs[0].output, Output::Waiting { sql, .. }
             if sql == "SELECT *\nFROM \"vendas\".\"produto\"\nLIMIT 201 OFFSET 0;"
         ));
         app.open_object(0, ObjectSpec::relation(&catalog, 10).unwrap(), None);
@@ -1270,7 +1276,7 @@ mod tests {
         assert_eq!(tab.connection, Some(0));
         assert!(object.spec.same_object(&expected));
         assert_eq!(object.page, Page::Properties(0));
-        assert!(matches!(&tab.output, Output::Waiting(sql) if sql == &object.query()));
+        assert!(matches!(&tab.output, Output::Waiting { sql, .. } if sql == &object.query()));
         let inspector = app.active;
         app.activate(query);
         click(&mut app);
@@ -1295,12 +1301,15 @@ mod tests {
             Some(Box::new(state)),
         );
         let tab = app.tab_mut().unwrap();
-        tab.output = Output::Waiting(String::new());
+        tab.output = Output::Waiting {
+            sql: String::new(),
+            script: false,
+        };
         catalog.schemas[0].objects[0].name = "novo".into();
         tab.sync_object(&catalog);
         assert_eq!(tab.name, "novo");
         assert!(
-            matches!(&tab.output,Output::Waiting(sql) if sql.contains(r#""vendas"."novo""#) && sql.contains("OFFSET 200"))
+            matches!(&tab.output, Output::Waiting { sql, .. } if sql.contains(r#""vendas"."novo""#) && sql.contains("OFFSET 200"))
         );
         catalog.schemas[0].objects[0].oid = 999;
         tab.sync_object(&catalog);

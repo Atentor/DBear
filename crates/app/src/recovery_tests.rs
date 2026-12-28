@@ -164,7 +164,10 @@ fn temporary_and_replaced_profiles_never_retarget_tabs_or_replay_pending_work() 
     let mut app = launch(&file, profiles());
     app.connections[0].saved = false;
     app.new_tab(None, "rascunho".into(), Some(0));
-    app.tab_mut().unwrap().output = Output::Waiting("DELETE PENDENTE".into());
+    app.tab_mut().unwrap().output = Output::Waiting {
+        sql: "DELETE PENDENTE".into(),
+        script: true,
+    };
     app.history.push((Some(0), "historico local".into()));
     app.push_tab("Sessões · Compras".into(), String::new(), Some(1), None)
         .sessions = Some(Box::default());

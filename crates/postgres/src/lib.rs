@@ -6,6 +6,7 @@ mod grid_save;
 mod grid_source;
 mod query;
 mod sessions;
+mod table_ddl;
 mod tls;
 
 use cursor::Cursor;
@@ -165,7 +166,9 @@ impl Session {
         }
         if let Command::Execute(sql)
         | Command::ApplyDdl(sql)
+        | Command::ApplyTableDdl { sql, .. }
         | Command::GridQuery(sql)
+        | Command::GridScript(sql)
         | Command::TableData(sql) = &command
             && sql.contains('\0')
         {
@@ -342,7 +345,9 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                 ));
                 continue;
             }
-        } else if let Some(cursor) = active.take() {
+        } else if !matches!(command, Command::CheckTransaction)
+            && let Some(cursor) = active.take()
+        {
             cursor.close(client).await.map_err(describe)?;
         }
         // A tab can close or cancel between enqueue and the first poll of the
@@ -361,13 +366,22 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             Command::Execute(_)
                 | Command::ApplyDdl(_)
                 | Command::GridQuery(_)
+                | Command::GridScript(_)
                 | Command::TableData(_)
         );
         let table = matches!(command, Command::TableData(_));
+        let script = matches!(command, Command::GridScript(_));
         notices.borrow_mut().clear();
         let outcome = {
             let operation = async {
                 match command {
+                    Command::CheckTransaction => {
+                        let open = match &active {
+                            Some(cursor) => !cursor.owned(),
+                            None => cursor::transaction_open(client).await?,
+                        };
+                        Ok(Event::TransactionOpen(open))
+                    }
                     Command::LoadCatalog => catalog::load(client, show_all_databases)
                         .await
                         .map(Event::Catalog),
@@ -384,13 +398,21 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                             .await
                             .map(Event::Finished)
                     }
+                    Command::ApplyTableDdl {
+                        sql,
+                        schema,
+                        table,
+                        oid,
+                    } => Ok(table_ddl::apply(client, &sql, &schema, &table, oid).await),
                     Command::FetchRows(handle) => Cursor::fetch(client, &mut active, handle)
                         .await
                         .map(Event::Finished),
-                    Command::GridQuery(sql) | Command::TableData(sql) => {
+                    Command::GridQuery(sql)
+                    | Command::GridScript(sql)
+                    | Command::TableData(sql) => {
                         let mut result = if table {
                             query::run(client, &sql, query::Mode::Batch).await?
-                        } else if query::is_read_query(&sql) {
+                        } else if !script && query::is_read_query(&sql) {
                             Cursor::open(client, &sql, &mut active).await?
                         } else {
                             query::run(client, &sql, query::Mode::Script).await?
@@ -432,6 +454,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                 }
             }
         };
+        let automatic_cursor = active.as_ref().is_some_and(Cursor::owned);
         if outcome.is_err()
             && let Some(cursor) = active.take()
         {
@@ -442,7 +465,18 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                 result.notices.push_str(&notices.take());
                 emit(Event::Finished(result));
             }
+            Ok(Event::Disconnected(error)) => return Err(error),
             Ok(event) => emit(event),
+            Err(error)
+                if automatic_cursor
+                    && error.code()
+                        == Some(&tokio_postgres::error::SqlState::READ_ONLY_SQL_TRANSACTION) =>
+            {
+                emit(Event::Error(format!(
+                    "{}\nA consulta paginada usa somente leitura. Para gravar, revise o conteúdo da aba e use Executar script (Ctrl+Shift+Enter).",
+                    describe(error)
+                )));
+            }
             Err(error) if error.as_db_error().is_some() => emit(Event::Error(describe(error))),
             // The simple-query stream reports CopyIn/CopyOut as an unexpected
             // protocol message without a source. In particular, a server waiting

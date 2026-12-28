@@ -195,7 +195,10 @@ impl Designer {
         let k = self.spec.kind;
         if let Some(source) = self.source.as_ref() {
             let mut current = source.clone();
-            if !current.refresh(catalog) || current.path != source.path {
+            if !current.refresh(catalog)
+                || current.path != source.path
+                || current.title != source.title
+            {
                 return Err(
                     "O objeto mudou ou não está disponível. Reabra a edição pelo Explorador."
                         .into(),
@@ -341,8 +344,39 @@ impl Designer {
     pub(crate) fn pending(&self) -> bool {
         matches!(self.phase, Phase::Running | Phase::Refreshing)
     }
+
+    fn table_target<'a>(&'a self, catalog: &'a Catalog) -> Option<(&'a str, &'a DbObject)> {
+        if catalog.engine != Engine::PostgreSql {
+            return None;
+        }
+        let (schema, object) = match &self.form {
+            Form::Properties(_) => (self.schema.as_str(), self.parent(catalog)?),
+            // Keep VACUUM and other maintenance commands outside this transaction.
+            Form::Maintenance(sql) if !sql.starts_with("TRUNCATE TABLE ") => return None,
+            Form::Change(_) | Form::Maintenance(_) => {
+                let explorer::Target::Object(schema, object) =
+                    self.source.as_ref()?.target(catalog)?
+                else {
+                    return None;
+                };
+                (schema, object)
+            }
+            _ => return None,
+        };
+        (object.kind == database::ObjectKind::Table).then_some((schema, object))
+    }
+
     fn apply(&mut self, live: &mut Live, tab: Id, sql: String) {
-        match live.session.send(Command::ApplyDdl(sql)) {
+        let command = match self.table_target(&live.catalog) {
+            Some((schema, object)) => Command::ApplyTableDdl {
+                sql,
+                schema: schema.to_owned(),
+                table: object.name.clone(),
+                oid: object.oid,
+            },
+            None => Command::ApplyDdl(sql),
+        };
+        match live.session.send(command) {
             Ok(()) => {
                 live.designing = Some(tab);
                 self.phase = Phase::Running;

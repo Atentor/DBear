@@ -124,6 +124,70 @@ fn grid_fetches_only_when_requested_on_the_original_session() {
 
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn automatic_cursor_never_commits_a_partial_function_call_batch() {
+    let db = Worker::connect();
+    // PostgreSQL permits changes to temporary tables in read-only transactions.
+    // The key also detects any replay of the function by the script runner.
+    db.execute(
+        "CREATE TEMP TABLE fetch_log (id integer PRIMARY KEY);
+         CREATE FUNCTION pg_temp.log_fetch(n integer) RETURNS integer LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO pg_temp.fetch_log VALUES (n);
+           RETURN n;
+         END; $$",
+    );
+    let sql = "SELECT pg_temp.log_fetch(n), current_setting('transaction_read_only')
+               FROM generate_series(1, 2000) AS s(n)";
+    let count = || db.execute("SELECT count(*) FROM pg_temp.fetch_log").sets[0].rows[0][0].clone();
+    let first = db.query(Command::GridQuery(sql.into()));
+    assert_eq!(first.sets[0].rows.len(), 1000);
+    assert_eq!(first.sets[0].rows[0][1], cell("on"));
+    assert!(first.cursor.is_some());
+    drop(first);
+    assert_eq!(count(), cell("0"));
+
+    let single = "SELECT pg_temp.log_fetch(1)";
+    db.query(Command::GridQuery(single.into()));
+    assert_eq!(count(), cell("0"));
+    db.execute("BEGIN");
+    db.query(Command::GridQuery(single.into()));
+    assert_eq!(count(), cell("1"));
+    db.execute("ROLLBACK");
+    assert_eq!(count(), cell("0"));
+
+    let script = db.query(Command::GridScript(sql.into()));
+    assert!(script.cursor.is_none());
+    assert_eq!(script.sets[0].rows.len(), 2000);
+    assert_eq!(count(), cell("2000"));
+
+    let table = format!("dbear_fetch_{}", std::process::id());
+    db.execute(&format!(
+        "CREATE TABLE public.{table} (id integer PRIMARY KEY);
+         CREATE FUNCTION pg_temp.write_row(n integer) RETURNS integer LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO public.{table} VALUES (n);
+           RETURN n;
+         END; $$"
+    ));
+    let sql = "SELECT pg_temp.write_row(n) FROM generate_series(1,2000) AS s(n)";
+    db.session.send(Command::GridQuery(sql.into())).unwrap();
+    assert!(
+        matches!(db.next(), Event::Error(e) if e.contains("25006") && e.contains("Executar script"))
+    );
+    let read = || {
+        db.execute(&format!("SELECT count(*) FROM public.{table}"))
+            .sets[0]
+            .rows[0][0]
+            .clone()
+    };
+    assert_eq!(read(), cell("0"));
+    db.query(Command::GridScript(sql.into()));
+    assert_eq!(read(), cell("2000"));
+    db.execute(&format!("DROP TABLE public.{table}"));
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_closes_only_its_cursor_and_preserves_user_transactions() {
     let db = Worker::connect();
     db.execute("CREATE TEMP TABLE txcheck(id int)");

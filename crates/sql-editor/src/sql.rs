@@ -139,6 +139,121 @@ pub(super) fn blank_lines(space: &str) -> Option<(usize, usize)> {
     Some((first, after + last + 1))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Statement {
+    Start,
+    CteName,
+    With,
+    Explain,
+    Write,
+    Other,
+}
+
+impl Statement {
+    // Only consider the command verb, not e.g. FOR UPDATE or ON CONFLICT DO UPDATE.
+    fn consume(&mut self, token: &str) {
+        if *self == Self::CteName {
+            // A CTE may itself be named update, delete or values.
+            if !token.eq_ignore_ascii_case("recursive") {
+                *self = Self::With;
+            }
+            return;
+        }
+        if !matches!(self, Self::Start | Self::With | Self::Explain) {
+            return;
+        }
+        if token.eq_ignore_ascii_case("update") || token.eq_ignore_ascii_case("delete") {
+            *self = Self::Write;
+        } else if token.eq_ignore_ascii_case("with") || (*self == Self::With && token == ",") {
+            *self = Self::CteName;
+        } else if *self == Self::Start && token.eq_ignore_ascii_case("explain") {
+            // EXPLAIN ANALYZE runs its argument. Err on the side of confirming.
+            *self = Self::Explain;
+        } else if *self == Self::Start
+            || ["select", "insert", "merge", "values", "table"]
+                .iter()
+                .any(|word| token.eq_ignore_ascii_case(word))
+        {
+            *self = Self::Other;
+        }
+    }
+
+    fn continues(self, rest: &str) -> bool {
+        if matches!(self, Self::Start | Self::Other) {
+            return false;
+        }
+        let Some((_, next)) =
+            postgres_tokens(rest).find(|(kind, _)| !matches!(kind, Kind::Space | Kind::Comment))
+        else {
+            return false;
+        };
+        if self != Self::Write {
+            return self == Self::CteName
+                || next == ","
+                || next.eq_ignore_ascii_case("update")
+                || next.eq_ignore_ascii_case("delete")
+                || next.eq_ignore_ascii_case("as");
+        }
+        // A predicate can continue with an operator, AND, OR, a cast, etc.
+        // Only split a write when the next block starts a separate command.
+        #[rustfmt::skip]
+        const COMMANDS: &[&str] = &[
+            "select", "with", "values", "table", "insert", "update", "delete", "merge",
+            "truncate", "create", "drop", "alter", "do", "call", "explain", "begin", "start",
+            "commit", "rollback", "savepoint", "release", "show", "reset", "copy", "grant",
+            "revoke", "vacuum", "analyze", "reindex", "abort", "prepare", "execute", "lock",
+        ];
+        !COMMANDS.iter().any(|word| next.eq_ignore_ascii_case(word))
+    }
+}
+
+/// Check the exact PostgreSQL selection or script to be sent. A WHERE inside
+/// a subquery does not restrict the surrounding UPDATE or DELETE.
+pub fn has_unfiltered_write(sql: &str) -> bool {
+    let mut statement = Statement::Start;
+    let mut parents = Vec::new();
+    let mut previous = "";
+    for (kind, token) in postgres_tokens(sql) {
+        if matches!(kind, Kind::Space | Kind::Comment) {
+            continue;
+        }
+        match token {
+            "(" => {
+                parents.push(statement);
+                statement = if statement == Statement::With
+                    && (previous.eq_ignore_ascii_case("as")
+                        || previous.eq_ignore_ascii_case("materialized"))
+                {
+                    Statement::Start
+                } else {
+                    Statement::Other
+                };
+            }
+            ")" | ";" => {
+                if statement == Statement::Write {
+                    return true;
+                }
+                statement = if token == ")" {
+                    parents.pop().unwrap_or(Statement::Other)
+                } else {
+                    Statement::Start
+                };
+            }
+            _ if statement == Statement::Write && previous != "." => {
+                if token.eq_ignore_ascii_case("returning") {
+                    return true;
+                }
+                if token.eq_ignore_ascii_case("where") {
+                    statement = Statement::Other;
+                }
+            }
+            _ => statement.consume(token),
+        }
+        previous = token;
+    }
+    statement == Statement::Write || parents.contains(&Statement::Write)
+}
+
 /// Untrimmed byte range of the cursor's command, shared by execution and completion.
 pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Range<usize> {
     if engine == Engine::Oracle {
@@ -149,6 +264,7 @@ pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Rang
     let mut parens = 0_usize;
     let mut block_depth = 0_usize;
     let mut begin = false;
+    let mut statement = Statement::Start;
     for (kind, token) in postgres_tokens(sql) {
         let offset = end;
         end += token.len();
@@ -156,6 +272,7 @@ pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Rang
             && parens == 0
             && block_depth == 0
             && let Some((before, after)) = blank_lines(token)
+            && !statement.continues(&sql[end..])
         {
             if cursor <= offset + before {
                 return start..offset + before;
@@ -165,10 +282,14 @@ pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Rang
             }
             start = offset + after;
             begin = false;
+            statement = Statement::Start;
             continue;
         }
         if matches!(kind, Kind::Space | Kind::Comment) {
             continue;
+        }
+        if parens == 0 && block_depth == 0 {
+            statement.consume(token);
         }
         // SQL-standard routine bodies can contain semicolons without
         // dollar quoting. CASE ... END also occurs within these bodies.
@@ -192,6 +313,7 @@ pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Rang
                     break;
                 }
                 start = end;
+                statement = Statement::Start;
                 continue;
             }
             _ => {}
@@ -253,6 +375,64 @@ mod tests {
             assert_eq!(at(sql, at_text), expected);
         }
         assert_eq!(statement("select 1;\n\n", 11), "");
+    }
+
+    #[test]
+    fn writes_keep_the_whole_predicate_across_blank_lines() {
+        for block in [
+            "UPDATE t SET active = false\r\n\r\nWHERE id=2;",
+            "delete from t\n\n-- only one\n\nwhere enabled\n\nand id = 2\n\nor id = 3",
+            "WITH ids AS (SELECT id FROM other)\n\nDELETE FROM t\n\nUSING ids\n\nWHERE t.id = ids.id",
+            "update t set v = (select max(v) from u)\n\n/* filter */ where flag\n\n= false returning id",
+        ] {
+            let sql = format!("select 1\n\n{block}\n\nselect 2");
+            let start = sql.find(block).unwrap();
+            for pos in start..start + block.len() {
+                assert_eq!(statement(&sql, pos), block);
+            }
+            assert_eq!(at(&sql, "select 2"), "select 2");
+            assert!(!has_unfiltered_write(block));
+        }
+        let sql = "UPDATE a SET x=1\n\nDELETE FROM b WHERE k=1\n\nCOMMIT";
+        assert_eq!(at(sql, "UPDATE"), "UPDATE a SET x=1");
+        assert_eq!(at(sql, "DELETE"), "DELETE FROM b WHERE k=1");
+        assert_eq!(at(sql, "COMMIT"), "COMMIT");
+    }
+
+    #[test]
+    fn unfiltered_writes_are_checked_per_statement_and_cte() {
+        for sql in [
+            "/* WHERE */ UPDATE t SET x='WHERE' -- WHERE id=2",
+            r#"delete from "where" returning id as "WHERE""#,
+            "update t set x = (select x from u where k=1)",
+            "select 1; delete from t; select 1 where true",
+            "WITH x AS (SELECT 1 WHERE true) uPdAtE t SET a = 2",
+            "WITH values AS (SELECT 1) DELETE FROM t",
+            "EXPLAIN (ANALYZE true, VERBOSE) UPDATE t SET n=1",
+            "WITH x AS (DELETE FROM t RETURNING *) SELECT * FROM x WHERE k=1",
+            "with x as (select 1), y as (update t set a = 1 returning *) select * from y",
+            "update t set x=other.where from other",
+            "delete from t returning $$where$$",
+        ] {
+            assert!(has_unfiltered_write(sql), "{sql}");
+        }
+        for sql in [
+            "/* delete from t */ SELECT 'update'; -- delete",
+            r#"select "delete", "update" from t for update"#,
+            "DO $$ BEGIN DELETE FROM t; END $$;",
+            "INSERT INTO t VALUES (1) ON CONFLICT (k) DO UPDATE SET v = 1",
+            "update t set x=1 WHERE id=42; delete from t where false",
+            "WITH x AS (DELETE FROM t WHERE k=1 RETURNING *) UPDATE b SET x=2 WHERE k=1",
+            "WITH x AS (SELECT 1) SELECT * FROM t FOR UPDATE",
+            "WITH update AS (SELECT 1), delete AS (SELECT 2) SELECT * FROM update",
+            "EXPLAIN ANALYZE SELECT * FROM t FOR UPDATE",
+        ] {
+            assert!(!has_unfiltered_write(sql), "{sql}");
+        }
+        let mut editor = crate::SqlEditor::new("DELETE FROM t WHERE id=1");
+        editor.restore_selection([0, 13]);
+        assert!(has_unfiltered_write(&editor.current_sql()));
+        assert!(!has_unfiltered_write(&editor.text));
     }
 
     #[test]

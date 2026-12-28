@@ -331,6 +331,10 @@ fn designer_protects_pending_changes_and_reports_invalid_plsql() {
             .is_empty()
     );
     db.sql(&format!("INSERT INTO {t} (\"note\") VALUES ('pendente')"));
+    assert!(matches!(
+        db.run(Command::CheckTransaction),
+        Event::TransactionOpen(true)
+    ));
     let alter = format!("ALTER TABLE {t} ADD extra NUMBER");
     let result = db.run(Command::ApplyDdl(alter.clone()));
     assert!(
@@ -338,6 +342,10 @@ fn designer_protects_pending_changes_and_reports_invalid_plsql() {
         "{result:?}"
     );
     db.sql("ROLLBACK");
+    assert!(matches!(
+        db.run(Command::CheckTransaction),
+        Event::TransactionOpen(false)
+    ));
     assert!(
         db.sql(&format!("SELECT id FROM {t}")).sets[0]
             .rows

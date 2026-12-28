@@ -57,6 +57,7 @@ pub struct Live {
     pub info: ServerInfo,
     pub catalog: Catalog,
     pub loading: bool,
+    pub checking_exit: bool,
     pub designing: Option<Id>,
     pub running: Option<Id>,
 }
@@ -73,13 +74,14 @@ impl Live {
             session,
             info,
             loading: false,
+            checking_exit: false,
             designing: None,
             running: None,
         }
     }
 
     pub fn busy(&self) -> bool {
-        self.running.is_some() || self.loading || self.designing.is_some()
+        self.running.is_some() || self.loading || self.checking_exit || self.designing.is_some()
     }
 
     pub fn refresh(&mut self) -> Result<(), String> {
@@ -117,7 +119,7 @@ impl Connection {
 
 pub enum Output {
     Idle,
-    Waiting(String),
+    Waiting { sql: String, script: bool },
     Running(Instant),
     Error(String),
     Finished(QueryResult),
@@ -201,7 +203,7 @@ impl Tab {
             || self.saving.is_some()
             || self.fetch.is_some()
             || self.object.as_ref().is_some_and(|o| o.fetching)
-            || matches!(self.output, Output::Waiting(_) | Output::Running(_))
+            || matches!(self.output, Output::Waiting { .. } | Output::Running(_))
     }
 }
 
@@ -245,6 +247,14 @@ pub enum Dialog {
     Disconnect(Id),
     ForgetPassword(Id),
     Forget(Id),
+    ConfirmWrite {
+        tab: Id,
+        connection: Id,
+        sql: String,
+        script: bool,
+    },
+    CheckingExit(Instant),
+    ExitTransaction(String),
     Exit,
     ExitWithoutSaving(String),
 }
@@ -938,6 +948,10 @@ impl App {
     }
 
     pub fn execute(&mut self, all: bool) {
+        self.execute_checked(all, None);
+    }
+
+    pub(crate) fn execute_checked(&mut self, all: bool, approved: Option<(Id, Id, &str)>) {
         let (engine, legacy) = self
             .connection(self.tab().and_then(|tab| tab.connection))
             .map(|c| (c.profile.engine, c.profile.oracle_legacy))
@@ -968,6 +982,21 @@ impl App {
             self.choose(ChooseAction::Execute(all));
             return;
         };
+        // An approval is valid only for the exact selection, tab and profile shown.
+        if let Some(expected) = approved {
+            if expected != (tab_id, id, sql.as_str()) {
+                self.notice = Some("O SQL ou o destino mudou. Revise e execute novamente.".into());
+                return;
+            }
+        } else if engine == database::Engine::PostgreSql && sql_editor::has_unfiltered_write(&sql) {
+            self.dialog = Some(Dialog::ConfirmWrite {
+                tab: tab_id,
+                connection: id,
+                sql,
+                script: all,
+            });
+            return;
+        }
         if self
             .tabs
             .iter()
@@ -982,17 +1011,17 @@ impl App {
         if self
             .connection(Some(id))
             .and_then(|c| c.live.as_ref())
-            .is_none_or(|l| l.loading)
+            .is_none_or(|l| l.loading || l.checking_exit)
         {
             let tab = self.tab_mut().unwrap();
-            tab.output = Output::Waiting(sql);
+            tab.output = Output::Waiting { sql, script: all };
             tab.collapsed = false;
             return;
         }
-        self.send_sql(tab_id, sql);
+        self.send_sql(tab_id, sql, all);
     }
 
-    fn send_sql(&mut self, tab_id: Id, sql: String) {
+    fn send_sql(&mut self, tab_id: Id, sql: String, script: bool) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
         };
@@ -1006,6 +1035,9 @@ impl App {
             return;
         };
         let command = match &tab.object {
+            None if script && live.session.engine == database::Engine::PostgreSql => {
+                Command::GridScript(sql.clone())
+            }
             None => Command::GridQuery(sql.clone()),
             Some(o) if o.data_page() => Command::TableData(sql.clone()),
             Some(_) => Command::Execute(sql.clone()),
@@ -1055,7 +1087,7 @@ impl App {
             return;
         }
         if let Some(tab) = self.tab_mut()
-            && matches!(tab.output, Output::Waiting(_))
+            && matches!(tab.output, Output::Waiting { .. })
         {
             tab.output = Output::Idle;
             return;
@@ -1216,6 +1248,23 @@ impl App {
             }
             let Some(live) = &mut conn.live else { continue };
             while let Some(mut event) = live.session.try_recv() {
+                if matches!(self.dialog, Some(Dialog::CheckingExit(_))) && live.checking_exit {
+                    let profile = &conn.profile.name;
+                    match &event {
+                        Event::TransactionOpen(false) => {}
+                        Event::TransactionOpen(true) => {
+                            self.dialog = Some(Dialog::ExitTransaction(format!(
+                                "Há uma transação aberta em {profile}. Sair reverte todas as alterações não confirmadas. Para mantê-las, cancele e execute COMMIT na sessão correspondente."
+                            )));
+                        }
+                        _ => {
+                            self.dialog = Some(Dialog::ExitTransaction(format!(
+                                "Não foi possível verificar a transação de {profile}. Ao sair, as alterações não confirmadas poderão ser perdidas."
+                            )));
+                        }
+                    }
+                }
+                live.checking_exit = false;
                 live.loading = false;
                 if let Some(id) = live.designing
                     && let Some(tab) = self
@@ -1326,7 +1375,7 @@ impl App {
                         conn.disconnect(&mut self.tabs);
                         break;
                     }
-                    Event::Connected(_) | Event::Databases(_) => {}
+                    Event::Connected(_) | Event::Databases(_) | Event::TransactionOpen(_) => {}
                     Event::Sessions(_) | Event::SessionControlled | Event::SessionPlan(_) => {
                         unreachable!("monitor response on the editor connection")
                     }
@@ -1401,7 +1450,7 @@ impl App {
         // even if the user has changed tabs while the catalog was loading.
         for i in 0..self.tabs.len() {
             let tab = &self.tabs[i];
-            if !matches!(tab.output, Output::Waiting(_)) {
+            if !matches!(tab.output, Output::Waiting { .. }) {
                 continue;
             }
             let id = tab.id;
@@ -1414,10 +1463,10 @@ impl App {
             if conn.is_none_or(|c| c.live.is_none()) {
                 self.tabs[i].output =
                     Output::Error("Falha ao conectar. O SQL não foi enviado.".into());
-            } else if let Output::Waiting(sql) =
+            } else if let Output::Waiting { sql, script } =
                 std::mem::replace(&mut self.tabs[i].output, Output::Idle)
             {
-                self.send_sql(id, sql);
+                self.send_sql(id, sql, script);
             }
         }
     }
@@ -1526,6 +1575,32 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn unfiltered_selection_requires_new_approval_after_edits_or_profile_changes() {
+        let mut app = offline();
+        app.new_tab(None, "DELETE FROM t WHERE id = 5".into(), Some(0));
+        app.tab_mut().unwrap().editor.restore_selection([0, 13]);
+        app.execute(false);
+        let Some(Dialog::ConfirmWrite {
+            tab,
+            connection,
+            sql,
+            script,
+        }) = app.dialog.take()
+        else {
+            panic!("expected confirmation for partial selection");
+        };
+        assert_eq!(sql, "DELETE FROM t");
+        app.tab_mut().unwrap().connection = Some(1);
+        app.execute_checked(script, Some((tab, connection, &sql)));
+        assert!(app.dialog.is_none() && app.notice.take().unwrap().contains("mudou"));
+        app.tab_mut().unwrap().connection = Some(0);
+        app.tab_mut().unwrap().editor = SqlEditor::new("DELETE FROM u");
+        app.execute_checked(script, Some((tab, connection, &sql)));
+        assert!(app.dialog.is_none() && app.notice.take().unwrap().contains("mudou"));
+        assert!(app.history.is_empty());
     }
 
     #[test]
@@ -1729,7 +1804,10 @@ mod tests {
     fn a_failed_connection_discards_any_unsent_query() {
         let mut app = offline();
         app.new_tab(None, "SELECT 1;".into(), Some(0));
-        app.tab_mut().unwrap().output = Output::Waiting("SELECT 1;".into());
+        app.tab_mut().unwrap().output = Output::Waiting {
+            sql: "SELECT 1;".into(),
+            script: true,
+        };
         app.poll();
         assert!(matches!(app.tab().unwrap().output, Output::Error(_)));
         assert!(app.history.is_empty());

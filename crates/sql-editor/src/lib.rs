@@ -17,6 +17,7 @@ mod syntax;
 mod tools;
 
 pub use navigation::ObjectLink;
+pub use sql::has_unfiltered_write;
 pub use syntax::{highlight, highlight_for};
 pub use tools::shortcuts;
 

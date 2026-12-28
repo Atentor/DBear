@@ -49,6 +49,19 @@ pub(super) async fn apply(client: &Client, batch: GridBatch) -> Result<GridSaved
     if batch.changes.is_empty() {
         return Err(SaveError::Rejected("Não há alterações para salvar.".into()));
     }
+    let (rows, in_transaction) = transact(client, save(client, &batch)).await?;
+    Ok(GridSaved {
+        rows,
+        in_transaction,
+    })
+}
+
+/// Keep the identity check and the write under the same lock, without
+/// committing or rolling back any changes made by the user before the save.
+pub(super) async fn transact<T>(
+    client: &Client,
+    write: impl Future<Output = Result<T, String>>,
+) -> Result<(T, bool), SaveError> {
     // PostgreSQL stacks savepoints with identical names. Releasing our own
     // exposes a pre-existing one without altering the user's transaction.
     let in_transaction = transaction_open(client).await?;
@@ -60,14 +73,9 @@ pub(super) async fn apply(client: &Client, batch: GridBatch) -> Result<GridSaved
     client.batch_execute(start).await.map_err(describe)?;
     let finish = if in_transaction { RELEASE } else { "COMMIT" };
     let undo = if in_transaction { UNDO } else { "ROLLBACK" };
-    let problem = match save(client, &batch).await {
-        Ok(rows) => match client.batch_execute(finish).await {
-            Ok(()) => {
-                return Ok(GridSaved {
-                    rows,
-                    in_transaction,
-                });
-            }
+    let problem = match write.await {
+        Ok(result) => match client.batch_execute(finish).await {
+            Ok(()) => return Ok((result, in_transaction)),
             Err(e)
                 if e.code().is_none_or(|c| {
                     c.code().starts_with("08")
@@ -159,7 +167,7 @@ async fn save(client: &Client, batch: &GridBatch) -> Result<Vec<SavedRow>, Strin
     Ok(rows)
 }
 
-fn quote(name: &str) -> String {
+pub(super) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 

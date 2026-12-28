@@ -60,7 +60,7 @@ O DBear verifica a cada cinco segundos se a área de trabalho mudou e salva nova
 - **Objetos e Sessões** voltam desconectados. Use **Reconectar** ou **F5** para consultar o servidor. As abas de objetos conferem a identidade no catálogo e recuperam a seção selecionada. Depois de **Exibir todos**, a aba **Dados** volta a carregar em lotes. O gerenciador de sessões lembra a ordenação e o filtro de conexões ociosas.
 - **Perfis** precisam estar salvos e manter o mesmo destino. Se faltar o perfil ou o destino mudar, os scripts voltam sem conexão. As abas de objetos e de monitoramento vinculadas a esse perfil ficam de fora.
 
-O DBear não repete comandos ao iniciar. Resultados, histórico, transações, operações em andamento e edições pendentes da grade ou do designer ficam fora da restauração. Salve essas edições antes de sair.
+O DBear não repete comandos ao iniciar. Resultados, histórico, transações, operações em andamento e edições pendentes da grade ou do designer ficam fora da restauração. Salve essas edições antes de sair. Ao fechar a janela, o DBear verifica as sessões disponíveis e pede confirmação se houver uma transação aberta ou se não puder verificar o estado. Para preservar alterações pendentes, cancele a saída e revise a transação antes de executar `COMMIT`.
 
 No Windows, o arquivo `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\config\workspace.dat` é protegido com a DPAPI da conta do usuário. Ele inclui o texto dos scripts abertos, inclusive valores sensíveis digitados no SQL. As senhas de conexão continuam no Gerenciador de Credenciais quando você marca **Salvar senha**. Para começar com uma área vazia, feche o DBear e mova apenas `workspace.dat` para outra pasta. Os perfis e o tema permanecem em `settings.json`.
 
@@ -164,6 +164,8 @@ Clique com o botão direito no objeto. As ações são vinculadas ao perfil dess
 **Propriedades** e **Visualizar 200 linhas** abrem a seção correspondente na aba do objeto. Consultas avulsas, como **Contar linhas**, abrem uma aba SQL com o resultado. **Criar** usa uma aba de propriedades. A manutenção mostra o destino e o comando para confirmação dentro da aba. **Gerar SQL** continua disponível para escrever scripts. Os modelos de UPDATE e DELETE começam com `WHERE FALSE`. Substitua essa condição pelo filtro desejado.
 
 **Renomear** e **Excluir** exibem o destino e o SQL na própria aba. Confira o destino e clique em **Excluir** para confirmar. Ctrl + S não confirma exclusões. **Abrir SQL** permite revisar ou editar o comando sem executá-lo. A árvore é atualizada após o sucesso das alterações geradas pelo menu. As permissões do PostgreSQL continuam valendo. Para renomear ou excluir o banco em uso, a IDE gera o SQL. Selecione outro banco do mesmo servidor na aba, desconecte o banco de destino e só então execute.
+
+Antes de excluir, renomear, esvaziar ou salvar propriedades de uma tabela PostgreSQL, o designer bloqueia a tabela e confere sua identidade no servidor. Se outra sessão substituiu a tabela, atualize o Explorador e reabra a edição. Essa conferência não se aplica ao SQL executado manualmente no editor.
 
 ### Gerenciador de sessões
 
@@ -325,7 +327,9 @@ Ao aceitar uma tabela em `FROM`, após uma vírgula na lista de tabelas ou em `J
 
 Sem seleção, **Ctrl + Enter** executa o comando sob o cursor. Um ponto e vírgula ou uma linha em branco separa comandos. Uma quebra de linha simples mantém o comando unido. Linhas em branco dentro de parênteses, textos entre aspas, comentários de bloco e corpos de funções delimitados por `$$` ou `BEGIN ATOMIC` são preservadas. O editor pressupõe `standard_conforming_strings = on`.
 
-Se houver uma linha em branco antes do `WHERE`, **Ctrl + Enter** no bloco de cima executa o comando sem o filtro. Mantenha o `WHERE` junto do `UPDATE` ou `DELETE` para evitar alterar todas as linhas. Com uma seleção, **Ctrl + Enter** envia apenas o trecho selecionado, mesmo que ele contenha linhas em branco. **Ctrl + Shift + Enter** envia o script inteiro ao PostgreSQL.
+Em `UPDATE` e `DELETE`, uma linha em branco antes do `WHERE`, `AND` ou `OR` mantém a condição junto do comando. Com uma seleção, **Ctrl + Enter** envia apenas o trecho selecionado. Se o DBear identificar um `UPDATE` ou `DELETE` sem `WHERE` no trecho ou script, confira o destino e o SQL antes de confirmar. A verificação não avalia SQL dinâmico nem condições como `WHERE TRUE`.
+
+**Ctrl + Shift + Enter** executa todo o script da aba sem paginação, mesmo com um único `SELECT`. Para chamar uma função que grava dados para cada linha, revise a aba inteira e use essa opção. Na consulta paginada, o DBear abre uma transação automática de leitura e a reverte ao encerrar o cursor. Se você já abriu uma transação, a leitura por lotes pode avaliar apenas parte das chamadas e você continua responsável pelo `COMMIT` ou `ROLLBACK`.
 
 As abas SQL de um perfil compartilham uma sessão do PostgreSQL, incluindo transações, tabelas temporárias e parâmetros. Uma operação pode rodar por vez nessa sessão. Para executar consultas independentes em paralelo, abra perfis diferentes. O gerenciador de sessões abre uma conexão adicional enquanto sua aba estiver aberta, o que permite acompanhar uma consulta em andamento no editor. Confira o perfil no seletor antes de executar SQL.
 
@@ -333,7 +337,7 @@ Se você pedir uma execução enquanto o perfil está desconectado e a senha est
 
 ## Editar dados na grade
 
-Nos **Resultados** do editor SQL, um `SELECT` compatível abre um cursor no PostgreSQL e traz até 1.000 linhas. Ao rolar até o fim da grade, o DBear pede o próximo lote. **Exibir todos** busca os lotes restantes em sequência, respeitando o `LIMIT` da consulta. A busca, a ordenação local, a cópia e a exportação usam as linhas carregadas.
+Com **Ctrl + Enter**, um `SELECT` compatível abre um cursor no PostgreSQL e traz até 1.000 linhas. Ao rolar até o fim da grade, o DBear pede o próximo lote. **Exibir todos** busca os lotes restantes em sequência, respeitando o `LIMIT` da consulta. A busca, a ordenação local, a cópia e a exportação usam as linhas carregadas.
 
 Cada sessão compartilhada mantém um cursor de leitura do editor por vez. A leitura termina ao chegar ao fim, fechar a aba, iniciar outra operação na mesma sessão ou ficar dois minutos sem buscar um lote. As linhas já recebidas continuam disponíveis enquanto o resultado estiver aberto. Para continuar após o encerramento do cursor, execute a consulta novamente. Se a sessão já estava em uma transação, o DBear fecha apenas o cursor e deixa o controle da transação com o usuário.
 
@@ -381,7 +385,7 @@ Consultas com joins, agrupamentos, expressões calculadas, múltiplas instruçõ
 ## Limites desta etapa
 
 - O DBear não grava os resultados SQL em arquivos temporários locais. **Exibir todos** mantém as linhas na memória e pode consumir muita RAM. Consultas com ordenação ou agregação podem exigir processamento no servidor antes de o primeiro lote ficar pronto.
-- Scripts com vários comandos, escritas com `RETURNING`, consultas com bloqueio como `FOR UPDATE` e comandos que o editor não reconhece como uma consulta de leitura única são executados uma vez, sem cursor. O DBear recebe a resposta completa e guarda até 100 resultados e cerca de 16 MiB nesses casos. Um aviso identifica resultados parciais.
+- **Executar script**, escritas com `RETURNING`, consultas com bloqueio como `FOR UPDATE` e comandos que o editor não reconhece como uma consulta de leitura única usam uma execução sem cursor. O DBear recebe a resposta completa e guarda até 100 resultados e cerca de 16 MiB nesses casos. Um aviso identifica resultados parciais.
 - Para inspecionar o valor completo de uma célula sem editá-la, escolha **Ver conteúdo** no menu do botão direito.
 - O histórico guarda na memória até 40 envios de até 256 KiB cada, incluindo comandos que falharam. O histórico e os resultados não são gravados no perfil. Scripts salvos pelo usuário contêm o texto digitado.
 - O editor envia SQL diretamente ao servidor. Metacomandos do `psql` e os fluxos interativos `COPY FROM STDIN` e `COPY TO STDOUT` não são suportados. Estes dois fluxos encerram a sessão se enviados.
@@ -436,8 +440,8 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Falha na integração PostgreSQL.' }
     cargo test --locked -p explorer -- --ignored
     if ($LASTEXITCODE -ne 0) { throw 'Falha na inspeção ou recriação de objetos.' }
-    cargo test --locked -p dbear --bin DBear postgres_workspace -- --ignored
-    if ($LASTEXITCODE -ne 0) { throw 'Falha ao reabrir a área de trabalho.' }
+    cargo test --locked -p dbear --bin DBear -- --ignored postgres_workspace postgres_editor table_drop_rechecks_oid
+    if ($LASTEXITCODE -ne 0) { throw 'Falha na área de trabalho, no editor ou no designer.' }
     cargo run --locked --example smoke
     if ($LASTEXITCODE -ne 0) { throw 'Falha na interface nativa.' }
 } finally {

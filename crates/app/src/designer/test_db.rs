@@ -40,12 +40,10 @@ pub(super) fn run(test: impl FnOnce(&dyn Fn(&str) -> QueryResult)) {
     run_with_catalog(|exec, _| test(exec));
 }
 
-pub(super) fn run_with_catalog(
-    test: impl FnOnce(&dyn Fn(&str) -> QueryResult, &dyn Fn() -> database::Catalog),
-) {
+fn profile() -> Profile {
     let host = env::var("PGHOST").unwrap();
     assert_eq!(host, "127.0.0.1", "Use PostgreSQL descartável em loopback.");
-    let profile = Profile {
+    Profile {
         host,
         port: env::var("PGPORT").unwrap().parse().unwrap(),
         database: env::var("PGDATABASE").unwrap(),
@@ -57,9 +55,14 @@ pub(super) fn run_with_catalog(
         },
         ca_file: env::var("PGSSLROOTCERT").unwrap_or_default(),
         ..Profile::default()
-    };
+    }
+}
+
+pub(super) fn run_with_catalog(
+    test: impl FnOnce(&dyn Fn(&str) -> QueryResult, &dyn Fn() -> database::Catalog),
+) {
     let (tx, rx) = mpsc::channel();
-    let session = Session::connect(profile, env::var("PGPASSWORD").unwrap(), move || {
+    let session = Session::connect(profile(), env::var("PGPASSWORD").unwrap(), move || {
         let _ = tx.send(());
     });
     let next = || {
@@ -84,6 +87,82 @@ pub(super) fn run_with_catalog(
     execute("BEGIN");
     test(&execute, &load);
     execute("ROLLBACK");
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL instance"]
+fn table_drop_rechecks_oid_and_preserves_the_user_transaction() {
+    use crate::model::{App, Output};
+    let wait = |app: &mut App| {
+        let start = std::time::Instant::now();
+        loop {
+            app.poll();
+            assert!(app.notice.is_none(), "{:?}", app.notice);
+            if app.connections[0].live.as_ref().is_some_and(|l| !l.busy())
+                && app.tabs.iter().all(|t| !t.running())
+            {
+                return;
+            }
+            assert!(start.elapsed() < Duration::from_secs(12));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let query = |app: &mut App, sql: &str| {
+        app.new_tab(None, sql.into(), Some(0));
+        app.execute(true);
+        wait(app);
+        let Output::Finished(result) = &app.tab().unwrap().output else {
+            panic!("Failed to execute {sql}");
+        };
+        result.sets[0].rows[0][0].clone().unwrap()
+    };
+    run(|other| {
+        let name = format!("dbear\"drop_{}", std::process::id());
+        let table = super::qualified("public", &name).unwrap();
+        let old = format!("dbear_old_{}", std::process::id());
+        other(&format!("CREATE TABLE {table} AS SELECT 1 AS id; COMMIT"));
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![profile()],
+                ..Default::default()
+            }),
+        );
+        app.connections[0].connecting = Some(crate::provider::Session::connect(
+            profile(),
+            env::var("PGPASSWORD").unwrap(),
+            || {},
+        ));
+        wait(&mut app);
+        let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
+        let spec = explorer::ObjectSpec::created(catalog, "TABLE", "public", &name).unwrap();
+        let action = spec.change(catalog, false).unwrap();
+        app.object_action(&ctx, 0, action);
+        wait(&mut app);
+        let draft_id = app.active;
+
+        other(&format!(
+            "SET lock_timeout = '2s'; ALTER TABLE {table} RENAME TO {old};
+             CREATE TABLE {table} AS SELECT 2 AS id"
+        ));
+        let txid = query(&mut app, "BEGIN; SELECT pg_catalog.txid_current()");
+        app.activate(draft_id);
+        app.save_design(true);
+        wait(&mut app);
+        let draft = app.tab().unwrap().design.as_ref().unwrap();
+        assert!(draft.error.as_ref().unwrap().contains("mudou"));
+        assert_eq!(query(&mut app, "SELECT pg_catalog.txid_current()"), txid);
+        let rows = other(&format!(
+            "SELECT id FROM public.{old} UNION ALL SELECT id FROM {table} ORDER BY id"
+        ));
+        assert_eq!(
+            rows.sets[0].rows,
+            [vec![Some("1".into())], vec![Some("2".into())]]
+        );
+        drop(app);
+        other(&format!("DROP TABLE public.{old}, {table}"));
+    });
 }
 
 #[test]

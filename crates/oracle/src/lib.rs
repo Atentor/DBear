@@ -380,17 +380,21 @@ fn serve(
             conn.set_call_timeout(Some(Duration::from_secs(60)))?;
         }
         let result = op.check().and_then(|_| {
-            if !matches!(command, Command::FetchRows(_)) {
+            if !matches!(command, Command::FetchRows(_) | Command::CheckTransaction) {
                 cursor.take();
             }
             match command {
                 Command::LoadCatalog => catalog::load(conn, &op).map(Event::Catalog),
+                Command::CheckTransaction => grid::transaction_open(conn).map(Event::TransactionOpen),
                 Command::ListDatabases => Err("O Oracle usa o serviço definido no perfil.".into()),
                 Command::ListSessions
                 | Command::ControlSession(..)
                 | Command::ExplainSession(_) => sessions::run(conn, command).map_err(Into::into),
                 Command::Execute(sql) => {
                     query::run(conn, &sql, query::Mode::Execute, &mut cursor, &op)
+                }
+                Command::ApplyTableDdl { .. } | Command::GridScript(_) => {
+                    Err("Operação exclusiva do PostgreSQL.".into())
                 }
                 Command::ApplyDdl(sql) => {
                     if grid::transaction_open(conn)? {

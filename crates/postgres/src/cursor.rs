@@ -21,7 +21,7 @@ pub(super) struct Cursor {
 // The driver does not expose the transaction status in ReadyForQuery.
 // Two independent protocol Syncs share a virtual transaction ID only in
 // an explicit transaction. This also works on read-only standby servers.
-async fn transaction_open(client: &Client) -> Result<bool, Error> {
+pub(super) async fn transaction_open(client: &Client) -> Result<bool, Error> {
     const VXID: &str = "SELECT virtualxid FROM pg_catalog.pg_locks
         WHERE pid = pg_catalog.pg_backend_pid() AND locktype = 'virtualxid'
         AND mode = 'ExclusiveLock' AND granted";
@@ -33,9 +33,15 @@ async fn transaction_open(client: &Client) -> Result<bool, Error> {
 }
 
 impl Cursor {
+    pub(super) fn owned(&self) -> bool {
+        self.owned
+    }
+
     pub async fn close(self, client: &Client) -> Result<(), Error> {
-        if self.owned {
-            client.batch_execute("COMMIT").await
+        if self.owned() {
+            // READ ONLY still permits writes to temporary tables. A FETCH may
+            // have evaluated only a prefix of a function's calls.
+            client.batch_execute("ROLLBACK").await
         } else {
             client
                 .batch_execute(&format!("CLOSE dbear_grid_{}", self.id))
@@ -53,7 +59,8 @@ impl Cursor {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (lease, released) = oneshot::channel();
         if owned {
-            client.batch_execute("BEGIN").await?;
+            // A SELECT can call a function that writes to the database.
+            client.batch_execute("BEGIN READ ONLY").await?;
         }
         *active = Some(Self {
             id,
@@ -91,8 +98,8 @@ impl Cursor {
     pub async fn failed(self, client: &Client) -> Result<(), Error> {
         // On a server error a user transaction must remain in its original
         // error state until the user rolls back or returns to a savepoint.
-        if self.owned {
-            client.batch_execute("ROLLBACK").await?;
+        if self.owned() {
+            return self.close(client).await;
         }
         Ok(())
     }

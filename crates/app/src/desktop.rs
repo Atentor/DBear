@@ -17,6 +17,10 @@ impl eframe::App for App {
         }
         ctx.input(|i| self.layout.update_window(i.viewport()));
         self.poll();
+        if self.finish_exit_check() {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+            return;
+        }
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.request_exit() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -105,9 +109,13 @@ enum Nav {
 }
 
 impl App {
-    fn request_exit(&mut self) -> bool {
+    pub(crate) fn request_exit(&mut self) -> bool {
         if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running())
             || matches!(&self.dialog, Some(Dialog::DataPump(form)) if form.running())
+            || matches!(
+                self.dialog,
+                Some(Dialog::CheckingExit(_) | Dialog::ExitTransaction(_))
+            )
         {
             return false;
         }
@@ -115,10 +123,59 @@ impl App {
             .tabs
             .iter()
             .any(|t| t.design.is_some() || t.grid.dirty() || t.running() || t.controlling_session())
+            || self
+                .connections
+                .iter()
+                .any(|c| c.live.as_ref().is_some_and(Live::busy))
         {
             self.dialog = Some(Dialog::Exit);
             return false;
         }
+        // Ask each actual session, including profiles with no editor tabs left.
+        // A parser cannot infer the transaction state of arbitrary SQL scripts.
+        let mut checking = false;
+        for live in self.connections.iter_mut().filter_map(|c| c.live.as_mut()) {
+            if live
+                .session
+                .send(database::Command::CheckTransaction)
+                .is_err()
+            {
+                self.dialog = Some(Dialog::ExitTransaction(
+                    "Não foi possível verificar todas as sessões. Ao sair, alterações não confirmadas poderão ser perdidas.".into(),
+                ));
+                return false;
+            }
+            live.checking_exit = true;
+            checking = true;
+        }
+        if checking {
+            self.dialog = Some(Dialog::CheckingExit(std::time::Instant::now()));
+            return false;
+        }
+        self.save_before_exit()
+    }
+
+    pub(crate) fn finish_exit_check(&mut self) -> bool {
+        let Some(Dialog::CheckingExit(start)) = &self.dialog else {
+            return false;
+        };
+        if self
+            .connections
+            .iter()
+            .any(|c| c.live.as_ref().is_some_and(|l| l.checking_exit))
+        {
+            let timeout = std::time::Duration::from_secs(4);
+            if start.elapsed() >= timeout {
+                self.dialog = Some(Dialog::ExitTransaction(
+                    "Uma sessão não respondeu. Ao sair, alterações não confirmadas poderão ser perdidas.".into(),
+                ));
+            } else {
+                self.ctx
+                    .request_repaint_after(timeout.saturating_sub(start.elapsed()));
+            }
+            return false;
+        }
+        self.dialog = None;
         self.save_before_exit()
     }
 
@@ -699,7 +756,8 @@ impl App {
             }
             Action::Query { title, sql } => {
                 self.new_tab(Some(title), sql, Some(id));
-                self.execute(true);
+                // Explorer previews are single queries and keep the normal paging safeguards.
+                self.execute(false);
             }
         }
     }
@@ -709,6 +767,69 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::CheckingExit(_) => {
+                let modal = ui::dialog(ctx, egui::Id::unique("checking-exit"), 360., |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Verificando transações abertas…");
+                        if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+                if modal.should_close() {
+                    self.dialog = None;
+                }
+                return;
+            }
+            Dialog::ConfirmWrite {
+                connection, sql, ..
+            } => {
+                let Some(c) = self.connection(Some(*connection)) else {
+                    self.dialog = None;
+                    return;
+                };
+                let p = &c.profile;
+                let mut run = false;
+                let modal = ui::dialog(ctx, egui::Id::unique("confirm-write"), 560., |ui| {
+                    ui.label(RichText::new("Executar sem WHERE?").font(bold(20.)));
+                    ui.label("O SQL contém um UPDATE ou DELETE sem filtro. Isso pode alterar ou excluir todas as linhas da tabela.");
+                    ScrollArea::vertical()
+                        .max_height((ui::dialog_body_height(ctx) - 70.).clamp(64., 320.))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{}  ·  {}@{}:{} / {}",
+                                    p.name, p.user, p.host, p.port, p.database
+                                ))
+                                .strong(),
+                            );
+                            ui.add(egui::Label::new(RichText::new(sql).monospace()).wrap());
+                        });
+                    ui.separator();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        run = action(ui, Icon::AlertTriangle, "Executar sem WHERE", Kind::Danger)
+                            .clicked();
+                        if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                            ui.close();
+                        }
+                    });
+                });
+                if run {
+                    if let Some(Dialog::ConfirmWrite {
+                        tab,
+                        connection,
+                        sql,
+                        script,
+                    }) = self.dialog.take()
+                    {
+                        self.execute_checked(script, Some((tab, connection, &sql)));
+                    }
+                } else if modal.should_close() {
+                    self.dialog = None;
+                }
+                return;
+            }
             Dialog::Choose(action) => {
                 let action = *action;
                 let mut chosen = None;
@@ -790,9 +911,12 @@ impl App {
             ),
             Dialog::Exit => (
                 "Sair do DBear?",
-                "Há alterações pendentes ou operações em execução. As sessões serão encerradas. Edições da grade e do designer serão perdidas. Operações em andamento não serão retomadas.",
+                "Há alterações pendentes ou operações em execução. Sair reverte as transações abertas e descarta edições da grade e do designer. Operações em andamento não serão retomadas.",
                 "Sair",
             ),
+            Dialog::ExitTransaction(message) => {
+                ("Encerrar as sessões?", message.as_str(), "Sair mesmo assim")
+            }
             Dialog::ExitWithoutSaving(message) => (
                 "Sair sem salvar a área de trabalho?",
                 message.as_str(),
@@ -886,7 +1010,7 @@ impl App {
                         .retain(|(connection, _)| *connection != Some(id));
                     self.persist();
                 }
-                Dialog::Exit => {
+                Dialog::Exit | Dialog::ExitTransaction(_) => {
                     if self.save_before_exit() {
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
@@ -927,7 +1051,10 @@ mod tests {
         let mut app = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
         app.resume_workspace(recovery::Workspace::open(file.clone()));
         app.new_tab(None, String::new(), None);
-        app.tab_mut().unwrap().output = Output::Waiting("select 1".into());
+        app.tab_mut().unwrap().output = Output::Waiting {
+            sql: "select 1".into(),
+            script: false,
+        };
         assert!(!app.request_exit());
         assert!(matches!(app.dialog.take(), Some(Dialog::Exit)));
         app.tab_mut().unwrap().output = Output::Idle;

@@ -146,16 +146,20 @@ pub(super) fn serve(
             conn.set_call_timeout(Some(Duration::from_secs(60)))?;
         }
         let outcome = op.check().and_then(|_| {
-            if !matches!(command, Command::FetchRows(_)) {
+            if !matches!(command, Command::FetchRows(_) | Command::CheckTransaction) {
                 cursor.take();
             }
             match command {
                 Command::LoadCatalog => catalog::load(&conn, &op).map(Event::Catalog),
+                Command::CheckTransaction => transaction_open(&conn).map(Event::TransactionOpen),
                 Command::ListDatabases => Err("O Oracle usa o serviço ou SID definido no perfil.".into()),
                 Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_) => {
                     sessions::run(&conn, command)
                 }
                 Command::Execute(sql) => query::run(&conn, &sql, query::Mode::Execute, &mut cursor, &op),
+                Command::ApplyTableDdl { .. } | Command::GridScript(_) => {
+                    Err("Operação exclusiva do PostgreSQL.".into())
+                }
                 Command::ApplyDdl(sql) => {
                     if transaction_open(&conn)? {
                         return Err("Há uma transação aberta. O DDL Oracle pode confirmar alterações pendentes. Execute COMMIT ou ROLLBACK antes de continuar.".into());

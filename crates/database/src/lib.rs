@@ -360,6 +360,8 @@ impl SessionActivity {
 
 pub enum Command {
     LoadCatalog,
+    /// Check the user's transaction without disturbing a paginated result.
+    CheckTransaction,
     ListDatabases,
     ListSessions,
     ControlSession(SessionTarget, SessionAction),
@@ -367,7 +369,16 @@ pub enum Command {
     Execute(String),
     /// Generated changes must respect the active tab transaction on this profile.
     ApplyDdl(String),
+    /// PostgreSQL table changes bind to the relation selected in the designer.
+    ApplyTableDdl {
+        sql: String,
+        schema: String,
+        table: String,
+        oid: u32,
+    },
     GridQuery(String),
+    /// PostgreSQL: execute the whole editor script once, without an implicit cursor.
+    GridScript(String),
     FetchRows(GridCursor),
     /// A table browser query, already paginated using the provider's dialect.
     TableData(String),
@@ -377,6 +388,7 @@ pub enum Command {
 #[derive(Debug)]
 pub enum Event {
     Connected(ServerInfo),
+    TransactionOpen(bool),
     Databases(Vec<String>),
     Sessions(Vec<SessionActivity>),
     SessionControlled,

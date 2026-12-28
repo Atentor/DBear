@@ -1018,7 +1018,10 @@ impl eframe::App for Smoke {
                 self.app.tab_mut().unwrap().editor.text = "SELECT 321;".into();
             }
             155 if self.check_vault => {
-                assert!(matches!(self.app.tab().unwrap().output, Output::Waiting(_)));
+                assert!(matches!(
+                    self.app.tab().unwrap().output,
+                    Output::Waiting { .. }
+                ));
                 self.app.execute(true);
                 self.app.new_tab(None, "SELECT 987;".into(), Some(0));
             }

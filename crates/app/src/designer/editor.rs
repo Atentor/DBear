@@ -286,7 +286,7 @@ impl App {
             }
             return;
         };
-        if live.busy() || matches!(tab.output, Output::Waiting(_) | Output::Running(_)) {
+        if live.busy() || matches!(tab.output, Output::Waiting { .. } | Output::Running(_)) {
             self.notice = Some("Aguarde a conexão ficar disponível e salve novamente.".into());
             return;
         }

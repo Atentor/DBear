@@ -606,7 +606,7 @@ impl Tab {
                 "Execute um comando com Ctrl + Enter",
                 p.muted,
             ),
-            Output::Waiting(_) => placeholder(
+            Output::Waiting { .. } => placeholder(
                 ui,
                 Icon::Clock,
                 "Preparando conexão",
