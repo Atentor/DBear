@@ -207,11 +207,13 @@ fn oracle_invalid_objects_desktop_roundtrip() {
     frame(&mut app, vec![Event::PointerMoved(message)]);
     click(&mut app, message);
     click(&mut app, message);
+    let expected_position = format!("Linha {line}, coluna {column}");
     wait_for(&mut app, "Diagnóstico no editor de script", |labels| {
-        labels
-            .iter()
-            .any(|(label, _)| label.contains("PLS-00201") && label.contains("coluna"))
-            .then_some(())
+        let has_error = labels.iter().any(|(label, _)| {
+            label.contains("PLS-00201") && label.contains("DBEAR_UNDECLARED_CALL")
+        });
+        let has_position = labels.iter().any(|(label, _)| label == &expected_position);
+        (has_error && has_position).then_some(())
     });
     assert_eq!(app.active, Some(script_id));
     let editor = &mut app.tab_mut().unwrap().editor;
