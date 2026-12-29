@@ -199,6 +199,21 @@ impl ObjectState {
 }
 
 impl Tab {
+    pub(crate) fn grid_ddl(&self, rows: &[usize]) -> Option<(String, String)> {
+        let object = self.object.as_ref()?;
+        if object.missing || self.design.is_some() || !matches!(object.page, Page::Properties(_)) {
+            return None;
+        }
+        let Output::Finished(result) = &self.output else {
+            return None;
+        };
+        let section = object.page_label();
+        let query = object
+            .spec
+            .section_row_ddl(section, result.sets.first()?, rows)?;
+        Some((format!("DDL · {} · {section}", object.spec.title), query))
+    }
+
     pub(crate) fn displayed_ddl(&self) -> Option<&str> {
         let object = self.object.as_ref()?;
         let Output::Finished(result) = &self.output else {
@@ -966,7 +981,7 @@ impl Tab {
                                 && !o.missing
                                 && self.design.is_none()
                             {
-                                self.grid.show_rows(ui, set, |row, key| {
+                                let row_action = |row: usize, key| {
                                     let Some(spec) = set
                                         .rows
                                         .get(row)
@@ -996,7 +1011,12 @@ impl Tab {
                                     } else {
                                         false
                                     }
-                                });
+                                };
+                                if o.spec.section_has_row_ddl(o.page_label()) {
+                                    self.grid.show_object_rows(ui, set, row_action);
+                                } else {
+                                    self.grid.show_rows(ui, set, row_action);
+                                }
                             } else {
                                 self.grid.show(ui, set);
                             }

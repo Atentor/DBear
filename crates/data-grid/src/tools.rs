@@ -221,7 +221,13 @@ impl DataGrid {
         });
     }
 
-    pub(super) fn cell_menu(&mut self, ui: &mut Ui, set: &ResultSet, target: Option<&GridTarget>) {
+    pub(super) fn cell_menu(
+        &mut self,
+        ui: &mut Ui,
+        set: &ResultSet,
+        target: Option<&GridTarget>,
+        object_rows: bool,
+    ) {
         let Some((r, c)) = self.cell() else { return };
         let editable = target.is_some_and(|t| !t.columns[c].generated)
             && !self.changes.deleted(r)
@@ -300,6 +306,13 @@ impl DataGrid {
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
         }
         ui.separator();
+        if object_rows {
+            if item(ui, Icon::FileCode, "Gerar DDL", "") {
+                let rows = self.selection.rows.iter().map(|&i| self.order.row(i));
+                self.request = Some(GridRequest::GenerateDdl(rows.collect()));
+            }
+            ui.separator();
+        }
         if item(ui, Icon::ListFilter, "Filtrar por este valor", "") {
             self.intent = Some(Intent::Match);
         }

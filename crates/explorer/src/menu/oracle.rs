@@ -2,7 +2,10 @@
 //! Only read-only dictionary queries run when opening an inspector.
 use super::*;
 
+mod grid;
 mod properties;
+pub(super) use grid::{object_grants_ddl, relation_grid_ddl};
+pub use grid::{oracle_has_object_ddl, oracle_objects_ddl};
 #[cfg(test)]
 mod tests;
 pub(super) use properties::populate;

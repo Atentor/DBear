@@ -29,6 +29,10 @@ pub(crate) fn query(label: &str, name: &str) -> Option<String> {
     Some(sql.replace("$name", &literal(name)))
 }
 
+pub(super) fn schema(name_expr: &str) -> String {
+    with_acl(include_str!("schema.sql")).replace("$name", name_expr)
+}
+
 #[cfg(test)]
 mod tests {
     use super::query;

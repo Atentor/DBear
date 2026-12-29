@@ -1,6 +1,7 @@
 //! A definition is one catalog query returning one SQL script. Compose the
 //! same fragments for the relation, its child items and the schema tree.
 mod global;
+pub(crate) mod grid;
 
 use crate::{Target, menu::literal};
 use database::{DbObject, ObjectKind as Kind};
@@ -35,14 +36,22 @@ FROM objects o LEFT JOIN privileges p USING (kind, identity)"#
 // Bind object names after expanding every template. A name may itself
 // contain a placeholder, quotes, backslashes or a statement delimiter.
 fn scoped(schema: &str, target: &str, sql: &str, name: Option<&str>) -> String {
+    scoped_for(schema, target, sql, name.map(literal).as_deref())
+}
+
+fn scoped_for(schema: &str, target: &str, sql: &str, name: Option<&str>) -> String {
+    scoped_in(&literal(schema), target, sql, name)
+}
+
+fn scoped_in(schema_expr: &str, target: &str, sql: &str, name: Option<&str>) -> String {
     let (prefix, body) = include_str!("scoped.sql").split_once("$schema").unwrap();
     let mut query = body
         .replace("$body", &sql.replace("$oid", "ctx.object_oid"))
         .replacen("$target", target, 1);
     if let Some(name) = name {
-        query = query.replace("$name", &literal(name));
+        query = query.replace("$name", name);
     }
-    format!("{prefix}{}{query}", literal(schema))
+    format!("{prefix}{schema_expr}{query}")
 }
 
 fn sequences(filter: &str) -> String {
@@ -84,10 +93,18 @@ FROM index_defs HAVING pg_catalog.count(*) > 0"#
     )
 }
 
-fn relation_script(obj: &DbObject, column: bool) -> String {
+fn relation_script(kind: Kind, column: bool) -> String {
+    relation_script_for(kind, column, !column)
+}
+
+fn relation_script_for(kind: Kind, column: bool, include_partitions: bool) -> String {
     let seq = sequences("d.refobjid IN (SELECT oid FROM relations)");
-    let tree = if column { SINGLE } else { PARTITIONS };
-    let definitions = match obj.kind {
+    let tree = if include_partitions {
+        PARTITIONS
+    } else {
+        SINGLE
+    };
+    let definitions = match kind {
         Kind::View | Kind::MaterializedView => VIEW,
         _ => TABLE,
     };
@@ -114,16 +131,17 @@ SELECT * FROM ({script}) script"#
 }
 
 pub(super) fn relation(schema: &str, obj: &DbObject) -> String {
-    scoped(schema, &oid(obj), &relation_script(obj, false), None)
+    scoped(schema, &oid(obj), &relation_script(obj.kind, false), None)
 }
 
 fn oid(obj: &DbObject) -> String {
-    oid_in_namespace(obj, "original.namespace")
+    oid_in_namespace(obj.kind, obj.oid, "original.namespace")
 }
 
 pub(super) fn scoped_oid(schema: &str, obj: &DbObject) -> String {
     oid_in_namespace(
-        obj,
+        obj.kind,
+        obj.oid,
         &format!(
             "(SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = {})",
             literal(schema)
@@ -131,30 +149,33 @@ pub(super) fn scoped_oid(schema: &str, obj: &DbObject) -> String {
     )
 }
 
-fn oid_in_namespace(obj: &DbObject, namespace: &str) -> String {
-    let (catalog, column) = match obj.kind {
+fn oid_in_namespace(kind: Kind, oid: u32, namespace: &str) -> String {
+    let (catalog, column) = match kind {
         Kind::Function | Kind::Procedure | Kind::Aggregate => ("pg_proc", "pronamespace"),
         Kind::DataType => ("pg_type", "typnamespace"),
         _ => ("pg_class", "relnamespace"),
     };
     format!(
-        "(SELECT oid FROM pg_catalog.{catalog} WHERE oid = {}::pg_catalog.oid AND {column} = {namespace})",
-        obj.oid
+        "(SELECT oid FROM pg_catalog.{catalog} WHERE oid = {oid}::pg_catalog.oid AND {column} = {namespace})"
     )
 }
 
 fn child(schema: &str, obj: &DbObject, label: &str, name: &str) -> Option<String> {
-    let mut target = oid(obj);
+    let (target, sql) = child_script(obj.kind, oid(obj), label)?;
+    Some(scoped(schema, &target, &sql, Some(name)))
+}
+
+fn child_script(kind: Kind, mut target: String, label: &str) -> Option<(String, String)> {
     let sql = match label {
-        "Colunas" if matches!(obj.kind, Kind::Table | Kind::ForeignTable) => {
+        "Colunas" if matches!(kind, Kind::Table | Kind::ForeignTable) => {
             target = format!("(WITH RECURSIVE ancestors(oid, depth) AS (
                 SELECT {target}, 0 UNION ALL SELECT h.inhparent, a.depth + 1 FROM ancestors a
                 JOIN pg_catalog.pg_inherits h ON h.inhrelid = a.oid)
                 SELECT a.oid FROM ancestors a JOIN pg_catalog.pg_attribute c ON c.attrelid = a.oid
                 JOIN pg_catalog.pg_class rel ON rel.oid = a.oid AND rel.relnamespace = original.namespace WHERE c.attname = $name AND c.attislocal AND NOT c.attisdropped ORDER BY depth, a.oid LIMIT 1)");
-            relation_script(obj, true)
+            relation_script(kind, true)
         }
-        "Colunas" => return Some(relation(schema,obj)),
+        "Colunas" => relation_script(kind, false),
         "Índices" => index("SELECT i.indexrelid AS oid FROM pg_catalog.pg_index i
             JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = $oid AND c.relname = $name"),
         "Restrições" | "Chaves estrangeiras" | "Referências" => {
@@ -193,21 +214,13 @@ fn child(schema: &str, obj: &DbObject, label: &str, name: &str) -> Option<String
         }
         _ => return None,
     };
-    Some(scoped(schema, &target, &sql, Some(name)))
+    Some((target, sql))
 }
 
 pub(super) fn query(target: Target<'_>) -> Option<String> {
     let sql = match target {
         Target::Object(schema, obj) => {
-            let sql = match obj.kind {
-                Kind::Function | Kind::Procedure | Kind::Aggregate => {
-                    with_acl(include_str!("routine.sql"))
-                }
-                Kind::DataType => with_acl(include_str!("type.sql")),
-                Kind::Sequence => sequence(),
-                Kind::Index => index("SELECT $oid AS oid"),
-                _ => return Some(relation(schema, obj)),
-            };
+            let sql = object_script(obj.kind);
             return Some(scoped(schema, &oid(obj), &sql, None));
         }
         Target::Column(schema, obj, col) => return child(schema, obj, "Colunas", &col.name),
@@ -223,4 +236,14 @@ pub(super) fn query(target: Target<'_>) -> Option<String> {
         "SELECT * FROM ({}) definition;",
         sql.trim().trim_end_matches(';')
     ))
+}
+
+fn object_script(kind: Kind) -> String {
+    match kind {
+        Kind::Function | Kind::Procedure | Kind::Aggregate => with_acl(include_str!("routine.sql")),
+        Kind::DataType => with_acl(include_str!("type.sql")),
+        Kind::Sequence => sequence(),
+        Kind::Index => index("SELECT $oid AS oid"),
+        _ => relation_script(kind, false),
+    }
 }

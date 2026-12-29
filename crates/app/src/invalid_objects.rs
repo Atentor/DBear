@@ -2,7 +2,7 @@ use crate::model::{App, Connection, Id, Tab, target_kind};
 use dbear_oracle::invalid::{self, CompileStatus, Object, Output, Request, Source};
 use egui::{Align, Frame, Layout, Panel, RichText, ScrollArea, Sense, Ui, vec2};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::mpsc::{self, Receiver, TryRecvError},
 };
 use theme::{Icon, bold};
@@ -70,6 +70,51 @@ struct Row {
     state: RowState,
 }
 
+enum ViewAction {
+    Request(Request),
+    GenerateDdl(String),
+}
+
+#[derive(Default)]
+struct RowSelection {
+    current: Option<i64>,
+    anchor: Option<usize>,
+    ids: HashSet<i64>,
+}
+
+impl RowSelection {
+    fn select_only(&mut self, index: usize, id: i64) {
+        self.current = Some(id);
+        self.anchor = Some(index);
+        self.ids.clear();
+        self.ids.insert(id);
+    }
+
+    fn click(&mut self, rows: &[Row], index: usize, modifiers: egui::Modifiers) {
+        let id = rows[index].object.id;
+        if modifiers.shift
+            && let Some(anchor) = self.anchor
+        {
+            if !modifiers.command {
+                self.ids.clear();
+            }
+            self.ids.extend(
+                rows[anchor.min(index)..=anchor.max(index)]
+                    .iter()
+                    .map(|row| row.object.id),
+            );
+        } else if modifiers.command {
+            if !self.ids.remove(&id) {
+                self.ids.insert(id);
+            }
+            self.anchor = Some(index);
+        } else {
+            self.select_only(index, id);
+        }
+        self.current = Some(id);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct InvalidObjects {
     context: Option<Result<database::OracleContext, String>>,
@@ -77,7 +122,7 @@ pub(crate) struct InvalidObjects {
     indices: HashMap<i64, usize>,
     reveal: Option<usize>,
     refresh_after_connect: bool,
-    selected: Option<i64>,
+    selection: RowSelection,
     messages: Vec<(usize, String)>,
     error: Option<String>,
     pending: Option<Pending>,
@@ -180,7 +225,17 @@ impl InvalidObjects {
             .enumerate()
             .map(|(index, obj)| (obj.id, index))
             .collect();
-        self.selected = self.selected.filter(|id| self.indices.contains_key(id));
+        self.selection
+            .ids
+            .retain(|id| self.indices.contains_key(id));
+        self.selection.current = self
+            .selection
+            .current
+            .filter(|id| self.indices.contains_key(id));
+        self.selection.anchor = self
+            .selection
+            .current
+            .and_then(|id| self.indices.get(&id).copied());
         self.reveal = None;
         self.rows = Some(
             rows.into_iter()
@@ -260,7 +315,7 @@ impl InvalidObjects {
         online: bool,
         connecting: bool,
         object_compiling: bool,
-    ) -> Option<Request> {
+    ) -> Option<ViewAction> {
         let p = palette(ui);
         let busy = self.pending.as_ref().map(|job| job.operation);
         let ready = online && busy.is_none();
@@ -420,8 +475,9 @@ impl InvalidObjects {
                                     egui::Label::new(message).extend().selectable(false).sense(sense),
                                 );
                                 if navigable {
-                                    let activated = activate_row(&response, row.object.id, &mut self.selected);
+                                    let activated = activate_row(&response, row.object.id, &mut self.selection.current);
                                     if response.clicked() || activated {
+                                        self.selection.select_only(*index, row.object.id);
                                         self.reveal = Some(*index);
                                     }
                                     if activated {
@@ -440,12 +496,12 @@ impl InvalidObjects {
                 });
         }
         if !rows.is_empty()
-            && let Some(object) =
-                objects_grid(ui, rows, &mut self.selected, self.reveal.take(), ready)
+            && let Some(action) =
+                objects_grid(ui, rows, &mut self.selection, self.reveal.take(), ready)
         {
-            request = Some(Request::Source(object));
+            return Some(action);
         }
-        request
+        request.map(ViewAction::Request)
     }
 }
 
@@ -465,10 +521,10 @@ fn activate_row(response: &egui::Response, id: i64, selected: &mut Option<i64>) 
 fn objects_grid(
     ui: &mut Ui,
     rows: &[Row],
-    selected: &mut Option<i64>,
+    selection: &mut RowSelection,
     reveal: Option<usize>,
     ready: bool,
-) -> Option<Object> {
+) -> Option<ViewAction> {
     let p = palette(ui);
     let mut open = None;
     // Reserve scrollbar space in both bands so the headers and names stay aligned.
@@ -528,16 +584,30 @@ fn objects_grid(
         scroll
     };
     scroll.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, visible| {
-        for row in &rows[visible] {
+        let modifiers = ui.input(|input| input.modifiers);
+        for index in visible {
+            let row = &rows[index];
             let obj = &row.object;
             let (rect, response) =
                 ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
-            let activated = activate_row(&response, obj.id, selected);
+            let activated = activate_row(&response, obj.id, &mut selection.current);
+            if response.clicked() {
+                selection.click(rows, index, modifiers);
+            }
+            if response.secondary_clicked() {
+                if selection.ids.contains(&obj.id) {
+                    selection.current = Some(obj.id);
+                } else {
+                    selection.select_only(index, obj.id);
+                }
+                response.request_focus();
+            }
+            let selected = selection.ids.contains(&obj.id);
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::Role::ListItem,
                     ready,
-                    *selected == Some(obj.id),
+                    selected,
                     format!(
                         "{} · {}.{} · {}",
                         obj.kind,
@@ -547,19 +617,52 @@ fn objects_grid(
                     ),
                 )
             });
-            if ready && activated {
-                open = Some(obj.clone());
+            if ready && activated && !modifiers.shift && !modifiers.command {
+                open = Some(ViewAction::Request(Request::Source(obj.clone())));
+            }
+            if response.secondary_clicked() || egui::Popup::is_any_open(ui.ctx()) {
+                response.context_menu(|ui| {
+                    let selected_rows = || {
+                        rows.iter()
+                            .filter(|row| selection.ids.contains(&row.object.id))
+                    };
+                    let supported = selected_rows()
+                        .all(|row| explorer::oracle_has_object_ddl(&row.object.kind));
+                    let generate = ui
+                        .add_enabled_ui(ready && selected && supported, |ui| {
+                            action(ui, Icon::FileCode, "Gerar DDL", Kind::Plain)
+                        })
+                        .inner;
+                    let generate = if supported {
+                        generate
+                    } else {
+                        generate.on_disabled_hover_text(
+                            "A seleção contém um objeto sem DDL disponível.",
+                        )
+                    };
+                    if generate.clicked()
+                        && let Some(query) =
+                            explorer::oracle_objects_ddl(selected_rows().map(|row| {
+                                let object = &row.object;
+                                (
+                                    object.owner.as_str(),
+                                    object.name.as_str(),
+                                    object.kind.as_str(),
+                                    Some(object.id),
+                                )
+                            }))
+                    {
+                        open = Some(ViewAction::GenerateDdl(query));
+                        ui.close();
+                    }
+                });
             }
             let running = matches!(row.state, RowState::Reported(CompileStatus::Running));
-            if running || *selected == Some(obj.id) || response.hovered() {
+            if running || selected || response.hovered() {
                 ui.painter().rect_filled(
                     rect,
                     0,
-                    if running || *selected == Some(obj.id) {
-                        p.tint
-                    } else {
-                        p.hover
-                    },
+                    if running || selected { p.tint } else { p.hover },
                 );
             }
             let color = match &row.state {
@@ -758,8 +861,11 @@ impl App {
             })
             .inner;
         match request {
-            Some(Request::List) => self.refresh_invalid_objects(),
-            Some(request) => self.request_invalid_objects(request),
+            Some(ViewAction::Request(Request::List)) => self.refresh_invalid_objects(),
+            Some(ViewAction::Request(request)) => self.request_invalid_objects(request),
+            Some(ViewAction::GenerateDdl(query)) => {
+                self.open_grid_ddl(conn.id, "DDL · Objetos inválidos".into(), query);
+            }
             None => {}
         }
     }
@@ -881,10 +987,12 @@ mod tests {
         position(&out, "PROCEDURE · TESTE.PROC_39 — PLS-00201");
         position(&out, "Válidos 39/40");
         let (_, rerun) = frame(&mut view, click(position(&out, "Recompilar todos")));
-        assert!(matches!(rerun, Some(Request::Recompile(rows)) if rows == remaining));
+        assert!(
+            matches!(rerun, Some(ViewAction::Request(Request::Recompile(rows))) if rows == remaining)
+        );
         assert!(matches!(
             frame(&mut view, click(position(&out, "Atualizar"))).1,
-            Some(Request::List)
+            Some(ViewAction::Request(Request::List))
         ));
         let send = pending(&mut view, Operation::List);
         send.send(WorkerEvent::Finished(Err("Falha de leitura".into())))
@@ -952,7 +1060,10 @@ mod tests {
         let second = position(&out, "PROCEDURE · AUDITORIA.CALCULAR — PLS-00201");
         assert!(frame(click(first)).1.is_none());
         assert!(frame(click(second)).1.is_none());
-        assert!(matches!(frame(click(second)).1, Some(Request::Source(obj)) if obj == rows[1]));
+        assert!(matches!(
+            frame(click(second)).1,
+            Some(ViewAction::Request(Request::Source(obj))) if obj == rows[1]
+        ));
         assert!(frame(click(first)).1.is_none());
         let enter = Event::Key {
             key: egui::Key::Enter,
@@ -961,7 +1072,10 @@ mod tests {
             repeat: false,
             modifiers: Default::default(),
         };
-        assert!(matches!(frame(vec![enter]).1, Some(Request::Source(obj)) if obj == rows[0]));
+        assert!(matches!(
+            frame(vec![enter]).1,
+            Some(ViewAction::Request(Request::Source(obj))) if obj == rows[0]
+        ));
     }
 
     #[test]
@@ -1028,15 +1142,82 @@ mod tests {
         let second = position(&out, "FINANCEIRO");
         assert!(frame(click(position(&out, "AUDITORIA"))).1.is_none());
         assert!(frame(click(second)).1.is_none());
-        assert!(
-            matches!(frame(click(second)).1, Some(Request::Source(obj)) if obj.owner == "FINANCEIRO" && obj.id == 11)
-        );
+        assert!(matches!(
+            frame(click(second)).1,
+            Some(ViewAction::Request(Request::Source(obj))) if obj.owner == "FINANCEIRO" && obj.id == 11
+        ));
         assert!(frame(click(position(&out, "Recompilar todos"))).1.is_none());
         let (modal, _) = frame(vec![]);
         position(&modal, "Recompilar em produção?");
         let confirm = position(&modal, "Recompilar todos");
-        assert!(
-            matches!(frame(click(confirm)).1, Some(Request::Recompile(rows)) if rows.len() == 2)
+        assert!(matches!(
+            frame(click(confirm)).1,
+            Some(ViewAction::Request(Request::Recompile(rows))) if rows.len() == 2
+        ));
+    }
+
+    #[test]
+    fn ddl_context_menu_keeps_multiple_rows_in_grid_order() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let profile = database::Profile {
+            engine: database::Engine::Oracle,
+            ..Default::default()
+        };
+        let mut view = InvalidObjects::default();
+        view.replace_rows(fixture_objects(4));
+        let frame = |view: &mut InvalidObjects, mut events: Vec<Event>, modifiers| {
+            events.insert(0, Event::ModifiersChanged(modifiers));
+            let mut action = None;
+            let mut output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 512.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    if let Some(result) = view.show(ui, &profile, true, false, false) {
+                        action = Some(result);
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            (output, action)
+        };
+        frame(&mut view, vec![], egui::Modifiers::NONE);
+        let (out, _) = frame(&mut view, vec![], egui::Modifiers::NONE);
+        let first = position(&out, "PROC_0");
+        let second = position(&out, "PROC_1");
+        let third = position(&out, "PROC_2");
+        frame(&mut view, click(third), egui::Modifiers::NONE);
+        frame(&mut view, click(first), egui::Modifiers::SHIFT);
+        frame(&mut view, click(second), egui::Modifiers::COMMAND);
+        assert_eq!(view.selection.ids, HashSet::from([0, 2]));
+
+        let secondary = |pressed| Event::PointerButton {
+            pos: third,
+            pressed,
+            button: PointerButton::Secondary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(
+            &mut view,
+            vec![
+                Event::PointerMoved(third),
+                secondary(true),
+                secondary(false),
+            ],
+            egui::Modifiers::NONE,
         );
+        let (out, _) = frame(&mut view, vec![], egui::Modifiers::NONE);
+        let menu = position(&out, "Gerar DDL");
+        let (_, result) = frame(&mut view, click(menu), egui::Modifiers::NONE);
+        let Some(ViewAction::GenerateDdl(query)) = result else {
+            panic!("A seleção não gerou DDL.");
+        };
+        assert!(query.find("PROC_0").unwrap() < query.find("PROC_2").unwrap());
+        assert!(!query.contains("PROC_1"));
+        assert!(!query.contains("PROC_3"));
+        assert!(query.to_ascii_lowercase().contains("object_id"));
     }
 }

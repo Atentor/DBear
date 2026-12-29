@@ -113,11 +113,31 @@ impl DataGrid {
         &mut self,
         ui: &mut Ui,
         set: &ResultSet,
+        action: impl FnMut(usize, Key) -> bool,
+    ) {
+        self.show_read_only(ui, set, false, action);
+    }
+
+    /// Show database objects and offer DDL generation for the selected rows.
+    pub fn show_object_rows(
+        &mut self,
+        ui: &mut Ui,
+        set: &ResultSet,
+        action: impl FnMut(usize, Key) -> bool,
+    ) {
+        self.show_read_only(ui, set, true, action);
+    }
+
+    fn show_read_only(
+        &mut self,
+        ui: &mut Ui,
+        set: &ResultSet,
+        object_rows: bool,
         mut action: impl FnMut(usize, Key) -> bool,
     ) {
         let new_set = self.prepare(set);
         self.advance_order(ui.ctx(), set);
-        self.draw(ui, set, None, new_set, &mut action);
+        self.draw(ui, set, None, new_set, object_rows, &mut action);
     }
 
     fn prepare(&mut self, set: &ResultSet) -> bool {
@@ -177,6 +197,7 @@ impl DataGrid {
         set: &ResultSet,
         target: Option<&GridTarget>,
         new_set: bool,
+        object_rows: bool,
         action: &mut dyn FnMut(usize, Key) -> bool,
     ) {
         let p = Palette::for_ui(ui);
@@ -296,9 +317,9 @@ impl DataGrid {
                         Sense::click_and_drag(),
                     )
                     .on_hover_text("Selecionar linha · Ctrl para alternar · Shift para estender");
-                self.gesture(&number, (row, 0), Axis::Row, focus.id);
+                self.gesture(&number, (row, 0), Axis::Row, focus.id, object_rows);
                 if popup_open || number.secondary_clicked() {
-                    number.context_menu(|ui| self.cell_menu(ui, set, target));
+                    number.context_menu(|ui| self.cell_menu(ui, set, target, object_rows));
                 }
                 let selected_row = self.selection.rows.binary_search(&row).is_ok();
                 painter.rect_filled(
@@ -339,7 +360,7 @@ impl DataGrid {
                     let value = set.rows[source][col].as_deref();
                     let cell =
                         ui.interact(clipped, focus.id.with((row, col)), Sense::click_and_drag());
-                    self.gesture(&cell, (row, col), Axis::Cell, focus.id);
+                    self.gesture(&cell, (row, col), Axis::Cell, focus.id, object_rows);
                     let editable = target.is_some_and(|t| !t.columns[col].generated) && !deleted;
                     let boolean = target.is_some_and(|t| t.columns[col].data_type == "boolean");
                     let toggle = boolean
@@ -366,7 +387,7 @@ impl DataGrid {
                         }
                     }
                     if popup_open || cell.secondary_clicked() {
-                        cell.context_menu(|ui| self.cell_menu(ui, set, target));
+                        cell.context_menu(|ui| self.cell_menu(ui, set, target, object_rows));
                     }
                     let changed = has_edits && self.changes.changed(source, col);
                     let in_range = self.in_range(row, col);
@@ -530,9 +551,10 @@ impl DataGrid {
             (0, col),
             Axis::Column,
             ui.make_persistent_id("grid-focus"),
+            false,
         );
         if title.secondary_clicked() || egui::Popup::is_any_open(ui.ctx()) {
-            title.context_menu(|ui| self.cell_menu(ui, set, target));
+            title.context_menu(|ui| self.cell_menu(ui, set, target, false));
         }
         let sort = ui
             .interact(
@@ -1060,6 +1082,75 @@ mod tests {
         );
         assert!(egui::Popup::is_any_open(&ctx));
         assert_eq!(grid.cell(), Some((0, 0)));
+    }
+
+    #[test]
+    fn object_context_menu_generates_ddl_for_selected_rows_in_display_order() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let set = ResultSet {
+            columns: vec!["Nome".into(), "Tipo".into()],
+            rows: ["b", "c", "a"]
+                .into_iter()
+                .map(|name| vec![Some(name.into()), Some("integer".into())])
+                .collect(),
+            ..Default::default()
+        };
+        let mut grid = DataGrid::default();
+        let render = |grid: &mut DataGrid, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(550., 340.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| grid.show_object_rows(ui, &set, |_, _| false),
+            )
+        };
+        render(&mut grid, vec![]).drop_without_applying_deltas();
+        grid.sort(&set, 0);
+        grid.pick((0, 0), Axis::Cell, false, false);
+        grid.pick((2, 1), Axis::Cell, false, true);
+
+        let click = |grid: &mut DataGrid, pos, button| {
+            let mut events = vec![Event::PointerMoved(pos)];
+            for pressed in [true, false] {
+                events.push(Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            render(grid, events)
+        };
+        for (x, row, source, expected) in [
+            (GUTTER / 2., 0, 2, &[2, 1][..]),
+            (GUTTER + 15., 2, 1, &[2, 1][..]),
+            (GUTTER / 2., 1, 0, &[0][..]),
+        ] {
+            let pos = pos2(x, HEADER + (row as f32 + 0.5) * ROW);
+            click(&mut grid, pos, PointerButton::Secondary).drop_without_applying_deltas();
+            assert!(egui::Popup::is_any_open(&ctx));
+            assert_eq!(grid.selected_row(), Some(source));
+            let out = render(&mut grid, vec![]);
+            let ddl = out
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Gerar DDL" => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            out.drop_without_applying_deltas();
+            click(&mut grid, ddl, PointerButton::Primary).drop_without_applying_deltas();
+            assert!(
+                matches!(grid.take_request(), Some(GridRequest::GenerateDdl(rows)) if rows == expected)
+            );
+            render(&mut grid, vec![]).drop_without_applying_deltas();
+        }
     }
 
     #[test]

@@ -1543,6 +1543,14 @@ impl App {
                 self.ctx.request_repaint();
             }
             Some(GridRequest::Export(scope)) => self.begin_export(scope),
+            Some(GridRequest::GenerateDdl(rows)) => {
+                let Some(id) = tab.connection else { return };
+                if let Some((title, query)) = tab.grid_ddl(&rows) {
+                    self.open_grid_ddl(id, title, query);
+                } else {
+                    self.notice = Some("O DDL não está disponível para esta seleção.".into());
+                }
+            }
             None => {}
         }
     }
@@ -1739,7 +1747,7 @@ impl App {
                     live.activity.inspect_after_refresh = true;
                 }
                 if let Some(script) = live.finish_script_read(&event) {
-                    scripts.push(script);
+                    scripts.push((conn.id, script));
                     continue;
                 }
                 if let Some(id) = live.designing
@@ -1933,8 +1941,8 @@ impl App {
             }
         }
         self.poll_catalogs();
-        for (read, result) in scripts {
-            self.show_object_script(read, result);
+        for (profile, (read, result)) in scripts {
+            self.show_object_script(profile, read, result);
         }
         self.send_script_reads();
         self.poll_session_monitors();

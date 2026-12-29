@@ -120,6 +120,35 @@ fn native_menu_sql() {
                         |ddl| ddl.ends_with(';') && (!relation || ddl.starts_with("CREATE "))
                     ));
                 }
+                if spec.section_has_row_ddl(title)
+                    && *title != "Dependências"
+                    && !result.rows.is_empty()
+                {
+                    let keys = result.columns.iter().position(|c| c == "Chave estrangeira");
+                    let selection: Vec<_> = result
+                        .rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, row)| keys.is_none_or(|column| row[column].is_some()))
+                        .map(|(index, _)| index)
+                        .collect();
+                    if !selection.is_empty() {
+                        let query = spec.section_row_ddl(title, &result, &selection).unwrap();
+                        let scripts = single_set(&query);
+                        assert_eq!(scripts.columns, ["DDL"]);
+                        assert!(!scripts.rows.is_empty(), "{title}\n{query}");
+                        if *title == "Rotinas" {
+                            assert_eq!(scripts.rows.len(), selection.len());
+                        }
+                        assert!(
+                            scripts.rows.iter().all(|row| {
+                                row[0].as_ref().is_some_and(|script| script.ends_with(';'))
+                            }),
+                            "{title}\n{query}\n{:?}",
+                            scripts.rows
+                        );
+                    }
+                }
                 reads += 1;
             }
             assert!(expected.is_none(), "missing section {expected:?}");
@@ -212,7 +241,8 @@ fn native_menu_sql() {
     execute(&format!(
         r#"CREATE TABLE {ns}.destino ("ID'""chave" int PRIMARY KEY);
            CREATE TABLE {ns}.origem (id int CONSTRAINT "FK'""destino" REFERENCES {ns}.destino);
-           CREATE TABLE {ns}.historico (id int) PARTITION BY RANGE (id);
+           CREATE VIEW {ns}.vista_origem AS SELECT id FROM {ns}.origem;
+           CREATE TABLE {ns}.historico (id int, "Valor '"" total" text DEFAULT 'Teste') PARTITION BY RANGE (id);
            CREATE TABLE {ns}.historico_1 PARTITION OF {ns}.historico FOR VALUES FROM (0) TO (10);
            INSERT INTO {ns}.historico VALUES (1);"#
     ));
@@ -229,6 +259,64 @@ fn native_menu_sql() {
     for name in ["origem", "destino", "historico", "historico_1"] {
         let obj = objects.iter().find(|o| o.name == name).unwrap();
         check(Target::Object(&schema, obj), 0);
+    }
+    check(Target::Schema(&schema), 0);
+    let historical = objects.iter().find(|o| o.name == "historico").unwrap();
+    let Some(Action::Inspect { spec, .. }) = Target::Object(&schema, historical).inspect(None)
+    else {
+        panic!("missing table inspector");
+    };
+    let (_, columns) = spec
+        .sections
+        .iter()
+        .find(|(page, _)| *page == "Colunas")
+        .unwrap();
+    let columns = single_set(columns);
+    assert!(
+        spec.section_row_ddl("Colunas", &columns, &[0, 99])
+            .is_none()
+    );
+    let query = spec.section_row_ddl("Colunas", &columns, &[1, 0]).unwrap();
+    let scripts = single_set(&query);
+    assert_eq!(scripts.rows.len(), 2);
+    assert!(
+        scripts.rows[0][0]
+            .as_ref()
+            .unwrap()
+            .contains(r#"ADD COLUMN "Valor '"" total" text DEFAULT 'Teste'"#)
+    );
+    assert!(
+        scripts.rows[1][0]
+            .as_ref()
+            .unwrap()
+            .contains("ADD COLUMN id integer")
+    );
+    for (name, page, target, ddl) in [
+        ("vista_origem", "Dependências", ".origem", "CREATE TABLE"),
+        ("origem", "Referências", ".vista_origem", "CREATE VIEW"),
+    ] {
+        let object = objects.iter().find(|o| o.name == name).unwrap();
+        let Some(Action::Inspect { spec, .. }) = Target::Object(&schema, object).inspect(None)
+        else {
+            panic!("missing inspector for {name}");
+        };
+        let (_, sql) = spec
+            .sections
+            .iter()
+            .find(|(label, _)| *label == page)
+            .unwrap();
+        let set = single_set(sql);
+        let row = set
+            .rows
+            .iter()
+            .position(|row| row[0].as_ref().is_some_and(|label| label.ends_with(target)))
+            .unwrap();
+        let query = spec.section_row_ddl(page, &set, &[row]).unwrap();
+        assert!(
+            single_set(&query).rows[0][0]
+                .as_ref()
+                .is_some_and(|sql| sql.starts_with(ddl))
+        );
     }
     execute("ROLLBACK");
 }

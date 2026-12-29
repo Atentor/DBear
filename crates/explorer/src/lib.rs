@@ -16,6 +16,7 @@ mod projection;
 use projection::{Projection, Row};
 mod relation;
 pub use menu::{Action, Change, Group, ObjectIdentity, ObjectSpec, Target};
+pub use menu::{oracle_has_object_ddl, oracle_objects_ddl};
 
 /// Carry SQL compatibility through tree clicks, keyboard shortcuts and tabs.
 /// A modern server may also be reached through an Instant Client profile.

@@ -4,6 +4,8 @@ use crate::{group, relation};
 use database::{Catalog, CatalogScope, Profile};
 use serde::{Deserialize, Serialize};
 
+mod grid;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Key {
     Database,
@@ -469,7 +471,7 @@ FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamesp
 WHERE n.nspname = {name} AND c.relkind IN ({kinds}) ORDER BY 1;"#)));
                 }
                 spec.sections.push(("Rotinas", format!(r#"SELECT p.proname AS "Nome", pg_catalog.pg_get_function_identity_arguments(p.oid) AS "Argumentos",
-       pg_catalog.pg_get_function_result(p.oid) AS "Retorno", l.lanname AS "Linguagem"
+       pg_catalog.pg_get_function_result(p.oid) AS "Retorno", l.lanname AS "Linguagem", p.oid AS "OID"
 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE n.nspname = {name} ORDER BY 1,2;"#)));
             }

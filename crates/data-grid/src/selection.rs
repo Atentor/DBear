@@ -178,6 +178,7 @@ impl DataGrid {
         cell: Cell,
         axis: Axis,
         focus: egui::Id,
+        object_rows: bool,
     ) {
         if self.ordering.is_some() || !response.enabled() {
             return;
@@ -186,13 +187,19 @@ impl DataGrid {
         if response.clicked() || start || response.secondary_clicked() {
             let m = response.ctx.input(|i| i.modifiers);
             let inside = response.secondary_clicked()
-                && match axis {
-                    Axis::Cell => self.in_range(cell.0, cell.1),
-                    Axis::Row => (0..self.widths.len()).all(|c| self.in_range(cell.0, c)),
-                    Axis::Column => (0..self.order.len()).all(|r| self.in_range(r, cell.1)),
+                && if object_rows {
+                    self.selection.rows.binary_search(&cell.0).is_ok()
+                } else {
+                    match axis {
+                        Axis::Cell => self.in_range(cell.0, cell.1),
+                        Axis::Row => (0..self.widths.len()).all(|c| self.in_range(cell.0, c)),
+                        Axis::Column => (0..self.order.len()).all(|r| self.in_range(r, cell.1)),
+                    }
                 };
             if !inside {
                 self.pick(cell, axis, m.shift, m.command);
+            } else if object_rows {
+                self.selected = Some(cell);
             }
             response.ctx.memory_mut(|m| m.request_focus(focus));
         }

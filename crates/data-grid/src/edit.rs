@@ -7,6 +7,8 @@ pub enum GridRequest {
     Save,
     OpenTable(u32),
     Export(CsvScope),
+    /// Physical result indices for distinct selected rows in display order.
+    GenerateDdl(Vec<usize>),
 }
 
 pub(super) enum Intent {
@@ -136,7 +138,7 @@ impl DataGrid {
             }
         }
         let target = target.filter(|_| !self.uncertain && !saving);
-        self.draw(ui, set, target, fresh, &mut |_, _| false);
+        self.draw(ui, set, target, fresh, false, &mut |_, _| false);
         if saving {
             return;
         }

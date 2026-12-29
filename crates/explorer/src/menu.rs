@@ -8,6 +8,7 @@ use theme::Icon;
 mod inspect;
 mod oracle;
 pub use inspect::{ObjectIdentity, ObjectSpec};
+pub use oracle::{oracle_has_object_ddl, oracle_objects_ddl};
 
 #[derive(Debug)]
 pub enum Action {

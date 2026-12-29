@@ -27,12 +27,12 @@ impl ScriptOrigin {
 }
 
 pub(crate) struct ScriptRead {
-    origin: ScriptOrigin,
+    origin: Option<ScriptOrigin>,
     title: String,
     // A delayed refresh must never reopen a closed or file-backed script.
     existing_tab: Option<Id>,
     // The first read owns the shared session from send until its terminal event.
-    query: Option<String>,
+    command: Option<Command>,
     activate_from: Option<(Option<Id>, Option<Id>)>,
 }
 
@@ -41,7 +41,8 @@ impl Live {
         if self
             .script_reads
             .iter()
-            .any(|read| read.origin.identity == spec.identity())
+            .filter_map(|read| read.origin.as_ref())
+            .any(|origin| origin.identity == spec.identity())
         {
             return true;
         }
@@ -57,7 +58,7 @@ impl Live {
     pub(crate) fn reading_script_on_session(&self) -> bool {
         self.script_reads
             .front()
-            .is_some_and(|read| read.query.is_none())
+            .is_some_and(|read| read.command.is_none())
     }
 
     pub(crate) fn finish_script_read(
@@ -212,14 +213,14 @@ impl App {
             .and_then(|tab| tab.displayed_ddl())
             .map(str::to_owned);
         let mut read = ScriptRead {
-            origin,
+            origin: Some(origin),
             title: format!("Script · {}", spec.title),
             existing_tab,
             activate_from: Some((self.active, self.selected)),
-            query: None,
+            command: None,
         };
         if let Some(sql) = displayed {
-            self.show_object_script(read, Ok(sql));
+            self.show_object_script(id, read, Ok(sql));
             return;
         }
         let Some(live) = self
@@ -239,9 +240,33 @@ impl App {
             job.activate_from = read.activate_from;
             job.existing_tab = existing_tab;
         } else {
-            read.query = Some(query.to_owned());
+            read.command = Some(Command::Execute(query.to_owned()));
             live.script_reads.push_back(read);
         }
+        self.send_script_reads();
+        self.ctx.request_repaint();
+    }
+
+    pub(crate) fn open_grid_ddl(&mut self, id: Id, title: String, query: String) {
+        self.background_definition_reads();
+        let activate_from = Some((self.active, self.selected));
+        let Some(live) = self
+            .connections
+            .iter_mut()
+            .find(|conn| conn.id == id)
+            .and_then(|conn| conn.live.as_mut())
+        else {
+            self.notice = Some("Conecte o perfil para gerar o DDL da seleção.".into());
+            return;
+        };
+        live.script_reads.push_back(ScriptRead {
+            origin: None,
+            title,
+            existing_tab: None,
+            // The selection may contain more rows than a normal metadata query returns.
+            command: Some(Command::TableData(query)),
+            activate_from,
+        });
         self.send_script_reads();
         self.ctx.request_repaint();
     }
@@ -251,13 +276,11 @@ impl App {
         // have uncommitted definitions, temporary objects and session-local roles.
         for live in self.connections.iter_mut().filter_map(|c| c.live.as_mut()) {
             if !live.busy()
-                && let Some(sql) = live
+                && let Some(command) = live
                     .script_reads
                     .front_mut()
-                    .and_then(|read| read.query.take())
-                && let Err(error) =
-                    live.session
-                        .send_scoped(&live.info.context, Command::Execute(sql), None)
+                    .and_then(|read| read.command.take())
+                && let Err(error) = live.session.send_scoped(&live.info.context, command, None)
             {
                 live.script_reads.pop_front();
                 self.notice = Some(error);
@@ -266,12 +289,19 @@ impl App {
         }
     }
 
-    pub(crate) fn show_object_script(&mut self, read: ScriptRead, result: Result<String, String>) {
+    pub(crate) fn show_object_script(
+        &mut self,
+        profile: Id,
+        read: ScriptRead,
+        result: Result<String, String>,
+    ) {
+        let matches = |tab: &Tab| {
+            read.origin
+                .as_ref()
+                .is_some_and(|origin| origin.matches_tab(tab))
+        };
         if let Some(id) = read.existing_tab
-            && !self
-                .tabs
-                .iter()
-                .any(|tab| tab.id == id && read.origin.matches_tab(tab))
+            && !self.tabs.iter().any(|tab| tab.id == id && matches(tab))
         {
             return;
         }
@@ -285,11 +315,7 @@ impl App {
         let foreground =
             read.activate_from == Some((self.active, self.selected)) && self.dialog.is_none();
         let saving = read.existing_tab.is_some_and(|id| self.saving_script(id));
-        let tab = if let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|tab| read.origin.matches_tab(tab))
-        {
+        let tab = if let Some(tab) = self.tabs.iter_mut().find(|tab| matches(tab)) {
             if !saving && !tab.dirty() && !tab.running() && tab.editor.text != sql {
                 let selection = tab.editor.selection_indices();
                 tab.editor.text.clone_from(&sql);
@@ -300,9 +326,9 @@ impl App {
             }
             tab
         } else {
-            let tab = self.push_tab(read.title, sql, Some(read.origin.profile), None);
+            let tab = self.push_tab(read.title, sql, Some(profile), None);
             tab.mark_generated();
-            tab.script_origin = Some(Box::new(read.origin));
+            tab.script_origin = read.origin.map(Box::new);
             tab.refresh_after_success = true;
             tab
         };
@@ -372,34 +398,65 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provider::Session;
     use database::{Catalog, Engine, Profile, ResultSet};
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    #[derive(Clone, Default)]
+    struct Worker {
+        sent: Rc<RefCell<Vec<String>>>,
+        responses: Rc<RefCell<VecDeque<Event>>>,
+    }
+    impl database::DatabaseSession for Worker {
+        fn send(&self, cmd: Command) -> Result<(), String> {
+            let (Command::Execute(sql) | Command::TableData(sql)) = cmd else {
+                panic!("expected a catalog query")
+            };
+            self.sent.borrow_mut().push(sql);
+            Ok(())
+        }
+        fn send_with_autocommit(&self, _: Command, _: bool) -> Result<(), String> {
+            panic!("opening a definition must never submit a user script")
+        }
+        fn try_recv(&self) -> Option<Event> {
+            self.responses.borrow_mut().pop_front()
+        }
+        fn cancel(&self) {}
+    }
+
+    fn script_workspace(catalog: Catalog) -> (App, Worker) {
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(settings::Settings {
+                profiles: vec![Profile::default()],
+                ..Default::default()
+            }),
+        );
+        app.connections[0].connecting = Some(Session::with_catalog(catalog));
+        app.poll();
+        let worker = Worker::default();
+        app.connections[0].live.as_mut().unwrap().session =
+            Session::fixture(Engine::PostgreSql, worker.clone());
+        (app, worker)
+    }
+
+    impl Worker {
+        fn finish(&self, parts: &[&str]) {
+            self.responses
+                .borrow_mut()
+                .push_back(Event::Finished(QueryResult {
+                    sets: vec![ResultSet {
+                        columns: vec!["DDL".into()],
+                        rows: parts.iter().map(|sql| vec![Some((*sql).into())]).collect(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }));
+        }
+    }
 
     #[test]
     fn postgres_scripts_use_the_inspector_session_and_keep_drafts() {
-        use crate::provider::Session;
-        use std::{cell::RefCell, collections::VecDeque, rc::Rc};
-
-        #[derive(Clone, Default)]
-        struct Worker {
-            sent: Rc<RefCell<Vec<String>>>,
-            responses: Rc<RefCell<VecDeque<Event>>>,
-        }
-        impl database::DatabaseSession for Worker {
-            fn send(&self, cmd: Command) -> Result<(), String> {
-                let Command::Execute(sql) = cmd else {
-                    panic!("expected a catalog query")
-                };
-                self.sent.borrow_mut().push(sql);
-                Ok(())
-            }
-            fn send_with_autocommit(&self, _: Command, _: bool) -> Result<(), String> {
-                panic!("opening a definition must never submit a user script")
-            }
-            fn try_recv(&self) -> Option<Event> {
-                self.responses.borrow_mut().pop_front()
-            }
-            fn cancel(&self) {}
-        }
         let catalog = Catalog::default();
         let spec = |schema| match Target::Schema(schema).open(&catalog) {
             Some(explorer::Action::Inspect { spec, .. }) => spec,
@@ -409,34 +466,7 @@ mod tests {
         let second = spec("second");
         let first_query = first.script_query().unwrap();
         let second_query = second.script_query().unwrap();
-        let mut app = App::new(
-            &egui::Context::default(),
-            Ok(settings::Settings {
-                profiles: vec![Profile::default()],
-                ..Default::default()
-            }),
-        );
-        app.connections[0].connecting = Some(Session::with_catalog(catalog.clone()));
-        app.poll();
-        let worker = Worker::default();
-        app.connections[0].live.as_mut().unwrap().session =
-            Session::fixture(Engine::PostgreSql, worker.clone());
-        let finish = |parts: &[&str]| {
-            worker
-                .responses
-                .borrow_mut()
-                .push_back(Event::Finished(QueryResult {
-                    sets: vec![ResultSet {
-                        columns: vec!["DDL".into()],
-                        rows: parts
-                            .iter()
-                            .map(|sql| vec![Some((*sql).to_owned())])
-                            .collect(),
-                        ..Default::default()
-                    }],
-                    ..Default::default()
-                }))
-        };
+        let (mut app, worker) = script_workspace(catalog);
         app.open_object_script(0, first.clone());
         app.open_object_script(0, second.clone());
         app.open_object_script(0, second.clone());
@@ -448,12 +478,12 @@ mod tests {
                 .reading_object_script(&first)
         );
         assert_eq!(worker.sent.borrow().as_slice(), [first_query]);
-        finish(&["CREATE SCHEMA first;"]);
+        worker.finish(&["CREATE SCHEMA first;"]);
         app.poll();
         assert_eq!(app.tabs.len(), 1);
         assert!(app.active.is_none());
         assert_eq!(worker.sent.borrow().as_slice(), [first_query, second_query]);
-        finish(&[
+        worker.finish(&[
             "CREATE SCHEMA second;",
             "COMMENT ON SCHEMA second IS 'Teste';",
         ]);
@@ -475,7 +505,7 @@ mod tests {
         let tab = app.tab_mut().unwrap();
         tab.editor.text = tab.original.as_ref().clone();
         app.open_object_script(0, second.clone());
-        finish(&["CREATE SCHEMA second;", "-- nova definição"]);
+        worker.finish(&["CREATE SCHEMA second;", "-- nova definição"]);
         app.poll();
         let tab = app.tab().unwrap();
         assert_eq!(tab.id, id);
@@ -491,7 +521,7 @@ mod tests {
             .editor
             .text
             .push_str("\n-- edição durante a leitura");
-        finish(&["-- outra definição"]);
+        worker.finish(&["-- outra definição"]);
         app.poll();
         assert!(
             app.tab()
@@ -504,10 +534,37 @@ mod tests {
         tab.editor.text = tab.original.as_ref().clone();
         app.open_object_script(0, second);
         app.close_tab(id, false);
-        finish(&["-- fechamento durante a leitura"]);
+        worker.finish(&["-- fechamento durante a leitura"]);
         app.poll();
         assert_eq!(app.tabs.len(), 1);
         assert!(app.tabs.iter().all(|tab| tab.name != "Script · second"));
+    }
+
+    #[test]
+    fn grid_ddl_opens_one_editor_in_selection_order() {
+        let (mut app, worker) = script_workspace(Catalog::default());
+        app.new_tab(Some("Em edição".into()), "SELECT 1;".into(), Some(0));
+        let original = app.active;
+        let title = "DDL · Tabelas";
+        let query = "SELECT ddl FROM selected_objects ORDER BY position";
+        app.open_grid_ddl(0, title.into(), query.into());
+        assert_eq!(app.active, original);
+        assert_eq!(worker.sent.borrow().as_slice(), [query]);
+
+        worker.finish(&["CREATE TABLE z(a int);", "CREATE TABLE a(z int);"]);
+        app.poll();
+
+        let tab = app.tab().unwrap();
+        assert_eq!(tab.name, title);
+        assert_eq!(tab.connection, Some(0));
+        assert!(tab.sql_tab() && matches!(tab.output, crate::model::Output::Idle));
+        assert_eq!(
+            tab.editor.text,
+            "CREATE TABLE z(a int);\n\nCREATE TABLE a(z int);"
+        );
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.history.is_empty());
+        assert_eq!(worker.sent.borrow().as_slice(), [query]);
     }
 
     #[test]
