@@ -11,7 +11,7 @@ Uma conta num Oracle 19c pode ter um verificador antigo, inclusive após uma mig
 3. Somente para uma conta que exija esse método, marque **Permitir verificador de senha 10G (0x939)**. O 10G não distingue maiúsculas de minúsculas e é menos seguro. O TCPS protege o canal, mas não elimina essa limitação.
 4. Informe a senha depois de marcar a opção e clique em **Testar**. O DBear separa as credenciais salvas no Windows por política. Mudar o destino, o usuário, a CA, o tipo de serviço, o driver ou o transporte desmarca a permissão.
 
-Se a opção estiver desligada e o servidor solicitar `0x939`, o DBear encerra o login antes de validar a senha. Esse erro não confirma se as credenciais estão certas ou erradas. Se o serviço só oferecer TCP, a compatibilidade 10G fica indisponível. Não há repetição automática por outro método ou via OCI.
+Se a opção estiver desligada e o servidor solicitar `0x939`, o DBear encerra o login antes de validar a senha. Esse erro não confirma se as credenciais estão certas ou erradas. Para um serviço TCP em rede confiável, selecione **Legado (OCI)** e deixe a pasta em branco para detectar o cliente Oracle instalado. Consulte o [guia de conexão por OCI](oracle-legado.md).
 
 | Versão da senha | Flags de `AUTH_VFR_DATA` | Comportamento nativo do DBear |
 | --- | --- | --- |

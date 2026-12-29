@@ -97,12 +97,13 @@ Use F5 para reconectar e atualizar uma aba de objeto ou de sessões. Salve as ed
 da grade e do designer antes de sair. O DBear não recupera essas edições,
 as transações, o histórico ou os resultados da consulta.
 
-Oracle legado (10g e 11g)
+Oracle com cliente instalado (OCI)
 
 Instale o Oracle Instant Client Basic para Windows x64 compatível com o servidor.
 Para Oracle 10g, consulte o administrador sobre o cliente 11.2. No DBear,
-escolha Oracle e o driver Legado. Selecione a pasta local confiável que contém
-oci.dll ou deixe em branco para procurar no PATH. Ao trocar de cliente, reinicie
+escolha Oracle e o driver Legado (OCI). Deixe a pasta em branco para detectar
+o cliente de 64 bits. Se necessário, selecione a pasta do Oracle Client ou
+Instant Client. O DBear prepara as variáveis para a conexão. Ao trocar de cliente, reinicie
 o DBear. Esse modo exige confirmação de TCP sem TCPS. Use em rede protegida.
 O DBear não instala o cliente. Os testes reais desse modo usaram XE 11.2.0.2
 com Instant Client 19.33. Valide em seu servidor antes de usar em produção.

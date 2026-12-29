@@ -81,7 +81,7 @@ impl std::fmt::Display for Failure {
             Self::Oci(err) => write!(fmt, "{err}"),
             Self::Driver(err) if matches!(err.kind(), ErrorKind::LegacyVerifierDisabled) => {
                 fmt.write_str(
-                    "O Oracle solicitou o verificador de senha 10G (0x939). A senha não foi validada. A compatibilidade 10G exige TCPS com certificado e host verificados e autorização no perfil.",
+                    "O Oracle solicitou o verificador de senha 10G (0x939). A senha não foi validada. No driver nativo, use TCPS com certificado e host verificados e autorize o 10G no perfil. Se o serviço usa TCP em rede confiável, selecione o driver Legado (OCI).",
                 )
             }
             Self::Driver(err) if matches!(err.kind(), ErrorKind::AuthRequiresTcps) => {

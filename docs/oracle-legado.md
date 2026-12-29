@@ -1,6 +1,6 @@
-# Oracle 10g e 11g no DBear
+# Conectar pelo cliente Oracle (OCI)
 
-O modo legado usa o Oracle Instant Client instalado pelo usuário. O DBear não baixa nem redistribui esse pacote. Para PostgreSQL e Oracle nativo, basta o executável do DBear.
+O driver **Legado (OCI)** usa o Oracle Client ou Instant Client instalado no computador. Ele também atende a servidores 19c que exigem autenticação legada por TCP.
 
 ## Escolher o cliente
 
@@ -15,8 +15,8 @@ Confira a [compatibilidade cliente-servidor da Oracle](https://python-oracledb.r
 
 ## Configurar a conexão
 
-1. Obtenha o **Oracle Instant Client Basic para Windows x64** de uma fonte oficial ou do administrador da empresa. Extraia o pacote completo em uma pasta local confiável e instale a versão do Visual C++ indicada pela Oracle. Consulte os [pacotes e requisitos para Windows](https://www.oracle.com/database/technologies/instant-client/winx64-64-downloads.html).
-2. Abra **Nova conexão → Oracle** e selecione **Legado · 10g e 11g**. Informe a pasta que contém `oci.dll`, por exemplo `C:\Oracle\instantclient_11_2`. Se deixar em branco, o DBear procura o cliente nas pastas locais absolutas do `PATH`. Evite copiar DLLs isoladas.
+1. Se você já tem um cliente Oracle de 64 bits, passe ao próximo passo. Para uma primeira instalação, obtenha o **Oracle Instant Client Basic para Windows x64** da Oracle ou do administrador da empresa. Extraia o pacote completo em uma pasta local confiável e instale a versão do Visual C++ indicada pela Oracle. Consulte os [pacotes e requisitos para Windows](https://www.oracle.com/database/technologies/instant-client/winx64-64-downloads.html).
+2. Abra **Nova conexão → Oracle**, escolha **Legado (OCI)** e deixe a pasta em branco. No Windows, o DBear procura um cliente x64 em `ORACLE_HOME`, no `PATH`, no Registro e nas instalações em `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\oracle\instantclient_*`. Se a instalação estiver em outra pasta, selecione a pasta principal do Oracle Client ou a que contém `oci.dll`. O DBear prepara o ambiente do próprio processo, inclusive `ORACLE_HOME` para o cliente completo.
 3. Selecione **Service Name** ou **SID** conforme a informação do administrador. Por exemplo, uma instância local pode usar o SID `XE`, host `127.0.0.1` e porta `1521`. Informe usuário e senha.
 4. O modo legado conecta por TCP. Marque **Conectar por TCP sem TCPS** apenas em uma rede protegida e se a política do servidor permitir. O DBear não muda para TCP após uma falha de certificado. Para um serviço que exige TCPS, use o driver nativo com uma versão de servidor compatível.
 5. Clique em **Testar** e depois em **Conectar**. Para verificar o servidor conectado, execute `SELECT banner FROM v$version`. A primeira conexão OCI define a instalação do Instant Client usada pelo processo. Para selecionar outra pasta de cliente, reinicie o DBear.

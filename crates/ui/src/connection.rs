@@ -288,14 +288,10 @@ impl ConnectionForm {
                 ui.label(RichText::new("Driver Oracle").font(bold(13.)));
                 egui::ComboBox::from_id_salt("oracle-driver")
                     .width(width)
-                    .selected_text(if legacy {
-                        "Legado · 10g e 11g"
-                    } else {
-                        "Nativo"
-                    })
+                    .selected_text(if legacy { "Legado (OCI)" } else { "Nativo" })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut legacy, false, "Nativo");
-                        ui.selectable_value(&mut legacy, true, "Legado · 10g e 11g");
+                        ui.selectable_value(&mut legacy, true, "Legado (OCI)");
                     });
             });
             ui.vertical(|ui| {
@@ -314,9 +310,9 @@ impl ConnectionForm {
         if legacy {
             let (dir, browse) = labeled_input(
                 ui,
-                "Pasta do Oracle Instant Client (opcional)",
+                "Pasta do cliente Oracle (opcional)",
                 TextEdit::singleline(&mut self.profile.oracle_client_dir)
-                    .hint_text("Em branco, usa oci.dll do PATH"),
+                    .hint_text("Detectar automaticamente"),
                 Some((Icon::FolderOpen, "Selecionar pasta com oci.dll")),
             );
             if dir.changed() {
@@ -330,7 +326,7 @@ impl ConnectionForm {
             }
             ui.colored_label(
                 palette(ui).muted,
-                "Instale o Instant Client Basic para Windows x64, de preferência 11.2. Use somente uma pasta local confiável.",
+                "Deixe em branco para usar um cliente Oracle de 64 bits instalado. Se precisar escolher outro, selecione a pasta da instalação.",
             );
             ui.horizontal_wrapped(|ui| {
                 let mut tcp = self.profile.tls == TlsMode::Disable;
@@ -994,9 +990,9 @@ mod tests {
         };
         for label in [
             "Driver Oracle",
-            "Legado · 10g e 11g",
+            "Legado (OCI)",
             "SID",
-            "Pasta do Oracle Instant Client (opcional)",
+            "Pasta do cliente Oracle (opcional)",
             "Conectar por TCP sem TCPS",
             "Testar",
             "Conectar",
