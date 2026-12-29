@@ -241,7 +241,8 @@ impl DataType {
             .selected_text(&label)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                ui.set_width(width.clamp(246., 340.));
+                // The combo box supplies the trigger width. Widen only compact grid cells.
+                ui.set_min_width(246.);
                 ui.spacing_mut().item_spacing.y = 3.;
                 let previous = ui.data(|d| d.get_temp::<String>(key));
                 let first = previous.is_none();
@@ -277,22 +278,25 @@ impl DataType {
                         } else {
                             format!("{}  ·  {}", label, aliases[0])
                         };
-                        let item = ui
-                            .add(
-                                egui::Button::selectable(*self == ty, text)
-                                    .truncate()
-                                    .min_size(egui::vec2(ui.available_width(), 22.)),
-                            )
-                            .on_hover_text(if aliases.is_empty() {
-                                label
-                            } else {
-                                format!("{}  ·  {}", label, aliases.join(", "))
-                            });
+                        let item = ui.add(
+                            egui::Button::selectable(*self == ty, &text)
+                                .truncate()
+                                .min_size(egui::vec2(ui.available_width(), 22.)),
+                        );
                         if item.clicked() || (enter && i == 0) {
                             *self = ty;
                             chosen = true;
                             ui.close();
                             break;
+                        }
+                        if item.hovered()
+                            && (aliases.len() > 1 || label_overflows(ui, &item, &text, 0.))
+                        {
+                            item.on_hover_text(if aliases.is_empty() {
+                                label
+                            } else {
+                                format!("{}  ·  {}", label, aliases.join(", "))
+                            });
                         }
                     }
                 });
@@ -301,13 +305,97 @@ impl DataType {
         if response.inner.is_none() || response.inner == Some(true) {
             ui.data_mut(|d| d.remove::<String>(key));
         }
-        response.response.on_hover_text(label).clicked() || response.inner == Some(true)
+        let button = response.response;
+        let opened = button.clicked();
+        if response.inner.is_none()
+            && button.hovered()
+            && label_overflows(
+                ui,
+                &button,
+                &label,
+                ui.spacing().icon_width + ui.spacing().item_spacing.x,
+            )
+        {
+            button.on_hover_text(label);
+        }
+        opened || response.inner == Some(true)
     }
+}
+
+fn label_overflows(ui: &Ui, response: &egui::Response, text: &str, reserved_width: f32) -> bool {
+    let width = ui
+        .painter()
+        .layout_no_wrap(
+            text.to_owned(),
+            egui::TextStyle::Button.resolve(ui.style()),
+            egui::Color32::PLACEHOLDER,
+        )
+        .size()
+        .x;
+    width + reserved_width + 2. * ui.spacing().button_padding.x > response.rect.width()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn type_options_use_the_popup_width() {
+        use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
+
+        for width in [160., 440.] {
+            let ctx = Context::default();
+            theme::install(&ctx);
+            let catalog = Catalog::default();
+            let mut selected = DataType::Builtin("text");
+            let mut render = |events| {
+                ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(650., 550.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        selected.picker(ui, &catalog, width, true);
+                    },
+                )
+            };
+
+            let output = render(vec![]);
+            let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "text" => {
+                    Some(text.galley.rect.translate(text.pos.to_vec2()))
+                }
+                _ => None,
+            });
+            output.drop_without_applying_deltas();
+            let label = label.expect("type picker trigger");
+            let pos = label.center();
+            let mut click = vec![Event::PointerMoved(pos)];
+            click.extend([true, false].map(|pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }));
+            render(click).drop_without_applying_deltas();
+
+            let output = render(vec![]);
+            let option_clip = output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == "text  ·  texto" => {
+                    Some(shape.clip_rect)
+                }
+                _ => None,
+            });
+            output.drop_without_applying_deltas();
+
+            let right = option_clip.expect("first visible type").right();
+            assert!(
+                right > label.left() + width.max(246.) - 30.,
+                "type list stops at {right} for a trigger of width {width} with its label at {label:?}"
+            );
+        }
+    }
 
     #[test]
     #[ignore = "Requires a disposable loopback PostgreSQL instance"]

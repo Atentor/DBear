@@ -1,3 +1,4 @@
+use super::window::{field, section};
 use super::{ident, literal, qualified};
 use database::{Catalog, TableOptions};
 use egui::{ComboBox, TextEdit, Ui};
@@ -17,47 +18,51 @@ impl Properties {
     pub fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let d = &mut self.draft;
         let p = ui::palette(ui);
-        ui.columns(2, |cols| {
-            for (ui, (label, section, value)) in cols.iter_mut().zip([
-                ("Proprietário", "Papéis", &mut d.owner),
-                ("Tablespace", "Espaços de tabelas", &mut d.tablespace),
-            ]) {
-                ui.label(label);
+        section(ui, "Propriedade e armazenamento");
+        for (label, catalog_section, empty, value, initial, warning) in [
+            (
+                "Proprietário",
+                "Papéis",
+                "Selecionar papel",
+                &mut d.owner,
+                &self.initial.owner,
+                "Ao transferir a propriedade você pode perder privilégios sobre esta tabela.",
+            ),
+            (
+                "Tablespace",
+                "Espaços de tabelas",
+                "Padrão do banco",
+                &mut d.tablespace,
+                &self.initial.tablespace,
+                "Mover a tabela pode bloquear o acesso até concluir a cópia.",
+            ),
+        ] {
+            field(ui, label, |ui| {
                 ComboBox::from_id_salt(label)
                     .width(ui.available_width())
                     .truncate()
                     .selected_text(if value.is_empty() {
-                        "Padrão do banco"
+                        empty
                     } else {
                         value.as_str()
                     })
                     .show_ui(ui, |ui| {
-                        for item in catalog.sections.get(section).into_iter().flatten() {
-                            if section == "Espaços de tabelas" && item == "pg_global" {
+                        for item in catalog.sections.get(catalog_section).into_iter().flatten() {
+                            if catalog_section == "Espaços de tabelas" && item == "pg_global" {
                                 continue;
                             }
                             ui.selectable_value(value, item.clone(), item);
                         }
                     });
-            }
-        });
-        if d.tablespace != self.initial.tablespace {
-            ui.colored_label(
-                p.warning,
-                "Mover a tabela pode bloquear o acesso até concluir a cópia.",
-            );
-        }
-        ui.label("Comentário");
-        ui.add(
-            TextEdit::multiline(&mut d.comment)
-                .desired_rows(3)
-                .desired_width(f32::INFINITY),
-        );
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut d.row_security, "Segurança em nível de linha (RLS)");
-            ui.add_enabled_ui(d.row_security, |ui| {
-                ui.checkbox(&mut d.force_security, "Aplicar também ao proprietário")
             });
+            if *value != *initial {
+                ui.colored_label(p.warning, warning);
+            }
+        }
+        section(ui, "Segurança em nível de linha (RLS)");
+        ui.checkbox(&mut d.row_security, "Ativar políticas de acesso");
+        ui.add_enabled_ui(d.row_security, |ui| {
+            ui.checkbox(&mut d.force_security, "Aplicar também ao proprietário")
         });
         if d.row_security != self.initial.row_security
             || d.force_security != self.initial.force_security
@@ -71,12 +76,13 @@ impl Properties {
                 },
             );
         }
-        if d.owner != self.initial.owner {
-            ui.colored_label(
-                p.warning,
-                "Ao transferir a propriedade você pode perder privilégios sobre esta tabela.",
-            );
-        }
+        section(ui, "Comentário");
+        ui.add(
+            TextEdit::multiline(&mut d.comment)
+                .desired_rows(3)
+                .desired_width(f32::INFINITY)
+                .hint_text("Sem comentário"),
+        );
     }
     pub fn sql(&self, schema: &str, name: &str, new_name: &str) -> Result<String, String> {
         let table = qualified(schema, name)?;

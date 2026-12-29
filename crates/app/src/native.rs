@@ -18,6 +18,11 @@ use winit::{
 };
 
 const TREE_REST: Duration = Duration::from_millis(100);
+// Show the destination after a short pause, or while aiming slowly at
+// a control. Fast sweeps need no intermediate paints.
+const HOVER_REST: Duration = Duration::from_millis(24);
+const HOVER_DWELL: Duration = Duration::from_millis(40);
+const HOVER_RADIUS: f32 = 6.;
 
 pub fn run(
     events: &mut EventLoop<UserEvent>,
@@ -96,6 +101,7 @@ fn try_run(
 struct Pointer {
     pending: Option<WindowEvent>,
     settle: Option<Instant>,
+    dwell: Option<(egui::Pos2, Instant)>,
 }
 
 impl Pointer {
@@ -120,11 +126,27 @@ impl Pointer {
                         self.settle = Some(now + TREE_REST);
                         return;
                     }
-                    Some(PassiveArea::Text(area)) if area.contains(pos) => {
-                        // The OS draws the I-beam. Until a click or modifier
-                        // there is nothing to paint, even after motion stops.
+                    Some(PassiveArea::Text(area) | PassiveArea::Hover(area))
+                        if area.contains(pos) =>
+                    {
+                        // The OS draws the cursor. Until a click or modifier
+                        // the same control has nothing new to paint.
                         self.pending = Some(event);
                         self.settle = None;
+                        return;
+                    }
+                    Some(PassiveArea::Hover(_) | PassiveArea::Moving) => {
+                        if hover.area.replace(Some(PassiveArea::Moving))
+                            != Some(PassiveArea::Moving)
+                        {
+                            send(event.clone());
+                        }
+                        let dwell = self.dwell.get_or_insert((pos, now + HOVER_DWELL));
+                        if dwell.0.distance_sq(pos) > HOVER_RADIUS * HOVER_RADIUS {
+                            *dwell = (pos, now + HOVER_DWELL);
+                        }
+                        self.settle = Some(dwell.1.min(now + HOVER_REST));
+                        self.pending = Some(event);
                         return;
                     }
                     _ => self.cancel(hover),
@@ -144,12 +166,17 @@ impl Pointer {
     fn cancel(&mut self, hover: &PassivePointer) {
         self.pending = None;
         self.settle = None;
+        self.dwell = None;
         hover.area.set(None);
         hover.moving_in_tree.set(false);
     }
 
     fn flush(&mut self, hover: &PassivePointer, mut send: impl FnMut(WindowEvent)) {
         self.settle = None;
+        self.dwell = None;
+        if hover.area.get() == Some(PassiveArea::Moving) {
+            hover.area.set(None);
+        }
         hover.moving_in_tree.set(false);
         if let Some(event) = self.pending.take() {
             send(event);
@@ -303,6 +330,100 @@ mod tests {
         let hover = PassivePointer::default();
         hover.area.set(Some(PassiveArea::Tree(region())));
         hover
+    }
+
+    #[test]
+    fn motion_within_a_control_is_idle_and_a_sweep_only_paints_its_endpoints() {
+        let mut pointer = Pointer::default();
+        let hover = PassivePointer::default();
+        hover.area.set(Some(PassiveArea::Hover(region())));
+        let start = Instant::now();
+        let mut sent = vec![];
+        for i in 0..1000 {
+            pointer.handle(
+                start + Duration::from_millis(i),
+                &hover,
+                moved(100. + (i % 120) as f64, 180.),
+                |e| sent.push(e),
+            );
+        }
+        assert!(sent.is_empty());
+        assert!(pointer.settle.is_none());
+        for i in 0..1000 {
+            let now = start + Duration::from_millis(1000 + i * 8);
+            let event = moved(400. + (i * 9 % 400) as f64, 180.);
+            pointer.handle(now, &hover, event, |e| sent.push(e));
+            assert_eq!(pointer.settle, Some(now + HOVER_REST));
+        }
+        assert_eq!(sent, [moved(400., 180.)]);
+        assert_eq!(hover.area.get(), Some(PassiveArea::Moving));
+        pointer.flush(&hover, |e| sent.push(e));
+        assert_eq!(sent[1], moved(400. + (999 * 9 % 400) as f64, 180.));
+        assert!(hover.area.get().is_none());
+    }
+
+    #[test]
+    fn slow_aim_settles_without_stopping_and_click_does_not_wait_for_a_frame() {
+        let mut pointer = Pointer::default();
+        let hover = PassivePointer::default();
+        hover.area.set(Some(PassiveArea::Hover(region())));
+        let start = Instant::now();
+        let mut sent = vec![];
+        for i in 0..5 {
+            let now = start + Duration::from_millis(i * 8);
+            pointer.handle(now, &hover, moved(400. + i as f64, 180.), |e| sent.push(e));
+        }
+        assert_eq!(pointer.settle, Some(start + HOVER_DWELL));
+        let click = WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+        for event in [click.clone(), moved(500., 180.), moved(600., 180.)] {
+            pointer.handle(start + HOVER_DWELL, &hover, event, |e| sent.push(e));
+        }
+        assert_eq!(
+            sent,
+            [
+                moved(400., 180.),
+                moved(404., 180.),
+                click,
+                moved(500., 180.),
+                moved(600., 180.)
+            ]
+        );
+        assert!(pointer.settle.is_none());
+        assert!(pointer.dwell.is_none());
+    }
+
+    #[test]
+    fn leaving_cancels_a_sweep_and_ctrl_uses_the_latest_point() {
+        let mut pointer = Pointer::default();
+        let hover = PassivePointer::default();
+        let now = Instant::now();
+        let mut sent = vec![];
+        let left = WindowEvent::CursorLeft {
+            device_id: DeviceId::dummy(),
+        };
+        let ctrl = WindowEvent::ModifiersChanged(winit::keyboard::ModifiersState::CONTROL.into());
+        for interrupt in [left.clone(), ctrl.clone()] {
+            hover.area.set(Some(PassiveArea::Hover(region())));
+            for event in [moved(400., 100.), moved(450., 110.), interrupt] {
+                pointer.handle(now, &hover, event, |e| sent.push(e));
+            }
+            assert!(pointer.settle.is_none() && pointer.pending.is_none());
+            assert!(hover.area.get().is_none());
+        }
+        assert_eq!(
+            sent,
+            [
+                moved(400., 100.),
+                left,
+                moved(400., 100.),
+                moved(450., 110.),
+                ctrl
+            ]
+        );
     }
 
     #[test]

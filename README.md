@@ -86,12 +86,6 @@ O DBear bloqueia a troca de modo durante uma operação ou enquanto houver uma t
 
 No PostgreSQL, o modo manual abre a transação no primeiro comando do editor, inclusive `SELECT`, ou ao aplicar uma alteração na grade ou no designer. Para comandos como `VACUUM` e `CREATE DATABASE`, finalize a transação e ligue o autocommit. O DBear respeita os comandos explícitos de controle em scripts. Se houver mais alterações **no mesmo script** depois de `COMMIT` ou `ROLLBACK`, use outro `BEGIN` para mantê-las pendentes.
 
-## Comandos da IDE
-
-Em **Consulta → Comando da IDE…**, confira a conexão, digite `edit tbvideos` e pressione **Enter**. O DBear abre a seção **Dados** da tabela, onde você pode editar e salvar os registros com as permissões da conexão. Use `edit esquema.tbvideos` para indicar o esquema ou aspas duplas para preservar maiúsculas, minúsculas e espaços no nome.
-
-Sem esquema explícito, o DBear procura primeiro no esquema padrão do catálogo (`public` no PostgreSQL e o esquema atual no Oracle). Se houver várias correspondências candidatas, escolha o objeto na lista. Para testar uma função ou procedure, use `test esquema.rotina` ou **Consulta → Testar com depuração…**. [Guia de depuração](docs/depuracao.md#testar-com-depuração)
-
 ## Conectar ao Oracle
 
 1. Em **Nova conexão**, selecione **Oracle** ao lado de **Conexão**. Para servidores modernos, mantenha o driver **Nativo**. Para Oracle 10g e 11g, siga o [guia de instalação do Instant Client](docs/oracle-legado.md). Preencha o host e a porta do listener e escolha **Service Name** ou **SID**. Para um Oracle Free local, um exemplo de serviço é `FREEPDB1`. Informe apenas o nome do serviço ou o SID da instância, sem URL ou descritor TNS.

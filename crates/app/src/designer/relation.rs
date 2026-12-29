@@ -1,5 +1,8 @@
 //! Table-scoped object editors. Column order is always the order shown in the form.
-use super::{expression, ident, literal, qualified};
+use super::{
+    expression, ident, literal, qualified,
+    window::{field, section},
+};
 use database::{Catalog, DbObject, ObjectKind};
 use egui::{ComboBox, TextEdit, Ui};
 use theme::Icon;
@@ -17,6 +20,7 @@ const EVENTS: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"];
 fn choice(ui: &mut Ui, id: &str, width: f32, value: &mut &'static str, items: &[&'static str]) {
     ComboBox::from_id_salt(id)
         .width(width)
+        .truncate()
         .selected_text(*value)
         .show_ui(ui, |ui| {
             for &item in items {
@@ -135,17 +139,18 @@ impl Reference {
         if self.schema.is_empty() {
             self.schema = schema.into();
         }
-        ui::section(ui, "Tabela referenciada");
-        let mut changed = false;
-        ui.columns(2, |cols| {
-            let w = cols[0].available_width();
-            if pick(
-                &mut cols[0],
-                "Esquema",
-                w,
-                &mut self.schema,
-                catalog.schemas.iter().map(|s| s.name.as_str()),
-            ) {
+        section(ui, "Tabela referenciada");
+        let changed = ui.columns(2, |cols| {
+            if field(&mut cols[0], "Esquema", |ui| {
+                let width = ui.available_width();
+                pick(
+                    ui,
+                    "Selecionar esquema",
+                    width,
+                    &mut self.schema,
+                    catalog.schemas.iter().map(|s| s.name.as_str()),
+                )
+            }) {
                 self.table.clear();
                 for pair in fields.iter_mut() {
                     pair.foreign.clear();
@@ -158,7 +163,10 @@ impl Reference {
                 .flat_map(|s| s.objects.iter())
                 .filter(|o| o.kind == ObjectKind::Table)
                 .map(|o| o.name.as_str());
-            changed = pick(&mut cols[1], "Escolher tabela", w, &mut self.table, tables);
+            field(&mut cols[1], "Tabela", |ui| {
+                let width = ui.available_width();
+                pick(ui, "Selecionar tabela", width, &mut self.table, tables)
+            })
         });
         let Some(target) = self.target(catalog) else {
             return;
@@ -197,10 +205,6 @@ impl Reference {
                 });
             }
         }
-        hint(
-            ui,
-            "Associe as colunas locais a uma chave primária ou única da tabela de destino.",
-        );
     }
 }
 
@@ -225,10 +229,8 @@ impl Condition {
 
     fn show(&mut self, ui: &mut Ui, columns: &[String], label: &str) {
         ui.push_id(label, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong(label);
-                ui.checkbox(&mut self.custom, "Expressão SQL");
-            });
+            section(ui, label);
+            ui.checkbox(&mut self.custom, "Escrever expressão SQL");
             if self.custom {
                 ui.add(
                     TextEdit::singleline(&mut self.sql)
@@ -237,40 +239,47 @@ impl Condition {
                 );
                 return;
             }
-            ui.horizontal_wrapped(|ui| {
-                let width = (ui.available_width() * 0.32).max(115.);
-                pick(
-                    ui,
-                    "Coluna",
-                    width,
-                    &mut self.column,
-                    columns.iter().map(String::as_str),
-                );
-                choice(
-                    ui,
-                    "op",
-                    142.,
-                    &mut self.op,
-                    &[
-                        "=",
-                        "<>",
-                        ">",
-                        ">=",
-                        "<",
-                        "<=",
-                        "IS NULL",
-                        "IS NOT NULL",
-                        "= CURRENT_USER",
-                    ],
-                );
-                if !matches!(self.op, "IS NULL" | "IS NOT NULL" | "= CURRENT_USER") {
+            ui.columns(2, |cols| {
+                field(&mut cols[0], "Coluna", |ui| {
+                    let width = ui.available_width();
+                    pick(
+                        ui,
+                        "Selecionar coluna",
+                        width,
+                        &mut self.column,
+                        columns.iter().map(String::as_str),
+                    );
+                });
+                field(&mut cols[1], "Operador", |ui| {
+                    let width = ui.available_width();
+                    choice(
+                        ui,
+                        "op",
+                        width,
+                        &mut self.op,
+                        &[
+                            "=",
+                            "<>",
+                            ">",
+                            ">=",
+                            "<",
+                            "<=",
+                            "IS NULL",
+                            "IS NOT NULL",
+                            "= CURRENT_USER",
+                        ],
+                    );
+                });
+            });
+            if !matches!(self.op, "IS NULL" | "IS NOT NULL" | "= CURRENT_USER") {
+                field(ui, "Valor", |ui| {
                     ui.add(
                         TextEdit::singleline(&mut self.value)
-                            .desired_width(width)
+                            .desired_width(f32::INFINITY)
                             .hint_text("Valor sem aspas"),
                     );
-                }
-            });
+                });
+            }
         });
     }
 
@@ -436,6 +445,7 @@ impl RelationForm {
             "TRIGGER" => return self.trigger.show(ui, catalog, schema, relation, columns),
             "POLICY" => return self.policy_ui(ui, catalog, columns),
             "RULE" => {
+                section(ui, "Evento e ação");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Evento");
                     choice(
@@ -445,15 +455,19 @@ impl RelationForm {
                         &mut self.event,
                         &["INSERT", "UPDATE", "DELETE"],
                     );
+                });
+                ui.horizontal_wrapped(|ui| {
                     ui.selectable_value(&mut self.notify, true, "Notificar canal");
                     ui.selectable_value(&mut self.notify, false, "Ignorar operação");
                 });
                 if self.notify {
-                    ui.add(
-                        TextEdit::singleline(&mut self.channel)
-                            .desired_width(f32::INFINITY)
-                            .hint_text("Nome do canal de notificação"),
-                    );
+                    field(ui, "Canal de notificação", |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.channel)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Nome do canal"),
+                        );
+                    });
                 } else {
                     ui.colored_label(
                         ui::palette(ui).warning,
@@ -463,6 +477,7 @@ impl RelationForm {
                 return;
             }
             "CONSTRAINT" => {
+                section(ui, "Tipo de constraint");
                 ui.horizontal_wrapped(|ui| {
                     for (k, title) in [
                         ("PRIMARY KEY", "Chave primária"),
@@ -476,6 +491,9 @@ impl RelationForm {
                         .on_disabled_hover_text(self.pk_block.unwrap_or_default());
                     }
                 });
+                if let Some(reason) = self.pk_block {
+                    hint(ui, reason);
+                }
                 if self.constraint == "CHECK" {
                     self.condition.show(ui, columns, "Condição de verificação");
                     return;
@@ -485,6 +503,7 @@ impl RelationForm {
                 .reference
                 .show(ui, catalog, schema, &mut self.fields, columns),
             "INDEX" => {
+                section(ui, "Tipo de índice");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Método");
                     choice(
@@ -497,7 +516,7 @@ impl RelationForm {
                     if self.method == "btree" {
                         ui.checkbox(&mut self.unique, "Único");
                     }
-                    ui.checkbox(&mut self.partial, "Parcial");
+                    ui.checkbox(&mut self.partial, "Índice parcial");
                 });
             }
             _ => return,
@@ -510,11 +529,16 @@ impl RelationForm {
             return;
         }
         if kind == "FOREIGN KEY" {
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Ao atualizar");
-                choice(ui, "update", 129., &mut self.reference.update, ACTIONS);
-                ui.label("Ao excluir");
-                choice(ui, "delete", 129., &mut self.reference.delete, ACTIONS);
+            section(ui, "Ações na tabela referenciada");
+            ui.columns(2, |cols| {
+                field(&mut cols[0], "Ao atualizar", |ui| {
+                    let width = ui.available_width();
+                    choice(ui, "update", width, &mut self.reference.update, ACTIONS);
+                });
+                field(&mut cols[1], "Ao excluir", |ui| {
+                    let width = ui.available_width();
+                    choice(ui, "delete", width, &mut self.reference.delete, ACTIONS);
+                });
             });
             if self.reference.delete == "CASCADE" {
                 ui.colored_label(
@@ -523,74 +547,105 @@ impl RelationForm {
                 );
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.deferrable, "Permitir adiamento");
-            if self.deferrable {
-                ui.checkbox(&mut self.defer, "Adiar até o fim da transação");
-            }
-        });
+        section(ui, "Validação na transação");
+        ui.checkbox(&mut self.deferrable, "Permitir adiar a validação");
+        if self.deferrable {
+            ui.checkbox(&mut self.defer, "Validar no fim da transação por padrão");
+        }
     }
 
     fn fields_ui(&mut self, ui: &mut Ui, kind: &str, catalog: &Catalog, columns: &[String]) {
         let fk = kind == "FOREIGN KEY";
         let target = self.reference.target(catalog);
         let ordered = kind == "INDEX" && self.method == "btree";
-        let width = (ui.available_width() - 84. - if ordered { 74. } else { 0. }).max(160.);
         let mut remove = None;
         let mut up = None;
-        ui::section(
+        section(
             ui,
             if fk {
-                "Coluna local  →  Coluna referenciada"
+                "Mapeamento de colunas"
+            } else if kind == "INDEX" {
+                "Colunas do índice"
             } else {
                 "Colunas na ordem da chave"
             },
         );
+        if fk {
+            hint(
+                ui,
+                "Associe as colunas locais a uma chave primária ou única da tabela referenciada.",
+            );
+        }
         for (i, pair) in self.fields.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
                 ui.horizontal(|ui| {
-                    let w = if fk { (width - 30.) / 2. } else { width };
                     ui.label(format!("{}.", i + 1));
-                    pick(
-                        ui,
-                        "Coluna",
-                        w,
-                        &mut pair.local,
-                        columns.iter().map(String::as_str),
-                    );
+                    let gap = ui.spacing().item_spacing.x;
+                    let controls = 2. * (ui::ACTION_HEIGHT + gap);
+                    let w = if fk {
+                        (ui.available_width() - controls - 14. - 2. * gap) / 2.
+                    } else if ordered {
+                        ui.available_width() - controls - 56. - gap
+                    } else {
+                        ui.available_width() - controls
+                    }
+                    .max(44.);
+                    let size = egui::vec2(w, ui.spacing().interact_size.y);
+                    ui.allocate_ui(size, |ui| {
+                        pick(
+                            ui,
+                            if fk {
+                                "Coluna local"
+                            } else {
+                                "Selecionar coluna"
+                            },
+                            w,
+                            &mut pair.local,
+                            columns.iter().map(String::as_str),
+                        );
+                    });
                     if fk {
                         ui.label(theme::icon(Icon::ArrowRight, 14., ui::palette(ui).muted));
                         let selected = if pair.foreign.is_empty() {
-                            "Destino".into()
+                            "Coluna referenciada".into()
                         } else {
                             pair.foreign.clone()
                         };
-                        ComboBox::from_id_salt("destino")
-                            .width(w)
-                            .truncate()
-                            .selected_text(selected)
-                            .show_ui(ui, |ui| {
-                                if let Some(t) = target {
-                                    for col in &t.columns {
-                                        let pk = if col.primary_key { "PK · " } else { "" };
-                                        if ui
-                                            .selectable_label(
-                                                pair.foreign == col.name,
-                                                format!("{pk}{}  ·  {}", col.name, col.data_type),
-                                            )
-                                            .clicked()
-                                        {
-                                            pair.foreign.clone_from(&col.name);
+                        ui.allocate_ui(size, |ui| {
+                            ComboBox::from_id_salt("destino")
+                                .width(w)
+                                .truncate()
+                                .selected_text(selected)
+                                .show_ui(ui, |ui| {
+                                    if let Some(t) = target {
+                                        for col in &t.columns {
+                                            let pk = if col.primary_key { "PK · " } else { "" };
+                                            if ui
+                                                .selectable_label(
+                                                    pair.foreign == col.name,
+                                                    format!(
+                                                        "{pk}{}  ·  {}",
+                                                        col.name, col.data_type
+                                                    ),
+                                                )
+                                                .clicked()
+                                            {
+                                                pair.foreign.clone_from(&col.name);
+                                            }
                                         }
+                                    } else {
+                                        ui.label("Escolha a tabela de destino.");
                                     }
-                                } else {
-                                    ui.label("Escolha a tabela de destino.");
-                                }
-                            });
+                                });
+                        });
                     }
                     if ordered
                         && ui
-                            .button(if pair.descending { "DESC" } else { "ASC" })
+                            .add_sized(
+                                [56., ui.spacing().interact_size.y],
+                                egui::Button::new(if pair.descending { "DESC" } else { "ASC" }),
+                            )
+                            .on_hover_text("Alternar ordem crescente e decrescente")
                             .clicked()
                     {
                         pair.descending = !pair.descending;
@@ -631,33 +686,40 @@ impl RelationForm {
     }
 
     fn policy_ui(&mut self, ui: &mut Ui, catalog: &Catalog, columns: &[String]) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Comando");
-            choice(
-                ui,
-                "comando",
-                104.,
-                &mut self.event,
-                &["ALL", "SELECT", "INSERT", "UPDATE", "DELETE"],
-            );
-            ui.label("Papel");
-            ComboBox::from_id_salt("papel")
-                .width(175.)
-                .truncate()
-                .selected_text(self.role.as_deref().unwrap_or("PUBLIC (todos)").to_owned())
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.role, None, "PUBLIC (todos)");
-                    for role in catalog.sections.get("Papéis").into_iter().flatten() {
-                        if ui
-                            .selectable_label(self.role.as_ref() == Some(role), role.as_str())
-                            .clicked()
-                        {
-                            self.role = Some(role.clone());
+        section(ui, "Aplicação da política");
+        ui.columns(2, |cols| {
+            field(&mut cols[0], "Comando", |ui| {
+                let width = ui.available_width();
+                choice(
+                    ui,
+                    "comando",
+                    width,
+                    &mut self.event,
+                    &["ALL", "SELECT", "INSERT", "UPDATE", "DELETE"],
+                );
+            });
+            field(&mut cols[1], "Papel", |ui| {
+                ComboBox::from_id_salt("papel")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(self.role.as_deref().unwrap_or("PUBLIC (todos)").to_owned())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.role, None, "PUBLIC (todos)");
+                        for role in catalog.sections.get("Papéis").into_iter().flatten() {
+                            if ui
+                                .selectable_label(self.role.as_ref() == Some(role), role.as_str())
+                                .clicked()
+                            {
+                                self.role = Some(role.clone());
+                            }
                         }
-                    }
-                });
-            ui.checkbox(&mut self.restrictive, "Restritiva");
+                    });
+            });
         });
+        ui.checkbox(
+            &mut self.restrictive,
+            "Política restritiva (AS RESTRICTIVE)",
+        );
         self.condition.show(
             ui,
             columns,
@@ -902,10 +964,24 @@ impl Trigger {
         relation: &str,
         columns: &[String],
     ) {
+        section(ui, "Modo do trigger");
         ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.stamp, false, "Usar função existente");
             ui.selectable_value(&mut self.stamp, true, "Atualizar data e hora");
         });
+        section(ui, "Disparo");
+        if !self.stamp {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Momento");
+                ui.selectable_value(&mut self.before, true, "Antes");
+                ui.selectable_value(&mut self.before, false, "Depois");
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Frequência");
+                ui.selectable_value(&mut self.statement, false, "Por linha");
+                ui.selectable_value(&mut self.statement, true, "Por comando");
+            });
+        }
         ui.horizontal_wrapped(|ui| {
             ui.label("Eventos");
             for (i, label) in EVENTS.iter().enumerate() {
@@ -916,7 +992,7 @@ impl Trigger {
             }
         });
         if self.stamp {
-            ui::section(ui, "Coluna que receberá a data e hora atuais");
+            section(ui, "Coluna de data e hora");
             let table = catalog
                 .schemas
                 .iter()
@@ -948,15 +1024,7 @@ impl Trigger {
             );
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Momento");
-            ui.selectable_value(&mut self.before, true, "Antes");
-            ui.selectable_value(&mut self.before, false, "Depois");
-            ui.separator();
-            ui.selectable_value(&mut self.statement, false, "Por linha");
-            ui.selectable_value(&mut self.statement, true, "Por comando");
-        });
-        ui::section(ui, "Função de trigger");
+        section(ui, "Função do trigger");
         let selected = if self.function.is_empty() {
             "Escolher função".into()
         } else {

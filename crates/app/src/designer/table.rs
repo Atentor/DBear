@@ -1,6 +1,7 @@
 //! Formulários compartilhados pela tabela nova e pela coluna da tabela existente.
 use super::new_table::{count_text, create_button};
 use super::types::DataType;
+use super::window::{field, section};
 use super::{expression, ident, literal, qualified};
 use database::{Catalog, Column};
 use egui::{Align, ComboBox, DragValue, Layout, RichText, ScrollArea, TextEdit, Ui, vec2};
@@ -26,6 +27,14 @@ const INTERVALS: &[&str] = &[
 ];
 
 const VIRTUAL_KEY: &str = "Uma coluna virtual não aceita chave primária ou restrição de unicidade.";
+
+fn form_field(ui: &mut Ui, label: &str, compact: bool, control: impl FnOnce(&mut Ui)) {
+    if compact {
+        control(ui);
+    } else {
+        field(ui, label, control);
+    }
+}
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Value {
@@ -224,7 +233,7 @@ impl Field {
         }
     }
 
-    fn type_options(&mut self, ui: &mut Ui, catalog: &Catalog, editing: bool) {
+    fn type_options(&mut self, ui: &mut Ui, catalog: &Catalog, editing: bool, compact: bool) {
         match self.ty.builtin() {
             "char" | "varchar" | "bit" | "varbit" => {
                 let bit = matches!(self.ty.builtin(), "bit" | "varbit");
@@ -301,7 +310,12 @@ impl Field {
             }
             _ => {}
         }
-        if self.ty.supports_array(catalog) && ui.checkbox(&mut self.array, "Array").changed() {
+        let array = if compact {
+            "Array"
+        } else {
+            "Array (lista de valores)"
+        };
+        if self.ty.supports_array(catalog) && ui.checkbox(&mut self.array, array).changed() {
             self.reset_preset(editing);
         }
     }
@@ -328,7 +342,7 @@ impl Field {
         if !editing && !foreign {
             clicked |= ui
                 .add_enabled_ui(pk_block.is_none() || self.primary, |ui| {
-                    flag(ui, &mut self.primary, "PK")
+                    flag(ui, &mut self.primary, "Chave primária")
                 })
                 .inner
                 .on_disabled_hover_text(pk_block.unwrap_or_default())
@@ -338,7 +352,7 @@ impl Field {
         let locked = self.primary || self.default.identity() || self.ty.serial() || identity;
         let mut nn = locked || self.required;
         if ui
-            .add_enabled_ui(!locked, |ui| flag(ui, &mut nn, "NN"))
+            .add_enabled_ui(!locked, |ui| flag(ui, &mut nn, "Obrigatória (NOT NULL)"))
             .inner
             .on_hover_text("Obrigatória · NOT NULL")
             .changed()
@@ -347,9 +361,12 @@ impl Field {
             clicked = true;
         }
         if !editing && !foreign {
+            if !compact {
+                ui.end_row();
+            }
             clicked |= ui
                 .add_enabled_ui(!virtual_column || self.unique, |ui| {
-                    flag(ui, &mut self.unique, "UQ")
+                    flag(ui, &mut self.unique, "Valor único (UNIQUE)")
                 })
                 .inner
                 .on_disabled_hover_text(VIRTUAL_KEY)
@@ -365,6 +382,7 @@ impl Field {
         catalog: &Catalog,
         original: Option<&Column>,
         foreign: bool,
+        compact: bool,
     ) {
         let editing = original.is_some();
         let live = original.map(|c| &c.details);
@@ -408,91 +426,107 @@ impl Field {
             .map(|m| m.enum_labels.as_slice())
             .unwrap_or_default();
         let is_enum = !self.array && !enums.is_empty();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(if identity { "Geração" } else { "Padrão" });
-            ComboBox::from_id_salt("default")
-                .width(190.)
-                .selected_text(self.default.label(editing))
-                .show_ui(ui, |ui| {
-                    let mut option = |v: Value| {
-                        ui.selectable_value(&mut self.default, v, v.label(editing));
-                    };
-                    if editing {
-                        option(Value::Keep);
-                    }
-                    if identity {
-                        option(Value::Identity);
-                        option(Value::ByDefault);
-                        return;
-                    }
-                    option(Value::None);
-                    if self.array {
-                        option(Value::EmptyArray);
-                    } else {
-                        match ty.as_str() {
-                            "smallint" | "integer" | "bigint" if !editing && !foreign => {
-                                option(Value::Identity);
-                                option(Value::ByDefault);
-                            }
-                            "uuid" => {
-                                if catalog.server_version_num >= 130000 {
-                                    option(Value::Uuid);
-                                }
-                                if catalog.server_version_num >= 180000 {
-                                    option(Value::Uuid7);
-                                }
-                            }
-                            "boolean" => {
-                                option(Value::True);
-                                option(Value::False);
-                            }
-                            "date" => option(Value::Today),
-                            "timestamp" | "timestamptz" => option(Value::Now),
-                            "time" | "timetz" => option(Value::Time),
-                            "json" | "jsonb" => {
-                                option(Value::JsonObject);
-                                option(Value::JsonArray);
-                            }
-                            _ => {}
-                        }
-                    }
-                    option(Value::Literal);
-                    option(Value::Expression);
-                    if !editing && !foreign && catalog.server_version_num >= 120000 {
-                        option(Value::Stored);
-                        if catalog.server_version_num >= 180000
-                            && self.ty.is_native()
-                            && !self.primary
-                            && !self.unique
-                        {
-                            option(Value::Virtual);
-                        }
-                    }
-                });
-            if self.default == Value::Literal && is_enum {
-                ComboBox::from_id_salt("enum-value")
-                    .width(ui.available_width().max(160.))
+        let mut controls = |ui: &mut Ui| {
+            if compact {
+                ui.label("Padrão");
+            }
+            let label = if identity {
+                "Geração"
+            } else {
+                "Valor padrão"
+            };
+            form_field(ui, label, compact, |ui| {
+                ComboBox::from_id_salt("default")
+                    .width(if compact { 190. } else { ui.available_width() })
                     .truncate()
-                    .selected_text(if self.input.is_empty() && enums.contains(&self.input) {
-                        "Texto vazio"
-                    } else if self.input.is_empty() {
-                        "Escolher valor"
-                    } else {
-                        self.input.as_str()
-                    })
+                    .selected_text(self.default.label(editing))
                     .show_ui(ui, |ui| {
-                        for label in enums {
-                            ui.selectable_value(
-                                &mut self.input,
-                                label.clone(),
-                                if label.is_empty() {
-                                    "Texto vazio"
-                                } else {
-                                    label
-                                },
-                            );
+                        let mut option = |v: Value| {
+                            ui.selectable_value(&mut self.default, v, v.label(editing));
+                        };
+                        if editing {
+                            option(Value::Keep);
+                        }
+                        if identity {
+                            option(Value::Identity);
+                            option(Value::ByDefault);
+                            return;
+                        }
+                        option(Value::None);
+                        if self.array {
+                            option(Value::EmptyArray);
+                        } else {
+                            match ty.as_str() {
+                                "smallint" | "integer" | "bigint" if !editing && !foreign => {
+                                    option(Value::Identity);
+                                    option(Value::ByDefault);
+                                }
+                                "uuid" => {
+                                    if catalog.server_version_num >= 130000 {
+                                        option(Value::Uuid);
+                                    }
+                                    if catalog.server_version_num >= 180000 {
+                                        option(Value::Uuid7);
+                                    }
+                                }
+                                "boolean" => {
+                                    option(Value::True);
+                                    option(Value::False);
+                                }
+                                "date" => option(Value::Today),
+                                "timestamp" | "timestamptz" => option(Value::Now),
+                                "time" | "timetz" => option(Value::Time),
+                                "json" | "jsonb" => {
+                                    option(Value::JsonObject);
+                                    option(Value::JsonArray);
+                                }
+                                _ => {}
+                            }
+                        }
+                        option(Value::Literal);
+                        option(Value::Expression);
+                        if !editing && !foreign && catalog.server_version_num >= 120000 {
+                            option(Value::Stored);
+                            if catalog.server_version_num >= 180000
+                                && self.ty.is_native()
+                                && !self.primary
+                                && !self.unique
+                            {
+                                option(Value::Virtual);
+                            }
                         }
                     });
+            });
+            if self.default == Value::Literal && is_enum {
+                form_field(ui, "Valor", compact, |ui| {
+                    ComboBox::from_id_salt("enum-value")
+                        .width(if compact {
+                            ui.available_width().max(160.)
+                        } else {
+                            ui.available_width()
+                        })
+                        .truncate()
+                        .selected_text(if self.input.is_empty() && enums.contains(&self.input) {
+                            "Texto vazio"
+                        } else if self.input.is_empty() {
+                            "Escolher valor"
+                        } else {
+                            self.input.as_str()
+                        })
+                        .show_ui(ui, |ui| {
+                            for label in enums {
+                                ui.selectable_value(
+                                    &mut self.input,
+                                    label.clone(),
+                                    if label.is_empty() {
+                                        "Texto vazio"
+                                    } else {
+                                        label
+                                    },
+                                );
+                            }
+                        });
+                });
             } else if matches!(self.default, Value::Literal | Value::Expression)
                 || self.default.generated()
             {
@@ -513,13 +547,29 @@ impl Field {
                         _ => "Valor sem aspas",
                     }
                 };
-                ui.add(
-                    TextEdit::singleline(&mut self.input)
-                        .desired_width(ui.available_width().max(175.))
-                        .hint_text(hint),
-                );
+                let label = if self.default == Value::Literal {
+                    "Valor"
+                } else {
+                    "Expressão SQL"
+                };
+                form_field(ui, label, compact, |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.input)
+                            .desired_width(if compact {
+                                ui.available_width().max(175.)
+                            } else {
+                                f32::INFINITY
+                            })
+                            .hint_text(hint),
+                    );
+                });
             }
-        });
+        };
+        if compact {
+            ui.horizontal_wrapped(controls);
+        } else {
+            controls(ui);
+        }
         let p = palette(ui);
         if let Err(e) = self.check_enum(catalog).and_then(|()| self.default_sql()) {
             ui.colored_label(p.warning, e);
@@ -824,90 +874,100 @@ impl TableForm {
         name: &mut String,
         first: bool,
     ) {
-        let p = palette(ui);
         let spaces = catalog.sections.get("Espaços de tabelas");
-        let wide = ui.available_width() > 660.;
-        let mut tablespace = |ui: &mut Ui| {
-            if let Some(spaces) = spaces {
-                ui.colored_label(p.muted, "Tablespace");
-                ComboBox::from_id_salt("tablespace")
-                    .width(if wide { 180. } else { 105. })
-                    .truncate()
-                    .selected_text(if self.tablespace.is_empty() {
-                        "Padrão"
-                    } else {
-                        &self.tablespace
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.tablespace, String::new(), "Padrão");
-                        for space in spaces.iter().filter(|s| s.as_str() != "pg_global") {
-                            ui.selectable_value(&mut self.tablespace, space.clone(), space);
+        egui::Frame::new()
+            .fill(palette(ui).surface)
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing = vec2(12., 6.);
+                let wide = ui.available_width() >= 700.;
+                let mut tablespace = |ui: &mut Ui, spaces: &[String]| {
+                    field(ui, "Tablespace", |ui| {
+                        ComboBox::from_id_salt("tablespace")
+                            .width(ui.available_width())
+                            .truncate()
+                            .selected_text(if self.tablespace.is_empty() {
+                                "Padrão do banco"
+                            } else {
+                                &self.tablespace
+                            })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.tablespace,
+                                    String::new(),
+                                    "Padrão do banco",
+                                );
+                                for space in spaces.iter().filter(|s| s.as_str() != "pg_global") {
+                                    ui.selectable_value(&mut self.tablespace, space.clone(), space);
+                                }
+                            });
+                    });
+                };
+                let wide_spaces = spaces.filter(|_| wide);
+                ui.columns(2 + usize::from(wide_spaces.is_some()), |cols| {
+                    field(&mut cols[0], "Nome da tabela", |ui| {
+                        let input = ui.add(
+                            TextEdit::singleline(name)
+                                .id_salt("object-name")
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Ex. pedidos"),
+                        );
+                        if first {
+                            input.request_focus();
                         }
                     });
-            }
-        };
-        ScrollArea::horizontal()
-            .id_salt("new-table-header")
-            .auto_shrink([false, true])
-            .show(ui, |ui| {
-                ui.set_min_width(392.);
-                bar(ui, 34., 10., p.surface, |ui| {
-                    ui.colored_label(p.muted, "Nome");
-                    let reserve = if wide && spaces.is_some() {
-                        511.
-                    } else if wide {
-                        248.
-                    } else {
-                        186.
-                    };
-                    let input = ui.add(
-                        TextEdit::singleline(name)
-                            .id_salt("object-name")
-                            .desired_width((ui.available_width() - reserve).min(500.))
-                            .hint_text("Ex. pedidos"),
-                    );
-                    if first {
-                        input.request_focus();
+                    field(&mut cols[1], "Esquema", |ui| {
+                        ComboBox::from_id_salt("schema")
+                            .width(ui.available_width())
+                            .truncate()
+                            .selected_text(schema.as_str())
+                            .show_ui(ui, |ui| {
+                                for item in &catalog.schemas {
+                                    ui.selectable_value(schema, item.name.clone(), &item.name);
+                                }
+                            });
+                    });
+                    if let Some(spaces) = wide_spaces {
+                        tablespace(&mut cols[2], spaces);
                     }
-                    ui.colored_label(p.muted, "Esquema");
-                    ComboBox::from_id_salt("schema")
-                        .width(if wide { 178. } else { 115. })
-                        .truncate()
-                        .selected_text(schema.as_str())
-                        .show_ui(ui, |ui| {
-                            for item in &catalog.schemas {
-                                ui.selectable_value(schema, item.name.clone(), &item.name);
-                            }
+                });
+
+                let mut comment = |ui: &mut Ui| {
+                    field(ui, "Comentário (opcional)", |ui| {
+                        ui.add(
+                            TextEdit::singleline(&mut self.table_comment)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Descreva o conteúdo da tabela"),
+                        );
+                    });
+                };
+                let mut security = |ui: &mut Ui| {
+                    ui.checkbox(&mut self.row_security, "Segurança por linha (RLS)")
+                        .on_hover_text("Configure os acessos na seção Políticas.");
+                };
+                if wide {
+                    ui.horizontal_top(|ui| {
+                        let comment_width = (ui.available_width() * 0.67).min(650.);
+                        ui.vertical(|ui| {
+                            ui.set_width(comment_width);
+                            comment(ui);
                         });
-                    if wide {
-                        tablespace(ui);
+                        ui.vertical(|ui| {
+                            ui.add_space(19.);
+                            security(ui);
+                        });
+                    });
+                } else {
+                    if let Some(spaces) = spaces {
+                        ui.columns(2, |cols| {
+                            tablespace(&mut cols[0], spaces);
+                            comment(&mut cols[1]);
+                        });
+                    } else {
+                        comment(ui);
                     }
-                });
-                bar(ui, 32., 10., p.surface, |ui| {
-                    if !wide {
-                        tablespace(ui);
-                    }
-                    if wide {
-                        ui.colored_label(p.muted, "Comentário");
-                    }
-                    let reserve = if wide { 236. } else { 68. };
-                    ui.add(
-                        TextEdit::singleline(&mut self.table_comment)
-                            .desired_width((ui.available_width() - reserve).min(680.))
-                            .hint_text(if wide { "Opcional" } else { "Comentário" }),
-                    );
-                    ui.checkbox(
-                        &mut self.row_security,
-                        if wide {
-                            "Segurança por linha (RLS)"
-                        } else {
-                            "RLS"
-                        },
-                    )
-                    .on_hover_text(
-                        "Ativa a segurança por linha. Configure os acessos em Políticas.",
-                    );
-                });
+                    security(ui);
+                }
             });
     }
 
@@ -1070,7 +1130,7 @@ impl TableForm {
         egui::Frame::NONE.inner_margin(9).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(5., 5.);
             ui.set_max_width(ui.available_width().min(830.));
-            self.show(ui, catalog);
+            self.table_column_options(ui, catalog);
         });
         let index = changed?;
         let name = &self.fields[index].name;
@@ -1081,80 +1141,100 @@ impl TableForm {
         Some((field.rename_from.take()?, field.name.clone()))
     }
 
-    pub(super) fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
+    fn table_column_options(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let p = palette(ui);
         let field = &mut self.fields[self.active];
-        let editing = self.original.is_some();
-        let identity = self
-            .original
-            .as_ref()
-            .is_some_and(|o| !o.details.identity.is_empty());
         ui.push_id(("options", self.active), |ui| {
             ui.horizontal_wrapped(|ui| {
-                if self.table {
-                    ui.label(theme::icon(Icon::Settings2, 14., p.accent));
-                    ui.label(RichText::new(format!("Coluna {}", self.active + 1)).font(bold(13.)));
-                } else {
-                    if let Some(col) = &self.original {
-                        ui.label(format!("Tipo atual  ·  {}", col.data_type));
-                        if ui.checkbox(&mut self.change_type, "Alterar tipo").changed() && !self.change_type {
-                            *field = Field {
-                                required: field.required,
-                                comment: std::mem::take(&mut field.comment),
-                                ..Field::existing(col)
-                            };
-                            self.using.clear();
-                        }
-                    }
-                    if !editing || self.change_type {
-                        field.type_picker(ui, catalog, 184., editing, self.foreign);
-                    }
-                    field.constraints(ui, editing, false, self.pk_block, self.foreign, identity);
-                }
-                if !editing || self.change_type {
-                    field.type_options(ui, catalog, editing);
-                }
+                ui.label(theme::icon(Icon::Settings2, 14., p.accent));
+                ui.label(RichText::new(format!("Coluna {}", self.active + 1)).font(bold(13.)));
+                field.type_options(ui, catalog, false, true);
             });
-            if self.change_type && self.original.as_ref().is_some_and(|c| c.details.generated.is_empty()) {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("USING");
-                    ui.add(TextEdit::singleline(&mut self.using)
-                        .desired_width(ui.available_width().max(160.))
-                        .hint_text("Conversão opcional, ex. codigo::integer"));
+            field.default_picker(ui, catalog, None, false, true);
+            ui.add(
+                TextEdit::singleline(&mut field.comment)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Comentário da coluna (opcional)"),
+            );
+        });
+    }
+
+    pub(super) fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
+        let p = palette(ui);
+        let column = &mut self.fields[self.active];
+        let original = self.original.as_ref();
+        let editing = original.is_some();
+        let identity = original.is_some_and(|o| !o.details.identity.is_empty());
+
+        ui.push_id(("options", self.active), |ui| {
+            section(ui, "Tipo de dados");
+            if let Some(col) = original {
+                ui.weak(format!("Tipo atual · {}", col.data_type));
+                if ui.checkbox(&mut self.change_type, "Alterar tipo").changed() && !self.change_type {
+                    *column = Field {
+                        required: column.required,
+                        comment: std::mem::take(&mut column.comment),
+                        ..Field::existing(col)
+                    };
+                    self.using.clear();
+                }
+            }
+            if !editing || self.change_type {
+                column.type_picker(ui, catalog, ui.available_width(), editing, self.foreign);
+                ui.horizontal_wrapped(|ui| column.type_options(ui, catalog, editing, false));
+            }
+
+            if self.change_type && original.is_some_and(|col| col.details.generated.is_empty()) {
+                field(ui, "Expressão de conversão (opcional)", |ui| {
+                    ui.add(
+                        TextEdit::singleline(&mut self.using)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Ex. codigo::integer"),
+                    );
                 });
             }
-            if let Some(msg) = self.pk_block && !editing && !self.table && !self.foreign {
-                ui.colored_label(p.muted, msg);
+
+            section(ui, "Restrições");
+            ui.horizontal_wrapped(|ui| {
+                column.constraints(ui, editing, false, self.pk_block, self.foreign, identity);
+            });
+            if let Some(msg) = self.pk_block && !editing && !self.foreign {
+                ui.weak(msg);
             }
-            field.default_picker(ui, catalog, self.original.as_ref(), self.foreign);
-            if !self.table && !editing && !self.foreign {
-                if field.default == Value::None && !field.ty.serial() && (field.required || field.primary) {
+
+            section(ui, "Preenchimento");
+            column.default_picker(ui, catalog, original, self.foreign, false);
+            if !editing && !self.foreign {
+                if column.default == Value::None && !column.ty.serial() && (column.required || column.primary) {
                     ui.colored_label(p.warning,
                         "Se já houver linhas, defina um padrão ou preencha a coluna antes de exigir um valor.");
                 }
-                if (field.primary || field.unique) && matches!(field.default,
+                if (column.primary || column.unique) && matches!(column.default,
                     Value::Literal | Value::True | Value::False | Value::Today | Value::Now |
                     Value::Time | Value::EmptyArray | Value::JsonObject | Value::JsonArray) {
                     ui.colored_label(p.warning, "O mesmo padrão para várias linhas pode violar a unicidade.");
                 }
             }
-            ui.horizontal_wrapped(|ui| {
-                if editing {
-                    ui.checkbox(&mut self.change_comment, "Alterar comentário");
-                }
-                if !editing || self.change_comment {
-                    let hint = if editing {
-                        "Em branco remove o comentário"
-                    } else {
-                        "Comentário da coluna (opcional)"
-                    };
-                    ui.add(
-                        TextEdit::singleline(&mut field.comment)
-                            .desired_width(ui.available_width().max(160.))
-                            .hint_text(hint),
-                    );
-                }
-            });
+
+            section(ui, if editing { "Comentário" } else { "Comentário (opcional)" });
+            if editing {
+                ui.checkbox(&mut self.change_comment, "Alterar comentário");
+            }
+            if !editing || self.change_comment {
+                let hint = if editing {
+                    "Em branco remove o comentário"
+                } else {
+                    "Descreva o que esta coluna armazena"
+                };
+                ui.add(
+                    TextEdit::multiline(&mut column.comment)
+                        .desired_width(f32::INFINITY)
+                        .desired_rows(2)
+                        .hint_text(hint),
+                );
+            } else if let Some(col) = original && !col.details.comment.is_empty() {
+                ui.weak(&col.details.comment);
+            }
         });
     }
 

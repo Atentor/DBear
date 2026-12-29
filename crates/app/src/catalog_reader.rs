@@ -248,7 +248,6 @@ impl Connection {
         sidebar: bool,
         tabs: &mut [Tab],
         active_index: Option<usize>,
-        can_dispatch_action: bool,
     ) -> Result<Option<Action>, String> {
         let Some(live) = self.live.as_mut() else {
             return Ok(None);
@@ -327,11 +326,6 @@ impl Connection {
                 && t.object.as_ref().is_some_and(|o| o.needs_metadata())
         });
         let catalog = &live.catalog;
-        let pending_scope = live
-            .reader
-            .action
-            .as_ref()
-            .and_then(|action| action_scope(action, catalog));
         let scope = if std::mem::take(&mut live.reader.refresh_requested)
             || !catalog.loaded(&CatalogScope::Roots)
                 && (visible
@@ -340,13 +334,12 @@ impl Connection {
                     || restored.is_some())
         {
             Some(CatalogScope::Roots)
-        } else if let Some(scope) = pending_scope
-            .as_ref()
-            .filter(|scope| !catalog.loaded(scope))
-        {
-            Some(scope.clone())
-        } else if can_dispatch_action && pending_scope.is_some() {
-            return Ok(live.reader.action.take());
+        } else if let Some(action) = &live.reader.action {
+            let scope = action_scope(action, catalog).unwrap();
+            if catalog.loaded(&scope) {
+                return Ok(live.reader.action.take());
+            }
+            Some(scope)
         } else if let Some(tab) = restored {
             let scope = tab.object.as_ref().unwrap().spec.scope(catalog);
             if !catalog.loaded(&scope) {
@@ -423,13 +416,7 @@ impl App {
             {
                 live.reader.editor = Some(CatalogScope::Names);
             }
-            match conn.advance_metadata(
-                &self.ctx,
-                self.sidebar,
-                &mut self.tabs,
-                active_index,
-                self.dialog.is_none(),
-            ) {
+            match conn.advance_metadata(&self.ctx, self.sidebar, &mut self.tabs, active_index) {
                 Ok(Some(action)) => actions.push((conn.id, action)),
                 Ok(None) => {}
                 Err(e) => {

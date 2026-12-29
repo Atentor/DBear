@@ -1,10 +1,12 @@
 use super::*;
+use crate::designer::window::{field, section};
 
 pub(super) fn choice(ui: &mut Ui, id: &str, current: &mut &'static str, options: &[&'static str]) {
     let label = |value: &'static str| if value.is_empty() { "Nenhuma" } else { value };
     ComboBox::from_id_salt(id)
         .selected_text(label(current))
-        .width(154.)
+        .width(ui.available_width().min(154.))
+        .truncate()
         .show_ui(ui, |ui| {
             for &v in options {
                 ui.selectable_value(current, v, label(v));
@@ -24,7 +26,7 @@ pub(super) fn picker<'a>(
         } else {
             current.as_str()
         })
-        .width(180.)
+        .width(ui.available_width())
         .truncate()
         .show_ui(ui, |ui| {
             for v in options {
@@ -46,8 +48,8 @@ fn column_list(ui: &mut Ui, object: Option<&DbObject>, selected: &mut Vec<String
             let label =
                 pos.map_or_else(|| col.name.clone(), |i| format!("{} · {}", i + 1, col.name));
             if ui
-                .selectable_label(pos.is_some(), label)
-                .on_hover_text(&col.data_type)
+                .add(egui::Button::selectable(pos.is_some(), label).truncate())
+                .on_hover_text(format!("{} · {}", col.name, col.data_type))
                 .clicked()
             {
                 if let Some(i) = pos {
@@ -63,51 +65,75 @@ fn column_list(ui: &mut Ui, object: Option<&DbObject>, selected: &mut Vec<String
 impl OracleForm {
     fn target(&mut self, ui: &mut Ui, catalog: &Catalog, synonym: bool) {
         let before = (self.other_schema.clone(), self.other_table.clone());
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Destino");
-            picker(
-                ui,
-                "Esquema",
-                &mut self.other_schema,
-                catalog.schemas.iter().map(|s| s.name.as_str()),
-            );
+        section(
+            ui,
+            if synonym {
+                "Objeto de destino"
+            } else {
+                "Tabela referenciada"
+            },
+        );
+        ui.columns(2, |cols| {
+            field(&mut cols[0], "Esquema", |ui| {
+                picker(
+                    ui,
+                    "Selecionar esquema",
+                    &mut self.other_schema,
+                    catalog.schemas.iter().map(|s| s.name.as_str()),
+                );
+            });
             if before.0 != self.other_schema {
                 self.other_table.clear();
             }
-            picker(
-                ui,
-                "Objeto",
-                &mut self.other_table,
-                objects(catalog, &self.other_schema)
-                    .iter()
-                    .filter(|o| {
+            field(
+                &mut cols[1],
+                if synonym { "Objeto" } else { "Tabela" },
+                |ui| {
+                    picker(
+                        ui,
                         if synonym {
-                            synonym_target(o)
+                            "Selecionar objeto"
                         } else {
-                            o.kind == ObjectKind::Table
-                        }
-                    })
-                    .map(|o| o.name.as_str()),
+                            "Selecionar tabela"
+                        },
+                        &mut self.other_table,
+                        objects(catalog, &self.other_schema)
+                            .iter()
+                            .filter(|o| {
+                                if synonym {
+                                    synonym_target(o)
+                                } else {
+                                    o.kind == ObjectKind::Table
+                                }
+                            })
+                            .map(|o| o.name.as_str()),
+                    );
+                },
             );
         });
         if !synonym {
             if before.0 != self.other_schema || before.1 != self.other_table {
                 self.other_columns.clear();
             }
+            ui.label("Colunas referenciadas, na ordem das colunas locais");
             column_list(
                 ui,
                 table(catalog, &self.other_schema, &self.other_table, false),
                 &mut self.other_columns,
             );
-            ui.horizontal(|ui| {
-                ui.label("Ao excluir");
-                choice(
-                    ui,
-                    "delete",
-                    &mut self.mode,
-                    &["NO ACTION", "CASCADE", "SET NULL"],
+            section(ui, "Ao excluir na tabela referenciada");
+            choice(
+                ui,
+                "delete",
+                &mut self.mode,
+                &["NO ACTION", "CASCADE", "SET NULL"],
+            );
+            if self.mode == "CASCADE" {
+                ui.colored_label(
+                    ui::palette(ui).warning,
+                    "Excluir um registro de destino também excluirá as linhas locais associadas.",
                 );
-            });
+            }
         }
     }
 
@@ -130,27 +156,34 @@ impl OracleForm {
             "EDIT TABLE" | "EDIT COLUMN" => self.edit_controls(ui, catalog, spec),
             "INDEX" | "CONSTRAINT" | "FOREIGN KEY" => {
                 if kind == "INDEX" {
+                    section(ui, "Tipo de índice");
                     ui.checkbox(&mut self.unique, "Índice único");
                 } else if kind == "CONSTRAINT" {
-                    ui.horizontal(|ui| {
-                        ui.label("Tipo");
-                        choice(
-                            ui,
-                            "constraint",
-                            &mut self.mode,
-                            &["UNIQUE", "PRIMARY KEY", "CHECK"],
-                        );
-                    });
+                    section(ui, "Tipo de constraint");
+                    choice(
+                        ui,
+                        "constraint",
+                        &mut self.mode,
+                        &["UNIQUE", "PRIMARY KEY", "CHECK"],
+                    );
                 }
                 if self.mode == "CHECK" {
-                    ui.label("Condição");
+                    section(ui, "Condição de verificação");
                     ui.add(
                         TextEdit::singleline(&mut self.source)
                             .desired_width(f32::INFINITY)
                             .hint_text("VALOR >= 0"),
                     );
                 } else {
-                    ui.label("Selecione as colunas na ordem desejada");
+                    section(
+                        ui,
+                        if kind == "FOREIGN KEY" {
+                            "Colunas locais"
+                        } else {
+                            "Colunas"
+                        },
+                    );
+                    ui.weak("Selecione as colunas na ordem desejada.");
                     column_list(
                         ui,
                         table(catalog, schema, relation, kind == "INDEX"),
@@ -158,48 +191,72 @@ impl OracleForm {
                     );
                 }
                 if kind == "FOREIGN KEY" {
-                    ui.separator();
                     self.target(ui, catalog, false);
                 }
             }
             "SEQUENCE" => {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("Início");
-                    ui.add(egui::DragValue::new(&mut self.start));
-                    ui.label("Incremento");
-                    ui.add(egui::DragValue::new(&mut self.increment));
-                    ui.label("Cache");
+                section(ui, "Geração de valores");
+                ui.columns(2, |cols| {
+                    field(&mut cols[0], "Valor inicial", |ui| {
+                        ui.add(egui::DragValue::new(&mut self.start));
+                    });
+                    field(&mut cols[1], "Incremento", |ui| {
+                        ui.add(egui::DragValue::new(&mut self.increment));
+                    });
+                });
+                field(ui, "Cache", |ui| {
                     ui.add(egui::DragValue::new(&mut self.cache))
                         .on_hover_text("Zero desativa o cache.");
-                    ui.checkbox(&mut self.cycle, "Cíclica");
                 });
+                ui.checkbox(
+                    &mut self.cycle,
+                    "Reiniciar a sequência ao atingir o limite (CYCLE)",
+                );
             }
             "SYNONYM" => self.target(ui, catalog, true),
             "FUNCTION" | "PROCEDURE" | "PACKAGE" | "PACKAGE BODY" | "TYPE" | "VIEW"
             | "MATERIALIZED VIEW" | "TRIGGER" => {
                 if kind == "TRIGGER" {
+                    section(ui, "Disparo");
                     ui.horizontal_wrapped(|ui| {
+                        ui.label("Momento");
                         choice(ui, "time", &mut self.trigger_time, &["BEFORE", "AFTER"]);
+                        ui.checkbox(&mut self.each_row, "Por linha");
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Eventos");
                         for (event, on) in ["INSERT", "UPDATE", "DELETE"]
                             .into_iter()
                             .zip(&mut self.trigger_events)
                         {
                             ui.checkbox(on, event);
                         }
-                        ui.checkbox(&mut self.each_row, "Por linha");
                     });
                 }
-                ui.label(match kind {
-                    "VIEW" | "MATERIALIZED VIEW" => "Consulta SELECT",
-                    "TRIGGER" => "Bloco PL/SQL",
-                    _ => "Definição após o nome do objeto, sem a barra de execução",
-                });
+                section(
+                    ui,
+                    match kind {
+                        "VIEW" | "MATERIALIZED VIEW" => "Consulta SELECT",
+                        "TRIGGER" => "Bloco PL/SQL",
+                        _ => "Definição PL/SQL",
+                    },
+                );
+                let hint = match kind {
+                    "VIEW" | "MATERIALIZED VIEW" => "SELECT * FROM MINHA_TABELA",
+                    "TRIGGER" => "BEGIN\n  NULL;\nEND;",
+                    _ => "Definição após o nome do objeto",
+                };
+                if !matches!(kind, "VIEW" | "MATERIALIZED VIEW" | "TRIGGER") {
+                    ui.weak(
+                        "Inclua o trecho após o nome do objeto e omita a barra de execução (/).",
+                    );
+                }
                 ui.add(
                     TextEdit::multiline(&mut self.source)
                         .code_editor()
                         .desired_rows(10)
                         .desired_width(f32::INFINITY)
-                        .hint_text("SELECT * FROM MINHA_TABELA"),
+                        .hint_text(hint),
                 );
             }
             _ => {
@@ -217,6 +274,7 @@ impl OracleForm {
                 | "TRIGGER"
                 | "SYNONYM"
         ) {
+            section(ui, "Substituição");
             ui.checkbox(
                 &mut self.replace,
                 "Substituir definição existente (OR REPLACE)",

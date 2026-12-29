@@ -1,8 +1,9 @@
 //! Editors for PostgreSQL objects outside the table designer.
 use super::types::DataType;
+use super::window::{field, section as form_section};
 use super::{ident, literal, qualified, view_query};
 use database::{Catalog, ObjectKind};
-use egui::{ComboBox, TextEdit, Ui};
+use egui::{Align, ComboBox, Frame, Layout, TextEdit, Ui};
 use std::collections::HashSet;
 use theme::Icon;
 
@@ -66,8 +67,12 @@ impl GeneralForm {
     ) {
         match &mut self.0 {
             Object::Database(db) => db.show(ui, catalog),
-            Object::Schema(owner) => owner_picker(ui, catalog, owner),
+            Object::Schema(owner) => {
+                form_section(ui, "Propriedade");
+                owner_picker(ui, catalog, owner);
+            }
             Object::Extension(dest) => {
+                form_section(ui, "Instalação");
                 picker(
                     ui,
                     "Esquema de destino",
@@ -80,7 +85,8 @@ impl GeneralForm {
             Object::Role(role) => role.show(ui),
             Object::Sequence(seq) => seq.show(ui),
             Object::Enum(labels) => {
-                ui.label("Valores do tipo enumerado, um por linha e na ordem de classificação");
+                form_section(ui, "Valores do tipo");
+                hint(ui, "Informe um valor por linha, na ordem de classificação.");
                 ui.add(
                     TextEdit::multiline(labels)
                         .desired_rows(6)
@@ -95,6 +101,7 @@ impl GeneralForm {
                 service,
                 publication,
             } => {
+                form_section(ui, "Origem da replicação");
                 input(ui, "Serviço do servidor", service, "Nome do serviço libpq");
                 input(
                     ui,
@@ -168,21 +175,12 @@ fn hint(ui: &mut Ui, text: &str) {
     );
 }
 
-fn row(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui)) {
-    ui.horizontal(|ui| {
-        ui.add_sized(
-            [137., 22.],
-            egui::Label::new(label).halign(egui::Align::Min),
-        );
-        contents(ui);
-    });
-}
-
 fn input(ui: &mut Ui, label: &str, value: &mut String, placeholder: &str) {
-    row(ui, label, |ui| {
+    field(ui, label, |ui| {
         ui.add(
             TextEdit::singleline(value)
-                .desired_width(ui.available_width())
+                .desired_width(f32::INFINITY)
+                .min_size(egui::vec2(0., ui.spacing().interact_size.y))
                 .hint_text(placeholder),
         );
     });
@@ -190,7 +188,7 @@ fn input(ui: &mut Ui, label: &str, value: &mut String, placeholder: &str) {
 
 fn combo(ui: &Ui, label: &str, current: &str) -> ComboBox<'static> {
     ComboBox::from_id_salt(label)
-        .width(ui.available_width().min(380.))
+        .width(ui.available_width())
         .selected_text(current.to_owned())
         .wrap_mode(egui::TextWrapMode::Truncate)
 }
@@ -202,7 +200,7 @@ fn picker<'a>(
     empty: &str,
     options: impl IntoIterator<Item = &'a str>,
 ) {
-    row(ui, label, |ui| {
+    field(ui, label, |ui| {
         combo(ui, label, if current.is_empty() { empty } else { current }).show_ui(ui, |ui| {
             if ui.selectable_label(current.is_empty(), empty).clicked() {
                 current.clear();
@@ -220,7 +218,7 @@ fn picker<'a>(
 }
 
 fn choice(ui: &mut Ui, label: &str, current: &mut &'static str, options: &[&'static str]) {
-    row(ui, label, |ui| {
+    field(ui, label, |ui| {
         combo(ui, label, current).show_ui(ui, |ui| {
             for &option in options {
                 ui.selectable_value(current, option, option);
@@ -275,7 +273,8 @@ impl TypeRef {
         }
     }
 
-    fn show(&mut self, ui: &mut Ui, catalog: &Catalog, width: f32, extras: &[&'static str]) {
+    fn show(&mut self, ui: &mut Ui, catalog: &Catalog, extras: &[&'static str]) {
+        let width = ui.available_width();
         let changed = if extras.is_empty() {
             self.ty.picker(ui, catalog, width, false)
         } else {
@@ -288,16 +287,9 @@ impl TypeRef {
         ui.add_enabled(supported, egui::Checkbox::new(&mut self.array, "Array"));
     }
 
-    fn row(&mut self, ui: &mut Ui, catalog: &Catalog, label: &str, extras: &[&'static str]) {
+    fn field(&mut self, ui: &mut Ui, catalog: &Catalog, label: &str, extras: &[&'static str]) {
         ui.push_id(label, |ui| {
-            row(ui, label, |ui| {
-                self.show(
-                    ui,
-                    catalog,
-                    (ui.available_width() - 64.).clamp(90., 380.),
-                    extras,
-                );
-            });
+            field(ui, label, |ui| self.show(ui, catalog, extras));
         });
     }
 
@@ -315,22 +307,34 @@ impl TypeRef {
 struct Fields(Vec<(String, TypeRef)>);
 
 impl Fields {
-    fn show(&mut self, ui: &mut Ui, catalog: &Catalog, add: &str) {
+    fn show(&mut self, ui: &mut Ui, catalog: &Catalog, item: &str, add: &str) {
         let mut remove = None;
         for (i, (name, ty)) in self.0.iter_mut().enumerate() {
             ui.push_id(i, |ui| {
-                ui.horizontal(|ui| {
-                    let width = ((ui.available_width() - 104.) * 0.5).clamp(90., 280.);
-                    ui.add(
-                        TextEdit::singleline(name)
-                            .hint_text("Nome")
-                            .desired_width((ui.available_width() - width - 104.).max(70.)),
-                    );
-                    ty.show(ui, catalog, width, &[]);
-                    if ui::tool(ui, Icon::Trash2, "Remover") {
-                        remove = Some(i);
-                    }
-                })
+                let palette = ui::palette(ui);
+                Frame::new()
+                    .fill(palette.subtle)
+                    .corner_radius(5)
+                    .inner_margin(10.)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("{item} {}", i + 1));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui::tool(ui, Icon::Trash2, &format!("Remover {item}")) {
+                                    remove = Some(i);
+                                }
+                            });
+                        });
+                        if ui.available_width() >= 320. {
+                            ui.columns(2, |cols| {
+                                input(&mut cols[0], "Nome", name, "");
+                                ty.field(&mut cols[1], catalog, "Tipo de dados", &[]);
+                            });
+                        } else {
+                            input(ui, "Nome", name, "");
+                            ty.field(ui, catalog, "Tipo de dados", &[]);
+                        }
+                    });
             });
         }
         if let Some(index) = remove {
@@ -364,6 +368,7 @@ struct Database {
 
 impl Database {
     fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
+        form_section(ui, "Propriedade e armazenamento");
         owner_picker(ui, catalog, &mut self.owner);
         picker(
             ui,
@@ -424,6 +429,7 @@ struct Role {
 
 impl Role {
     fn show(&mut self, ui: &mut Ui) {
+        form_section(ui, "Permissões");
         ui.checkbox(&mut self.login, "Permitir login");
         ui.checkbox(&mut self.create_db, "Pode criar bancos de dados");
         ui.checkbox(&mut self.create_role, "Pode criar papéis");
@@ -471,7 +477,13 @@ impl Default for Sequence {
 
 impl Sequence {
     fn show(&mut self, ui: &mut Ui) {
-        choice(ui, "Tipo", &mut self.ty, &["smallint", "integer", "bigint"]);
+        form_section(ui, "Geração de valores");
+        choice(
+            ui,
+            "Tipo de dados",
+            &mut self.ty,
+            &["smallint", "integer", "bigint"],
+        );
         input(ui, "Valor inicial", &mut self.start, "Padrão do servidor");
         input(ui, "Incremento", &mut self.step, "Diferente de zero");
         input(ui, "Mínimo", &mut self.min, "Padrão do tipo");
@@ -654,7 +666,7 @@ mod tests {
     }
 
     #[test]
-    fn forms_render_with_an_empty_catalog() {
+    fn forms_fit_the_sidebar_with_an_empty_catalog() {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let catalog = Catalog::default();
@@ -676,10 +688,24 @@ mod tests {
             "EVENT TRIGGER",
         ] {
             let mut form = GeneralForm::new(kind);
-            let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
-                form.show(ui, kind, &catalog, "public", "");
-            });
-            frame.drop_without_applying_deltas();
+            for width in [320., 490.] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 850.),
+                    )),
+                    ..Default::default()
+                };
+                let frame = ctx.run_ui(input, |ui| {
+                    let right_edge = ui.max_rect().right();
+                    let content = ui.scope(|ui| form.show(ui, kind, &catalog, "public", ""));
+                    assert!(
+                        content.response.rect.right() <= right_edge + 1.,
+                        "{kind} exceeds the sidebar width of {width}"
+                    );
+                });
+                frame.drop_without_applying_deltas();
+            }
             assert!(form.sql(kind, "public", "", "").is_err());
         }
     }

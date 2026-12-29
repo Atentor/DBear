@@ -1,4 +1,5 @@
 use super::*;
+use crate::designer::window::{field, section};
 use controls::choice;
 
 #[cfg(test)]
@@ -198,7 +199,7 @@ impl Field {
         };
         ComboBox::from_id_salt("datatype")
             .selected_text(current)
-            .width(154.)
+            .width(ui.available_width())
             .truncate()
             .show_ui(ui, |ui| {
                 for field in &catalog.field_types {
@@ -229,6 +230,10 @@ impl Field {
                     }
                 }
             });
+        ui.horizontal_wrapped(|ui| self.type_options(ui, catalog));
+    }
+
+    fn type_options(&mut self, ui: &mut Ui, catalog: &Catalog) {
         if !self.owner.is_empty() {
             return;
         }
@@ -238,6 +243,7 @@ impl Field {
                 let max_length = self.max_length(catalog);
                 ui.add(egui::DragValue::new(&mut self.length).range(1..=max_length));
                 if matches!(self.ty.as_str(), "CHAR" | "VARCHAR2") {
+                    ui.label("Unidade");
                     choice(ui, "unit", &mut self.unit, &["CHAR", "BYTE"]);
                 }
             }
@@ -264,41 +270,71 @@ impl Field {
     }
 
     fn show(&mut self, ui: &mut Ui, catalog: &Catalog, new_table: bool) {
-        ui.horizontal_wrapped(|ui| {
-            if new_table {
+        if new_table {
+            field(ui, "Nome da coluna", |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.name)
-                        .hint_text("Nome da coluna")
-                        .desired_width(160.),
+                        .hint_text("Ex. CLIENTE_ID")
+                        .desired_width(f32::INFINITY),
                 );
-            }
-            self.type_picker(ui, catalog);
-            ui.checkbox(&mut self.pk, "PK");
-            ui.add_enabled_ui(!self.pk && self.identity.is_empty(), |ui| {
-                ui.checkbox(&mut self.nullable, "Aceita NULL");
             });
-        });
+            field(ui, "Tipo de dados", |ui| self.type_picker(ui, catalog));
+        } else {
+            section(ui, "Tipo de dados");
+            self.type_picker(ui, catalog);
+            section(ui, "Restrições");
+        }
+
         ui.horizontal_wrapped(|ui| {
-            if !catalog.oracle_legacy && self.ty == "NUMBER" && self.owner.is_empty() {
-                ui.label("Identidade");
-                choice(
-                    ui,
-                    "identity",
-                    &mut self.identity,
-                    &["", "ALWAYS", "BY DEFAULT", "BY DEFAULT ON NULL"],
-                );
+            ui.checkbox(&mut self.pk, "Chave primária");
+            let locked = self.pk || !self.identity.is_empty();
+            let mut required = locked || !self.nullable;
+            if ui
+                .add_enabled_ui(!locked, |ui| {
+                    ui.checkbox(&mut required, "Obrigatória (NOT NULL)")
+                })
+                .inner
+                .on_disabled_hover_text("Chaves primárias e colunas de identidade exigem um valor.")
+                .changed()
+            {
+                self.nullable = !required;
             }
-            if self.identity.is_empty() {
-                ui.label("Padrão");
+        });
+
+        if !new_table {
+            section(ui, "Preenchimento");
+        }
+        if !catalog.oracle_legacy && self.ty == "NUMBER" && self.owner.is_empty() {
+            field(ui, "Identidade", |ui| {
+                let label = |value: &'static str| {
+                    if value.is_empty() {
+                        "Sem identidade"
+                    } else {
+                        value
+                    }
+                };
+                ComboBox::from_id_salt("identity")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(label(self.identity))
+                    .show_ui(ui, |ui| {
+                        for mode in ["", "ALWAYS", "BY DEFAULT", "BY DEFAULT ON NULL"] {
+                            ui.selectable_value(&mut self.identity, mode, label(mode));
+                        }
+                    });
+            });
+        }
+        if self.identity.is_empty() {
+            field(ui, "Valor padrão (opcional)", |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.default_sql)
-                        .desired_width(212.)
-                        .hint_text("Expressão SQL opcional"),
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Expressão SQL, ex. SYSDATE"),
                 );
-            } else {
-                self.default_sql.clear();
-            }
-        });
+            });
+        } else {
+            self.default_sql.clear();
+        }
     }
 }
 
@@ -380,22 +416,40 @@ impl OracleForm {
         }
         let mut remove = None;
         ui.horizontal(|ui| {
-            ui.strong("Colunas");
-            if ui::action(ui, Icon::Plus, "Adicionar coluna", ui::Kind::Outline).clicked() {
-                self.fields.push(Field::default());
-            }
+            ui.label(egui::RichText::new("Colunas").font(theme::bold(15.)));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui::action(ui, Icon::Plus, "Adicionar coluna", ui::Kind::Outline).clicked() {
+                    self.fields.push(Field::default());
+                }
+            });
         });
         let allow_remove = self.fields.len() > 1;
+        let p = ui::palette(ui);
         for (i, col) in self.fields.iter_mut().enumerate() {
-            ui.separator();
             ui.push_id(i, |ui| {
-                ui.horizontal(|ui| {
-                    ui.strong(format!("{}", i + 1));
-                    if allow_remove && ui::tool(ui, Icon::Trash2, "Excluir coluna do rascunho") {
-                        remove = Some(i);
-                    }
-                    ui.vertical(|ui| col.show(ui, catalog, true));
-                });
+                egui::Frame::new()
+                    .fill(p.subtle)
+                    .stroke(egui::Stroke::new(1., p.line))
+                    .inner_margin(12)
+                    .corner_radius(6)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.strong(format!("Coluna {}", i + 1));
+                            if allow_remove {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui::tool(ui, Icon::Trash2, "Excluir coluna do rascunho")
+                                        {
+                                            remove = Some(i);
+                                        }
+                                    },
+                                );
+                            }
+                        });
+                        col.show(ui, catalog, true);
+                    });
             });
         }
         if let Some(i) = remove {
@@ -406,12 +460,16 @@ impl OracleForm {
     pub(super) fn edit_controls(&mut self, ui: &mut Ui, catalog: &Catalog, spec: &Design) {
         let mut choices = vec!["Nome", "Comentário"];
         if let Some(col) = &spec.column {
-            ui.label(format!(
-                "{}  ·  {}  ·  {}",
-                col.data_type,
-                if col.nullable { "NULL" } else { "NOT NULL" },
-                if col.primary_key { "PK" } else { "Coluna" }
-            ));
+            section(ui, "Definição atual");
+            ui.label(format!("Tipo · {}", col.data_type));
+            ui.weak(if col.nullable {
+                "Aceita NULL"
+            } else {
+                "Obrigatória (NOT NULL)"
+            });
+            if col.primary_key {
+                ui.weak("Chave primária");
+            }
             if col.details.identity.is_empty() && col.details.generated.is_empty() {
                 choices.extend(["Tipo", "Padrão"]);
                 if !col.primary_key {
@@ -430,24 +488,47 @@ impl OracleForm {
                 choices.extend(["Somente leitura", "Leitura e escrita"]);
             }
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Alterar");
-            choice(ui, "alter", &mut self.mode, &choices);
-            match self.mode {
-                "Nome" => {
-                    ui.text_edit_singleline(&mut self.new_name);
-                }
-                "Tipo" => self.fields[0].type_picker(ui, catalog),
-                "Padrão" => {
-                    ui.add(
-                        TextEdit::singleline(&mut self.source)
-                            .hint_text("Em branco remove o padrão"),
-                    );
-                }
-                "Tablespace" => {
-                    if let Some(opts) = spec.options.as_ref() {
-                        ui.label(format!("Atual  ·  {}", opts.tablespace));
+        section(ui, "Alteração");
+        field(ui, "Propriedade", |ui| {
+            ComboBox::from_id_salt("alter")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(self.mode)
+                .show_ui(ui, |ui| {
+                    for mode in choices {
+                        ui.selectable_value(&mut self.mode, mode, mode);
                     }
+                });
+        });
+        match self.mode {
+            "Nome" => field(ui, "Novo nome", |ui| {
+                ui.add(TextEdit::singleline(&mut self.new_name).desired_width(f32::INFINITY));
+            }),
+            "Tipo" => field(ui, "Novo tipo", |ui| {
+                self.fields[0].type_picker(ui, catalog)
+            }),
+            "Padrão" => field(ui, "Valor padrão", |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.source)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Em branco remove o padrão"),
+                );
+            }),
+            "Comentário" => field(ui, "Comentário", |ui| {
+                ui.add(
+                    TextEdit::multiline(&mut self.note)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Em branco remove o comentário"),
+                );
+            }),
+            "Tablespace" => {
+                if let Some(opts) = spec.options.as_ref()
+                    && !opts.tablespace.is_empty()
+                {
+                    ui.weak(format!("Tablespace atual · {}", opts.tablespace));
+                }
+                field(ui, "Tablespace de destino", |ui| {
                     controls::picker(
                         ui,
                         "Destino",
@@ -459,17 +540,9 @@ impl OracleForm {
                             .flatten()
                             .map(String::as_str),
                     );
-                }
-                _ => {}
+                });
             }
-        });
-        if self.mode == "Comentário" {
-            ui.add(
-                TextEdit::multiline(&mut self.note)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Em branco remove o comentário"),
-            );
+            _ => {}
         }
     }
 }

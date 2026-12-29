@@ -198,7 +198,9 @@ impl SqlEditor {
             self.set_dialect(catalog.engine, catalog.oracle_legacy);
         }
         let palette = Palette::new(ui.visuals().dark_mode);
-        if std::mem::take(&mut self.focus) {
+        let can_focus = ui.is_enabled() && ui.memory(|m| m.allows_interaction(ui.layer_id()));
+        let focus_requested = can_focus && std::mem::take(&mut self.focus);
+        if focus_requested {
             ui.memory_mut(|m| m.request_focus(self.id));
         }
         if Document::sync(
@@ -299,7 +301,12 @@ impl SqlEditor {
         }
         self.undo.remember(ui.ctx(), &mut out.state, &self.text);
         out.response.context_menu(|ui| self.tools_menu(ui));
-        if std::mem::take(&mut self.focus) || (input.on_popup && out.response.lost_focus()) {
+        // The click that opened the tab can clear focus while TextEdit is rendered.
+        if can_focus
+            && (std::mem::take(&mut self.focus)
+                || focus_requested
+                || (input.on_popup && out.response.lost_focus()))
+        {
             out.response.request_focus();
         }
         if catalog.is_none()

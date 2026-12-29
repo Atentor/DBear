@@ -95,37 +95,6 @@ impl Drop for Argument {
     }
 }
 
-#[derive(Default)]
-struct TestCase {
-    check_result: bool,
-    expected_null: bool,
-    expected: zeroize::Zeroizing<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TestResult {
-    Match,
-    Mismatch,
-    Missing,
-}
-
-impl TestCase {
-    fn result(&self, output: &Output) -> Option<TestResult> {
-        if !self.check_result {
-            return None;
-        }
-        let Some(value) = output.rows.first().and_then(|row| row.first()) else {
-            return Some(TestResult::Missing);
-        };
-        let expected = (!self.expected_null).then_some(self.expected.as_str());
-        Some(if value.as_deref() == expected {
-            TestResult::Match
-        } else {
-            TestResult::Mismatch
-        })
-    }
-}
-
 pub(crate) struct Debugger {
     target: Target,
     engine: Engine,
@@ -145,8 +114,6 @@ pub(crate) struct Debugger {
     session_id: zeroize::Zeroizing<String>,
     rollback: bool,
     invocation: String,
-    test: Option<TestCase>,
-    test_result: Option<TestResult>,
     points: Points,
     breakpoints: BTreeSet<Breakpoint>,
     watches: Vec<String>,
@@ -185,8 +152,6 @@ impl Debugger {
             session_id: Default::default(),
             rollback: true,
             invocation: String::new(),
-            test: None,
-            test_result: None,
             points: Default::default(),
             breakpoints: BTreeSet::new(),
             watches: vec![],
@@ -220,9 +185,6 @@ impl Debugger {
                     value: String::new(),
                 })
                 .collect();
-            if let Some(test) = &mut self.test {
-                *test = TestCase::default();
-            }
         }
         self.rollback = true;
         self.session_id.zeroize();
@@ -253,7 +215,7 @@ impl Debugger {
         }
         self.routine = Some(routine);
         if changed {
-            self.points.borrow_mut().retain(|s| s.target != self.target);
+            self.save_points();
             self.message(
                 "A definição mudou. Os breakpoints anteriores foram removidos. Revise a rotina."
                     .into(),
@@ -262,38 +224,21 @@ impl Debugger {
         self.state = State::Ready;
     }
 
-    fn routine_returns_values(&self, routine: &Routine) -> bool {
-        routine.invocation.as_deref() == Some("")
-            && (self.engine == Engine::PostgreSql
-                && self.target.kind == database::ObjectKind::Function
-                || routine
-                    .parameters
-                    .iter()
-                    .any(|p| matches!(p.mode.as_str(), "OUT" | "INOUT" | "IN/OUT" | "RETURN")))
-    }
-
-    fn save_point(&self, line: usize, enabled: bool) {
+    fn save_points(&self) {
         let Some(routine) = &self.routine else { return };
-        let version = version(&routine.source);
         let mut points = self.points.borrow_mut();
-        if let Some(index) = points.iter().position(|s| s.target == self.target) {
-            let saved = &mut points[index];
-            if saved.version != version {
-                return;
-            }
-            if enabled {
-                saved.lines.insert(line);
-            } else {
-                saved.lines.remove(&line);
-                if saved.lines.is_empty() {
-                    points.remove(index);
-                }
-            }
-        } else if enabled {
+        points.retain(|s| s.target != self.target);
+        let lines: BTreeSet<_> = self
+            .breakpoints
+            .iter()
+            .filter(|p| p.oid == self.target.oid)
+            .map(|p| p.line)
+            .collect();
+        if !lines.is_empty() {
             points.push(SavedPoints {
                 target: self.target.clone(),
-                version,
-                lines: BTreeSet::from([line]),
+                version: version(&routine.source),
+                lines,
             });
         }
     }
@@ -313,7 +258,6 @@ impl Debugger {
                 self.messages.clear();
                 self.paused = None;
                 self.output = None;
-                self.test_result = None;
                 self.state = State::Loading;
             }
             _ => {}
@@ -456,7 +400,7 @@ impl Debugger {
             self.breakpoints.remove(&point)
         };
         if changed && point.oid == self.target.oid {
-            self.save_point(point.line, enabled);
+            self.save_points();
         }
     }
 
@@ -499,15 +443,6 @@ impl Debugger {
                 }
             }
             Event::Finished(output) => {
-                if !self.attach
-                    && self.state != State::Stopping
-                    && self
-                        .routine
-                        .as_ref()
-                        .is_some_and(|r| self.routine_returns_values(r))
-                {
-                    self.test_result = self.test.as_ref().and_then(|test| test.result(&output));
-                }
                 self.output = Some(output);
                 self.paused = None;
                 self.state = State::Finished;
@@ -520,7 +455,6 @@ impl Debugger {
         self.state = State::Failed;
         self.confirm = false;
         self.paused = None;
-        self.test_result = None;
     }
 
     pub(super) fn stop(&mut self) {
@@ -544,10 +478,6 @@ impl Debugger {
         self.arguments.clear();
         self.routine = None;
         self.invocation.zeroize();
-        if let Some(test) = &mut self.test {
-            *test = TestCase::default();
-        }
-        self.test_result = None;
         self.session_id.zeroize();
         self.watches.clear();
         self.view = Default::default();

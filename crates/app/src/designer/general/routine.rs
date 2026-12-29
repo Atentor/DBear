@@ -21,11 +21,12 @@ impl Default for Routine {
 impl Routine {
     pub(super) fn show(&mut self, ui: &mut Ui, kind: &str, catalog: &Catalog) {
         let function = kind == "FUNCTION";
+        form_section(ui, "Assinatura da rotina");
         if function {
-            self.returns.row(
+            self.returns.field(
                 ui,
                 catalog,
-                "Retorno",
+                "Tipo de retorno",
                 &["void", "trigger", "event_trigger", "record"],
             );
         }
@@ -38,28 +39,26 @@ impl Routine {
             );
         } else {
             choice(ui, "Linguagem", &mut self.language, &["plpgsql", "sql"]);
-            self.params.show(ui, catalog, "Adicionar parâmetro");
+            form_section(ui, "Parâmetros");
+            self.params
+                .show(ui, catalog, "Parâmetro", "Adicionar parâmetro");
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.strong("Corpo da rotina");
-            if self.body.is_empty()
-                && self.language == "plpgsql"
-                && ui.small_button("Inserir estrutura").clicked()
-            {
-                self.body = match (function, self.returns.ty.builtin()) {
-                    (true, "trigger") => concat!(
-                        "BEGIN\n    IF TG_OP = 'DELETE' THEN\n        RETURN OLD;\n",
-                        "    END IF;\n    RETURN NEW;\nEND;"
-                    ),
-                    (true, "event_trigger") => {
-                        "BEGIN\n    RAISE NOTICE '% %', TG_EVENT, TG_TAG;\nEND;"
-                    }
-                    (true, "void") | (false, _) => "BEGIN\n    RETURN;\nEND;",
-                    _ => "BEGIN\n    RETURN NULL;\nEND;",
-                }
-                .into();
+        form_section(ui, "Corpo da rotina");
+        if self.body.is_empty()
+            && self.language == "plpgsql"
+            && ui.button("Inserir estrutura").clicked()
+        {
+            self.body = match (function, self.returns.ty.builtin()) {
+                (true, "trigger") => concat!(
+                    "BEGIN\n    IF TG_OP = 'DELETE' THEN\n        RETURN OLD;\n",
+                    "    END IF;\n    RETURN NEW;\nEND;"
+                ),
+                (true, "event_trigger") => "BEGIN\n    RAISE NOTICE '% %', TG_EVENT, TG_TAG;\nEND;",
+                (true, "void") | (false, _) => "BEGIN\n    RETURN;\nEND;",
+                _ => "BEGIN\n    RETURN NULL;\nEND;",
             }
-        });
+            .into();
+        }
         ui.add(
             TextEdit::multiline(&mut self.body)
                 .font(theme::script_font())
@@ -129,7 +128,7 @@ impl Function {
                 }
             }
         }
-        row(ui, label, |ui| {
+        field(ui, label, |ui| {
             let current = if self.signature.is_empty() {
                 "Selecionar função"
             } else {
@@ -182,6 +181,7 @@ impl Default for EventTrigger {
 }
 impl EventTrigger {
     pub(super) fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
+        form_section(ui, "Disparo e função");
         choice(
             ui,
             "Evento",
@@ -230,10 +230,12 @@ impl Default for Aggregate {
 }
 impl Aggregate {
     pub(super) fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
+        form_section(ui, "Operação de agregação");
         choice(ui, "Operação", &mut self.preset, &[SUM, MIN, MAX, CUSTOM]);
         if self.preset == CUSTOM {
-            self.input.row(ui, catalog, "Entrada", &[]);
-            self.state.row(ui, catalog, "Estado", &[]);
+            form_section(ui, "Assinatura e estado");
+            self.input.field(ui, catalog, "Tipo de entrada", &[]);
+            self.state.field(ui, catalog, "Tipo do estado", &[]);
             self.transition.show(ui, catalog, false);
             input(ui, "Valor inicial", &mut self.initial, "Sem valor inicial");
             hint(

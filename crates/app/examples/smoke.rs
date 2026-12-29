@@ -149,16 +149,6 @@ impl eframe::App for Smoke {
             raw.focused = true;
         }
         let click = match self.tick {
-            938 | 939 | 947 | 966 => Some((
-                if self.small { 438. } else { 580. },
-                285.,
-                egui::PointerButton::Primary,
-            )),
-            975 => Some((
-                if self.small { 363. } else { 812. },
-                if self.small { 507. } else { 747. },
-                egui::PointerButton::Primary,
-            )),
             710 | 726 => Some((
                 502.,
                 if self.small { 398. } else { 528. },
@@ -214,6 +204,23 @@ impl eframe::App for Smoke {
                 });
             }
         }
+        if self.small && matches!(self.tick, 1000 | 1001 | 1008 | 1009) {
+            // The footer stays fixed while the lower column fields scroll.
+            raw.events.push(Event::PointerMoved(egui::pos2(758., 359.)));
+            raw.events.extend(
+                [
+                    (egui::TouchPhase::Start, egui::Vec2::ZERO),
+                    (egui::TouchPhase::Move, egui::vec2(0., -12.)),
+                ]
+                .map(|(phase, delta)| Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    source: egui::MouseWheelSource::Wheel,
+                    delta,
+                    modifiers: Modifiers::NONE,
+                    phase,
+                }),
+            );
+        }
         if self.check_vault && matches!(self.tick, 30 | 115) {
             let dialog = ctx
                 .memory(|m| m.area_rect(egui::Id::unique("connect")))
@@ -262,9 +269,10 @@ impl eframe::App for Smoke {
             949 => Some((Key::F2, Modifiers::NONE)),
             968 => Some((Key::Delete, Modifiers::NONE)),
             956 | 971 | 1011 | 1025 => Some((Key::S, ctrl)),
-            621 | 999 => Some((Key::Enter, Modifiers::NONE)),
+            621 => Some((Key::Enter, Modifiers::NONE)),
+            999 if !self.small => Some((Key::Enter, Modifiers::NONE)),
             626 => Some((Key::Delete, Modifiers::NONE)),
-            637 | 401 | 811 | 830 | 850 | 870 | 895 => Some((Key::S, ctrl)),
+            637 | 401 | 811 | 833 | 850 | 870 | 895 => Some((Key::S, ctrl)),
             7 => Some((Key::N, ctrl | Modifiers::SHIFT)),
             18 => Some((Key::Enter, Modifiers::NONE)),
             34 | 125 if self.check_vault => Some((Key::Enter, Modifiers::NONE)),
@@ -610,7 +618,7 @@ impl eframe::App for Smoke {
                 self.app
                     .object_action(&ctx, 0, explorer::Action::Design(Box::new(spec)));
             }
-            827 => screenshot(&ctx, "create-column"),
+            823 => screenshot(&ctx, "create-column"),
             847 => screenshot(&ctx, "create-index"),
             877 => {
                 assert!(self.app.dialog.is_none());
@@ -1115,10 +1123,22 @@ impl eframe::App for Smoke {
             518 if !self.small => self.click_next = Some(editor_label(&ctx, "DDL")),
             537 => self.click_next = Some(editor_label(&ctx, "Abrir SQL")),
             647 => self.click_next = Some(editor_label(&ctx, "Salvar")),
+            825 => self.click_next = Some(editor_label(&ctx, "Prévia SQL")),
+            828 => {
+                editor_label(&ctx, "ALTER TABLE");
+                screenshot(&ctx, "create-column-sql");
+            }
+            831 => self.click_next = Some(editor_label(&ctx, "Formulário")),
+            937 | 938 => self.click_next = Some(editor_label(&ctx, "nome")),
+            946 => self.click_next = Some(editor_label(&ctx, "descricao")),
+            965 => self.click_next = Some(editor_label(&ctx, "observacao")),
+            974 => self.click_next = Some(editor_label(&ctx, "Excluir")),
             991 => self.click_next = Some(editor_label(&ctx, "text")),
+            993 => screenshot(&ctx, "type-picker"),
+            997 if self.small => self.click_next = Some(editor_label(&ctx, "bigint  ·  int8")),
             // Try to add a second PK. The checkbox should stay disabled.
-            1000 => self.click_next = Some(editor_label(&ctx, "PK")),
-            1002 => self.click_next = Some(editor_label(&ctx, "Sem padrão")),
+            1000 if !self.small => self.click_next = Some(editor_label(&ctx, "Chave primária")),
+            1004 => self.click_next = Some(editor_label(&ctx, "Sem padrão")),
             1006 | 1014 => self.click_next = Some(editor_label(&ctx, "Valor fixo")),
             1010 => {
                 editor_label(&ctx, "Informe um inteiro para bigint");

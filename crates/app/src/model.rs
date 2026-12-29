@@ -19,10 +19,6 @@ mod activity;
 mod catalog_reader;
 #[path = "debugger/mod.rs"]
 mod debugger;
-#[path = "ide_command.rs"]
-mod ide_command;
-#[path = "ide_commands_ui.rs"]
-mod ide_commands_ui;
 #[path = "preferences.rs"]
 mod preferences;
 use database::CatalogScope;
@@ -371,7 +367,6 @@ pub enum Dialog {
     DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
     Login(Box<Login>),
-    IdeCommand(Box<ide_commands_ui::CommandDialog>),
     Shortcuts,
     Discard(Id),
     StopDebug(Id),
@@ -436,6 +431,8 @@ pub(crate) struct PassivePointer {
 pub(crate) enum PassiveArea {
     Tree(egui::Rect),
     Text(egui::Rect),
+    Hover(egui::Rect),
+    Moving,
 }
 
 impl PassiveArea {
@@ -444,6 +441,8 @@ impl PassiveArea {
         match self {
             Self::Tree(r) => Self::Tree(pixels(r)),
             Self::Text(r) => Self::Text(pixels(r)),
+            Self::Hover(r) => Self::Hover(pixels(r)),
+            Self::Moving => Self::Moving,
         }
     }
 }
@@ -1554,7 +1553,6 @@ impl App {
             }
         }
         self.poll_catalogs();
-        self.poll_ide_command();
         self.poll_session_monitors();
         self.poll_debuggers();
         for (conn, tab) in designed {

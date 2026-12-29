@@ -1,4 +1,3 @@
-use super::super::TestResult;
 use super::*;
 use egui::{Button, Grid, Label, TextEdit, vec2};
 
@@ -294,27 +293,9 @@ impl Debugger {
             );
             return;
         };
-        if !out.summary.is_empty() || self.test_result.is_some() {
+        if !out.summary.is_empty() {
             Frame::NONE.inner_margin(7).show(ui, |ui| {
-                if !out.summary.is_empty() {
-                    ui.add(Label::new(&out.summary).selectable(true).wrap());
-                }
-                if let Some(result) = self.test_result {
-                    let p = palette(ui);
-                    let (text, color) = match result {
-                        TestResult::Match => {
-                            ("A primeira célula corresponde ao valor esperado.", p.accent)
-                        }
-                        TestResult::Mismatch => {
-                            ("A primeira célula difere do valor esperado.", p.danger)
-                        }
-                        TestResult::Missing => (
-                            "O resultado não contém uma célula para conferir.",
-                            p.warning,
-                        ),
-                    };
-                    ui.colored_label(color, text);
-                }
+                ui.add(Label::new(&out.summary).selectable(true).wrap());
             });
         }
         if !out.columns.is_empty() {

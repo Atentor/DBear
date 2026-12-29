@@ -56,20 +56,23 @@ fn workspace(ctx: &Context, lines: usize, tables: u32) -> App {
     app
 }
 
+fn frame(app: &mut App, events: Vec<Event>) {
+    let ctx = app.ctx.clone();
+    let mut input = RawInput {
+        screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1366., 768.))),
+        events,
+        ..Default::default()
+    };
+    eframe::App::raw_input_hook(app, &ctx, &mut input);
+    ctx.run_ui(input, |ui| app.shell(ui))
+        .drop_without_applying_deltas();
+}
+
 #[test]
 fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     let ctx = Context::default();
     ctx.set_pixels_per_point(1.5);
     let mut app = workspace(&ctx, 120, 50);
-    let frame = |app: &mut App, events| {
-        let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1366., 768.))),
-            events,
-            ..Default::default()
-        };
-        ctx.run_ui(input, |ui| app.shell(ui))
-            .drop_without_applying_deltas();
-    };
     frame(&mut app, vec![]);
     let pos = pos2(152., 401.);
     frame(&mut app, vec![Event::PointerMoved(pos)]);
@@ -87,6 +90,20 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     };
     assert!(area.contains(text * ctx.pixels_per_point()));
     assert!(!area.contains(pos * ctx.pixels_per_point()));
+    frame(&mut app, vec![Event::PointerMoved(pos2(560., 610.))]);
+    // At fractional scaling the sample point can fall on a cell boundary.
+    let cell = ctx.viewport(|v| v.hits.click.expect("grid cell").interact_rect);
+    let grid = cell.center();
+    frame(&mut app, vec![Event::PointerMoved(grid)]);
+    let Some(PassiveArea::Hover(area)) = app.pointer.area.get() else {
+        panic!("visible result cell under pointer")
+    };
+    assert!(
+        area.contains(grid * ctx.pixels_per_point()),
+        "{area:?} {cell:?}"
+    );
+    assert!(!area.contains((grid + vec2(0., cell.height())) * ctx.pixels_per_point()));
+    assert!(!area.contains(text * ctx.pixels_per_point()));
     frame(&mut app, vec![Event::PointerMoved(pos)]);
     frame(&mut app, vec![Event::Text("select 42".into())]);
     assert!(app.tab().unwrap().editor.text.ends_with("select 42"));
@@ -115,6 +132,89 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
 }
 
 #[test]
+fn moving_clears_the_old_hover_until_the_next_point_or_a_popup() {
+    use egui::{Key, Modifiers};
+    let ctx = Context::default();
+    let mut app = workspace(&ctx, 120, 50);
+    frame(&mut app, vec![]);
+    frame(&mut app, vec![Event::PointerMoved(pos2(560., 610.))]);
+    assert!(matches!(
+        app.pointer.area.get(),
+        Some(PassiveArea::Hover(_))
+    ));
+    app.pointer.area.set(Some(PassiveArea::Moving));
+    frame(&mut app, vec![Event::PointerMoved(pos2(500., 412.))]);
+    frame(&mut app, vec![]);
+    assert!(ctx.pointer_hover_pos().is_none());
+    assert_eq!(app.pointer.area.get(), Some(PassiveArea::Moving));
+    app.pointer.area.set(None);
+    let text = pos2(620., 180.);
+    frame(&mut app, vec![Event::PointerMoved(text)]);
+    assert_eq!(ctx.pointer_hover_pos(), Some(text));
+    assert!(matches!(app.pointer.area.get(), Some(PassiveArea::Text(_))));
+    frame(
+        &mut app,
+        vec![
+            Event::ModifiersChanged(Modifiers::CTRL),
+            Event::Key {
+                key: Key::Space,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::CTRL,
+            },
+        ],
+    );
+    assert!(app.pointer.area.get().is_none());
+    frame(&mut app, vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    // Completion is drawn by the editor without using egui's popup memory.
+    assert!(app.pointer.area.get().is_none());
+}
+
+#[test]
+fn tooltips_sleep_until_the_delay_instead_of_polling_pointer_velocity() {
+    for dark in [false, true] {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        theme::apply(&ctx, dark);
+        let frame = |time, events| {
+            ctx.run_ui(
+                RawInput {
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.button("Ação").on_hover_text("Dica");
+                },
+            )
+        };
+        for i in 0..5 {
+            frame(
+                1. + i as f64 * 0.008,
+                vec![Event::PointerMoved(pos2(8. + 3. * i as f32, 12.))],
+            )
+            .drop_without_applying_deltas();
+        }
+        frame(1.040, vec![]).drop_without_applying_deltas();
+        let waiting = frame(1.048, vec![]);
+        assert!(ctx.input(|i| i.pointer.is_moving()));
+        let delay = waiting.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        assert!((0.4..=0.5).contains(&delay.as_secs_f32()), "{delay:?}");
+        waiting.drop_without_applying_deltas();
+        frame(1.6, vec![]).drop_without_applying_deltas();
+        let shown = frame(1.7, vec![]);
+        assert!(
+            shown
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Dica"))
+        );
+        shown.drop_without_applying_deltas();
+    }
+}
+
+#[test]
 fn idle_editor_tree_and_grid_stop_scheduling_visual_repaints_in_both_themes() {
     for dark in [false, true] {
         let ctx = Context::default();
@@ -122,7 +222,7 @@ fn idle_editor_tree_and_grid_stop_scheduling_visual_repaints_in_both_themes() {
         app.dark = dark;
         theme::apply(&ctx, dark);
         let mut tick = 0;
-        for pos in [pos2(605., 180.), pos2(152., 401.)] {
+        for pos in [pos2(605., 180.), pos2(152., 401.), pos2(560., 610.)] {
             // Advance only the input clock. Allow layout, tooltip and
             // deferred egui passes to settle after the pointer stops.
             for frame in 0..8 {

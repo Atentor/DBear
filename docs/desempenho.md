@@ -8,6 +8,8 @@ O alvo é um PC com processador de segunda geração, como o Core i3-2100, 4 GB 
 
 Todos os computadores usam a mesma configuração. A preferência de desempenho de versões anteriores é ignorada e deixa de ser gravada ao salvar as configurações. A escolha do driver Oracle continua independente.
 
+- Na tela inicial, nas barras, nas abas e na grade, a janela guarda a posição mais recente enquanto o ponteiro continua sobre o mesmo controle. Ao atravessar vários controles sem clicar, ela limpa o realce anterior uma vez. O novo alvo recebe o realce após uma pausa de 24 ms ou quando o ponteiro permanece por 40 ms num raio de 6 pixels. Os prazos orientam o agendamento e a apresentação ainda depende da carga e do monitor.
+- Cliques, teclas e rolagem recebem a última posição antes da ação. Arrastes com botão pressionado, modificadores, menus, sugestões SQL e janelas de diálogo continuam com tratamento direto. As dicas mantêm a espera de meio segundo e agendam o próximo desenho para esse prazo.
 - Ao atravessar as linhas do Explorador sem clicar, a janela encaminha o início do movimento para fechar uma dica e a posição mais recente após uma pausa de 100 ms. Enquanto o ponteiro se move, a árvore dispensa o destaque por linha e as dicas. Uma ação como clique, tecla ou rolagem recebe a posição atual imediatamente.
 - Na área de texto SQL, o sistema desenha o cursor do mouse. Com o ponteiro em forma de I, sem ações ou sobreposições, a janela guarda a posição mais recente sem agendar um desenho. Seleção, menus e atalhos com modificadores continuam recebendo os movimentos necessários.
 - Cada passo discreto da roda move a área de uma vez. Os gestos em pixels do touchpad e o zoom continuam com o tratamento próprio. As barras de rolagem têm largura fixa. O cursor de texto e o indicador de atividade ficam estáticos. A duração da consulta é atualizada em segundos e a chegada da resposta desperta a interface.
@@ -31,9 +33,36 @@ O Explorador agrupa sequências de objetos fechados em intervalos e desenha as l
 
 ### Verificação funcional
 
-Os testes exercitam mil movimentos consecutivos dentro de cada área passiva. No texto, nenhuma posição precisa ser encaminhada até a ação seguinte. Na árvore, o teste encaminha a primeira e a última. Essas contagens descrevem eventos enviados à interface. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros. Também são verificados o alvo do clique, a seleção, a rolagem, a preservação do histórico e a recuperação de scripts alterados.
+Os testes exercitam mil movimentos consecutivos dentro de cada área passiva. No texto e dentro da região estável de um controle, nenhuma posição precisa ser encaminhada até a ação seguinte. Na árvore e ao atravessar controles rapidamente, o teste encaminha o início do movimento e a posição final. Essas contagens descrevem eventos enviados à interface. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros. Também são verificados o alvo do clique, a seleção, a rolagem, a preservação do histórico e a recuperação de scripts alterados.
 
 Com o editor, a árvore e a grade visíveis, um teste avança o relógio simulado da interface após o último movimento. Ele verifica nos temas claro e escuro que os elementos visuais em repouso param de solicitar novos desenhos. A recuperação periódica e os eventos dos servidores são independentes desse teste.
+
+Para repetir os testes de movimento, clique, arraste, dicas e atalhos sem abrir a janela nativa, execute na raiz do projeto.
+
+```powershell
+cargo test --locked -p dbear --bin DBear -- native::tests interaction_tests desktop::tests::hover_region
+```
+
+### Movimento do mouse na janela do Windows
+
+O ensaio local comparou o código da área de trabalho antes e depois do ajuste de movimento, em release para Windows x64, com WGPU, Ryzen 7 8700F, GeForce RTX 3060 e escala de 100%. A janela de 1366 × 768 mostrou a tela inicial sem perfis ou uma sessão simulada com 50 mil tabelas, 10 mil linhas SQL e uma grade de 100 linhas × 8 colunas.
+
+Uma rotina temporária de teste enviou à própria janela 375 mensagens de movimento em três segundos, a intervalos de 8 ms. A amostra incluiu mais 300 ms para o último realce. O teste ignorou as mensagens de saída produzidas pelo mouse físico fora da janela. Essa exceção existiu apenas na medição. A CPU inclui a rotina de envio e equivale ao tempo de processador do processo dividido pelo tempo transcorrido, com 100% representando um processador lógico. As contagens são passagens do egui e podem incluir mais de uma passagem por movimento.
+
+Medianas de três rodadas, alternando a ordem dos dois executáveis.
+
+| Percurso | CPU antes | CPU depois | Passagens antes | Passagens depois |
+| --- | ---: | ---: | ---: | ---: |
+| Área vazia do painel lateral | 13,73% | 0,95% | 545 | 6 |
+| Tela inicial | 15,62% | 2,37% | 545 | 6 |
+| Barra de título | 14,68% | 1,42% | 545 | 6 |
+| Barra de ferramentas | 27,46% | 0,95% | 561 | 6 |
+| Grade de resultados | 22,73% | 1,89% | 545 | 9 |
+| Editor SQL | 3,79% | 0,95% | 75 | 6 |
+| Árvore do Explorador | 1,42% | 1,42% | 9 | 9 |
+| Travessia entre painéis | 20,83% | 0,95% | 414 | 9 |
+
+Na árvore, o filtro anterior já evitava o redesenho contínuo. Em repouso, as duas versões fizeram zero passagens. Mesmo sem enviar mensagens, a rotina de medição acordava a cada 8 ms e o processo registrou de 0% a 1,89% de CPU. Diferenças pequenas nessa faixa são inconclusivas. O ensaio mede movimento sem botões pressionados. A latência física de entrada, a apresentação no monitor e o desempenho no Core i3 continuam sem medição.
 
 ## Histórico de medições anteriores
 

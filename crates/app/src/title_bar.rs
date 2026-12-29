@@ -178,13 +178,6 @@ impl App {
     }
 
     fn query_menu(&mut self, ui: &mut Ui) {
-        if item(ui, "Comando da IDE…", "", true) {
-            self.open_ide_command(false);
-        }
-        if item(ui, "Testar com depuração…", "", true) {
-            self.open_ide_command(true);
-        }
-        ui.separator();
         let can_run = self.tab().is_some_and(|t| t.sql_tab() && !t.running());
         if item(ui, "Executar comando ou seleção", "Ctrl+Enter", can_run) {
             self.execute(false);

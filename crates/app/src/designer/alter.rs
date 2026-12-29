@@ -1,5 +1,6 @@
 //! Property changes for existing objects. Keep the catalog identity separate
 //! from the editable controls, including the signature of overloaded routines.
+use super::window::{field, section};
 use super::{ident, literal, qualified};
 use database::{Catalog, ObjectKind, ResultSet};
 use egui::{ComboBox, TextEdit, Ui};
@@ -52,19 +53,19 @@ impl Field {
 
     fn show(&mut self, ui: &mut Ui) {
         let v = &mut self.value;
-        ui.label(self.label);
-        match self.input {
+        field(ui, self.label, |ui| match self.input {
             Input::Integer(_) => {
                 ui.add(
                     TextEdit::singleline(&mut v.draft)
                         .hint_text("Manter")
+                        .min_size(egui::vec2(0., ui.spacing().interact_size.y))
                         .desired_width(f32::INFINITY),
                 );
             }
             Input::Choice(choices) => {
                 picker(ui, self.label, v, choices.iter().map(|&(name, _)| name));
             }
-        }
+        });
     }
 
     fn clause(&self) -> Result<String, String> {
@@ -271,21 +272,28 @@ impl AlterForm {
 
     pub(super) fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let colors = ui::palette(ui);
-        ui.set_max_width(ui.available_width().min(840.));
-        ui.label(egui::RichText::new(&self.target).font(theme::bold(14.)));
-        if let Some(owner) = &mut self.owner {
-            ui.label("Proprietário");
-            picker(
-                ui,
-                "owner",
-                owner,
-                catalog
-                    .sections
-                    .get("Papéis")
-                    .into_iter()
-                    .flatten()
-                    .map(String::as_str),
+        field(ui, "Objeto", |ui| {
+            ui.add(
+                egui::Label::new(egui::RichText::new(&self.target).font(theme::script_font()))
+                    .wrap()
+                    .selectable(true),
             );
+        });
+        if let Some(owner) = &mut self.owner {
+            section(ui, "Propriedade");
+            field(ui, "Proprietário", |ui| {
+                picker(
+                    ui,
+                    "owner",
+                    owner,
+                    catalog
+                        .sections
+                        .get("Papéis")
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str),
+                );
+            });
             if owner.changed() {
                 ui.colored_label(
                     colors.warning,
@@ -293,12 +301,21 @@ impl AlterForm {
                 );
             }
         }
+        if !self.fields.is_empty() {
+            section(ui, "Configurações");
+        }
         for row in self.fields.chunks_mut(2) {
-            ui.columns(2, |cols| {
-                for (field, col) in row.iter_mut().zip(cols) {
-                    field.show(col);
+            if row.len() == 2 && ui.available_width() >= 380. {
+                ui.columns(2, |cols| {
+                    for (field, col) in row.iter_mut().zip(cols) {
+                        field.show(col);
+                    }
+                });
+            } else {
+                for field in row {
+                    field.show(ui);
                 }
-            });
+            }
         }
         match self.kind {
             "SEQUENCE" => {
@@ -318,21 +335,19 @@ impl AlterForm {
             }
             _ => {}
         }
-        ui.horizontal(|ui| {
-            ui.label("Comentário");
-            ui.checkbox(&mut self.clear_comment, "Remover comentário");
-        });
+        section(ui, "Comentário");
         ui.add_enabled(
             !self.clear_comment,
             TextEdit::multiline(&mut self.comment.draft)
                 .desired_width(f32::INFINITY)
                 .desired_rows(3)
                 .hint_text(if self.comment.original.is_empty() {
-                    "Manter"
+                    "Manter comentário atual"
                 } else {
                     "O comentário será removido"
                 }),
         );
+        ui.checkbox(&mut self.clear_comment, "Remover comentário");
     }
 
     pub(super) fn sql(&self) -> Result<String, String> {

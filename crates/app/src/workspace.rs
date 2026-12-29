@@ -63,7 +63,7 @@ fn tab_button(
     height: f32,
     limit: f32,
     fixed: bool,
-) -> egui::Response {
+) -> (egui::Response, egui::Response) {
     let p = palette(ui);
     let color = if active { p.text } else { p.muted };
     let mut job = egui::text::LayoutJob::simple_singleline(tab.name.clone(), bold(13.), color);
@@ -76,12 +76,21 @@ fn tab_button(
         (title.size().x.ceil() + padding).min(limit)
     };
     let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
-    if active {
+    let close_at = rect.right_center() - vec2(14., 0.);
+    let close = ui.interact(
+        Rect::from_center_size(close_at, vec2(22., height)),
+        ui.make_persistent_id(("close", tab.id)),
+        Sense::click(),
+    );
+    let close_hovered = close.hovered();
+    if resp.hovered() || close_hovered {
+        ui.painter().rect_filled(rect, 0, p.hover);
+    } else if active {
         ui.painter().rect_filled(rect, 0, p.surface);
+    }
+    if active {
         let underline = Rect::from_min_size(rect.left_bottom() - vec2(0., 2.), vec2(w, 2.));
         ui.painter().rect_filled(underline, 0, p.accent);
-    } else if resp.hovered() {
-        ui.painter().rect_filled(rect, 0, p.hover);
     }
     let at = rect.left_center();
     glyph(
@@ -99,12 +108,36 @@ fn tab_button(
     );
     ui.painter()
         .galley(at + vec2(27., -title.size().y * 0.5), title, color);
+    let show_changes = if tab.sql_tab() {
+        tab.grid.dirty()
+    } else {
+        tab.dirty_indicator(active)
+    };
+    if tab.running() || (!close_hovered && (show_changes || tab.debug_active())) {
+        ui.painter().circle_filled(
+            close_at,
+            3.5,
+            if tab.running() || tab.debug_active() {
+                p.accent
+            } else {
+                p.muted
+            },
+        );
+    } else {
+        glyph(
+            ui,
+            close_at,
+            Icon::X,
+            14.,
+            if close_hovered { p.text } else { p.muted },
+        );
+    }
     ui::rule(
         ui,
         rect.right_top() + vec2(0., 11.),
         rect.right_bottom() - vec2(0., 11.),
     );
-    resp
+    (resp, close.on_hover_text("Fechar aba  ·  Ctrl+W"))
 }
 
 impl App {
@@ -164,42 +197,15 @@ impl App {
                         }
                         for tab in &self.tabs[visible.clone()] {
                             let active = Some(tab.id) == self.active;
-                            let resp = tab_button(ui, tab, active, height, limit, overflow);
+                            let (resp, close_button) =
+                                tab_button(ui, tab, active, height, limit, overflow);
                             if active && reveal && !overflow {
                                 resp.scroll_to_me(None);
                             }
                             if resp.clicked() {
                                 activate = Some(tab.id);
                             }
-                            let rect = resp.rect;
-                            let at = rect.right_center() - vec2(14., 0.);
-                            let hit = ui.interact(
-                                Rect::from_center_size(at, vec2(22., height)),
-                                ui.make_persistent_id(("close", tab.id)),
-                                Sense::click(),
-                            );
-                            if hit.hovered() {
-                                ui.painter().rect_filled(hit.rect, 0, p.hover);
-                            }
-                            if tab.running()
-                                || (!hit.hovered()
-                                    && (tab.dirty_indicator(active) || tab.debug_active()))
-                            {
-                                ui.painter().circle_filled(
-                                    at,
-                                    3.5,
-                                    if tab.running() || tab.debug_active() {
-                                        p.accent
-                                    } else {
-                                        p.muted
-                                    },
-                                );
-                            } else {
-                                glyph(ui, at, Icon::X, 14., p.muted);
-                            }
-                            if hit.on_hover_text("Fechar aba  ·  Ctrl+W").clicked()
-                                || resp.middle_clicked()
-                            {
+                            if close_button.clicked() || resp.middle_clicked() {
                                 close = Some(tab.id);
                             }
                             let path = tab.object.as_ref().map_or(&tab.name, |o| &o.spec.path);
@@ -356,9 +362,11 @@ impl App {
         let catalog = profile
             .and_then(|c| c.live.as_ref())
             .map(|live| &live.catalog);
+        let editor_enabled = self.dialog.is_none();
         let h = ui.available_height();
         // The results grid renders first and has its own Ctrl+F row filter.
-        if tab.editor.has_focus(ui.ctx())
+        if editor_enabled
+            && tab.editor.has_focus(ui.ctx())
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
         {
             tab.editor.open_search();
@@ -390,7 +398,12 @@ impl App {
         if !collapsed {
             self.layout.results_height = Some(results.response.rect.height());
         }
-        if let Some(link) = tab.editor.show_with_catalog(ui, catalog)
+        let link = ui
+            .add_enabled_ui(editor_enabled, |ui| {
+                tab.editor.show_with_catalog(ui, catalog)
+            })
+            .inner;
+        if let Some(link) = link
             && let (Some(profile), Some(catalog)) = (profile, catalog)
         {
             use explorer::Target;
@@ -641,4 +654,68 @@ fn placeholder(ui: &mut Ui, icon: Icon, title: &str, hint: &str, color: Color32)
         FontId::proportional(13.),
         palette(ui).muted,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Context, CornerRadius, Event, RawInput, Shape, pos2};
+
+    #[test]
+    fn edited_query_tab_keeps_close_icon_and_highlights_on_hover() {
+        for dark in [true, false] {
+            let ctx = Context::default();
+            let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+            theme::apply(&ctx, dark);
+            app.new_tab(Some("Consulta".into()), String::new(), None);
+            app.tab_mut().unwrap().editor.text = "SELECT 1".into();
+            let tab = app.tab().unwrap();
+            let p = theme::Palette::new(dark);
+
+            let frame = |events, active| {
+                let mut rect = Rect::NOTHING;
+                let out = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(400., 200.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| rect = tab_button(ui, tab, active, 32., 180., true).0.rect,
+                );
+                (rect, out)
+            };
+            for active in [true, false] {
+                let (rect, out) = frame(vec![Event::PointerGone], active);
+                let close_at = rect.right_center() - vec2(14., 0.);
+                assert!(!out.shapes.iter().any(|painted| matches!(
+                    &painted.shape,
+                    Shape::Circle(dot) if dot.center == close_at && dot.radius == 3.5
+                )));
+                out.drop_without_applying_deltas();
+
+                for pointer in [rect.center(), close_at] {
+                    let (_, out) = frame(vec![Event::PointerMoved(pointer)], active);
+                    let mut fills = out
+                        .shapes
+                        .iter()
+                        .filter_map(|painted| match &painted.shape {
+                            Shape::Rect(fill) => Some(fill),
+                            _ => None,
+                        });
+                    assert!(fills.clone().any(|fill| fill.rect == rect
+                        && fill.fill == p.hover
+                        && fill.corner_radius == CornerRadius::ZERO));
+                    let below_close = pos2(close_at.x, rect.bottom() - 1.);
+                    assert_eq!(
+                        fills
+                            .rfind(|fill| fill.rect.contains(below_close))
+                            .unwrap()
+                            .fill,
+                        if active { p.accent } else { p.hover },
+                    );
+                    out.drop_without_applying_deltas();
+                }
+            }
+        }
+    }
 }

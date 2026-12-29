@@ -1,4 +1,5 @@
 //! Edits that PostgreSQL can apply to a table component without replacing it.
+use super::window::{field, section};
 use super::{expression, ident, literal, qualified};
 use database::{Catalog, ObjectKind, ResultSet};
 use egui::{ComboBox, TextEdit, Ui};
@@ -149,9 +150,12 @@ impl ComponentForm {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
-        ui.horizontal(|ui| {
-            ui.label("Nome");
-            ui.add(TextEdit::singleline(&mut self.name).desired_width(ui.available_width()));
+        field(ui, "Nome", |ui| {
+            ui.add(
+                TextEdit::singleline(&mut self.name)
+                    .min_size(egui::vec2(0., ui.spacing().interact_size.y))
+                    .desired_width(f32::INFINITY),
+            );
         });
         if !self.definition.is_empty() {
             ui.collapsing("Definição atual", |ui| {
@@ -161,6 +165,9 @@ impl ComponentForm {
         let warning = ui::palette(ui).warning;
         match self.kind {
             Component::Constraint | Component::ForeignKey => {
+                if self.kind == Component::ForeignKey || self.can_validate {
+                    section(ui, "Validação da restrição");
+                }
                 if self.kind == Component::ForeignKey {
                     select(ui, "Verificação", &mut self.timing, TIMING, 0);
                     ui.weak("Para mudar as colunas ou as ações de atualização e exclusão é preciso recriar a chave.");
@@ -171,6 +178,7 @@ impl ComponentForm {
             }
             Component::Trigger | Component::Rule if self.on_view => {}
             Component::Trigger | Component::Rule => {
+                section(ui, "Comportamento");
                 select(
                     ui,
                     "Execução",
@@ -188,10 +196,10 @@ impl ComponentForm {
                 }
             }
             Component::Index => {
-                ui.horizontal(|ui| {
-                    ui.label("Tablespace");
+                section(ui, "Armazenamento");
+                field(ui, "Tablespace", |ui| {
                     ComboBox::from_id_salt("tablespace")
-                        .width(ui.available_width().min(320.))
+                        .width(ui.available_width())
                         .truncate()
                         .selected_text(if self.tablespace.is_empty() {
                             "Manter atual"
@@ -225,12 +233,7 @@ impl ComponentForm {
             }
             Component::Policy => self.policy_ui(ui, catalog),
         }
-        ui.horizontal(|ui| {
-            ui.label("Comentário");
-            if !self.comment_known {
-                ui.checkbox(&mut self.remove_comment, "Remover comentário atual");
-            }
-        });
+        section(ui, "Comentário");
         ui.add_enabled(
             !self.remove_comment,
             TextEdit::multiline(&mut self.draft.comment)
@@ -240,20 +243,23 @@ impl ComponentForm {
                     "Em branco mantém o comentário atual"
                 })
                 .desired_width(f32::INFINITY)
-                .desired_rows(2),
+                .desired_rows(3),
         );
+        if !self.comment_known {
+            ui.checkbox(&mut self.remove_comment, "Remover comentário atual");
+        }
     }
 
     fn policy_ui(&mut self, ui: &mut Ui, catalog: &Catalog) {
-        ui.horizontal(|ui| {
-            ui.label("Papéis");
+        section(ui, "Controle de acesso");
+        field(ui, "Papéis", |ui| {
             let text = if self.roles.is_empty() {
                 "Manter atuais".into()
             } else {
                 self.roles.join(", ")
             };
             ComboBox::from_id_salt("policy-roles")
-                .width(ui.available_width().min(320.))
+                .width(ui.available_width())
                 .truncate()
                 .selected_text(text)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -288,12 +294,15 @@ impl ComponentForm {
             {
                 continue;
             }
-            ui.label(*label);
-            ui.add(
-                TextEdit::singleline(&mut self.draft.predicates[i])
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Manter expressão atual"),
-            );
+            field(ui, label, |ui| {
+                ui.add(
+                    TextEdit::singleline(&mut self.draft.predicates[i])
+                        .font(theme::script_font())
+                        .min_size(egui::vec2(0., ui.spacing().interact_size.y))
+                        .desired_width(f32::INFINITY)
+                        .hint_text("Manter expressão atual"),
+                );
+            });
         }
     }
 
@@ -394,10 +403,9 @@ impl ComponentForm {
 }
 
 fn select(ui: &mut Ui, label: &str, value: &mut usize, items: &[(&str, &str)], start: usize) {
-    ui.horizontal(|ui| {
-        ui.label(label);
+    field(ui, label, |ui| {
         ComboBox::from_id_salt(label)
-            .width(ui.available_width().min(280.))
+            .width(ui.available_width())
             .truncate()
             .selected_text(items[*value].0)
             .show_ui(ui, |ui| {

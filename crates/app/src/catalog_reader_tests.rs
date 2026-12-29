@@ -33,40 +33,6 @@ impl database::DatabaseSession for Probe {
 }
 
 #[test]
-fn a_ready_explorer_action_does_not_block_catalog_requests_while_a_dialog_is_open() {
-    let catalog = Catalog {
-        engine: database::Engine::Oracle,
-        partial: Some([CatalogScope::Roots].into()),
-        schemas: vec![database::Schema {
-            name: "APP".into(),
-            ..Default::default()
-        }],
-        ..Default::default()
-    };
-    let mut app = App::new(
-        &egui::Context::default(),
-        Ok(Settings {
-            profiles: vec![Profile {
-                engine: catalog.engine,
-                ..Default::default()
-            }],
-            ..Default::default()
-        }),
-    );
-    let worker = Probe::default();
-    app.connections[0].connecting = Some(Session::with_catalog(catalog));
-    app.poll();
-    let live = app.connections[0].live.as_mut().unwrap();
-    live.reader.session = Some(Session::fixture(database::Engine::Oracle, worker.clone()));
-    live.reader.action = explorer::Target::Schema("APP").open(&live.catalog);
-    app.open_ide_command(false);
-    app.request_scope(0, CatalogScope::Names);
-    app.poll();
-    assert_eq!(*worker.commands.borrow(), [CatalogScope::Names]);
-    assert!(current(&app).reader.action.is_some());
-}
-
-#[test]
 fn oracle_ddl_invalidates_an_already_queued_catalog_reply() {
     let worker = Probe::default();
     let reader = Reader {

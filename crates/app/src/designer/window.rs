@@ -1,8 +1,30 @@
 use super::*;
 use egui::{
-    Align, ComboBox, Frame, Label, Layout, RichText, ScrollArea, TextEdit, Ui, UiBuilder, vec2,
+    Align, Color32, ComboBox, FontId, Frame, Label, Layout, Margin, RichText, ScrollArea, Stroke,
+    TextEdit, TextStyle, Ui, UiBuilder, vec2,
 };
 use ui::{Kind, action, palette, tool};
+
+const FOOTER_HEIGHT: f32 = 54.;
+const STATUS_HEIGHT: f32 = 48.;
+
+pub(super) fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(2.);
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 4.;
+        ui.separator();
+        ui.label(RichText::new(title).font(theme::bold(15.)));
+    });
+}
+
+pub(super) fn field<R>(ui: &mut Ui, label: &str, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 5.;
+        ui.label(RichText::new(label).font(theme::bold(13.)));
+        contents(ui)
+    })
+    .inner
+}
 
 pub(super) enum Intent {
     None,
@@ -19,25 +41,14 @@ impl Designer {
         if matches!(k, "MAINTENANCE" | "ALTER" | "DROP" | "RENAME") {
             return;
         }
-        let width = ui.available_width();
         let fixed = self.spec.parent.is_some();
         let oracle = matches!(self.form, Form::Oracle(_));
         let select_table = k == "INDEX" || (oracle && k == "TRIGGER");
-        if fixed {
-            ui.horizontal(|ui| {
-                ui.label(theme::icon(Icon::Table2, 14., palette(ui).muted));
-                ui.label(
-                    RichText::new(format!("{}.{}", self.schema, self.relation))
-                        .font(theme::bold(13.)),
-                );
-            });
-        }
-        ui.horizontal(|ui| {
-            if !fixed && self.spec.schema.is_some() {
-                ui.label("Esquema");
-                let before = self.schema.clone();
+        if !fixed && self.spec.schema.is_some() {
+            let before = self.schema.clone();
+            field(ui, "Esquema", |ui| {
                 ComboBox::from_id_salt("design-schema")
-                    .width((width * 0.23).min(186.))
+                    .width(ui.available_width())
                     .truncate()
                     .selected_text(&self.schema)
                     .show_ui(ui, |ui| {
@@ -45,66 +56,16 @@ impl Designer {
                             ui.selectable_value(&mut self.schema, s.name.clone(), &s.name);
                         }
                     });
-                if before != self.schema && select_table {
-                    self.relation.clear();
-                }
+            });
+            if before != self.schema && select_table {
+                self.relation.clear();
             }
-            if oracle && matches!(k, "EDIT COLUMN" | "EDIT TABLE") {
-                if k == "EDIT COLUMN" {
-                    ui.label(format!("Coluna  ·  {}", self.name));
-                }
-                return;
-            }
-            ui.label("Nome");
-            if k == "EXTENSION"
-                && let Some(options) = catalog.sections.get("Extensões disponíveis")
-            {
-                ComboBox::from_id_salt("extension")
-                    .width(ui.available_width() - 8.)
-                    .truncate()
-                    .selected_text(if self.name.is_empty() {
-                        "Escolha uma extensão"
-                    } else {
-                        &self.name
-                    })
-                    .show_ui(ui, |ui| {
-                        for name in options {
-                            ui.selectable_value(&mut self.name, name.clone(), name);
-                        }
-                    });
-            } else {
-                let suggest = matches!(self.form, Form::Relation(_)) && !self.relation.is_empty();
-                let input = TextEdit::singleline(&mut self.name)
-                    .id_salt("object-name")
-                    .desired_width(ui.available_width() - if suggest { 40. } else { 0. })
-                    .hint_text(match k {
-                        "TABLE" => "Ex. pedidos",
-                        "DATABASE" => "Ex. loja",
-                        "COLUMN" => "Ex. cliente_id",
-                        "SCHEMA" => "Ex. vendas",
-                        "INDEX" => "Ex. idx_pedidos_cliente",
-                        "FOREIGN KEY" => "Ex. fk_pedidos_cliente",
-                        "TRIGGER" => "Ex. atualizar_pedido",
-                        _ => "Nome do objeto",
-                    });
-                let resp = ui.add(input);
-                if self.first {
-                    resp.request_focus();
-                }
-                if suggest
-                    && tool(ui, Icon::Wand, "Sugerir nome usando a tabela e as colunas")
-                    && let Form::Relation(form) = &self.form
-                {
-                    self.name = form.suggest(k, &self.relation);
-                }
-            }
-        });
+        }
         if !fixed && select_table {
-            ui.horizontal(|ui| {
-                ui.label("Tabela");
-                let before = self.relation.clone();
+            let before = self.relation.clone();
+            field(ui, "Tabela", |ui| {
                 ComboBox::from_id_salt("index-table")
-                    .width(240.)
+                    .width(ui.available_width())
                     .truncate()
                     .selected_text(if self.relation.is_empty() {
                         "Selecione a tabela"
@@ -126,20 +87,87 @@ impl Designer {
                             ui.selectable_value(&mut self.relation, obj.name.clone(), &obj.name);
                         }
                     });
-                if before != self.relation {
-                    if let Form::Oracle(form) = &mut self.form {
-                        form.reset_selection();
+            });
+            if before != self.relation {
+                if let Form::Oracle(form) = &mut self.form {
+                    form.reset_selection();
+                } else {
+                    self.form = Form::Relation(Box::new(RelationForm::new(k)));
+                }
+            }
+        }
+        if oracle && matches!(k, "EDIT COLUMN" | "EDIT TABLE") {
+            return;
+        }
+        if k == "EXTENSION"
+            && let Some(options) = catalog.sections.get("Extensões disponíveis")
+        {
+            field(ui, "Extensão", |ui| {
+                ComboBox::from_id_salt("extension")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(if self.name.is_empty() {
+                        "Escolha uma extensão"
                     } else {
-                        self.form = Form::Relation(Box::new(RelationForm::new(k)));
-                    }
+                        &self.name
+                    })
+                    .show_ui(ui, |ui| {
+                        for name in options {
+                            ui.selectable_value(&mut self.name, name.clone(), name);
+                        }
+                    });
+            });
+            return;
+        }
+        let label = if matches!(k, "COLUMN" | "EDIT COLUMN") {
+            "Nome da coluna"
+        } else {
+            "Nome"
+        };
+        field(ui, label, |ui| {
+            ui.horizontal(|ui| {
+                let suggest = matches!(self.form, Form::Relation(_)) && !self.relation.is_empty();
+                let input = TextEdit::singleline(&mut self.name)
+                    .id_salt("object-name")
+                    .min_size(vec2(0., ui.spacing().interact_size.y))
+                    .desired_width(if suggest {
+                        (ui.available_width() - 38.).max(1.)
+                    } else {
+                        f32::INFINITY
+                    })
+                    .hint_text(match k {
+                        "TABLE" => "Ex. pedidos",
+                        "DATABASE" => "Ex. loja",
+                        "COLUMN" => "Ex. cliente_id",
+                        "SCHEMA" => "Ex. vendas",
+                        "INDEX" => "Ex. idx_pedidos_cliente",
+                        "FOREIGN KEY" => "Ex. fk_pedidos_cliente",
+                        "TRIGGER" => "Ex. atualizar_pedido",
+                        _ => "",
+                    });
+                let response = ui.add(input);
+                if self.first {
+                    response.request_focus();
+                }
+                if suggest
+                    && tool(ui, Icon::Wand, "Sugerir nome usando a tabela e as colunas")
+                    && let Form::Relation(form) = &self.form
+                {
+                    self.name = form.suggest(k, &self.relation);
                 }
             });
-        }
-        ui.separator();
+        });
     }
 
     fn body(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let k = self.spec.kind;
+        if catalog.engine == Engine::Oracle {
+            callout(
+                ui,
+                "O Oracle pode confirmar transações pendentes ao executar DDL. Confira o SQL antes de salvar.",
+                palette(ui).warning,
+            );
+        }
         self.heading(ui, catalog);
         let cols = if matches!(self.form, Form::Relation(_)) {
             self.columns(catalog)
@@ -148,9 +176,6 @@ impl Designer {
         };
         let parent = self.parent(catalog);
         let block = primary_block(parent);
-        if catalog.engine == Engine::Oracle {
-            ui.colored_label(palette(ui).warning, "O Oracle pode confirmar transações pendentes ao executar DDL. Confira a prévia antes de salvar.");
-        }
         match &mut self.form {
             Form::Oracle(form) => form.show(ui, &self.spec, catalog, &self.schema, &self.relation),
             Form::Properties(form) => form.show(ui, catalog),
@@ -163,10 +188,17 @@ impl Designer {
             Form::Alter(form) => form.show(ui, catalog),
             Form::Component(form) => form.show(ui, catalog),
             Form::Change(change) => {
-                ui.label(RichText::new(&change.target).font(theme::bold(14.)));
+                field(ui, "Objeto", |ui| {
+                    ui.add(Label::new(RichText::new(&change.target).monospace()).wrap());
+                });
                 if let Some(name) = &mut change.new_name {
-                    ui.label("Novo nome");
-                    let input = ui.add(TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    let input = field(ui, "Novo nome", |ui| {
+                        ui.add(
+                            TextEdit::singleline(name)
+                                .min_size(vec2(0., ui.spacing().interact_size.y))
+                                .desired_width(f32::INFINITY),
+                        )
+                    });
                     if self.first {
                         input.request_focus();
                         let mut state =
@@ -180,16 +212,29 @@ impl Designer {
                         state.store(ui.ctx(), input.id);
                     }
                 } else {
-                    ui.colored_label(palette(ui).danger, "A exclusão pode remover dados permanentemente. Confira o destino antes de confirmar.");
+                    callout(
+                        ui,
+                        "A exclusão pode remover dados permanentemente. Confira o destino antes de confirmar.",
+                        palette(ui).danger,
+                    );
                 }
                 if change.database {
-                    ui.colored_label(palette(ui).warning, "Para alterar o banco em uso, abra o SQL em uma conexão com outro banco do mesmo servidor e desconecte o banco de destino.");
+                    callout(
+                        ui,
+                        "Para alterar o banco em uso, abra o SQL em uma conexão com outro banco do mesmo servidor e desconecte o banco de destino.",
+                        palette(ui).warning,
+                    );
                 }
                 if let Ok(sql) = change.sql() {
                     if sql.starts_with("DROP SUBSCRIPTION ") {
-                        ui.colored_label(palette(ui).warning,"A exclusão da assinatura pode remover o slot de replicação no servidor de origem.");
+                        callout(
+                            ui,
+                            "A exclusão da assinatura pode remover o slot de replicação no servidor de origem.",
+                            palette(ui).warning,
+                        );
                     }
-                    render_sql(ui, &sql);
+                    section(ui, "SQL da operação");
+                    render_sql(ui, &sql, catalog.engine);
                 }
             }
             Form::Relation(form) => {
@@ -203,20 +248,141 @@ impl Designer {
             Form::General(form) => form.show(ui, k, catalog, &self.schema, &self.relation),
             Form::Maintenance(sql) => {
                 if sql.starts_with("TRUNCATE") {
-                    ui.colored_label(
-                        palette(ui).danger,
+                    callout(
+                        ui,
                         "Todos os registros desta tabela serão removidos.",
+                        palette(ui).danger,
                     );
                 } else if sql.starts_with("VACUUM") || sql.starts_with("REINDEX (VERBOSE) DATABASE")
                 {
-                    ui.label("Execute fora de uma transação.");
+                    callout(ui, "Execute fora de uma transação.", palette(ui).warning);
                 }
                 if sql.starts_with("REINDEX") {
-                    ui.label("A reconstrução pode bloquear gravações até terminar.");
+                    callout(
+                        ui,
+                        "A reconstrução pode bloquear gravações até terminar.",
+                        palette(ui).warning,
+                    );
                 }
-                render_sql(ui, sql);
+                section(ui, "SQL da operação");
+                render_sql(ui, sql, catalog.engine);
             }
         }
+    }
+
+    fn header(&mut self, ui: &mut Ui, connection: &str, tool_action: bool) {
+        let p = palette(ui);
+        let title = if self.source.is_some()
+            || matches!(
+                self.spec.kind,
+                "EDIT COLUMN" | "EDIT TABLE" | "MAINTENANCE" | "DROP" | "RENAME"
+            ) {
+            self.title().to_owned()
+        } else {
+            format!("Criar {}", self.title().to_lowercase())
+        };
+        let target = if let Some(source) = &self.source {
+            Some(source.path.clone())
+        } else if self.spec.parent.is_some() {
+            let mut target = format!("{}.{}", self.schema, self.relation);
+            if self.spec.kind == "EDIT COLUMN"
+                && let Some(column) = &self.spec.column
+            {
+                target.push('.');
+                target.push_str(&column.name);
+            }
+            Some(target)
+        } else {
+            None
+        };
+        let header = Frame::NONE
+            .fill(p.bg)
+            .inner_margin(Margin::symmetric(16, 10))
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(10., 5.);
+                ui.horizontal(|ui| {
+                    let color = if self.spec.kind == "DROP" {
+                        p.danger
+                    } else {
+                        p.accent
+                    };
+                    Frame::NONE
+                        .fill(p.subtle.lerp_to_gamma(color, 0.10))
+                        .corner_radius(6)
+                        .inner_margin(8)
+                        .show(ui, |ui| {
+                            ui.label(theme::icon(self.icon(), 19., color));
+                        });
+                    ui.vertical(|ui| {
+                        ui.add(Label::new(RichText::new(title).font(theme::bold(19.))).truncate());
+                        ui.add(
+                            Label::new(RichText::new(connection).size(12.).color(p.muted))
+                                .truncate(),
+                        )
+                        .on_hover_text(connection);
+                    });
+                });
+                if let Some(target) = target {
+                    ui.add(Label::new(RichText::new(&target).size(13.)).truncate())
+                        .on_hover_text(target);
+                }
+            })
+            .response;
+        if tool_action {
+            ui::hline(ui, header.rect);
+            return;
+        }
+        let row = ui.available_rect_before_wrap();
+        ui::bar(ui, 38., 16., p.bg, |ui| {
+            ui.spacing_mut().interact_size.y = 30.;
+            let selected = self.preview;
+            for (preview, icon, label) in [
+                (false, Icon::ListChecks, "Formulário"),
+                (true, Icon::FileCode, "Prévia SQL"),
+            ] {
+                let kind = if selected == preview {
+                    Kind::Selected
+                } else {
+                    Kind::Plain
+                };
+                if action(ui, icon, label, kind).clicked() {
+                    self.preview = preview;
+                }
+            }
+        });
+        ui::hline(ui, row.with_max_y(row.top() + 38.));
+    }
+
+    fn status<'a>(
+        &'a self,
+        sql: &'a Result<String, String>,
+        catalog: &Catalog,
+        connected: bool,
+        ready: bool,
+    ) -> Option<(&'a str, bool)> {
+        if let Some(error) = self.error.as_deref() {
+            return Some((error, true));
+        }
+        if self.pending() {
+            return None;
+        }
+        if !connected {
+            return Some(("Conecte ao banco para aplicar alterações.", false));
+        }
+        if !ready && self.phase == Phase::Draft {
+            return Some(("Aguarde a conexão ficar disponível.", false));
+        }
+        let err = sql.as_ref().err()?;
+        if self.preview
+            || matches!(&self.form, Form::Table(t) if t.shows_inline(catalog, err))
+            || (self.name.is_empty()
+                && self.source.is_none()
+                && !matches!(&self.form, Form::Change(_)))
+        {
+            return None;
+        }
+        Some((err, false))
     }
 
     fn show(
@@ -228,210 +394,230 @@ impl Designer {
         ready: bool,
     ) -> Intent {
         let p = palette(ui);
-        let mut intent = Intent::None;
         let k = self.spec.kind;
         let tool_action = matches!(&self.form, Form::Maintenance(_) | Form::Change(_));
-        let title =
-            if self.source.is_some() || matches!(k, "EDIT COLUMN" | "EDIT TABLE" | "MAINTENANCE") {
-                self.title().to_owned()
-            } else if k == "TABLE" {
-                "Propriedades".to_owned()
-            } else {
-                format!("Criar {}", self.title().to_lowercase())
-            };
         ui.spacing_mut().item_spacing.y = 0.;
-        ui::bar(ui, 36., 6., p.bg, |ui| {
-            if action(
-                ui,
-                if k == "TABLE" {
-                    Icon::ListTree
-                } else {
-                    self.icon()
-                },
-                &title,
-                if !self.preview {
-                    Kind::Selected
-                } else {
-                    Kind::Plain
-                },
-            )
-            .clicked()
-            {
-                self.preview = false;
-            }
-            if !tool_action
-                && action(
-                    ui,
-                    Icon::FileCode,
-                    "Prévia SQL",
-                    if self.preview {
-                        Kind::Selected
-                    } else {
-                        Kind::Plain
-                    },
-                )
-                .clicked()
-            {
-                self.preview = true;
-            }
-            if ui.available_width() > 50. {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.add(Label::new(RichText::new(path).size(12.).color(p.muted)).truncate())
-                        .on_hover_text(path);
-                });
-            }
-        });
-        let mut rect = ui.available_rect_before_wrap();
-        ui.allocate_space(rect.size());
-        let bottom = rect.max.y;
-        rect.max.y -= 38. + if self.error.is_some() { 46. } else { 0. };
-        let mut content = ui.new_child(UiBuilder::new().max_rect(rect));
-        content.set_clip_rect(rect.intersect(ui.clip_rect()));
+        self.header(ui, path, tool_action);
+
+        let previous = self.error.is_some().then(|| self.sql(catalog));
+        let status_id = ui.make_persistent_id("design-status-visible");
+        let show_status = self.error.is_some()
+            || ui.data(|data| data.get_temp::<bool>(status_id).unwrap_or_default());
+        let footer_height = FOOTER_HEIGHT + if show_status { STATUS_HEIGHT } else { 0. };
+        let area = ui.available_rect_before_wrap();
+        ui.allocate_space(area.size());
+        let body_rect = area.with_max_y((area.bottom() - footer_height).max(area.top()));
+        let mut content = ui.new_child(UiBuilder::new().max_rect(body_rect));
+        content.set_clip_rect(body_rect.intersect(ui.clip_rect()));
         if self.phase != Phase::Draft {
             content.disable();
         }
-        let previous =
-            (self.error.is_some() && self.phase == Phase::Draft).then(|| self.sql(catalog));
+        let preview_sql = self.preview.then(|| {
+            previous
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| self.sql(catalog))
+        });
         if matches!(self.form, Form::Table(_)) && k == "TABLE" && !self.preview {
             self.new_table_ui(&mut content, catalog);
         } else {
+            let scroll = &mut content.spacing_mut().scroll;
+            scroll.floating = true;
+            scroll.floating_width = 4.;
+            scroll.dormant_handle_opacity = 0.40;
+            scroll.active_handle_opacity = 0.62;
             ScrollArea::both()
                 .id_salt(("object-form", self.preview))
                 .auto_shrink([false; 2])
                 .show(&mut content, |ui| {
-                    Frame::NONE.inner_margin(12.).show(ui, |ui| {
-                        ui.set_width(
-                            ui.available_width()
-                                .clamp(450., if self.preview { 1400. } else { 900. }),
-                        );
-                        ui.spacing_mut().item_spacing = vec2(7., 8.);
-                        if self.preview {
-                            match self.sql(catalog) {
-                                Ok(sql) => render_sql(ui, &sql),
-                                Err(msg) => {
-                                    ui.colored_label(p.warning, msg);
-                                }
+                    Frame::NONE
+                        .inner_margin(Margin::symmetric(18, 14))
+                        .show(ui, |ui| {
+                            ui.set_width(
+                                ui.available_width()
+                                    .min(if self.preview { 1160. } else { 760. })
+                                    .max(1.),
+                            );
+                            let style = ui.style_mut();
+                            style.spacing.item_spacing = vec2(8., 8.);
+                            style.spacing.interact_size.y = 30.;
+                            for role in [TextStyle::Body, TextStyle::Button] {
+                                style.text_styles.insert(role, FontId::proportional(14.));
                             }
-                        } else {
-                            self.body(ui, catalog);
-                        }
-                    });
+                            if let Some(preview_sql) = &preview_sql {
+                                match preview_sql {
+                                    Ok(sql) => render_sql(ui, sql, catalog.engine),
+                                    Err(message) => callout(ui, message, p.warning),
+                                }
+                            } else {
+                                self.body(ui, catalog);
+                            }
+                        });
                 });
         }
-        if !self.preview {
+        let sql = if let Some(preview_sql) = preview_sql {
+            preview_sql
+        } else {
             self.first = false;
-        }
-        let sql = self.sql(catalog);
-        if previous.is_some_and(|before| before != sql) {
-            self.error = None;
+            let sql = self.sql(catalog);
+            if self.phase == Phase::Draft && previous.is_some_and(|previous| previous != sql) {
+                self.error = None;
+            }
+            sql
+        };
+        let status = self.status(&sql, catalog, connected, ready);
+        if status.is_some() != show_status {
+            ui.data_mut(|data| data.insert_temp(status_id, status.is_some()));
             ui.ctx().request_repaint();
         }
-        let mut footer =
-            ui.new_child(UiBuilder::new().max_rect(rect.with_min_y(rect.max.y).with_max_y(bottom)));
-        let ui = &mut footer;
-        if let Some(err) = self.error.as_ref() {
-            ui::bar(ui, 46., 9., p.subtle, |ui| {
-                if tool(ui, Icon::Copy, "Copiar mensagem") {
-                    ui.ctx().copy_text(err.clone());
-                }
-                ScrollArea::vertical()
-                    .id_salt("save-error")
-                    .min_scrolled_height(16.)
-                    .max_height(42.)
-                    .show(ui, |ui| {
-                        ui.add(
-                            Label::new(RichText::new(err).size(12.).color(p.danger))
+
+        let footer_rect = area.with_min_y(body_rect.bottom());
+        let mut footer = ui.new_child(UiBuilder::new().max_rect(footer_rect));
+        footer.set_clip_rect(footer_rect.intersect(ui.clip_rect()));
+        if show_status {
+            ui::bar(&mut footer, STATUS_HEIGHT, 16., p.subtle, |ui| {
+                if let Some((message, error)) = status {
+                    if error {
+                        if tool(ui, Icon::Copy, "Copiar mensagem") {
+                            ui.ctx().copy_text(message.to_owned());
+                        }
+                    } else {
+                        ui.label(theme::icon(Icon::Info, 15., p.muted));
+                        ui.add_space(4.);
+                    }
+                    ScrollArea::vertical()
+                        .id_salt("design-status")
+                        .min_scrolled_height(0.)
+                        .max_height(STATUS_HEIGHT - 8.)
+                        .show(ui, |ui| {
+                            ui.add(
+                                Label::new(RichText::new(message).size(13.).color(if error {
+                                    p.danger
+                                } else {
+                                    p.muted
+                                }))
                                 .wrap()
                                 .selectable(true),
-                        );
-                    });
+                            );
+                        });
+                }
             });
         }
-        ui::bar(ui, 38., 7., p.subtle, |ui| {
-            if self.pending() {
-                ui::busy(ui);
-                ui.colored_label(
-                    p.accent,
-                    if self.phase == Phase::Refreshing {
-                        "Atualizando catálogo…"
-                    } else {
-                        "Aplicando alterações…"
-                    },
-                );
-                if self.phase == Phase::Running
-                    && !self.stop_requested
-                    && action(ui, Icon::Square, "Interromper", Kind::Outline).clicked()
-                {
-                    intent = Intent::Stop;
-                }
-                return;
-            }
-            if !connected && action(ui, Icon::Plug, "Conectar", Kind::Outline).clicked() {
-                intent = Intent::Connect;
-            }
-            if !self.other_database() && self.phase == Phase::Draft && connected {
-                let (label, icon, kind) = match k {
-                    "DROP" => ("Excluir", Icon::Trash2, Kind::Danger),
-                    "MAINTENANCE" => ("Executar", Icon::Check, Kind::Primary),
-                    "RENAME" => ("Renomear", Icon::Pencil, Kind::Primary),
-                    _ => ("Salvar", Icon::Save, Kind::Primary),
-                };
-                let reason = if !ready {
-                    "Aguarde a conexão ficar disponível."
-                } else if let Err(e) = &sql {
-                    e.as_str()
-                } else if self.shortcut_save() {
-                    "Salvar alterações  ·  Ctrl+S"
-                } else {
-                    label
-                };
-                if ui
-                    .add_enabled_ui(ready && sql.is_ok(), |ui| action(ui, icon, label, kind))
-                    .inner
-                    .on_disabled_hover_text(reason)
-                    .on_hover_text(reason)
-                    .clicked()
-                {
-                    intent = Intent::Apply;
-                }
-            }
-            if action(
-                ui,
-                Icon::Undo2,
-                if tool_action {
-                    "Cancelar"
-                } else if self.phase == Phase::Uncertain {
-                    "Fechar"
-                } else {
-                    "Reverter"
-                },
-                Kind::Plain,
-            )
-            .clicked()
-            {
-                intent = Intent::Close;
-            }
-            if let Ok(statement) = &sql {
-                ui::spacer(ui);
-                if action(ui, Icon::SquareTerminal, "Abrir SQL", Kind::Plain).clicked() {
-                    intent = Intent::Editor(statement.clone());
-                }
-                if tool(ui, Icon::Copy, "Copiar SQL") {
-                    ui.ctx().copy_text(statement.clone());
-                }
-            } else if let Err(err) = &sql
-                && !self.preview
-                && !matches!(&self.form, Form::Table(t) if t.shows_inline(catalog, err))
-                && (!self.name.is_empty() || self.source.is_some())
-            {
-                ui.add(Label::new(RichText::new(err).size(12.).color(p.muted)).truncate())
-                    .on_hover_text(err);
-            }
+        let top = footer.available_rect_before_wrap();
+        ui::rule(ui, top.left_top(), top.right_top());
+        let mut intent = ui::bar(&mut footer, FOOTER_HEIGHT, 16., p.subtle, |ui| {
+            self.actions(ui, &sql, connected, ready)
         });
         if tool_action && !self.pending() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             intent = Intent::Close;
         }
         intent
+    }
+
+    fn actions(
+        &self,
+        ui: &mut Ui,
+        sql: &Result<String, String>,
+        connected: bool,
+        ready: bool,
+    ) -> Intent {
+        ui.spacing_mut().interact_size.y = 32.;
+        ui.spacing_mut().item_spacing.x = 6.;
+        let p = palette(ui);
+        if self.pending() {
+            ui::busy(ui);
+            ui.colored_label(
+                p.accent,
+                if self.phase == Phase::Refreshing {
+                    "Atualizando catálogo…"
+                } else {
+                    "Aplicando alterações…"
+                },
+            );
+            if self.phase == Phase::Running && !self.stop_requested {
+                return ui
+                    .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if action(ui, Icon::Square, "Interromper", Kind::Outline).clicked() {
+                            Intent::Stop
+                        } else {
+                            Intent::None
+                        }
+                    })
+                    .inner;
+            }
+            return Intent::None;
+        }
+        let compact = ui.available_width() < 368.;
+        let close = if self.phase == Phase::Uncertain {
+            "Fechar"
+        } else {
+            "Cancelar"
+        };
+        if action(ui, Icon::X, close, Kind::Plain)
+            .on_hover_text(if self.phase == Phase::Draft {
+                "Descartar a edição"
+            } else {
+                close
+            })
+            .clicked()
+        {
+            return Intent::Close;
+        }
+        if let Ok(statement) = sql {
+            if action(
+                ui,
+                Icon::SquareTerminal,
+                if compact { "" } else { "Abrir SQL" },
+                Kind::Plain,
+            )
+            .on_hover_text("Abrir SQL em uma nova aba")
+            .clicked()
+            {
+                return Intent::Editor(statement.clone());
+            }
+            if tool(ui, Icon::Copy, "Copiar SQL") {
+                ui.ctx().copy_text(statement.clone());
+            }
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if !connected {
+                return if action(ui, Icon::Plug, "Conectar", Kind::Primary).clicked() {
+                    Intent::Connect
+                } else {
+                    Intent::None
+                };
+            }
+            if self.other_database() || self.phase != Phase::Draft {
+                return Intent::None;
+            }
+            let (label, icon, kind) = match self.spec.kind {
+                "DROP" => ("Excluir", Icon::Trash2, Kind::DangerFilled),
+                "MAINTENANCE" => ("Executar", Icon::Check, Kind::Primary),
+                "RENAME" => ("Renomear", Icon::Pencil, Kind::Primary),
+                _ => ("Salvar", Icon::Save, Kind::Primary),
+            };
+            let reason = if !ready {
+                "Aguarde a conexão ficar disponível."
+            } else if let Err(error) = sql {
+                error.as_str()
+            } else if self.shortcut_save() {
+                "Salvar alterações  ·  Ctrl+S"
+            } else {
+                label
+            };
+            if ui
+                .add_enabled_ui(ready && sql.is_ok(), |ui| action(ui, icon, label, kind))
+                .inner
+                .on_disabled_hover_text(reason)
+                .on_hover_text(reason)
+                .clicked()
+            {
+                Intent::Apply
+            } else {
+                Intent::None
+            }
+        })
+        .inner
     }
 }
 
@@ -455,16 +641,7 @@ impl App {
             let tab = self.tabs.iter_mut().find(|t| t.id == tab_id).unwrap();
             let ready = live.is_some_and(|l| !l.busy()) && !tab.running();
             let form = tab.design.as_mut().unwrap();
-            let mut path = format!("{}  /  {}", profile.name, profile.database);
-            if let Some(location) = form
-                .source
-                .as_ref()
-                .map(|s| &s.path)
-                .or_else(|| form.spec.schema.as_ref().map(|_| &form.schema))
-            {
-                path.push_str("  /  ");
-                path.push_str(location);
-            }
+            let path = format!("{}  /  {}", profile.name, profile.database);
             let intent = ui
                 .push_id(form.instance, |ui| {
                     form.show(ui, &path, catalog, connected, ready)
@@ -524,17 +701,31 @@ impl App {
     }
 }
 
-fn render_sql(ui: &mut Ui, sql: &str) {
+fn callout(ui: &mut Ui, message: &str, color: Color32) {
+    let p = palette(ui);
     Frame::NONE
-        .fill(palette(ui).subtle)
+        .fill(p.subtle.lerp_to_gamma(color, 0.08))
         .corner_radius(5)
-        .inner_margin(10)
+        .inner_margin(Margin::symmetric(12, 9))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.add(
-                Label::new(RichText::new(sql).font(theme::script_font()))
-                    .wrap()
-                    .selectable(true),
-            );
+            ui.horizontal_top(|ui| {
+                ui.label(theme::icon(Icon::Info, 15., color));
+                ui.add(Label::new(RichText::new(message).color(color)).wrap());
+            });
+        });
+}
+
+fn render_sql(ui: &mut Ui, sql: &str, engine: Engine) {
+    let p = palette(ui);
+    Frame::NONE
+        .fill(p.bg)
+        .stroke(Stroke::new(1., p.line))
+        .corner_radius(6)
+        .inner_margin(14)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            let job = sql_editor::highlight_for(engine, sql, ui.visuals().dark_mode);
+            ui.add(Label::new(job).wrap().selectable(true));
         });
 }

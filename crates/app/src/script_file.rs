@@ -12,7 +12,7 @@ enum Completed {
         text: String,
         original: String,
         selected: Option<Id>,
-        profile: Option<Profile>,
+        profile: Option<Box<Profile>>,
         active: Option<Id>,
     },
     Save(PathBuf, Arc<String>, Id),
@@ -75,7 +75,7 @@ impl App {
                 text: sql.clone(),
                 original: sql,
                 selected,
-                profile,
+                profile: profile.map(Box::new),
                 active,
             })
         });
@@ -154,7 +154,11 @@ impl App {
                     self.active == active && self.selected == selected && self.dialog.is_none();
                 let selected = self
                     .connection(selected)
-                    .filter(|c| profile.as_ref().is_some_and(|p| same_target(p, &c.profile)))
+                    .filter(|c| {
+                        profile
+                            .as_deref()
+                            .is_some_and(|p| same_target(p, &c.profile))
+                    })
                     .map(|c| c.id);
                 let tab =
                     self.push_tab_with_original(name, text, Arc::new(original), selected, None);

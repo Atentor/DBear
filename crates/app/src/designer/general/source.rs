@@ -86,7 +86,8 @@ pub(super) struct View {
 
 impl View {
     pub(super) fn show(&mut self, ui: &mut Ui, kind: &str, catalog: &Catalog, schema: &str) {
-        ui.horizontal(|ui| {
+        form_section(ui, "Definição da consulta");
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.custom, false, "Escolher colunas");
             ui.selectable_value(&mut self.custom, true, "Consulta personalizada");
         });
@@ -109,7 +110,7 @@ impl View {
                 }
             }
             if let Some(obj) = object {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.strong(format!(
                         "Colunas ({}/{})",
                         self.selected.len(),
@@ -128,7 +129,7 @@ impl View {
                     .show(ui, |ui| {
                         for col in &obj.columns {
                             let mut selected = self.selected.contains(&col.name);
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if ui.checkbox(&mut selected, &col.name).changed() {
                                     if selected {
                                         self.selected.push(col.name.clone());
@@ -143,6 +144,7 @@ impl View {
             }
         }
         if kind == "MATERIALIZED VIEW" {
+            form_section(ui, "Carga inicial");
             ui.checkbox(&mut self.no_data, "Criar sem carregar os dados");
         }
     }
@@ -187,6 +189,7 @@ pub(super) struct ForeignTable {
 
 impl ForeignTable {
     pub(super) fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
+        form_section(ui, "Origem dos dados");
         picker(
             ui,
             "Servidor estrangeiro",
@@ -209,8 +212,8 @@ impl ForeignTable {
             );
             input(ui, "Tabela remota", &mut self.remote_table, "Mesmo nome");
         });
-        ui.strong("Colunas locais");
-        self.fields.show(ui, catalog, "Adicionar coluna");
+        form_section(ui, "Colunas locais");
+        self.fields.show(ui, catalog, "Coluna", "Adicionar coluna");
     }
     pub(super) fn sql(&self, name: &str) -> Sql {
         if self.server.is_empty() {
@@ -261,9 +264,10 @@ impl Default for Publication {
 impl Publication {
     pub(super) fn show(&mut self, ui: &mut Ui, catalog: &Catalog, schema: &str, relation: &str) {
         if relation.is_empty() {
+            form_section(ui, "Escopo da publicação");
             choice(
                 ui,
-                "Publicar",
+                "Tabelas incluídas",
                 &mut self.scope,
                 &["Uma tabela", "Todas as tabelas", "Sem tabelas"],
             );
@@ -271,6 +275,7 @@ impl Publication {
                 self.source.show(ui, catalog, schema, true);
             }
         }
+        form_section(ui, "Operações publicadas");
         ui.horizontal_wrapped(|ui| {
             for (checked, op) in self.events.iter_mut().zip(OPERATIONS) {
                 ui.checkbox(checked, op);

@@ -1,7 +1,8 @@
 //! A new table uses the same property sections as a persisted table. All
 //! rows and nested objects belong to the tab until its DDL is saved.
+use super::window::field;
 use super::{Catalog, Child, Design, Designer, Form, RelationForm};
-use egui::{Align, Frame, Layout, RichText, ScrollArea, TextEdit, Ui, UiBuilder, vec2};
+use egui::{Align, ComboBox, Frame, Layout, RichText, ScrollArea, TextEdit, Ui, UiBuilder, vec2};
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, palette, tool};
 
@@ -23,24 +24,44 @@ impl Designer {
         ui.spacing_mut().item_spacing.y = 0.;
         table.header(ui, catalog, &mut self.schema, &mut self.name, self.first);
 
+        let wide = ui.available_width() >= 610.;
+        let previous = table.section;
+        if !wide {
+            bar(ui, 42., 12., palette(ui).subtle, |ui| {
+                ui.spacing_mut().interact_size.y = 29.;
+                ui.label(RichText::new("Seção da tabela").font(bold(13.)));
+                ComboBox::from_id_salt("draft-table-section")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(SECTIONS[table.section].1)
+                    .show_ui(ui, |ui| {
+                        for (index, (_, label)) in SECTIONS.iter().enumerate() {
+                            ui.selectable_value(&mut table.section, index, *label);
+                        }
+                    });
+            });
+        }
         let mut area = ui.available_rect_before_wrap();
         ui.allocate_space(area.size());
-        let width = if area.width() >= 610. { 172. } else { 40. };
-        let sidebar = area.with_max_x(area.left() + width);
-        let mut side = ui.new_child(UiBuilder::new().max_rect(sidebar));
-        side.set_clip_rect(sidebar.intersect(ui.clip_rect()));
-        if let Some(index) = crate::object::section_nav(
-            &mut side,
-            SECTIONS.iter().map(|(_, label)| *label),
-            table.section,
-        ) {
-            table.section = index;
+        if wide {
+            let sidebar = area.with_max_x(area.left() + 172.);
+            let mut side = ui.new_child(UiBuilder::new().max_rect(sidebar));
+            side.set_clip_rect(sidebar.intersect(ui.clip_rect()));
+            if let Some(index) = crate::object::section_nav(
+                &mut side,
+                SECTIONS.iter().map(|(_, label)| *label),
+                table.section,
+            ) {
+                table.section = index;
+            }
+            area.min.x = sidebar.right();
+        }
+        if previous != table.section {
             self.child = self
                 .children
                 .iter()
-                .position(|c| c.kind == SECTIONS[index].0);
+                .position(|c| c.kind == SECTIONS[table.section].0);
         }
-        area.min.x += width;
         let mut body = ui.new_child(UiBuilder::new().max_rect(area));
         body.set_clip_rect(area.intersect(ui.clip_rect()));
         let (kind, label) = SECTIONS[table.section];
@@ -48,8 +69,8 @@ impl Designer {
             .id_salt(("draft-section", kind))
             .auto_shrink([false; 2])
             .show(&mut body, |ui| {
-                ui.set_min_width(408.);
                 if kind == "COLUMN" {
+                    ui.set_min_width(408.);
                     table.pk_block = self
                         .children
                         .iter()
@@ -69,7 +90,7 @@ impl Designer {
                     let title = Design::new(kind, None, None).title;
                     let mut add = false;
                     let mut remove = false;
-                    bar(ui, 32., 9., palette(ui).subtle, |ui| {
+                    bar(ui, 38., 12., palette(ui).subtle, |ui| {
                         ui.label(RichText::new(label).font(bold(13.)));
                         ui.colored_label(palette(ui).muted, count_text(count));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -91,12 +112,11 @@ impl Designer {
                         self.child = self.children.iter().rposition(|item| item.kind == kind);
                     }
                     if self.child.is_none() {
-                        Frame::NONE.inner_margin(10).show(ui, |ui| {
+                        Frame::NONE.inner_margin(14).show(ui, |ui| {
                             ui.colored_label(palette(ui).muted, "Nenhum item nesta seção.");
                         });
                         return;
                     }
-                    let p = palette(ui);
                     ScrollArea::vertical()
                         .id_salt(("draft-objects", kind))
                         .max_height((ui.available_height() * 0.25).clamp(54., 180.))
@@ -137,27 +157,30 @@ impl Designer {
                     let item = &mut self.children[i];
                     item.form.pk_block = blocked.then_some(super::DRAFT_PK);
                     ui.push_id((kind, i), |ui| {
-                        Frame::NONE.inner_margin(10).show(ui, |ui| {
+                        Frame::NONE.inner_margin(14).show(ui, |ui| {
                             ui.set_max_width(ui.available_width().min(830.));
-                            ui.spacing_mut().item_spacing = vec2(5., 5.);
-                            ui.horizontal(|ui| {
-                                ui.colored_label(p.muted, "Nome");
-                                let name = ui.add(
-                                    TextEdit::singleline(&mut item.name)
-                                        .desired_width(ui.available_width() - 44.)
-                                        .hint_text(title),
-                                );
-                                if add {
-                                    name.request_focus();
-                                }
-                                if ui
-                                    .add_enabled_ui(!self.name.is_empty(), |ui| {
-                                        tool(ui, Icon::Wand, "Sugerir nome")
-                                    })
-                                    .inner
-                                {
-                                    item.name = item.form.suggest(kind, &self.name);
-                                }
+                            ui.spacing_mut().item_spacing = vec2(8., 9.);
+                            ui.spacing_mut().interact_size.y = 29.;
+                            field(ui, "Nome", |ui| {
+                                ui.horizontal(|ui| {
+                                    let name = ui.add(
+                                        TextEdit::singleline(&mut item.name)
+                                            .desired_width((ui.available_width() - 36.).max(1.))
+                                            .min_size(vec2(0., 29.))
+                                            .hint_text(title),
+                                    );
+                                    if add {
+                                        name.request_focus();
+                                    }
+                                    if ui
+                                        .add_enabled_ui(!self.name.is_empty(), |ui| {
+                                            tool(ui, Icon::Wand, "Sugerir nome")
+                                        })
+                                        .inner
+                                    {
+                                        item.name = item.form.suggest(kind, &self.name);
+                                    }
+                                });
                             });
                             item.form.show(
                                 ui,
@@ -211,7 +234,7 @@ mod tests {
         text: &str,
     ) -> Pos2 {
         let input = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 390.))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 460.))),
             events,
             ..Default::default()
         };
@@ -226,16 +249,17 @@ mod tests {
         let pos = frame.shapes.iter().find_map(|item| match &item.shape {
             egui::Shape::Text(t) if t.galley.text() == text => {
                 let bounds = t.galley.rect.translate(t.pos.to_vec2());
-                assert!(
-                    item.clip_rect.expand(1.).contains_rect(bounds),
-                    "{text} outside viewport"
-                );
-                Some(bounds.center())
+                Some((bounds, item.clip_rect))
             }
             _ => None,
         });
         frame.drop_without_applying_deltas();
-        pos.unwrap_or_else(|| panic!("Missing {text}"))
+        let (bounds, clip) = pos.unwrap_or_else(|| panic!("Missing {text}"));
+        assert!(
+            clip.expand(1.).contains_rect(bounds),
+            "{text} at {bounds:?} outside viewport {clip:?}"
+        );
+        bounds.center()
     }
 
     fn click(pos: Pos2) -> Vec<Event> {
@@ -263,10 +287,16 @@ mod tests {
             &mut draft,
             480.,
             vec![Event::Text("pedidos".into())],
-            "RLS",
+            "Segurança por linha (RLS)",
         );
         assert_eq!(draft.name, "pedidos");
-        render(&ctx, &mut draft, 480., click(rls), "RLS");
+        render(
+            &ctx,
+            &mut draft,
+            480.,
+            click(rls),
+            "Segurança por linha (RLS)",
+        );
         assert!(
             draft
                 .sql(&Catalog::default())
@@ -275,7 +305,7 @@ mod tests {
         );
         let fk = render(&ctx, &mut draft, 990., vec![], "Chaves estrangeiras");
         let create = render(&ctx, &mut draft, 990., click(fk), "Criar chave estrangeira");
-        render(&ctx, &mut draft, 990., click(create), "Escolher tabela");
+        render(&ctx, &mut draft, 990., click(create), "Selecionar tabela");
         let cols = render(
             &ctx,
             &mut draft,
@@ -286,7 +316,7 @@ mod tests {
         assert_eq!(draft.children[0].name, "fk_cliente");
         let fk = render(&ctx, &mut draft, 990., click(cols), "Chaves estrangeiras");
         render(&ctx, &mut draft, 990., click(fk), "fk_cliente");
-        render(&ctx, &mut draft, 480., vec![], "Escolher tabela");
+        render(&ctx, &mut draft, 480., vec![], "Selecionar tabela");
         let trash = render(
             &ctx,
             &mut draft,

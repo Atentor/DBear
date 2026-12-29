@@ -15,6 +15,55 @@ mod title_bar;
 const WORKSPACE_BAR_HEIGHT: f32 = 32.;
 const STATUS_HEIGHT: f32 = 32.;
 
+/// A conservative region around the pointer with the same set of widgets.
+/// Compute it once during layout so each native move needs just one bounds
+/// check. Include hover-only and disabled controls, which can have tooltips.
+fn hover_area(ctx: &egui::Context) -> Option<PassiveArea> {
+    let radius = ctx.global_style().interaction.interact_radius;
+    ctx.viewport(|view| {
+        let pos = view.input.pointer.hover_pos()?;
+        let mut area = view.input.content_rect();
+        for (layer, widgets) in view.this_pass.widgets.layers() {
+            if !layer.order.allow_interaction() {
+                continue;
+            }
+            for widget in widgets {
+                let mut r = widget.interact_rect;
+                if r.is_negative() {
+                    continue;
+                }
+                if r.contains(pos) {
+                    area = area.intersect(r);
+                    continue;
+                }
+                // egui can pick a nearby button even outside its bounds.
+                // In the gap between controls the nearest one can change.
+                if widget.enabled && widget.sense.interactive() {
+                    r = r.expand(radius);
+                }
+                if !area.intersects(r) {
+                    continue;
+                }
+                // Exclude overlapping neighbours too, e.g. the close button
+                // inside a tab. DBear lays out its controls in screen points.
+                if r.bottom() < pos.y {
+                    area.min.y = r.bottom();
+                } else if r.top() > pos.y {
+                    area.max.y = r.top();
+                } else if r.right() < pos.x {
+                    area.min.x = r.right();
+                } else if r.left() > pos.x {
+                    area.max.x = r.left();
+                } else {
+                    return Some(PassiveArea::Hover(egui::Rect::NOTHING));
+                }
+            }
+        }
+        // A point on a shared edge can belong to either control.
+        Some(PassiveArea::Hover(area.shrink(0.5)))
+    })
+}
+
 /// Treat a discrete wheel notch as a complete movement in this frame.
 /// egui otherwise interpolates line deltas across many repaints. Marking
 /// the start keeps egui's normal line distance, axis modifiers and nested
@@ -40,6 +89,13 @@ pub(crate) fn direct_wheel_steps(input: &mut egui::RawInput) {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        // Clear the old highlight and tooltip once. The native cursor stays
+        // in the window, so eframe can restore the default arrow in transit.
+        if self.pointer.area.get() == Some(PassiveArea::Moving)
+            && let Some(event @ egui::Event::PointerMoved(_)) = input.events.last_mut()
+        {
+            *event = egui::Event::PointerGone;
+        }
         direct_wheel_steps(input);
     }
 
@@ -361,7 +417,7 @@ impl App {
     }
 
     pub fn shell(&mut self, ui: &mut Ui) {
-        self.pointer.area.set(None);
+        let moving = self.pointer.area.take() == Some(PassiveArea::Moving);
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         Panel::bottom("status")
@@ -442,6 +498,17 @@ impl App {
             });
         self.grid_request();
         self.dialogs(ui.ctx());
+        if self.dialog.is_none()
+            && ui.memory(|m| m.top_modal_layer().is_some())
+            && self
+                .tab()
+                .is_some_and(|tab| tab.sql_tab() && tab.editor.has_focus(ui.ctx()))
+        {
+            // egui releases the modal layer at the end of the pass.
+            ui.ctx()
+                .request_discard("Restaurar foco do editor após fechar a janela");
+            ui.ctx().request_repaint();
+        }
         if self.pointer.area.get().is_none()
             && let Some(tab) = self.tab().filter(|tab| tab.sql_tab())
             && let Some(rect) = tab.editor.passive_text_rect()
@@ -450,13 +517,19 @@ impl App {
                 PassiveArea::Text(rect).in_pixels(ui.pixels_per_point()),
             ));
         }
-        if self.pointer.area.get().is_some()
-            && (self.dialog.is_some()
-                || egui::Popup::is_any_open(ui.ctx())
-                || ui.memory(|m| m.top_modal_layer().is_some())
-                || ui.input(|i| i.pointer.any_down() || !i.modifiers.is_none() || i.is_scrolling()))
+        if self.dialog.is_some()
+            || egui::Popup::is_any_open(ui.ctx())
+            || ui.ctx().any_popup_open() // Includes the editor's completion list.
+            || ui.memory(|m| m.top_modal_layer().is_some())
+            || ui.input(|i| i.pointer.any_down() || !i.modifiers.is_none() || i.is_scrolling())
         {
             self.pointer.area.set(None);
+        } else if moving {
+            self.pointer.area.set(Some(PassiveArea::Moving));
+        } else if self.pointer.area.get().is_none() {
+            self.pointer
+                .area
+                .set(hover_area(ui.ctx()).map(|area| area.in_pixels(ui.pixels_per_point())));
         }
     }
 
@@ -1094,10 +1167,6 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
-            Dialog::IdeCommand(_) => {
-                self.show_ide_command(ctx);
-                return;
-            }
             Dialog::Export(_) => {
                 self.export_dialog(ctx);
                 return;
@@ -1486,50 +1555,133 @@ mod tests {
     use egui::{Event, PointerButton, RawInput, Rect, Shape};
 
     #[test]
-    fn consulta_menu_opens_the_command_and_debug_test_dialogs() {
+    fn hover_region_excludes_nested_buttons_and_their_hit_radius() {
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
-        let frame = |app: &mut App, events| {
+        let tab = Rect::from_min_size(egui::pos2(20., 20.), vec2(180., 32.));
+        let close = Rect::from_min_size(egui::pos2(174., 20.), vec2(22., 32.));
+        let region = |x| {
+            let mut area = None;
             ctx.run_ui(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 550.))),
-                    events,
+                    events: vec![Event::PointerMoved(egui::pos2(x, 36.))],
                     ..Default::default()
                 },
-                |ui| app.window_ui(ui),
+                |ui| {
+                    ui.interact(tab, ui.make_persistent_id("tab"), Sense::click());
+                    ui.interact(close, ui.make_persistent_id("close"), Sense::click());
+                    area = hover_area(&ctx);
+                },
             )
+            .drop_without_applying_deltas();
+            let Some(PassiveArea::Hover(r)) = area else {
+                panic!("missing hover region");
+            };
+            r
         };
-        let click = |app: &mut App, label| {
-            let output = frame(app, vec![]);
-            let pos = output
-                .shapes
-                .iter()
-                .find_map(|shape| match &shape.shape {
-                    Shape::Text(text) if text.galley.text() == label => {
-                        let rect = Rect::from_min_size(text.pos, text.galley.size());
-                        shape.clip_rect.contains_rect(rect).then_some(rect.center())
-                    }
-                    _ => None,
-                })
-                .unwrap_or_else(|| panic!("Rótulo não encontrado: {label}"));
-            output.drop_without_applying_deltas();
-            let mut events = vec![Event::PointerMoved(pos)];
-            for pressed in [true, false] {
-                events.push(Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                });
+        let body = region(70.);
+        assert!(body.contains(tab.center()));
+        assert!(!body.contains(close.center()));
+        assert!(!body.contains(egui::pos2(close.left() - 1., 36.)));
+        assert!(!region(tab.right() + 1.).contains(egui::pos2(260., 36.)));
+        assert!(region(close.center().x).contains(close.center()));
+    }
+
+    fn tab_focus_frame(app: &mut App, events: Vec<Event>) -> egui::FullOutput {
+        app.ctx.clone().run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 550.))),
+                events,
+                ..Default::default()
+            },
+            |ui| app.window_ui(ui),
+        )
+    }
+
+    fn click_tab_focus_label(app: &mut App, label: &str) {
+        let output = tab_focus_frame(app, vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text().lines().next() == Some(label) => {
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    shape.clip_rect.contains_rect(rect).then_some(rect.center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Rótulo não encontrado: {label}"));
+        output.drop_without_applying_deltas();
+        let mut events = vec![Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        tab_focus_frame(app, events).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn new_query_from_the_file_menu_accepts_typing_immediately() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        click_tab_focus_label(&mut app, "Arquivo");
+        click_tab_focus_label(&mut app, "Nova consulta");
+        tab_focus_frame(&mut app, vec![Event::Text("select 1".into())])
+            .drop_without_applying_deltas();
+        assert_eq!(app.tab().unwrap().editor.text, "select 1");
+    }
+
+    #[test]
+    fn new_query_accepts_typing_after_the_connection_chooser() {
+        let profile = "Servidor selecionável";
+        for choose in [false, true] {
+            let mut app = App::new(
+                &egui::Context::default(),
+                Ok(settings::Settings {
+                    profiles: vec![database::Profile {
+                        name: profile.into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }),
+            );
+            app.sidebar = false;
+            app.connections[0].connecting =
+                Some(crate::provider::Session::with_catalog(Default::default()));
+            app.poll();
+            app.new_tab(None, String::new(), None);
+            tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
+            assert!(matches!(
+                app.dialog,
+                Some(Dialog::Choose(ChooseAction::Tab))
+            ));
+            if choose {
+                click_tab_focus_label(&mut app, profile);
+            } else {
+                tab_focus_frame(
+                    &mut app,
+                    vec![Event::Key {
+                        key: Key::Escape,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::NONE,
+                    }],
+                )
+                .drop_without_applying_deltas();
             }
-            frame(app, events).drop_without_applying_deltas();
-        };
-        for item in ["Comando da IDE…", "Testar com depuração…"] {
-            click(&mut app, "Consulta");
-            click(&mut app, item);
-            assert!(matches!(app.dialog, Some(Dialog::IdeCommand(_))));
-            app.dialog = None;
-            frame(&mut app, vec![]).drop_without_applying_deltas();
+            assert!(app.dialog.is_none());
+            assert_eq!(app.tab().unwrap().connection, choose.then_some(0));
+            tab_focus_frame(&mut app, vec![Event::Text("select 1".into())])
+                .drop_without_applying_deltas();
+            assert_eq!(
+                app.tab().unwrap().editor.text,
+                "select 1",
+                "choose={choose}"
+            );
         }
     }
 
