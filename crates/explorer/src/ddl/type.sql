@@ -62,7 +62,7 @@ selected_type AS (
         ('CANONICAL', r.rngcanonical), ('SUBTYPE_DIFF', r.rngsubdiff)) v(option, func)
     JOIN pg_catalog.pg_proc p ON p.oid = v.func
     JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
-    WHERE t.typtype IN ('b','r')
+    WHERE p.pronamespace = ctx.namespace AND t.typtype IN ('b','r')
       AND (t.typtype = 'r') = (v.option IN ('CANONICAL', 'SUBTYPE_DIFF'))
 ), range_ddl AS (
     SELECT pg_catalog.format(E'CREATE TYPE %s AS RANGE (\n    %s\n);', t.qualified,

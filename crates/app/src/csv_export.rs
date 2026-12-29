@@ -250,7 +250,12 @@ impl Export {
                 if live.busy() {
                     return Err("A sessão está ocupada. Exportação interrompida.".to_owned());
                 }
-                live.session.send(command)?;
+                if matches!(command, Command::TableData(_) | Command::GridQuery(_)) {
+                    live.session
+                        .send_scoped(&live.info.context, command, None)?;
+                } else {
+                    live.session.send(command)?;
+                }
                 live.running = Some(self.tab);
                 job.fetching = true;
                 Ok(())

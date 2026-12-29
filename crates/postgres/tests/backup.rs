@@ -206,4 +206,60 @@ fn reindex_and_restore_custom_archive() {
     run(&source.profile, Operation::Dump(Scope::Data)).unwrap();
     restore(false).unwrap();
     assert_eq!(state(), expected);
+    let source_sql = connect(&source.profile);
+    source_sql(
+        r#"CREATE SCHEMA "Me.*"; CREATE SCHEMA "Me.other";
+        CREATE TABLE "Me.*".items (n int); CREATE TABLE "Me.other".items (n int);
+        INSERT INTO "Me.*".items VALUES (11); INSERT INTO "Me.other".items VALUES (22)"#,
+    )
+    .unwrap();
+    sql(r#"CREATE SCHEMA "Me.*"; CREATE SCHEMA "Me.other";
+        CREATE TABLE "Me.*".items (n int); CREATE TABLE "Me.other".items (n int);
+        INSERT INTO "Me.other".items VALUES (99)"#)
+    .unwrap();
+    let scoped_source = Profile {
+        schema: "Me.*".into(),
+        ..source.profile.clone()
+    };
+    let scoped_target = Profile {
+        schema: scoped_source.schema.clone(),
+        ..target.profile.clone()
+    };
+    run(&scoped_source, Operation::Dump(Scope::Data)).unwrap();
+    let listing = std::process::Command::new(
+        Operation::Restore {
+            clean: false,
+            ownership: false,
+        }
+        .executable(&bin),
+    )
+    .arg("--list")
+    .stdin(fs::File::open(&file).unwrap())
+    .output()
+    .unwrap();
+    assert!(
+        listing.status.success(),
+        "{}",
+        String::from_utf8_lossy(&listing.stderr)
+    );
+    let listing = String::from_utf8_lossy(&listing.stdout);
+    assert!(listing.contains("TABLE DATA Me.* items"));
+    assert!(!listing.contains("Me.other"));
+    // A wider archive must still restore only the selected namespace.
+    run(&source.profile, Operation::Dump(Scope::Data)).unwrap();
+    run(
+        &scoped_target,
+        Operation::Restore {
+            clean: false,
+            ownership: false,
+        },
+    )
+    .unwrap();
+    let contents =
+        sql(r#"SELECT (SELECT sum(n) FROM "Me.*".items), (SELECT sum(n) FROM "Me.other".items)"#)
+            .unwrap();
+    assert_eq!(
+        contents.sets[0].rows[0],
+        [Some("11".into()), Some("99".into())]
+    );
 }

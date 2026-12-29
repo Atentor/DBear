@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{Dialog, Output};
+use crate::model::{ChooseAction, Dialog, Output};
 use database::{Catalog, Engine, QueryResult};
 use settings::Settings;
 use std::fs;
@@ -74,9 +74,11 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     )
     .invalid_objects = Some(Box::default());
     app.focus_tab(Some(active));
+    app.selected = Some(0);
+    *app.filter_mut() = "vendas".into();
     app.selected = Some(1);
     app.sidebar = false;
-    app.filter = "pedidos".into();
+    *app.filter_mut() = "pedidos".into();
     app.layout.explorer_width = 371.;
     app.layout.results_height = Some(293.);
     app.layout.update_window(&egui::ViewportInfo {
@@ -101,7 +103,8 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     let mut again = launch(&file, reordered);
     assert_eq!(again.layout.size, [1024., 700.]);
     assert!(!again.layout.maximized);
-    assert_eq!(again.filter, "pedidos");
+    assert_eq!(again.filter(), "pedidos");
+    assert_eq!(again.connections[1].filter, "vendas");
     assert!(!again.sidebar);
     assert_eq!(again.selected, Some(0));
     assert_eq!(
@@ -219,7 +222,11 @@ fn temporary_and_replaced_profiles_never_retarget_tabs_or_replay_pending_work() 
             .all(|t| t.connection.is_none() && matches!(t.output, Output::Idle))
     );
     assert!(again.history.is_empty() && again.dialog.is_none());
-    assert!(again.notice.unwrap().contains("Perfil"));
+    assert!(again.notice.take().unwrap().contains("Perfil"));
+    again.use_profile(0, ChooseAction::Tab);
+    assert!(again.tab().unwrap().connection.is_none());
+    again.execute(false);
+    assert!(again.notice.unwrap().contains("perfil de origem"));
 }
 
 #[test]
@@ -300,7 +307,7 @@ fn object_tabs_survive_two_offline_launches_and_disappear_with_their_profile() {
             expected
         );
         assert!(again.dialog.is_none() && !again.tab().unwrap().running());
-        again.filter.push('x');
+        again.filter_mut().push('x');
         again.flush_workspace().unwrap();
     }
     let missing = launch(&file, vec![profiles().remove(1)]);

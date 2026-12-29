@@ -17,6 +17,77 @@ fn regular_scripts() {
     }
 }
 
+#[test]
+#[ignore = "reproducible wheel scrolling benchmark, no graphics driver"]
+fn wheel_scroll() {
+    for (lines, selected) in [(10_000, false), (50_000, false), (10_000, true)] {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut script = String::new();
+        for i in 0..lines {
+            writeln!(
+                script,
+                "select a.id, 'ação' from orders a where a.id = {i};"
+            )
+            .unwrap();
+        }
+        let mut editor = SqlEditor::new(script);
+        if selected {
+            editor.restore_selection([editor.text.chars().count(), 0]);
+        }
+        editor.request_focus();
+        let mut times = Vec::new();
+        let mut last_line = 0;
+        for frame in 0..100 {
+            let mut events = vec![Event::PointerMoved(pos2(240., 140.))];
+            if frame >= 4 {
+                events.push(Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., -120.),
+                    modifiers: Modifiers::NONE,
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                });
+            }
+            let input = RawInput {
+                events,
+                time: Some(frame as f64 / 60.),
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1100., 660.))),
+                ..Default::default()
+            };
+            let start = Instant::now();
+            let mut out = ctx.run_ui(input, |ui| editor.show(ui));
+            if frame == 99 {
+                last_line = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text().len() < 8 => {
+                            t.galley.text().parse::<usize>().ok()
+                        }
+                        _ => None,
+                    })
+                    .max()
+                    .unwrap();
+            }
+            std::hint::black_box(
+                ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point),
+            );
+            out.drop_without_applying_deltas();
+            if frame >= 4 {
+                times.push(start.elapsed().as_secs_f64() * 1000.);
+            }
+        }
+        assert!(last_line > 400, "wheel stopped at line {last_line}");
+        times.sort_by(f64::total_cmp);
+        println!(
+            "wheel {lines} lines, selected={selected}, last line {last_line}, p50 {:.3} ms p95 {:.3} ms",
+            times[times.len() / 2],
+            times[times.len() * 95 / 100]
+        );
+    }
+}
+
 fn script_frames(lines: usize) {
     let ctx = Context::default();
     theme::install(&ctx);

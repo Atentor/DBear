@@ -20,7 +20,7 @@ const PARTITIONS: &str = "tree(oid, depth) AS (
     UNION ALL
     SELECT i.inhrelid, t.depth + 1 FROM tree t
     JOIN pg_catalog.pg_inherits i ON i.inhparent = t.oid
-    JOIN pg_catalog.pg_class child ON child.oid = i.inhrelid AND child.relispartition
+    JOIN pg_catalog.pg_class child ON child.oid = i.inhrelid AND child.relispartition AND child.relnamespace = ctx.namespace
 )";
 const SINGLE: &str = "tree(oid, depth) AS (SELECT $oid, 0)";
 
@@ -34,10 +34,15 @@ FROM objects o LEFT JOIN privileges p USING (kind, identity)"#
 
 // Bind object names after expanding every template. A name may itself
 // contain a placeholder, quotes, backslashes or a statement delimiter.
-fn scoped(target: &str, sql: &str) -> String {
-    include_str!("scoped.sql")
+fn scoped(schema: &str, target: &str, sql: &str, name: Option<&str>) -> String {
+    let (prefix, body) = include_str!("scoped.sql").split_once("$schema").unwrap();
+    let mut query = body
         .replace("$body", &sql.replace("$oid", "ctx.object_oid"))
-        .replace("$target", target)
+        .replacen("$target", target, 1);
+    if let Some(name) = name {
+        query = query.replace("$name", &literal(name));
+    }
+    format!("{prefix}{}{query}", literal(schema))
 }
 
 fn sequences(filter: &str) -> String {
@@ -108,15 +113,37 @@ SELECT * FROM ({script}) script"#
     )
 }
 
-pub(super) fn relation(obj: &DbObject) -> String {
-    scoped(&oid(obj), &relation_script(obj, false))
+pub(super) fn relation(schema: &str, obj: &DbObject) -> String {
+    scoped(schema, &oid(obj), &relation_script(obj, false), None)
 }
 
 fn oid(obj: &DbObject) -> String {
-    format!("{}::pg_catalog.oid", obj.oid)
+    oid_in_namespace(obj, "original.namespace")
 }
 
-fn child(obj: &DbObject, label: &str, name: &str) -> Option<String> {
+pub(super) fn scoped_oid(schema: &str, obj: &DbObject) -> String {
+    oid_in_namespace(
+        obj,
+        &format!(
+            "(SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = {})",
+            literal(schema)
+        ),
+    )
+}
+
+fn oid_in_namespace(obj: &DbObject, namespace: &str) -> String {
+    let (catalog, column) = match obj.kind {
+        Kind::Function | Kind::Procedure | Kind::Aggregate => ("pg_proc", "pronamespace"),
+        Kind::DataType => ("pg_type", "typnamespace"),
+        _ => ("pg_class", "relnamespace"),
+    };
+    format!(
+        "(SELECT oid FROM pg_catalog.{catalog} WHERE oid = {}::pg_catalog.oid AND {column} = {namespace})",
+        obj.oid
+    )
+}
+
+fn child(schema: &str, obj: &DbObject, label: &str, name: &str) -> Option<String> {
     let mut target = oid(obj);
     let sql = match label {
         "Colunas" if matches!(obj.kind, Kind::Table | Kind::ForeignTable) => {
@@ -124,10 +151,10 @@ fn child(obj: &DbObject, label: &str, name: &str) -> Option<String> {
                 SELECT {target}, 0 UNION ALL SELECT h.inhparent, a.depth + 1 FROM ancestors a
                 JOIN pg_catalog.pg_inherits h ON h.inhrelid = a.oid)
                 SELECT a.oid FROM ancestors a JOIN pg_catalog.pg_attribute c ON c.attrelid = a.oid
-                WHERE c.attname = $name AND c.attislocal AND NOT c.attisdropped ORDER BY depth, a.oid LIMIT 1)");
+                JOIN pg_catalog.pg_class rel ON rel.oid = a.oid AND rel.relnamespace = original.namespace WHERE c.attname = $name AND c.attislocal AND NOT c.attisdropped ORDER BY depth, a.oid LIMIT 1)");
             relation_script(obj, true)
         }
-        "Colunas" => return Some(relation(obj)),
+        "Colunas" => return Some(relation(schema,obj)),
         "Índices" => index("SELECT i.indexrelid AS oid FROM pg_catalog.pg_index i
             JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = $oid AND c.relname = $name"),
         "Restrições" | "Chaves estrangeiras" | "Referências" => {
@@ -155,7 +182,7 @@ fn child(obj: &DbObject, label: &str, name: &str) -> Option<String> {
                         SELECT tgrelid, tgparentid FROM pg_catalog.pg_trigger WHERE tgrelid = {target} AND tgname = $name
                         UNION ALL SELECT t.tgrelid, t.tgparentid FROM triggers s
                         JOIN pg_catalog.pg_trigger t ON t.oid = s.tgparentid)
-                        SELECT tgrelid FROM triggers WHERE tgparentid = 0)");
+                        SELECT tgrelid FROM triggers JOIN pg_catalog.pg_class rel ON rel.oid = tgrelid WHERE tgparentid = 0 AND rel.relnamespace = original.namespace)");
                     "TRIGGER"
                 }
                 "Regras" => "RULE",
@@ -166,12 +193,12 @@ fn child(obj: &DbObject, label: &str, name: &str) -> Option<String> {
         }
         _ => return None,
     };
-    Some(scoped(&target, &sql).replace("$name", &literal(name)))
+    Some(scoped(schema, &target, &sql, Some(name)))
 }
 
 pub(super) fn query(target: Target<'_>) -> Option<String> {
     let sql = match target {
-        Target::Object(_, obj) => {
+        Target::Object(schema, obj) => {
             let sql = match obj.kind {
                 Kind::Function | Kind::Procedure | Kind::Aggregate => {
                     with_acl(include_str!("routine.sql"))
@@ -179,13 +206,13 @@ pub(super) fn query(target: Target<'_>) -> Option<String> {
                 Kind::DataType => with_acl(include_str!("type.sql")),
                 Kind::Sequence => sequence(),
                 Kind::Index => index("SELECT $oid AS oid"),
-                _ => return Some(relation(obj)),
+                _ => return Some(relation(schema, obj)),
             };
-            return Some(scoped(&oid(obj), &sql));
+            return Some(scoped(schema, &oid(obj), &sql, None));
         }
-        Target::Column(_, obj, col) => return child(obj, "Colunas", &col.name),
+        Target::Column(schema, obj, col) => return child(schema, obj, "Colunas", &col.name),
         Target::Item(group, name) => match group.parent {
-            Some(obj) => return child(obj, group.label, name),
+            Some(obj) => return child(group.schema?, obj, group.label, name),
             None => global::query(group.label, name)?,
         },
         Target::Schema(name) => global::query("SCHEMA", name)?,

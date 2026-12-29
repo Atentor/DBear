@@ -18,7 +18,10 @@ fn actions(menu: Menu) -> Vec<Action> {
     items
 }
 
-fn connect() -> (Session, mpsc::Receiver<()>) {
+#[path = "../../../postgres/test-support/schema.rs"]
+mod support;
+
+fn connect(schema: &str) -> (support::TestSchema, Session, mpsc::Receiver<()>) {
     let profile = Profile {
         host: env::var("PGHOST").unwrap(),
         port: env::var("PGPORT").unwrap().parse().unwrap(),
@@ -33,17 +36,27 @@ fn connect() -> (Session, mpsc::Receiver<()>) {
         ca_file: env::var("PGSSLROOTCERT").unwrap_or_default(),
         ..Default::default()
     };
+    let namespace = support::TestSchema::create(&profile, env::var("PGPASSWORD").unwrap(), schema);
+    let profile = Profile {
+        schema: schema.into(),
+        ..profile
+    };
     let (wake, events) = mpsc::channel();
     let session = Session::connect(profile, env::var("PGPASSWORD").unwrap(), move || {
         let _ = wake.send(());
     });
-    (session, events)
+    (namespace, session, events)
 }
 
 #[test]
 #[ignore = "Requires a disposable database and PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD"]
 fn native_menu_sql() {
-    let (session, events) = connect();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("menu'\"_{stamp}");
+    let (_namespace, session, events) = connect(&schema);
     let next = || {
         events.recv_timeout(Duration::from_secs(15)).unwrap();
         session.try_recv().unwrap()
@@ -59,11 +72,7 @@ fn native_menu_sql() {
             _ => panic!("expected SQL result"),
         }
     };
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("menu'\"_{stamp}");
+
     let ns = quote(&schema);
     let single_set = |sql: &str| {
         let mut sets = execute(sql).sets;
@@ -148,9 +157,7 @@ fn native_menu_sql() {
         assert!(reads > 0);
         assert_eq!(changes, expected_changes);
     };
-    execute(&format!(
-        "BEGIN; SET LOCAL search_path = pg_catalog; CREATE SCHEMA {ns};"
-    ));
+    execute("BEGIN; SET LOCAL search_path = pg_catalog;");
     check(Target::Database(&info.database), 0);
     check(Target::Schema(&schema), 2);
     execute(&format!(
@@ -229,7 +236,12 @@ fn native_menu_sql() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL 18 database with CREATE on the database"]
 fn native_ddl_round_trip() {
-    let (session, events) = connect();
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let schema = format!("ddl_{stamp}");
+    let (_namespace, session, events) = connect(&schema);
     let next = || {
         events.recv_timeout(Duration::from_secs(15)).unwrap();
         session.try_recv().unwrap()
@@ -243,11 +255,7 @@ fn native_ddl_round_trip() {
             _ => panic!("expected SQL result"),
         }
     };
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let schema = format!("ddl_{stamp}");
+
     let get_ddl = |name: &str| {
         session.send(DbCommand::LoadCatalog).unwrap();
         let Event::Catalog(catalog) = next() else {
@@ -287,9 +295,7 @@ fn native_ddl_round_trip() {
         );
         result.sets[0].rows[0][0].clone().unwrap()
     };
-    execute(&format!(
-        "BEGIN; CREATE SCHEMA {schema}; SET LOCAL search_path = {schema};"
-    ));
+    execute(&format!("BEGIN; SET LOCAL search_path = {schema};"));
     execute(include_str!("ddl_fixture.sql"));
     execute(&format!(
         "ALTER DEFAULT PRIVILEGES IN SCHEMA {schema} GRANT DELETE ON TABLES TO PUBLIC;"
@@ -479,8 +485,13 @@ fn native_ddl_round_trip() {
         "SAVEPOINT add_col; ALTER TABLE videos DROP COLUMN contador CASCADE; {add} ROLLBACK TO add_col;"
     ));
     // A dropped object yields no script. The lookup must still restore the path.
-    execute("DROP TABLE privado");
-    let stale = crate::ddl::relation(object("privado"));
+    let stale = crate::ddl::relation(&schema, object("privado"));
+    let peer = format!("{schema}_peer");
+    execute(&format!(
+        "SAVEPOINT original_namespace; CREATE SCHEMA {peer}; ALTER TABLE privado SET SCHEMA {peer}; CREATE TABLE privado (n int)"
+    ));
+    assert!(execute(&stale).sets[0].rows.is_empty());
+    execute("ROLLBACK TO original_namespace; DROP TABLE privado");
     assert!(execute(&stale).sets[0].rows.is_empty());
     assert_eq!(
         execute("SHOW search_path").sets[0].rows[0][0].as_deref(),

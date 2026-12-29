@@ -7,13 +7,20 @@ use std::{env, sync::mpsc, time::Duration};
 
 type Row = Vec<Option<String>>;
 
+#[path = "../test-support/schema.rs"]
+mod support;
+
 struct Worker {
     session: Session,
     events: mpsc::Receiver<()>,
+    _namespace: Option<support::TestSchema>,
 }
 
 impl Worker {
     fn connect() -> Self {
+        Self::scoped(None)
+    }
+    fn scoped(schema: Option<&str>) -> Self {
         let profile = Profile {
             host: env::var("PGHOST").unwrap(),
             port: env::var("PGPORT").unwrap().parse().unwrap(),
@@ -28,11 +35,21 @@ impl Worker {
             ca_file: env::var("PGSSLROOTCERT").unwrap_or_default(),
             ..Default::default()
         };
+        let namespace = schema
+            .map(|s| support::TestSchema::create(&profile, env::var("PGPASSWORD").unwrap(), s));
+        let profile = Profile {
+            schema: schema.unwrap_or_default().into(),
+            ..profile
+        };
         let (wake, events) = mpsc::channel();
         let session = Session::connect(profile, env::var("PGPASSWORD").unwrap(), move || {
             let _ = wake.send(());
         });
-        let worker = Self { session, events };
+        let worker = Self {
+            session,
+            events,
+            _namespace: namespace,
+        };
         match worker.next() {
             Event::Connected(_) => worker,
             event => panic!("expected a connection, got {event:?}"),
@@ -164,8 +181,8 @@ fn manual_sql_stays_private_until_commit_and_restarts_after_rollback() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn first_manual_grid_save_and_designer_changes_are_reversible() {
-    let db = Worker::connect();
-    db.execute("CREATE TEMP TABLE manual_edits(id int PRIMARY KEY)");
+    let db = Worker::scoped(Some("dbear_grid_0"));
+    db.execute("CREATE TABLE manual_edits(id int PRIMARY KEY)");
     let (target, _) = db.editable("SELECT id FROM manual_edits");
     let save = || {
         Command::SaveGrid(GridBatch {
@@ -315,8 +332,8 @@ fn blocked_save_cancels_the_whole_batch_and_keeps_prior_work() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_fetches_only_when_requested_on_the_original_session() {
-    let db = Worker::connect();
-    db.execute("CREATE TEMP TABLE stream(id int PRIMARY KEY); INSERT INTO stream SELECT generate_series(1,7231)");
+    let db = Worker::scoped(Some("dbear_grid_read_0"));
+    db.execute("CREATE TABLE stream(id int PRIMARY KEY); INSERT INTO stream SELECT generate_series(1,7231)");
     let mut result = db.query(Command::GridQuery(
         "select * from stream order by id limit 7012;".into(),
     ));
@@ -363,8 +380,8 @@ fn grid_fetches_only_when_requested_on_the_original_session() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn only_a_single_read_select_marks_the_grid_as_a_query() {
-    let db = Worker::connect();
-    db.execute("CREATE TEMP TABLE query_kind(id int PRIMARY KEY)");
+    let db = Worker::scoped(Some("dbear_grid_read_1"));
+    db.execute("CREATE TABLE query_kind(id int PRIMARY KEY)");
     let sql = "/* editor */ SELECT id AS code FROM query_kind;";
     for command in [
         Command::GridQuery(sql.into()),
@@ -608,11 +625,11 @@ fn grid_scripts_run_once_and_preserve_later_errors() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_keys_follow_projected_origins_and_composite_references() {
-    let db = Worker::connect();
+    let db = Worker::scoped(Some("dbear_grid_1"));
     db.execute(
-        "CREATE TEMP TABLE parents (a int, b int, PRIMARY KEY(a,b));
-        CREATE TEMP TABLE regions (id int PRIMARY KEY);
-        CREATE TEMP TABLE children (x int, y int, code text UNIQUE NOT NULL,
+        "CREATE TABLE parents (a int, b int, PRIMARY KEY(a,b));
+        CREATE TABLE regions (id int PRIMARY KEY);
+        CREATE TABLE children (x int, y int, code text UNIQUE NOT NULL,
             PRIMARY KEY(x,y), FOREIGN KEY(y,x) REFERENCES parents(a,b),
             FOREIGN KEY(y) REFERENCES regions(id))",
     );
@@ -637,13 +654,13 @@ fn grid_keys_follow_projected_origins_and_composite_references() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_preserves_native_types_and_refuses_a_replaced_table() {
-    let db = Worker::connect();
-    db.execute(r#"CREATE TEMP TABLE videos (
+    let db = Worker::scoped(Some("dbear_grid_2"));
+    db.execute(r#"CREATE TABLE videos (
         id uuid PRIMARY KEY, titulo text, publico boolean,
         duracao numeric(12,6), detalhes jsonb, tags text[], dados bytea, criado timestamptz DEFAULT now());
         INSERT INTO videos (id,titulo,publico,duracao,detalhes,tags,dados)
         VALUES ('22222222-2222-4444-8888-222222222222','A',true,1.25,'{}','{a,b}','\x00ff');"#);
-    let sql = "SELECT v.id, titulo AS nome, publico, duracao, detalhes, tags, dados, criado FROM pg_temp.videos v";
+    let sql = "SELECT v.id, titulo AS nome, publico, duracao, detalhes, tags, dados, criado FROM dbear_grid_2.videos v";
     let (target, rows) = db.editable(sql);
     assert_eq!(target.columns[1].name, "titulo");
     let changed = db
@@ -665,7 +682,7 @@ fn grid_preserves_native_types_and_refuses_a_replaced_table() {
     let current = db.execute(sql).sets.remove(0).rows.remove(0);
     assert_eq!(current[3], cell("918.616667"));
     assert_eq!(changed.rows, [Some(current.clone())]);
-    db.execute("ALTER TABLE videos RENAME TO antiga; CREATE TEMP TABLE videos (LIKE antiga INCLUDING ALL); INSERT INTO videos SELECT * FROM antiga");
+    db.execute("ALTER TABLE videos RENAME TO antiga; CREATE TABLE videos (LIKE antiga INCLUDING ALL); INSERT INTO videos SELECT * FROM antiga");
     assert!(
         db.save(
             &target,
@@ -681,9 +698,9 @@ fn grid_preserves_native_types_and_refuses_a_replaced_table() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_crud_returns_database_values_and_distinguishes_null_from_empty() {
-    let db = Worker::connect();
+    let db = Worker::scoped(Some("dbear_grid_3"));
     db.execute(
-        r#"CREATE TEMP TABLE grid_items (
+        r#"CREATE TABLE grid_items (
             id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
             nome text NOT NULL,
             ativo boolean NOT NULL DEFAULT true,
@@ -760,7 +777,7 @@ fn grid_crud_returns_database_values_and_distinguishes_null_from_empty() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_requires_an_unambiguous_table_and_complete_primary_key() {
-    let db = Worker::connect();
+    let db = Worker::scoped(Some("dbear_grid_4"));
     let empty = db.query(Command::GridQuery(
         "SELECT NULL::uuid AS id, NULL::boolean AS ativo, NULL::integer[] AS ids WHERE false"
             .into(),
@@ -768,9 +785,9 @@ fn grid_requires_an_unambiguous_table_and_complete_primary_key() {
     assert!(empty.sets[0].rows.is_empty());
     assert_eq!(empty.sets[0].column_types, ["uuid", "bool", "int4[]"]);
     db.execute(
-        "CREATE TEMP TABLE grid_lines (loja int, id int, nota text, PRIMARY KEY (loja,id));
+        "CREATE TABLE grid_lines (loja int, id int, nota text, PRIMARY KEY (loja,id));
          INSERT INTO grid_lines VALUES (1,1,'A'), (1,2,'B'), (2,1,'C');
-         CREATE TEMP TABLE grid_labels (id int, label text);
+         CREATE TABLE grid_labels (id int, label text);
          INSERT INTO grid_labels VALUES (1,'teste');",
     );
     for sql in [
@@ -829,14 +846,14 @@ fn grid_requires_an_unambiguous_table_and_complete_primary_key() {
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_rolls_back_a_conflicting_batch_and_preserves_the_outer_transaction() {
-    let db = Worker::connect();
+    let db = Worker::scoped(Some("dbear_grid_5"));
     db.execute(
-        "CREATE TEMP TABLE grid_stock (id int PRIMARY KEY, nota text);
+        "CREATE TABLE grid_stock (id int PRIMARY KEY, nota text);
          INSERT INTO grid_stock VALUES (1,'A'),(2,NULL);",
     );
     let sql = "SELECT * FROM grid_stock ORDER BY id";
     let (target, original) = db.editable(sql);
-    // A second connection cannot see a temporary table. Change the row after the
+    // Change the row after the
     // snapshot in this same session to reproduce the stale original values.
     db.execute("UPDATE grid_stock SET nota = 'outra versão' WHERE id = 2");
     let update = || GridChange::Update {

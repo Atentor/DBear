@@ -30,6 +30,8 @@ pub fn run(
 ) -> std::result::Result<(), String> {
     let session = || -> Result<()> {
         let ctrl = Db::login(&profile, &password)?;
+        let workspace = crate::context::workspace(ctrl.dictionary(), &profile)?;
+        workspace.check_owner(&target.schema)?;
         let initial = routine::inspect(ctrl.dictionary(), &target)?;
         ctrl.call(
             "DECLARE x BINARY_INTEGER; y BINARY_INTEGER;
@@ -79,7 +81,9 @@ pub fn run(
         }
         let call = invocation::call(&target, &initial, &launch)?;
         let exec = Db::login(&profile, &password)?;
-        if ctrl.instance()? != exec.instance()? {
+        if crate::context::workspace(exec.dictionary(), &profile)? != workspace
+            || ctrl.instance()? != exec.instance()?
+        {
             return Err("As sessões Oracle de execução e controle devem usar a mesma instância. Confira o serviço selecionado no perfil.".into());
         }
         let latest = routine::inspect(exec.dictionary(), &target)?;

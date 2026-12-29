@@ -166,6 +166,9 @@ pub trait DatabaseProvider: Sync {
         wake: Wake,
     ) -> Box<dyn DatabaseSession>;
     fn quick_sql(&self, query: QuickQuery) -> &'static str;
+    fn workspace_quick_sql(&self, query: QuickQuery, _delegated_schema: bool) -> &'static str {
+        self.quick_sql(query)
+    }
 }
 
 /// Non-terminal feedback. Only the normal event stream completes an operation.
@@ -181,6 +184,19 @@ pub trait DatabaseSession {
     fn send(&self, command: Command) -> Result<(), String>;
     /// Apply the editor's transaction mode to this submission on the same session.
     fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String>;
+    /// GUI-generated SQL carries the immutable login identity of its originating workspace.
+    fn send_scoped(
+        &self,
+        expected: &super::SessionContext,
+        command: Command,
+        autocommit: Option<bool>,
+    ) -> Result<(), String> {
+        expected.check_command(&command)?;
+        match autocommit {
+            Some(mode) => self.send_with_autocommit(command, mode),
+            None => self.send(command),
+        }
+    }
     fn try_recv(&self) -> Option<Event>;
     fn cancel(&self);
     /// Changes observed by the driver, including DDL committed before a

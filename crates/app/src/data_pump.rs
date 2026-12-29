@@ -96,7 +96,7 @@ impl DataPumpDialog {
 
     fn start(&mut self, conn: &Connection) -> Result<(), String> {
         let job = Job::start_with_password(
-            conn.profile.clone(),
+            conn.worker_profile(),
             conn.password_source()?,
             self.request.clone(),
         )?;
@@ -124,7 +124,7 @@ impl DataPumpDialog {
             ui.label(RichText::new(format!("{verb} esquema · Oracle Data Pump")).font(bold(19.)));
             ui.separator();
             ScrollArea::vertical().max_height(ui::dialog_body_height(ctx)).show(ui,|ui|{
-                ui.label(RichText::new(format!("{}  ·  {}@{}:{}/{}",conn.profile.name,conn.profile.user,conn.profile.host,conn.profile.port,conn.profile.database)).font(bold(14.)).color(p.accent));
+                ui.label(RichText::new(format!("{} · {}",conn.profile.name,conn.context_label())).font(bold(14.)).color(p.accent));
                 ui.label("O arquivo e o log ficam no servidor Oracle. O diretório é um objeto DIRECTORY com permissão de leitura e gravação.");
                 ui.add_space(6.);
                 if matches!(self.stage,Stage::Options) {
@@ -146,9 +146,9 @@ impl DataPumpDialog {
                     Stage::Finished(Err(error)) => { ui.colored_label(p.danger,error); }
                     _ => {
                         if restore {
-                            ui.colored_label(p.warning,"Importe somente arquivos confiáveis. A importação pode executar código e criar objetos no esquema do usuário conectado. Tabelas existentes são ignoradas. Uma falha ou interrupção pode deixar alterações parciais.");
+                            ui.colored_label(p.warning,"Importe somente arquivos confiáveis. A importação pode executar código e criar objetos no schema do workspace. Tabelas existentes são ignoradas. Uma falha ou interrupção pode deixar alterações parciais.");
                         } else {
-                            ui.label("O DBear exporta os objetos e dados confirmados do usuário conectado. Arquivos .dmp existentes não serão substituídos.");
+                            ui.label("O DBear exporta os objetos e dados confirmados do schema do workspace. Arquivos .dmp existentes não serão substituídos.");
                         }
                         if let Some(error)=&self.error {ui.colored_label(p.danger,error);}
                     }

@@ -2,21 +2,21 @@
 //! Identifiers for generated DDL are quoted by PostgreSQL, never copied from the UI.
 use database::{DbObject, ObjectKind};
 
-fn query(obj: &DbObject, sql: &str) -> String {
+fn query(schema: &str, obj: &DbObject, sql: &str) -> String {
     sql.trim()
-        .replace("$oid", &format!("{}::pg_catalog.oid", obj.oid))
+        .replace("$oid", &crate::ddl::scoped_oid(schema, obj))
 }
 
-pub(super) fn summary(obj: &DbObject) -> String {
-    query(obj, SUMMARY)
+pub(super) fn summary(schema: &str, obj: &DbObject) -> String {
+    query(schema, obj, SUMMARY)
 }
 
-pub(super) fn sections(obj: &DbObject) -> Vec<(&'static str, String)> {
+pub(super) fn sections(schema: &str, obj: &DbObject) -> Vec<(&'static str, String)> {
     let table = obj.kind == ObjectKind::Table;
     let foreign = obj.kind == ObjectKind::ForeignTable;
     let materialized = obj.kind == ObjectKind::MaterializedView;
     let mut sections = Vec::new();
-    let mut add = |name, sql| sections.push((name, query(obj, sql)));
+    let mut add = |name, sql| sections.push((name, query(schema, obj, sql)));
     add("Colunas", COLUMNS);
     if table || foreign {
         add("Restrições", CONSTRAINTS);
@@ -43,7 +43,7 @@ pub(super) fn sections(obj: &DbObject) -> Vec<(&'static str, String)> {
         add("Estatísticas", STATISTICS);
     }
     add("Permissões", PRIVILEGES);
-    sections.push(("DDL", crate::ddl::relation(obj)));
+    sections.push(("DDL", crate::ddl::relation(schema, obj)));
     sections
 }
 

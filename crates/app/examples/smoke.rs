@@ -455,15 +455,16 @@ impl eframe::App for Smoke {
                     .find(|o| o.kind == database::ObjectKind::Table)
                     .and_then(|o| o.columns.last())
                 {
-                    self.app.filter.clone_from(&column.name);
+                    let name = column.name.clone();
+                    *self.app.filter_mut() = name;
                 }
             }
-            57 if !self.app.filter.is_empty() => screenshot(&ctx, "tree-search"),
+            57 if !self.app.filter().is_empty() => screenshot(&ctx, "tree-search"),
             58 if self.app.dialog.is_none() => {
                 self.app.object_action(&ctx, 0, explorer::Action::Restore)
             }
             59 => {
-                self.app.filter.clear();
+                self.app.filter_mut().clear();
                 assert!(matches!(&self.app.dialog, Some(Dialog::Backup(d)) if !d.running()));
                 screenshot(&ctx, "restore");
             }

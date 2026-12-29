@@ -14,11 +14,15 @@ struct Db(Box<dyn DatabaseSession>, mpsc::Receiver<()>);
 
 impl Db {
     fn open(purpose: SessionPurpose) -> Self {
+        Self::scoped(purpose, "")
+    }
+    fn scoped(purpose: SessionPurpose, schema: &str) -> Self {
         assert_eq!(env::var("ORACLE_HOST").as_deref(), Ok("127.0.0.1"));
         assert_eq!(env::var("ORACLE_USER").as_deref(), Ok("DBEAR"));
         let client = env::var("DBEAR_TEST_OCI").ok();
         let profile = Profile {
             engine: Engine::Oracle,
+            schema: schema.into(),
             oracle_legacy: client.is_some(),
             oracle_client_dir: client.unwrap_or_default(),
             host: "127.0.0.1".into(),
@@ -220,7 +224,7 @@ fn oracle_catalog_scale() {
     // the granted table, its composite key or its comments.
     editor.sql("ALTER SESSION SET CURRENT_SCHEMA = DBEAR_PUMP");
     let context = editor.0.take_catalog_change().context.unwrap().unwrap();
-    let other = Db::open(SessionPurpose::Catalog(Some(context)));
+    let other = Db::scoped(SessionPurpose::Catalog(Some(context)), "DBEAR_PUMP");
     let owner = "DBEAR_PUMP";
     assert_eq!(other.load(Scope::Roots).default_schema, owner);
     let group = other.load(Scope::Group(owner.into(), Kind::Table));

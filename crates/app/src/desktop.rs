@@ -206,6 +206,7 @@ impl eframe::App for App {
 }
 
 enum Nav {
+    Schema(Id),
     Connect(Id),
     Login(Id),
     New(Id),
@@ -622,11 +623,7 @@ impl App {
                     );
                     ui::spacer(ui);
                 }
-                let db = if c.profile.engine == database::Engine::Oracle && c.profile.oracle_sid {
-                    format!("{} @ SID {}", l.info.user, l.info.database)
-                } else {
-                    format!("{} @ {}", l.info.user, l.info.database)
-                };
+                let db = format!("{} · {}", c.profile.name, c.context_label());
                 let limit = if ui.available_width() < 370. {
                     12
                 } else if compact {
@@ -817,22 +814,23 @@ impl App {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 5.;
                             ui.label(theme::icon(Icon::Search, 14., p.muted));
+                            let search_id = egui::Id::unique(("explorer-search", self.selected));
                             let search = ui.add(
-                                egui::TextEdit::singleline(&mut self.filter)
-                                    .id(egui::Id::unique("explorer-search"))
+                                egui::TextEdit::singleline(self.filter_mut())
+                                    .id(search_id)
                                     .frame(Frame::NONE)
                                     .desired_width((ui.available_width() - 18.).max(40.))
                                     .hint_text("Buscar objetos…"),
                             );
                             if search.changed()
-                                && !self.filter.trim().is_empty()
+                                && !self.filter().trim().is_empty()
                                 && let Some(c) = self.connection(self.selected)
                                 && c.profile.credential_id.is_some()
                                 && !c.open
                             {
                                 nav = Some(Nav::Connect(c.id));
                             }
-                            if !self.filter.is_empty()
+                            if !self.filter().is_empty()
                                 && ui
                                     .add(
                                         egui::Button::new(theme::icon(Icon::X, 12., p.muted))
@@ -841,7 +839,7 @@ impl App {
                                     )
                                     .clicked()
                             {
-                                self.filter.clear();
+                                self.filter_mut().clear();
                             }
                         });
                     });
@@ -938,7 +936,7 @@ impl App {
                             20.,
                         ),
                         (
-                            format!("{} {}", target_kind(&conn.profile), conn.profile.database),
+                            conn.context_label(),
                             egui::FontId::proportional(12.),
                             p.muted,
                             18.,
@@ -985,6 +983,7 @@ impl App {
                             if let Some(tab) =
                                 self.tabs.iter_mut().find(|t| Some(t.id) == self.active)
                                 && tab.connection.is_none()
+                                && !tab.detached
                             {
                                 tab.connection = Some(id);
                             }
@@ -1022,6 +1021,10 @@ impl App {
                             && ui.button("Cancelar leitura do catálogo").clicked()
                         {
                             live.cancel_catalog();
+                            ui.close();
+                        }
+                        if ui.button("Abrir workspace em outro schema…").clicked() {
+                            nav = Some(Nav::Schema(id));
                             ui.close();
                         }
                         if ui.button("Copiar informações da conexão").clicked() {
@@ -1092,7 +1095,7 @@ impl App {
                                 .set_pointer_moving(self.pointer.moving_in_tree.get());
                             if let Some(action) =
                                 conn.tree
-                                    .show(ui, &live.info.database, &live.catalog, &self.filter)
+                                    .show(ui, &live.info.database, &live.catalog, &conn.filter)
                             {
                                 nav = Some(Nav::Object(id, action));
                             } else if let Some(row) = conn.tree.hovered_row() {
@@ -1113,6 +1116,7 @@ impl App {
         if let Some(nav) = nav {
             match nav {
                 Nav::Connect(id) => self.use_profile(id, ChooseAction::Connect),
+                Nav::Schema(id) => self.open_schema_profile(id),
                 Nav::Login(id) => self.login(Some(id)),
                 Nav::New(id) => self.new_tab(None, String::new(), Some(id)),
                 Nav::Refresh(id) => self.use_profile(id, ChooseAction::Refresh),
@@ -1140,12 +1144,13 @@ impl App {
 
     pub(crate) fn object_action(&mut self, ctx: &egui::Context, id: Id, action: explorer::Action) {
         use explorer::Action;
+        self.selected = Some(id);
         let Some(action) = self.prepare_action(id, action) else {
             return;
         };
-        self.selected = Some(id);
         match action {
             Action::Select => {}
+            Action::InvalidObjects => self.open_invalid_objects(id),
             Action::Sessions(pid) => self.open_sessions(Some(id), pid),
             Action::Debug(target) => self.open_debugger(id, target),
             Action::OpenDatabase(name) => self.open_database(id, &name),
@@ -1175,15 +1180,20 @@ impl App {
             Action::Refresh => self.refresh(id),
             Action::Copy(text) => ctx.copy_text(text),
             Action::Filter(text) => {
-                self.filter = text;
-                ctx.memory_mut(|m| m.request_focus(egui::Id::unique("explorer-search")));
+                *self.filter_mut() = text;
+                ctx.memory_mut(|m| {
+                    m.request_focus(egui::Id::unique(("explorer-search", self.selected)))
+                });
             }
             Action::Editor { title, sql, ddl } => {
                 self.new_tab((!sql.is_empty()).then_some(title), sql, Some(id));
-                self.tab_mut().unwrap().refresh_after_success = ddl;
+                let tab = self.tab_mut().unwrap();
+                tab.mark_generated();
+                tab.refresh_after_success = ddl;
             }
             Action::Query { title, sql } => {
                 self.new_tab(Some(title), sql, Some(id));
+                self.tab_mut().unwrap().mark_generated();
                 // Explorer previews are single queries and keep the normal paging safeguards.
                 self.execute(false);
             }
@@ -1876,7 +1886,10 @@ mod tests {
         app.sidebar = true;
         app.layout.explorer_width = 300.;
         app.connections[0].connecting =
-            Some(crate::provider::Session::with_catalog(Default::default()));
+            Some(crate::provider::Session::with_catalog(database::Catalog {
+                default_schema: "vendas".into(),
+                ..Default::default()
+            }));
         app.poll();
         app.connections[0].open = true;
         let mut output = ctx.run_ui(
@@ -1902,7 +1915,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("Linha da conexão fora do Explorador: {label}"))
         };
         let name = line("Relatórios");
-        let database = line("Banco analytics");
+        let database = line(" @ analytics · Schema vendas");
         let endpoint = line("PostgreSQL · api.relatorios.example.org:7777");
         assert_eq!(name.left(), database.left());
         assert_eq!(name.left(), endpoint.left());

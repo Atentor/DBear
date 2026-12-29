@@ -91,6 +91,10 @@ impl Fixture {
             name: name.to_owned(),
             kind,
         };
+        let profile = Profile {
+            schema: self.schema.clone(),
+            ..profile
+        };
         let (commands, inbox) = channel();
         let (sink, events) = mpsc::channel();
         let handle = thread::spawn(move || {

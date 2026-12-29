@@ -34,6 +34,12 @@ fn sized(kind: ObjectKind) -> bool {
 }
 
 impl Catalog {
+    pub fn matches_context(&self, context: &crate::WorkspaceContext) -> bool {
+        self.engine == context.engine
+            && self.default_schema == context.schema
+            && self.schemas.iter().all(|s| s.name == context.schema)
+    }
+
     pub fn put_relation_size(&mut self, oid: u32, size: String) {
         self.relation_sizes
             .get_or_insert_default()

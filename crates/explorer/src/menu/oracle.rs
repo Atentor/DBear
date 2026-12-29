@@ -71,7 +71,7 @@ fn inspect(
     }
 }
 
-fn database_tools(menu: &mut Menu) {
+fn database_tools(menu: &mut Menu, dialect: Dialect) {
     let caps = Engine::Oracle.capabilities();
     if caps.sessions {
         menu.add(
@@ -85,14 +85,14 @@ fn database_tools(menu: &mut Menu) {
     menu.query(
         Icon::ChartColumn,
         "Tamanho dos segmentos",
-        properties::SIZES,
+        properties::sizes(dialect.delegated_schema),
     );
     menu.query(
         Icon::Settings,
         "Parâmetros da sessão",
         "SELECT parameter, value FROM nls_session_parameters ORDER BY parameter",
     );
-    menu.query(Icon::List, "Objetos inválidos", "SELECT owner, object_name, object_type, last_ddl_time FROM all_objects WHERE status = 'INVALID' ORDER BY owner, object_type, object_name");
+    menu.add(Icon::List, "Objetos inválidos", "", Action::InvalidObjects);
     menu.query(Icon::FileText, "Último plano de execução", properties::PLAN);
     if caps.data_pump {
         menu.divider();
@@ -562,7 +562,7 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
         Target::Database(name) => {
             menu.add(Icon::FolderOpen, "Abrir arquivo SQL…", "", Action::OpenFile);
             let mut tools = Menu::default();
-            database_tools(&mut tools);
+            database_tools(&mut tools, dialect);
             menu.sub(Icon::Wrench, "Ferramentas", tools);
             menu.common(name, None, None);
             menu.add(
@@ -600,7 +600,7 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
         Target::Item(group, name) => item(dialect, &mut menu, group, name),
         Target::Folder(group) => {
             if matches!(group.label, "Administrar" | "Serviços e instâncias") {
-                database_tools(&mut menu);
+                database_tools(&mut menu, dialect);
             } else if group.label == "Sessões" {
                 menu.add(
                     Icon::Users,

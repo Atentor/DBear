@@ -2,9 +2,7 @@
 -- include administration sections, include the designer's type registry.
 WITH schemas AS (
     SELECT oid, nspname FROM pg_catalog.pg_namespace
-    WHERE nspname NOT LIKE 'pg!_%' ESCAPE '!' AND nspname <> 'information_schema'
-      AND pg_catalog.has_schema_privilege(oid, 'USAGE')
-      AND ($1::text IS NULL OR nspname = $1)
+    WHERE nspname::text = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')
 ), objects AS (
     SELECT c.relnamespace AS namespace, c.oid AS relation,
            c.relname::text AS name, c.relkind::text AS kind, c.oid AS object_oid,
@@ -54,7 +52,7 @@ WITH schemas AS (
     SELECT conrelid, CASE contype WHEN 'f' THEN 'Chaves estrangeiras' ELSE 'Restrições' END, conname::text
       FROM pg_catalog.pg_constraint WHERE conrelid <> 0
     UNION ALL SELECT confrelid, 'Referências', conrelid::regclass::text || ' · ' || conname
-      FROM pg_catalog.pg_constraint WHERE contype = 'f'
+      FROM pg_catalog.pg_constraint WHERE contype = 'f' AND connamespace IN (SELECT oid FROM schemas)
     UNION ALL SELECT i.indrelid, 'Índices', c.relname FROM pg_catalog.pg_index i
       JOIN pg_catalog.pg_class c ON c.oid = i.indexrelid
     UNION ALL SELECT tgrelid, 'Triggers', tgname FROM pg_catalog.pg_trigger WHERE NOT tgisinternal

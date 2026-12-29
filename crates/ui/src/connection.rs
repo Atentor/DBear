@@ -537,6 +537,10 @@ impl ConnectionForm {
                                     .changed();
                                 });
                             });
+                            changed |= field(ui, "Schema do workspace", &mut self.profile.schema,
+                                if oracle { "Padrão: usuário autenticado" } else { "Padrão: primeiro schema do search_path" })
+                                .on_hover_text("Informe o nome exato do schema. Para trabalhar em dois schemas, crie um perfil para cada um.")
+                                .changed();
                             if self.profile.engine.capabilities().list_databases {
                             ui.horizontal_wrapped(|ui| {
                                 if ui.checkbox(&mut self.profile.show_all_databases, "Exibir todos os bancos de dados").changed() {

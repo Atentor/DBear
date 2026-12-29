@@ -2,7 +2,13 @@
 //! that require additional grants are only queried by explicit tool actions.
 use super::*;
 
-pub(super) const SIZES: &str = r#"SELECT segment_name AS "Segmento", segment_type AS "Tipo", tablespace_name AS "Tablespace", bytes AS "Bytes", blocks AS "Blocos" FROM user_segments ORDER BY bytes DESC"#;
+pub(super) fn sizes(delegated: bool) -> &'static str {
+    if delegated {
+        r#"SELECT segment_name AS "Segmento", segment_type AS "Tipo", tablespace_name AS "Tablespace", bytes AS "Bytes", blocks AS "Blocos" FROM sys.dba_segments WHERE owner = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') ORDER BY bytes DESC"#
+    } else {
+        r#"SELECT segment_name AS "Segmento", segment_type AS "Tipo", tablespace_name AS "Tablespace", bytes AS "Bytes", blocks AS "Blocos" FROM sys.user_segments WHERE USER = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') ORDER BY bytes DESC"#
+    }
+}
 pub(super) const PLAN: &str = "SELECT plan_table_output FROM TABLE(DBMS_XPLAN.DISPLAY())";
 fn session(legacy: bool) -> String {
     let container = if legacy {
@@ -132,7 +138,7 @@ fn references(owner: &str, name: &str) -> String {
         r#"SELECT c.owner || '.' || c.table_name || ' · ' || c.constraint_name AS "Nome",
        c.status AS "Status", c.delete_rule AS "Ao excluir", p.constraint_name AS "Chave referenciada"
 FROM all_constraints c JOIN all_constraints p ON p.owner = c.r_owner AND p.constraint_name = c.r_constraint_name
-WHERE p.owner = {owner} AND p.table_name = {name} AND c.constraint_type = 'R'"#
+WHERE c.owner = p.owner AND p.owner = {owner} AND p.table_name = {name} AND c.constraint_type = 'R'"#
     )
 }
 
@@ -173,8 +179,8 @@ fn relation_pages(spec: &mut ObjectSpec, schema: &str, obj: &DbObject, owner: &s
         ("Restrições", format!("{fk} AND c.constraint_type <> 'R' ORDER BY 1")),
         ("Chaves estrangeiras", format!("{fk} AND c.constraint_type = 'R' ORDER BY 1")),
         ("Referências", format!("{} ORDER BY 1", references(owner, name))),
-        ("Índices", format!(r#"SELECT index_name AS "Nome", index_type AS "Tipo", uniqueness AS "Unicidade", status AS "Status", {visibility}owner AS "Esquema" FROM all_indexes WHERE table_owner = {owner} AND table_name = {name} ORDER BY 1"#)),
-        ("Triggers", format!(r#"SELECT trigger_name AS "Nome", trigger_type AS "Tipo", triggering_event AS "Evento", status AS "Status", owner AS "Esquema" FROM all_triggers WHERE table_owner = {owner} AND table_name = {name} ORDER BY 1"#)),
+        ("Índices", format!(r#"SELECT index_name AS "Nome", index_type AS "Tipo", uniqueness AS "Unicidade", status AS "Status", {visibility}owner AS "Esquema" FROM all_indexes WHERE owner = table_owner AND table_owner = {owner} AND table_name = {name} ORDER BY 1"#)),
+        ("Triggers", format!(r#"SELECT trigger_name AS "Nome", trigger_type AS "Tipo", triggering_event AS "Evento", status AS "Status", owner AS "Esquema" FROM all_triggers WHERE owner = table_owner AND table_owner = {owner} AND table_name = {name} ORDER BY 1"#)),
         ("Comentários", format!(r#"SELECT comments AS "Comentário" FROM all_tab_comments WHERE owner = {owner} AND table_name = {name}"#)),
     ]);
     match obj.kind {
@@ -257,7 +263,7 @@ FROM all_objects WHERE object_id = {} AND owner = {owner} AND object_name = {nam
     }
     spec.sections.extend([
         ("Dependências", format!(r#"SELECT referenced_owner AS "Esquema", referenced_name AS "Objeto", referenced_type AS "Tipo", dependency_type AS "Dependência" FROM all_dependencies WHERE owner = {owner} AND name = {name} AND type = '{kind}' ORDER BY 1,2"#)),
-        ("Dependentes", format!(r#"SELECT owner AS "Esquema", name AS "Objeto", type AS "Tipo", dependency_type AS "Dependência" FROM all_dependencies WHERE referenced_owner = {owner} AND referenced_name = {name} AND referenced_type = '{kind}' ORDER BY 1,2"#)),
+        ("Dependentes", format!(r#"SELECT owner AS "Esquema", name AS "Objeto", type AS "Tipo", dependency_type AS "Dependência" FROM all_dependencies WHERE owner = {owner} AND referenced_owner = {owner} AND referenced_name = {name} AND referenced_type = '{kind}' ORDER BY 1,2"#)),
         ("Permissões", format!(r#"SELECT grantee AS "Beneficiário", privilege AS "Privilégio", grantor AS "Concedido por", grantable AS "Delegável" FROM all_tab_privs WHERE table_schema = {owner} AND table_name = {name} ORDER BY 1,2"#)),
     ]);
 }
@@ -328,8 +334,8 @@ pub(in crate::menu) fn populate(spec: &mut ObjectSpec, target: Target<'_>) {
     match target {
         Target::Database(_) => spec.sections.extend([
             ("Geral", session(legacy)),
-            ("Esquemas", format!("{} ORDER BY username", users("Esquema", legacy))),
-            ("Tamanho dos segmentos", SIZES.into()),
+            ("Esquemas", format!("{} WHERE username = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') ORDER BY username", users("Esquema", legacy))),
+            ("Tamanho dos segmentos", sizes(spec.dialect.delegated_schema).into()),
             ("Papéis", r#"SELECT role AS "Papel" FROM session_roles ORDER BY role"#.into()),
             ("Privilégios", r#"SELECT privilege AS "Privilégio" FROM session_privs ORDER BY privilege"#.into()),
             ("Parâmetros", r#"SELECT parameter AS "Parâmetro", value AS "Valor" FROM nls_session_parameters ORDER BY parameter"#.into()),

@@ -25,7 +25,7 @@ impl Worker {
     }
 
     fn open(conn: &Connection, target: Target, ctx: &Context) -> Result<Self, String> {
-        let profile = conn.profile.clone();
+        let profile = conn.worker_profile();
         let password = conn.password_source()?;
         let (commands, mut inbox) = channel();
         let (tx, events) = mpsc::sync_channel(128);

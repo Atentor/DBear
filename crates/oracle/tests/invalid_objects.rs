@@ -223,3 +223,168 @@ fn list_compile_and_open_the_exact_diagnostic() {
         assert!(matches!(execute(stmt), Event::Finished(_)));
     }
 }
+
+/// The provisioning script grants DBA only to this account inside the disposable instance.
+#[test]
+#[ignore = "Requires the two disposable accounts from scripts/test-oracle.ps1"]
+fn dba_workspace_isolates_homonymous_procedures_and_rejects_a_mixed_batch() {
+    use database::{CatalogScope, ObjectKind};
+    let host = env::var("ORACLE_HOST").unwrap();
+    assert_eq!(host, "127.0.0.1");
+    let password = env::var("ORACLE_PASSWORD").unwrap();
+    let profile = Profile {
+        host,
+        engine: Engine::Oracle,
+        tls: TlsMode::Disable,
+        user: "DBEAR_WS_DBA".into(),
+        database: env::var("ORACLE_SERVICE").unwrap(),
+        port: env::var("ORACLE_PORT").unwrap().parse().unwrap(),
+        oracle_legacy: env::var_os("DBEAR_TEST_OCI").is_some(),
+        oracle_client_dir: env::var("DBEAR_TEST_OCI").unwrap_or_default(),
+        ..Default::default()
+    };
+    let other = Profile {
+        user: "DBEAR_PUMP".into(),
+        ..profile.clone()
+    };
+    let delegated = Profile {
+        schema: other.user.clone(),
+        ..profile.clone()
+    };
+    let open = |p: &Profile, original: Option<&database::SessionContext>| {
+        let (tx, rx) = mpsc::channel();
+        let session = Session::connect(p.clone(), password.clone(), move || {
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let Some(Event::Connected(info)) = session.try_recv() else {
+            panic!("login {}", p.user)
+        };
+        assert_eq!(info.user, p.user);
+        assert_eq!(
+            info.schema,
+            if p.schema.is_empty() {
+                &p.user
+            } else {
+                &p.schema
+            }
+            .as_str()
+        );
+        if let Some(original) = original {
+            database::DatabaseSession::send_scoped(
+                &session,
+                original,
+                Command::Execute("SELECT 1 FROM dual".into()),
+                None,
+            )
+            .unwrap();
+            rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            assert!(matches!(session.try_recv(), Some(Event::Error(_))));
+        }
+        (info.context, move |cmd| {
+            session.send(cmd).unwrap();
+            rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            session.try_recv().unwrap()
+        })
+    };
+    let (session, admin) = open(&profile, None);
+    let (_, peer) = open(&other, Some(&session));
+    let (second, _same_login) = open(&profile, Some(&session));
+    assert!(!second.same_session(&session));
+    assert_eq!(second.workspace(), session.workspace());
+    let name = format!("DBEAR_ISOLATED_{}", std::process::id());
+    let dependency = format!("{name}_DEP");
+    for sql in [&admin, &peer] {
+        let _ = sql(Command::Execute(format!(
+            "CREATE PROCEDURE {name} AS BEGIN {dependency}; END;"
+        )));
+    }
+    let invalid = |p: &Profile| {
+        let Output::Listed(rows) = run(p, &password, None, Request::List).unwrap() else {
+            panic!()
+        };
+        let owner = if p.schema.is_empty() {
+            &p.user
+        } else {
+            &p.schema
+        };
+        assert!(rows.iter().all(|r| &r.owner == owner));
+        rows.into_iter().find(|r| r.name == name)
+    };
+    let a = invalid(&profile).unwrap();
+    let b = invalid(&other).unwrap();
+    assert_ne!(a.id, b.id);
+    assert_eq!(invalid(&delegated), Some(b.clone()));
+    for (sql, owner) in [(&admin, &profile.user), (&peer, &other.user)] {
+        let Event::Catalog(cat) = sql(Command::LoadMetadata(CatalogScope::Names)) else {
+            panic!()
+        };
+        let [schema] = &cat.schemas[..] else {
+            panic!("unexpected owners")
+        };
+        assert_eq!(&schema.name, owner);
+        assert!(
+            schema
+                .objects
+                .iter()
+                .any(|o| o.name == name && o.kind == ObjectKind::Procedure)
+        );
+    }
+    assert!(matches!(
+        admin(Command::LoadMetadata(CatalogScope::Group(
+            other.user.clone(),
+            ObjectKind::Procedure
+        ))),
+        Event::Error(_)
+    ));
+    assert!(run(&profile, &password, None, Request::Source(b.clone())).is_err());
+    let mut attempts = 0;
+    assert!(
+        run_with_progress(
+            &profile,
+            &password,
+            None,
+            Request::Recompile(vec![a.clone(), b.clone()]),
+            |_, _| attempts += 1
+        )
+        .is_err()
+    );
+    assert_eq!(attempts, 0);
+    assert!(matches!(
+        admin(Command::Execute(format!(
+            "CREATE PROCEDURE {dependency} AS BEGIN NULL; END;"
+        ))),
+        Event::Finished(_)
+    ));
+    let Output::Recompiled { messages, .. } = run(
+        &profile,
+        &password,
+        None,
+        Request::Recompile(vec![a.clone()]),
+    )
+    .unwrap() else {
+        panic!()
+    };
+    assert!(messages.is_empty());
+    assert!(invalid(&profile).is_none());
+    assert_eq!(invalid(&other), Some(b.clone()));
+    let Output::Source(s) = run(&delegated, &password, None, Request::Source(b.clone())).unwrap()
+    else {
+        panic!()
+    };
+    assert!(s.sql.contains(&format!("\"{}\".", other.user)) && !s.errors.is_empty());
+    let fixed = s.sql.replace(&dependency, "NULL");
+    assert!(compile_definition(&profile, &password, None, &b, &s.sql, &fixed).is_err());
+    assert!(
+        compile_definition(&delegated, &password, None, &b, &s.sql, &fixed)
+            .unwrap()
+            .valid
+    );
+    assert!(invalid(&other).is_none());
+    for (sql, name) in [(&admin, &name), (&peer, &name), (&admin, &dependency)] {
+        assert!(matches!(
+            sql(Command::Execute(format!("DROP PROCEDURE {name}"))),
+            Event::Finished(_)
+        ));
+    }
+}

@@ -119,7 +119,7 @@ impl InvalidObjects {
                 return;
             }
         };
-        let profile = conn.profile.clone();
+        let profile = conn.worker_profile();
         let password = match conn.password_source() {
             Ok(load) => load,
             Err(error) => {

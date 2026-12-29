@@ -132,6 +132,7 @@ impl App {
                 if tab.connection == Some(id) {
                     tab.editor.dismiss_completion();
                     tab.connection = None;
+                    tab.detached = true;
                     if tab.oracle_editor.take().is_some() {
                         tab.editor.set_compiler_diagnostics(Vec::new());
                     }
@@ -190,6 +191,15 @@ impl App {
             return;
         };
         let existing = login.existing;
+        if let Some(c) = self.connection(existing)
+            && same_target(&c.profile, &profile)
+            && let Err(error) = c.verify_context(&info)
+        {
+            if let Some(Dialog::Login(login)) = &mut self.dialog {
+                login.form.status = Some(Err(error));
+            }
+            return;
+        }
         let previous = self
             .connection(existing)
             .filter(|c| c.saved)
@@ -264,15 +274,18 @@ impl App {
             profile,
             saved,
             connecting: None,
+            bound_context: Some(live.info.context.workspace().clone()),
             live: Some(live),
             open: true,
             tree: Tree::default(),
+            filter: String::new(),
             points: Default::default(),
         };
         if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
             if !same_target(&c.profile, &entry.profile) {
                 self.history.retain(|entry| entry.connection != Some(id));
             } else {
+                entry.filter = std::mem::take(&mut c.filter);
                 entry.tree.restore_expansion(c.tree.expansion().clone());
                 entry.points = c.points.clone();
             }
@@ -281,9 +294,11 @@ impl App {
             self.connections.push(entry);
         }
         self.selected = Some(id);
-        self.filter.clear();
         self.sidebar = true;
-        if self.tab().is_some_and(|t| t.connection.is_none()) {
+        if self
+            .tab()
+            .is_some_and(|t| t.connection.is_none() && !t.detached)
+        {
             self.tab_mut().unwrap().connection = Some(id);
         } else if self.tab().and_then(|t| t.connection) != Some(id) {
             let existing_tab = self

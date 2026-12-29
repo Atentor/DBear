@@ -20,6 +20,14 @@ pub(crate) struct OracleObjectEditor {
 }
 
 impl OracleObjectEditor {
+    pub(crate) fn disconnect(&mut self) {
+        self.confirmation = None;
+        if self.pending.take().is_some() {
+            self.status = Some(Err(
+                "Sessão encerrada durante a compilação. Confira o resultado no Oracle.".into(),
+            ));
+        }
+    }
     pub(crate) fn new(object: Object, context: Option<OracleContext>) -> Self {
         Self {
             object,
@@ -76,6 +84,12 @@ impl Tab {
             }
         };
         let source = compiled.source;
+        if editor.object != source.object {
+            editor.status = Some(Err(
+                "A resposta da compilação pertence a outro objeto.".into()
+            ));
+            return None;
+        }
         let report = if compiled.valid {
             CompileStatus::Valid
         } else {
@@ -110,6 +124,16 @@ impl App {
         let Some(conn) = self.connection(Some(id)) else {
             return;
         };
+        if let Some(context) = conn
+            .live
+            .as_ref()
+            .map(|l| l.info.context.workspace())
+            .or(conn.bound_context.as_ref())
+            && let Err(error) = context.check_owner(&source.object.owner)
+        {
+            self.notice = Some(error);
+            return;
+        }
         let context = match conn
             .live
             .as_ref()
@@ -222,7 +246,7 @@ impl App {
             }
             let password = conn.password_source()?;
             let target = editor.object.clone();
-            let profile = conn.profile.clone();
+            let profile = conn.worker_profile();
             let original = Arc::clone(&tab.original);
             let sql = Arc::clone(&submitted);
             let ctx = self.ctx.clone();
@@ -447,6 +471,7 @@ mod tests {
         connection.profile.production = true;
         connection.connecting = Some(crate::provider::Session::with_catalog(database::Catalog {
             engine: Engine::Oracle,
+            default_schema: source.object.owner.clone(),
             ..Default::default()
         }));
         app.poll();

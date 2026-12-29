@@ -16,7 +16,7 @@ pub(super) struct Reader {
     session: Option<Session>,
     outstanding: Option<CatalogScope>,
     editor: Option<CatalogScope>,
-    action: Option<Action>,
+    action: Option<(NavigationFocus, Action)>,
     pub(super) failed: bool,
     pub(super) refresh_requested: bool,
     refresh: Option<Refresh>,
@@ -114,7 +114,11 @@ impl Reader {
         }
     }
 
-    fn receive(&mut self, ctx: &egui::Context) -> Result<Option<(CatalogScope, Catalog)>, String> {
+    fn receive(
+        &mut self,
+        ctx: &egui::Context,
+        expected: &database::WorkspaceContext,
+    ) -> Result<Option<(CatalogScope, Catalog)>, String> {
         let Some(worker) = self.session.as_ref() else {
             return Ok(None);
         };
@@ -144,7 +148,10 @@ impl Reader {
             }
         }
         match event {
-            Some(Event::Connected(_)) => {
+            Some(Event::Connected(info)) => {
+                if info.context.workspace() != expected {
+                    return Err("O contexto da sessão de metadados difere do workspace.".into());
+                }
                 let scope = self
                     .outstanding
                     .as_ref()
@@ -158,6 +165,9 @@ impl Reader {
                 Ok(Some((self.outstanding.take().unwrap(), Catalog::default())))
             }
             Some(Event::Catalog(fragment)) => {
+                if !fragment.matches_context(expected) {
+                    return Err("O catálogo retornado pertence a outro schema.".into());
+                }
                 let scope = self
                     .outstanding
                     .take()
@@ -210,6 +220,7 @@ impl Connection {
         ctx: &egui::Context,
     ) -> Result<(), String> {
         let live = self.live.as_mut().unwrap();
+        live.info.check_scope(&scope)?;
         if let Some(active) = &live.reader.outstanding {
             if active == &scope {
                 return Ok(());
@@ -248,14 +259,14 @@ impl Connection {
         sidebar: bool,
         tabs: &mut [Tab],
         active_index: Option<usize>,
-    ) -> Result<Option<Action>, String> {
+    ) -> Result<Option<(NavigationFocus, Action)>, String> {
         let Some(live) = self.live.as_mut() else {
             return Ok(None);
         };
         if live.reader.failed || (live.loading && !live.reader.active()) {
             return Ok(None);
         }
-        let update = live.reader.receive(ctx)?;
+        let update = live.reader.receive(ctx, &live.info.context)?;
         live.loading = live.reader.active();
         if let Some((scope, fragment)) = update {
             let sizes = matches!(scope, CatalogScope::Sizes(_));
@@ -334,7 +345,7 @@ impl Connection {
                     || restored.is_some())
         {
             Some(CatalogScope::Roots)
-        } else if let Some(action) = &live.reader.action {
+        } else if let Some((_, action)) = &live.reader.action {
             let Some(scope) = action_scope(action, catalog) else {
                 return Ok(live.reader.action.take());
             };
@@ -418,8 +429,24 @@ impl App {
         let active_index = self
             .active
             .and_then(|id| self.tabs.iter().position(|t| t.id == id));
+        let focus = self.navigation_focus();
+        if self
+            .pending_relation
+            .is_some_and(|(_, _, origin)| origin != focus)
+        {
+            self.pending_relation = None;
+        }
         for conn in &mut self.connections {
-            if let Some((id, _)) = self.pending_relation
+            if let Some(live) = &mut conn.live
+                && live
+                    .reader
+                    .action
+                    .as_ref()
+                    .is_some_and(|(origin, _)| *origin != focus)
+            {
+                live.reader.action = None;
+            }
+            if let Some((id, _, _)) = self.pending_relation
                 && id == conn.id
                 && let Some(live) = &mut conn.live
                 && !live.reader.failed
@@ -469,7 +496,10 @@ impl App {
         for (id, tab) in designs {
             self.finish_design(id, tab);
         }
-        for (id, action) in actions {
+        for (id, (origin, action)) in actions {
+            if self.navigation_focus() != origin {
+                continue;
+            }
             if self.dialog.is_some() {
                 // A late metadata result must not replace a login or a write confirmation.
                 if let Some(live) = self
@@ -478,7 +508,7 @@ impl App {
                     .find(|c| c.id == id)
                     .and_then(|c| c.live.as_mut())
                 {
-                    live.reader.action = Some(action);
+                    live.reader.action = Some((origin, action));
                 }
             } else {
                 self.object_action(&self.ctx.clone(), id, action);
@@ -487,6 +517,7 @@ impl App {
     }
 
     pub(crate) fn prepare_action(&mut self, id: Id, mut action: Action) -> Option<Action> {
+        let origin = self.navigation_focus();
         let Some(live) = self
             .connections
             .iter_mut()
@@ -495,13 +526,29 @@ impl App {
         else {
             return Some(action);
         };
+        let owner = match &action {
+            Action::Design(spec) => spec.schema.as_deref(),
+            Action::Debug(target) => Some(target.schema.as_str()),
+            Action::Inspect { spec, .. } | Action::Edit(spec) | Action::OpenScript(spec) => {
+                spec.owner()
+            }
+            Action::Maintenance { object, .. } => object.as_ref().and_then(|o| o.owner()),
+            Action::Change(change) => change.object.as_ref().and_then(|o| o.owner()),
+            _ => None,
+        };
+        if let Some(owner) = owner
+            && let Err(error) = live.info.check_owner(owner)
+        {
+            self.notice = Some(error);
+            return None;
+        }
         if let Some(scope) = action_scope(&action, &live.catalog)
             && !live.catalog.loaded(&scope)
         {
             if live.reader.failed {
                 self.notice = Some("Atualize o catálogo com F5 antes de continuar.".into());
             } else {
-                live.reader.action = Some(action);
+                live.reader.action = Some((origin, action));
                 self.ctx.request_repaint();
             }
             return None;

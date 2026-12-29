@@ -14,6 +14,7 @@ pub enum Action {
     Select,
     OpenDatabase(String),
     Sessions(Option<i32>),
+    InvalidObjects,
     Debug(database::debug::Target),
     Design(Box<Design>),
     Maintenance {
@@ -393,7 +394,7 @@ const DATABASE_KINDS: &[&str] = &[
     "ROLE",
 ];
 const LOCKS: &str = "SELECT pid, locktype, relation::regclass, mode, granted\nFROM pg_catalog.pg_locks\nWHERE database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = current_database()) ORDER BY pid;";
-const SIZES: &str = "SELECT schemaname, relname, pg_catalog.pg_size_pretty(pg_catalog.pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nORDER BY pg_catalog.pg_total_relation_size(relid) DESC;";
+const SIZES: &str = "SELECT schemaname, relname, pg_catalog.pg_size_pretty(pg_catalog.pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nWHERE schemaname = current_schema()\nORDER BY pg_catalog.pg_total_relation_size(relid) DESC;";
 
 fn database_menu(menu: &mut Menu, name: &str) {
     menu.create(Group::new(""), DATABASE_KINDS);
@@ -418,20 +419,22 @@ FROM pg_catalog.pg_database WHERE datname = current_database();"#);
         "SELECT name, setting, unit, category, source FROM pg_catalog.pg_settings ORDER BY name;",
     );
     tools.divider();
-    tools.script(Icon::Wrench, "Analisar", "ANALYZE VERBOSE;", true);
-    tools.script(Icon::Wrench, "Vacuum", "VACUUM (VERBOSE);", true);
-    tools.script(
+    let mut maintenance = Menu::default();
+    maintenance.script(Icon::Wrench, "Analisar", "ANALYZE VERBOSE;", true);
+    maintenance.script(Icon::Wrench, "Vacuum", "VACUUM (VERBOSE);", true);
+    maintenance.script(
         Icon::Wrench,
         "Vacuum e análise",
         "VACUUM (ANALYZE, VERBOSE);",
         true,
     );
-    tools.script(
+    maintenance.script(
         Icon::RefreshCw,
         "Reindexar",
         format!("REINDEX (VERBOSE) DATABASE {};", quote(name)),
         true,
     );
+    tools.sub(Icon::Wrench, "Manutenção de todo o banco", maintenance);
     tools.divider();
     tools.add(Icon::DatabaseBackup, "Gerar backup…", "", Action::Backup);
     tools.add(
@@ -525,7 +528,7 @@ fn debug_action(menu: &mut Menu, schema: &str, obj: &DbObject) {
 }
 
 fn object_menu(menu: &mut Menu, schema: &str, obj: &DbObject) {
-    let oid = obj.oid;
+    let oid = crate::ddl::scoped_oid(schema, obj);
     let name = obj.routine_name.as_deref().unwrap_or(&obj.name);
     let q = qualified(schema, name);
     let kind = object_kind(obj);
@@ -589,7 +592,7 @@ FROM pg_catalog.pg_sequences WHERE schemaname = {} AND sequencename = {};"#,
 FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class c ON c.oid=i.indexrelid
 JOIN pg_catalog.pg_am am ON am.oid=c.relam WHERE i.indexrelid={oid};"#
         ),
-        _ => crate::relation::summary(obj),
+        _ => crate::relation::summary(schema, obj),
     };
     menu.properties(Target::Object(schema, obj), properties);
     let mut tools = Menu::default();
@@ -635,7 +638,7 @@ JOIN pg_catalog.pg_am am ON am.oid=c.relam WHERE i.indexrelid={oid};"#
             );
         }
         Kind::Table | Kind::ForeignTable => {
-            menu.query(Icon::Columns2, "Ver colunas", columns(oid, None));
+            menu.query(Icon::Columns2, "Ver colunas", columns(&oid, None));
             tools.script(
                 Icon::Wrench,
                 "Analisar",
@@ -734,7 +737,7 @@ JOIN pg_catalog.pg_am am ON am.oid=c.relam WHERE i.indexrelid={oid};"#
     }
 }
 
-fn columns(oid: u32, col: Option<&str>) -> String {
+fn columns(oid: &str, col: Option<&str>) -> String {
     let condition = col.map_or(String::new(), |c| {
         format!(" AND a.attname = {}", literal(c))
     });
@@ -756,7 +759,7 @@ fn column_menu(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
     let full = format!("{parent}.{name}");
     menu.properties(
         Target::Column(schema, obj, col),
-        columns(obj.oid, Some(&col.name)),
+        columns(&crate::ddl::scoped_oid(schema, obj), Some(&col.name)),
     );
     menu.query(
         Icon::Eye,
@@ -889,16 +892,19 @@ fn folder_menu(menu: &mut Menu, group: Group<'_>) {
     {
         menu.create(group, kinds);
     }
-    if let Some(obj) = group.parent {
-        let oid = obj.oid;
+    if let (Some(schema), Some(obj)) = (group.schema, group.parent) {
+        let oid = crate::ddl::scoped_oid(schema, obj);
         let sql = match group.label {
-            "Colunas" => columns(oid, None),
+            "Colunas" => columns(&oid, None),
             "Índices" => format!(
                 "SELECT pg_catalog.pg_get_indexdef(indexrelid) AS definicao FROM pg_catalog.pg_index WHERE indrelid = {oid};"
             ),
             "Restrições" | "Chaves estrangeiras" | "Referências" => {
                 let cond = match group.label {
-                    "Referências" => format!("confrelid = {oid} AND contype = 'f'"),
+                    "Referências" => format!(
+                        "confrelid = {oid} AND contype = 'f' AND connamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = {})",
+                        literal(schema)
+                    ),
                     "Chaves estrangeiras" => format!("conrelid = {oid} AND contype = 'f'"),
                     _ => format!("conrelid = {oid} AND contype <> 'f'"),
                 };
@@ -925,7 +931,7 @@ fn folder_menu(menu: &mut Menu, group: Group<'_>) {
             "Administrar"|"Sessões"=>menu.add(Icon::Users, "Gerenciador de sessões", "", Action::Sessions(None)),
             "Bloqueios"=>menu.query(Icon::KeyRound,"Bloqueios",LOCKS),
             "Armazenamento"=>menu.query(Icon::ChartColumn,"Tamanho das tabelas",SIZES),
-            "Esquemas"=>menu.query(Icon::List,"Listar esquemas","SELECT schema_name, schema_owner FROM information_schema.schemata ORDER BY 1;"),
+            "Esquemas"=>menu.query(Icon::List,"Listar esquemas","SELECT schema_name, schema_owner FROM information_schema.schemata WHERE schema_name = current_schema();"),
             "Bancos de dados"=>menu.query(Icon::Database,"Listar bancos","SELECT datname, pg_catalog.pg_get_userbyid(datdba) AS proprietario, datallowconn FROM pg_catalog.pg_database ORDER BY 1;"),
             "Extensões"=>menu.query(Icon::List,"Extensões disponíveis","SELECT name, default_version, installed_version, comment FROM pg_catalog.pg_available_extensions ORDER BY 1;"),
             "Papéis"=>menu.query(Icon::Users,"Listar papéis","SELECT rolname, rolcanlogin, rolsuper, rolcreatedb, rolcreaterole FROM pg_catalog.pg_roles ORDER BY 1;"),
@@ -951,7 +957,7 @@ fn item_menu(menu: &mut Menu, group: Group<'_>, name: &str) {
     let val = literal(name);
     if let (Some(schema), Some(obj)) = (group.schema, group.parent) {
         let parent = qualified(schema, &obj.name);
-        let oid = obj.oid;
+        let oid = crate::ddl::scoped_oid(schema, obj);
         let mut change = None;
         let sql = match group.label {
             "Índices" => {
@@ -1349,7 +1355,14 @@ mod tests {
             let Command::Sub(tools) = command(build(target), "Ferramentas") else {
                 panic!("missing database tools")
             };
-            target.route(find(tools, title))
+            if ["Analisar", "Vacuum", "Vacuum e análise", "Reindexar"].contains(&title) {
+                let Command::Sub(group) = command(tools, "Manutenção de todo o banco") else {
+                    panic!("missing database maintenance")
+                };
+                target.route(find(group, title))
+            } else {
+                target.route(find(tools, title))
+            }
         };
         let Action::Maintenance {
             sql,

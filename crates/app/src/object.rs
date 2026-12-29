@@ -1169,6 +1169,22 @@ mod tests {
     }
 
     #[test]
+    fn legacy_bookmark_resolves_the_original_owner_even_with_an_identical_oid() {
+        let mut catalog = tables();
+        let spec = ObjectSpec::relation(&catalog, 10).unwrap();
+        let mut bookmark = serde_json::to_value(spec.identity()).unwrap();
+        bookmark.as_object_mut().unwrap().remove("group");
+        let restored = ObjectSpec::offline(
+            serde_json::from_value(bookmark).unwrap(),
+            &Profile::default(),
+        );
+        assert!(restored.target(&catalog).is_some());
+        catalog.schemas.remove(0);
+        catalog.schemas[0].objects[0].oid = 10;
+        assert!(restored.target(&catalog).is_none());
+    }
+
+    #[test]
     fn offline_script_uses_only_a_complete_ddl_from_the_selected_section() {
         let mut app = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
         let mut object = ObjectState::new(ObjectSpec::relation(&tables(), 10).unwrap());
@@ -1202,6 +1218,7 @@ mod tests {
     #[test]
     fn oracle_failed_refresh_never_dispatches_a_waiting_inspector_by_stale_name() {
         let mut catalog = tables();
+        catalog.schemas.truncate(1);
         catalog.engine = database::Engine::Oracle;
         let profile = Profile {
             engine: catalog.engine,
@@ -1241,6 +1258,7 @@ mod tests {
             }),
         );
         let mut catalog = tables();
+        catalog.schemas.truncate(1);
         let mut state = ObjectState::new(ObjectSpec::relation(&catalog, 10).unwrap());
         state.page = Page::All;
         state.spec.data = Some("SELECT 'stale projection'".into());
@@ -1391,8 +1409,10 @@ mod tests {
         }
         let expected = ObjectSpec::relation(&catalog, 11).unwrap();
         for (conn, schema) in app.connections.iter_mut().zip(["financeiro", "vendas"]) {
-            catalog.default_schema = schema.into();
-            conn.connecting = Some(crate::provider::Session::with_catalog(catalog.clone()));
+            let mut scoped = catalog.clone();
+            scoped.default_schema = schema.into();
+            scoped.schemas.retain(|s| s.name == schema);
+            conn.connecting = Some(crate::provider::Session::with_catalog(scoped));
         }
         app.poll();
         app.new_tab(None, String::new(), Some(0));

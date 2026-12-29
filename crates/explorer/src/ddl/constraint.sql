@@ -9,4 +9,4 @@ WITH RECURSIVE lineage AS (
         OR (p.conrelid = h.inhparent AND p.contype = k.contype AND p.conname = k.conname)
     WHERE k.conparentid <> 0 OR NOT k.conislocal
 )
-SELECT oid FROM lineage WHERE conislocal AND conparentid = 0 ORDER BY oid LIMIT 1
+SELECT oid FROM lineage WHERE connamespace = original.namespace AND conislocal AND conparentid = 0 ORDER BY oid LIMIT 1

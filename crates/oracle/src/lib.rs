@@ -150,6 +150,7 @@ struct Target {
 
 #[derive(Default)]
 struct Operation {
+    expected: Option<database::SessionContext>,
     delivery: Option<database::PageDelivery>,
     metadata_query: Mutex<Option<&'static str>>,
     metadata_deadline: Option<Instant>,
@@ -261,13 +262,20 @@ impl Session {
                     instance: conn.instance_id()?,
                     config,
                 });
+                let workspace = database::SessionContext::from(context::workspace(
+                    dictionary::Dictionary::Native(&conn),
+                    &profile,
+                )?);
                 emit(Event::Connected(ServerInfo {
                     version: conn.version()?.to_string(),
-                    database: profile.database,
-                    user: profile.user,
+                    context: workspace.clone(),
+                    oracle_context: Some(crate::context::read_context(
+                        dictionary::Dictionary::Native(&conn),
+                        &Operation::default(),
+                    )?),
                     connect_elapsed: started.elapsed(),
                 }));
-                serve(&conn, inbox, &emit)
+                serve(&conn, inbox, &emit, &workspace)
             })();
             if let Err(err) = result {
                 emit(Event::Disconnected(err.to_string()));
@@ -305,6 +313,15 @@ impl Session {
         command: Command,
         autocommit: bool,
     ) -> std::result::Result<(), String> {
+        self.submit(command, autocommit, None)
+    }
+
+    fn submit(
+        &self,
+        command: Command,
+        autocommit: bool,
+        expected: Option<database::SessionContext>,
+    ) -> std::result::Result<(), String> {
         let (command, delivery) = command.into_request(database::Engine::Oracle);
         match self.state.get() {
             State::Connecting => return Err("A conexão ainda está em andamento.".into()),
@@ -333,6 +350,7 @@ impl Session {
         // Saves check cancellation between rows and before commit. Never send a
         // network break while a rollback or commit is in progress.
         let op = Arc::new(Operation {
+            expected,
             delivery,
             metadata_deadline: matches!(command, Command::LoadCatalog | Command::LoadMetadata(_))
                 .then(|| Instant::now() + catalog_timeout()),
@@ -439,11 +457,22 @@ impl database::DatabaseProvider for Provider {
     fn quick_sql(&self, query: database::QuickQuery) -> &'static str {
         match query {
             database::QuickQuery::Tables => {
-                "SELECT owner, table_name\nFROM sys.all_tables\nORDER BY owner, table_name"
+                "SELECT owner, table_name\nFROM sys.all_tables\nWHERE owner = SYS_CONTEXT('USERENV','CURRENT_SCHEMA')\nORDER BY owner, table_name"
             }
             database::QuickQuery::Sizes => {
-                "SELECT segment_name, segment_type, ROUND(SUM(bytes) / 1048576, 2) AS tamanho_mb\nFROM sys.user_segments\nWHERE segment_type LIKE 'TABLE%'\nGROUP BY segment_name, segment_type\nORDER BY tamanho_mb DESC"
+                "SELECT segment_name, segment_type, ROUND(SUM(bytes) / 1048576, 2) AS tamanho_mb\nFROM sys.user_segments\nWHERE segment_type LIKE 'TABLE%' AND USER = SYS_CONTEXT('USERENV','CURRENT_SCHEMA')\nGROUP BY segment_name, segment_type\nORDER BY tamanho_mb DESC"
             }
+        }
+    }
+    fn workspace_quick_sql(
+        &self,
+        query: database::QuickQuery,
+        delegated_schema: bool,
+    ) -> &'static str {
+        if delegated_schema && matches!(query, database::QuickQuery::Sizes) {
+            "SELECT segment_name, segment_type, ROUND(SUM(bytes) / 1048576, 2) AS tamanho_mb\nFROM sys.dba_segments\nWHERE owner = SYS_CONTEXT('USERENV','CURRENT_SCHEMA') AND segment_type LIKE 'TABLE%'\nGROUP BY segment_name, segment_type\nORDER BY tamanho_mb DESC"
+        } else {
+            self.quick_sql(query)
         }
     }
 }
@@ -458,6 +487,14 @@ impl DatabaseSession for Session {
         autocommit: bool,
     ) -> std::result::Result<(), String> {
         Session::send_with_autocommit(self, command, autocommit)
+    }
+    fn send_scoped(
+        &self,
+        expected: &database::SessionContext,
+        command: Command,
+        mode: Option<bool>,
+    ) -> std::result::Result<(), String> {
+        self.submit(command, mode.unwrap_or(false), Some(expected.clone()))
     }
     fn try_recv(&self) -> Option<Event> {
         Session::try_recv(self)
@@ -483,6 +520,7 @@ fn serve(
     conn: &Connection,
     inbox: mpsc::Receiver<(Command, Arc<Operation>)>,
     emit: &impl Fn(Event),
+    workspace: &database::SessionContext,
 ) -> Result<()> {
     let mut cursor: Option<query::Active> = None;
     let mut lobs = lobs::Store::default();
@@ -507,16 +545,27 @@ fn serve(
         };
         let (command, op) = request;
         let result = op.check().and_then(|_| {
+            if op.expected.as_ref().is_some_and(|ctx| !ctx.same_session(workspace)) {
+                return Err("A sessão Oracle pertence a outro workspace.".into());
+            }
+            workspace.check_command(&command)?;
             if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog | Command::LoadLobs(_)) {
                 cursor.take();
                 lobs = lobs::Store::default();
+            }
+            if let Some(expected) = &op.context {
+                workspace.check_owner(&expected.schema)?;
+                if workspace.container != expected.container { return Err("Contêiner diferente do workspace.".into()); }
+            }
+            if op.expected.is_some() || matches!(command, Command::SaveGrid(_) | Command::ApplyDdl(_)) {
+                crate::context::check_write(dictionary::Dictionary::Native(conn), workspace)?;
             }
             op.configure_catalog(dictionary::Dictionary::Native(conn), &mut configured)?;
             match command {
                 Command::Interactive { .. } => unreachable!(),
                 Command::LoadLobs(id) => lobs.load(id, &mut cursor, &op),
-                Command::LoadCatalog => catalog::load(conn, &op, database::CatalogScope::Full).map(Event::Catalog),
-                Command::LoadMetadata(scope) => catalog::load(conn, &op, scope).map(Event::Catalog),
+                Command::LoadCatalog => catalog::load(conn, &op, database::CatalogScope::Full, &workspace.schema).map(Event::Catalog),
+                Command::LoadMetadata(scope) => catalog::load(conn, &op, scope, &workspace.schema).map(Event::Catalog),
                 Command::CheckTransaction => grid::transaction_open(conn).map(Event::TransactionOpen),
                 Command::ListDatabases => Err("O Oracle usa o serviço definido no perfil.".into()),
                 Command::ListSessions
@@ -551,6 +600,14 @@ fn serve(
         match result {
             Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {
                 result.notices.push_str("O Oracle concluiu o comando sem confirmar o cancelamento. Confira o resultado antes de repetir.\n");
+                emit(Event::Finished(result));
+            }
+            Ok(Event::Finished(mut result)) => {
+                if let Some(Ok(target)) = &result.grid
+                    && let Err(error) = workspace.check_owner(&target.schema)
+                {
+                    result.grid = Some(Err(error));
+                }
                 emit(Event::Finished(result));
             }
             Ok(event) => emit(event),

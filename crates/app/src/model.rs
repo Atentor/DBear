@@ -58,14 +58,22 @@ pub fn milliseconds(duration: Duration) -> String {
     format!("{:.1} ms", duration.as_secs_f64() * 1000.)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct NavigationFocus {
+    tab: Option<Id>,
+    connection: Option<Id>,
+}
+
 pub struct Connection {
     pub id: Id,
     pub profile: Profile,
+    pub(crate) bound_context: Option<database::WorkspaceContext>,
     pub saved: bool,
     pub connecting: Option<Session>,
     pub live: Option<Live>,
     pub open: bool,
     pub tree: Tree,
+    pub(crate) filter: String,
     points: debugger::Points,
 }
 
@@ -94,10 +102,13 @@ impl Live {
             editor_used: false,
             session_password: session.manual_password.take(),
             reader: Default::default(),
-            oracle_context: None,
+            oracle_context: info.oracle_context.clone().map(Ok),
             definition_reads: Vec::new(),
             script_reads: Default::default(),
             catalog: Catalog {
+                default_schema: info.schema.clone(),
+                oracle_delegated_schema: session.engine == database::Engine::Oracle
+                    && info.user != info.schema,
                 partial: Some(Default::default()),
                 engine: session.engine,
                 oracle_legacy: profile.engine == database::Engine::Oracle && profile.oracle_legacy,
@@ -129,7 +140,15 @@ impl Live {
         command: Command,
         autocommit: bool,
     ) -> Result<(), String> {
-        self.session.send_with_autocommit(command, autocommit)?;
+        if matches!(
+            command,
+            Command::SaveGrid(_) | Command::ApplyDdl(_) | Command::ApplyTableDdl { .. }
+        ) {
+            self.session
+                .send_scoped(&self.info.context, command, Some(autocommit))?;
+        } else {
+            self.session.send_with_autocommit(command, autocommit)?;
+        }
         // Include designer operations even when their successful response is
         // consumed by a catalog refresh before normal tab handling.
         self.activity.track(tab);
@@ -151,6 +170,57 @@ impl Live {
 }
 
 impl Connection {
+    pub(crate) fn worker_profile(&self) -> Profile {
+        let mut profile = self.profile.clone();
+        profile.expected_workspace = self
+            .live
+            .as_ref()
+            .map(|l| l.info.context.workspace())
+            .or(self.bound_context.as_ref())
+            .cloned()
+            .map(Box::new);
+        profile
+    }
+
+    pub(crate) fn verify_context(&self, info: &ServerInfo) -> Result<(), String> {
+        if self
+            .bound_context
+            .as_ref()
+            .is_some_and(|expected| expected != info.context.workspace())
+        {
+            return Err(format!(
+                "O usuário, banco ou schema retornado ao reconectar {} mudou. Abra um novo perfil para trabalhar nesse contexto.",
+                self.profile.name
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn context_label(&self) -> String {
+        let context = self
+            .live
+            .as_ref()
+            .map(|l| l.info.context.workspace())
+            .or(self.bound_context.as_ref());
+        let (user, database, schema) = context.map_or(
+            (
+                &self.profile.user,
+                &self.profile.database,
+                &self.profile.schema,
+            ),
+            |c| (&c.user, &c.database, &c.schema),
+        );
+        let database = if database.is_empty() {
+            &self.profile.database
+        } else {
+            database
+        };
+        format!(
+            "{user} @ {database} · Schema {}",
+            if schema.is_empty() { "—" } else { schema }
+        )
+    }
+
     pub(crate) fn disconnect(&mut self, tabs: &mut [Tab]) {
         if let Some(live) = &mut self.live {
             live.fail_refreshing_design(tabs, "Conexão encerrada.");
@@ -163,6 +233,26 @@ impl Connection {
             if matches!(tab.fetch, Some(Fetch::Lobs | Fetch::LoadingLobs)) {
                 tab.finish_fetch(Err("A conexão foi encerrada.".into()));
             }
+            if let Output::Finished(result) = &mut tab.output {
+                result.cursor = None;
+                result.grid = Some(Err(
+                    "Sessão encerrada. Execute a consulta novamente para editar.".into(),
+                ));
+            }
+            tab.saving = None;
+            if tab.grid.dirty() {
+                tab.grid.failed(
+                    "A sessão da grade foi encerrada. Recarregue os dados antes de salvar.".into(),
+                    true,
+                );
+            }
+            if tab.invalid_objects.is_some() {
+                tab.invalid_objects = Some(Box::default());
+            }
+            if let Some(editor) = &mut tab.oracle_editor {
+                editor.disconnect();
+            }
+            tab.editor.catalog_updated();
             tab.editor.dismiss_completion();
             if let Some(debugger) = tab.debugger.as_mut() {
                 debugger.disconnect();
@@ -226,6 +316,7 @@ pub struct Tab {
     pub id: Id,
     pub name: String,
     pub connection: Option<Id>,
+    pub(crate) detached: bool,
     pub object: Option<Box<ObjectState>>,
     pub sessions: Option<Box<crate::session_monitor::SessionMonitor>>,
     pub(crate) invalid_objects: Option<Box<crate::invalid_objects::InvalidObjects>>,
@@ -237,6 +328,7 @@ pub struct Tab {
     pub path: Option<PathBuf>,
     // The immutable file baseline can also back the persisted workspace.
     pub original: Arc<String>,
+    generated_sql: Option<Arc<String>>,
     // Only the tab strip uses this value. Closing and recovery check the live text.
     inactive_sql_dirty: bool,
     pub output: Output,
@@ -253,6 +345,15 @@ pub struct Tab {
 }
 
 impl Tab {
+    pub(crate) fn mark_generated(&mut self) {
+        self.generated_sql = Some(Arc::clone(&self.original));
+    }
+
+    fn pristine_generated(&self) -> bool {
+        self.generated_sql
+            .as_ref()
+            .is_some_and(|source| source.as_str() == self.editor.text)
+    }
     fn finish_fetch(&mut self, batch: Result<QueryResult, String>) {
         let fetch = self.fetch.take();
         let all = fetch == Some(Fetch::All);
@@ -447,7 +548,7 @@ pub struct App {
     pub confirmation: Option<(String, Instant)>,
     pub dark: bool,
     pub(crate) postgres_bin: Option<PathBuf>,
-    pub filter: String,
+    unbound_filter: String,
     pub sidebar: bool,
     pub(crate) layout: recovery::LayoutState,
     recovery: Option<recovery::Workspace>,
@@ -458,7 +559,7 @@ pub struct App {
     writes: preferences::Writes,
     next_id: Id,
     next_sql: usize,
-    pending_relation: Option<(Id, u32)>,
+    pending_relation: Option<(Id, u32, NavigationFocus)>,
     pub(crate) settings_writer: Option<fn(&Settings) -> std::io::Result<()>>,
 }
 
@@ -508,6 +609,8 @@ impl App {
             .into_iter()
             .enumerate()
             .map(|(i, profile)| Connection {
+                bound_context: None,
+                filter: String::new(),
                 id: i as Id,
                 profile,
                 saved: true,
@@ -539,7 +642,7 @@ impl App {
             confirmation: None,
             dark: settings.dark,
             postgres_bin: settings.postgres_bin,
-            filter: String::new(),
+            unbound_filter: String::new(),
             sidebar: true,
             layout: Default::default(),
             recovery: None,
@@ -559,6 +662,25 @@ impl App {
     pub fn tab_mut(&mut self) -> Option<&mut Tab> {
         self.tabs.iter_mut().find(|t| Some(t.id) == self.active)
     }
+    fn navigation_focus(&self) -> NavigationFocus {
+        NavigationFocus {
+            tab: self.active,
+            connection: self.selected,
+        }
+    }
+
+    pub(crate) fn filter(&self) -> &str {
+        self.connection(self.selected)
+            .map_or(&self.unbound_filter, |c| &c.filter)
+    }
+
+    pub(crate) fn filter_mut(&mut self) -> &mut String {
+        self.connections
+            .iter_mut()
+            .find(|c| Some(c.id) == self.selected)
+            .map_or(&mut self.unbound_filter, |c| &mut c.filter)
+    }
+
     pub fn connection(&self, id: Option<Id>) -> Option<&Connection> {
         self.connections.iter().find(|c| Some(c.id) == id)
     }
@@ -622,6 +744,8 @@ impl App {
             design: None,
             editor,
             original,
+            generated_sql: None,
+            detached: false,
             inactive_sql_dirty: false,
             path: None,
             connection,
@@ -743,9 +867,11 @@ impl App {
                 if let Some(c) = self.connection(Some(id)) {
                     self.new_tab(
                         Some(crate::provider::title(query).into()),
-                        crate::provider::quick_sql_for(&c.profile, query).into(),
+                        crate::provider::quick_sql_for(&c.profile, c.bound_context.as_ref(), query)
+                            .into(),
                         Some(id),
                     );
+                    self.tab_mut().unwrap().mark_generated();
                 }
             }
             ChooseAction::Sessions => self.open_sessions(Some(id), None),
@@ -754,6 +880,7 @@ impl App {
                 self.sidebar = true;
                 if let Some(tab) = self.tab_mut()
                     && tab.connection.is_none()
+                    && !tab.detached
                 {
                     tab.connection = Some(id);
                 }
@@ -767,6 +894,7 @@ impl App {
                 if tab.running()
                     || !tab.sql_tab()
                     || tab.grid.dirty()
+                    || tab.detached
                     || tab.connection.is_some_and(|bound| bound != id)
                 {
                     return;
@@ -801,7 +929,7 @@ impl App {
         }
         let ctx = self.ctx.clone();
         c.connecting = Some(Session::saved(
-            c.profile.clone(),
+            c.worker_profile(),
             database::SessionPurpose::Editor,
             move || ctx.request_repaint(),
         ));
@@ -837,6 +965,7 @@ impl App {
             .iter()
             .find(|c| {
                 same_driver(&c.profile, &origin.profile)
+                    && c.profile.schema == origin.profile.schema
                     && c.profile.database == database
                     && c.profile.host == origin.profile.host
                     && c.profile.port == origin.profile.port
@@ -860,12 +989,25 @@ impl App {
             self.use_profile(id, ChooseAction::Connect);
             return;
         }
-        // Vault references are scoped to the original database as well as the server.
+        let base = format!("{} / {name}", origin.profile.name);
         let mut profile = origin.profile.clone();
-        profile.database = name.to_owned();
+        profile.database = name.into();
+        profile.schema.clear();
+        self.new_workspace_login(profile, base);
+    }
+
+    pub(crate) fn open_schema_profile(&mut self, id: Id) {
+        if let Some(origin) = self.connection(Some(id)) {
+            let mut profile = origin.profile.clone();
+            profile.schema.clear();
+            self.new_workspace_login(profile, format!("{} / schema", origin.profile.name));
+        }
+    }
+
+    fn new_workspace_login(&mut self, mut profile: Profile, base: String) {
+        // Vault references are scoped to the original database as well as the server.
         profile.oracle_allow_10g = false;
         profile.credential_id = None;
-        let base = format!("{} / {name}", origin.profile.name);
         profile.name = base.clone();
         for n in 2.. {
             if !self
@@ -1070,6 +1212,10 @@ impl App {
         }
         let tab_id = tab.id;
         let Some(id) = tab.connection else {
+            if tab.detached {
+                self.notice = Some("O perfil de origem desta aba foi removido. Abra uma nova consulta no workspace desejado.".into());
+                return;
+            }
             self.choose(ChooseAction::Execute(all));
             return;
         };
@@ -1149,11 +1295,19 @@ impl App {
             Some(o) if o.data_page() => Command::TableData(sql),
             Some(_) => Command::Execute(sql),
         };
-        let sent = if tab.sql_tab() {
+        let sent = if tab.pristine_generated() {
+            live.session
+                .send_scoped(
+                    &live.info.context,
+                    command,
+                    Some(connection.profile.autocommit),
+                )
+                .inspect(|()| live.activity.track(tab.id))
+        } else if tab.sql_tab() {
             live.send_user(tab_id, command, connection.profile.autocommit)
         } else {
             // Object inspectors use GridQuery and Execute for internal reads too.
-            live.session.send(command)
+            live.session.send_scoped(&live.info.context, command, None)
         };
         if let Err(e) = sent {
             tab.query_progress = None;
@@ -1165,7 +1319,14 @@ impl App {
         if let Some(sql) = history {
             self.history
                 .insert(0, HistoryEntry::new(conn, live.activity.number, sql));
-            self.history.truncate(40);
+            let mut count = 0;
+            self.history.retain(|entry| {
+                if entry.connection != conn {
+                    return true;
+                }
+                count += 1;
+                count <= 40
+            });
         }
         tab.output = Output::Running(Instant::now());
         tab.set = 0;
@@ -1301,7 +1462,7 @@ impl App {
         } else {
             // A partial catalog may simply not contain the referenced schema.
             let refresh = live.is_some_and(|l| !l.busy() && l.catalog.loaded(&CatalogScope::Names));
-            self.pending_relation = Some((id, oid));
+            self.pending_relation = Some((id, oid, self.navigation_focus()));
             self.ctx.request_repaint();
             if refresh {
                 self.refresh(id);
@@ -1424,6 +1585,12 @@ impl App {
                 let session = conn.connecting.take().unwrap();
                 match event {
                     Event::Connected(info) => {
+                        if let Err(error) = conn.verify_context(&info) {
+                            conn.open = false;
+                            self.notice = Some(error);
+                            continue;
+                        }
+                        conn.bound_context = Some(info.context.workspace().clone());
                         conn.live = Some(Live::new(session, info, &conn.profile));
                     }
                     Event::Disconnected(err) | Event::Error(err) => {
@@ -1454,7 +1621,15 @@ impl App {
                 }
                 let change = live.session.take_catalog_change();
                 let mut invalidate = change.ddl;
-                if let Some(context) = change.context
+                if let Some(context) = change.context.map(|result| result.and_then(|mut context| {
+                    if context.container != live.info.container {
+                        return Err("A sessão SQL está em outro contêiner. Retorne ao contêiner do workspace.".into());
+                    }
+                    // Manual SQL can change CURRENT_SCHEMA. Object tools remain bound
+                    // to their original owner and reproduce only the editor's role set.
+                    context.schema.clone_from(&live.info.schema);
+                    Ok(context)
+                }))
                     && live.oracle_context.as_ref() != Some(&context)
                 {
                     live.oracle_context = Some(context);
@@ -1530,10 +1705,11 @@ impl App {
                         continue;
                     }
                 }
-                let tab = live
-                    .running
-                    .take()
-                    .and_then(|id| self.tabs.iter_mut().find(|t| t.id == id));
+                let tab = live.running.take().and_then(|id| {
+                    self.tabs
+                        .iter_mut()
+                        .find(|t| t.id == id && t.connection == Some(conn.id))
+                });
                 if let Some(t) = &tab
                     && (t.sql_tab() && t.fetch.is_some() || matches!(event, Event::Error(_)))
                     && !matches!(event, Event::Disconnected(_))
@@ -1548,6 +1724,11 @@ impl App {
                 }
                 match event {
                     Event::Catalog(cat) => {
+                        if !cat.matches_context(&live.info.context) {
+                            self.notice =
+                                Some("O catálogo retornado pertence a outro schema.".into());
+                            continue;
+                        }
                         conn.tree.invalidate_catalog();
                         for tab in self
                             .tabs
@@ -1709,7 +1890,9 @@ impl App {
         for (conn, tab) in designed {
             self.finish_design(conn, tab);
         }
-        if let Some((id, oid)) = self.pending_relation {
+        if let Some((id, oid, origin)) = self.pending_relation
+            && origin == self.navigation_focus()
+        {
             let conn = self.connection(Some(id));
             let live = conn.and_then(|c| c.live.as_ref());
             if !conn.is_some_and(|c| c.connecting.is_some())
@@ -1860,10 +2043,15 @@ fn same_driver(a: &Profile, b: &Profile) -> bool {
 fn same_target(a: &Profile, b: &Profile) -> bool {
     same_driver(a, b)
         && a.host == b.host
+        && a.schema == b.schema
         && a.database == b.database
         && a.user == b.user
         && a.port == b.port
 }
+
+#[cfg(test)]
+#[path = "../../postgres/test-support/schema.rs"]
+pub(crate) mod pg_test_schema;
 
 #[cfg(test)]
 #[path = "provider_tests.rs"]
@@ -1923,6 +2111,22 @@ mod tests {
                 ..Default::default()
             }),
         )
+    }
+
+    #[test]
+    fn explicit_schema_opens_a_new_profile_without_rebinding_the_editor() {
+        let mut app = offline();
+        app.new_tab(None, "select 1".into(), Some(0));
+        let first = app.active;
+        app.new_tab(None, "select 2".into(), Some(1));
+        app.open_schema_profile(0);
+        let Some(Dialog::Login(login)) = &app.dialog else {
+            panic!()
+        };
+        assert!(login.existing.is_none());
+        assert_eq!(app.tabs[0].connection, Some(0));
+        assert_eq!(app.tabs[1].connection, Some(1));
+        assert_ne!(app.active, first);
     }
 
     #[test]

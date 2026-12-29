@@ -37,6 +37,25 @@ struct Line {
     layout: Option<Arc<Galley>>,
 }
 
+// Shaping can give a tab or a fallback glyph different metrics from its
+// blank placeholder. Only keep the combined layout if both extents still fit.
+fn preserves_extent(old: &Galley, new: &Galley, document: &Galley) -> bool {
+    let fits = |a: f32, b: f32, width: f32| a == b || a.max(b) < width;
+    old.rows[0].pos == new.rows[0].pos
+        && old.rows[0].size.y == new.rows[0].size.y
+        && old.intrinsic_size().y == new.intrinsic_size().y
+        && fits(
+            old.rows[0].size.x,
+            new.rows[0].size.x,
+            document.rect.width(),
+        )
+        && fits(
+            old.intrinsic_size().x,
+            new.intrinsic_size().x,
+            document.intrinsic_size().x,
+        )
+}
+
 fn scan_lines(text: &str, mut start: usize, mut first_char: usize) -> impl Iterator<Item = Line> {
     text.split('\n').map(move |line| {
         let row = Line {
@@ -57,7 +76,7 @@ struct Cached {
     galley: Arc<Galley>,
     spare: Option<Arc<Galley>>,
     dirty: Option<Range<usize>>,
-    hidden_width: f32,
+    hidden_width: Option<f32>,
     rows: Range<usize>,
     dark: bool,
     colored: bool,
@@ -297,6 +316,7 @@ impl Document {
             && c.dirty.is_none()
             && c.dark == dark
             && c.colored == ready
+            && (c.rows.len() < len || rows.len() == len)
             && c.rows.start <= visible.start
             && c.rows.end >= visible.end
         {
@@ -326,69 +346,135 @@ impl Document {
             c.patch(&self.job, &self.lines);
             return Arc::clone(&c.galley);
         }
+        // A line keeps its colors when the viewport moves within the same
+        // document. Expand newly exposed rows to safe SQL lexer boundaries.
+        let cached = self
+            .cache
+            .as_ref()
+            .filter(|c| Arc::ptr_eq(&c.galley.job, &self.job));
+        let mut entering = rows.clone();
+        if let Some(c) = cached
+            && c.dark == dark
+            && c.colored == ready
+        {
+            if rows.start >= c.rows.start {
+                entering.start = c.rows.end.clamp(rows.start, rows.end);
+            } else if rows.end <= c.rows.end {
+                entering.end = c.rows.start.min(rows.end);
+            }
+        }
+        let scope = if !large && !entering.is_empty() {
+            let bytes =
+                self.lines[entering.start].bytes.start..self.lines[entering.end - 1].bytes.end;
+            index.scope(bytes, self.job.text.len())
+        } else {
+            scope
+        };
         let text = &self.job.text[scope.clone()];
         let parsed = (!large).then(|| Colors::parse(engine, text));
         let colors = parsed
             .as_ref()
             .or_else(|| self.analysis.as_ref()?.colors.get());
-        let mut blank = HashMap::new();
-        let galleys: Vec<_> = ui.fonts_mut(|fonts| {
-            self.lines
-                .iter_mut()
-                .enumerate()
-                .map(|(row, line)| {
-                    if rows.contains(&row) {
-                        let job = if let Some(colors) = colors {
-                            let offsets =
-                                line.bytes.start - scope.start..line.bytes.end - scope.start;
-                            colors.layout(text, offsets, dark)
-                        } else {
-                            syntax::plain(self.job.text[line.bytes.clone()].into(), dark)
-                        };
-                        // The font cache can evict a line between keystrokes.
-                        // Compare complete jobs: changing an alias or opening
-                        // a quote can recolor lines with unchanged text.
-                        if line.layout.as_ref().is_none_or(|g| *g.job != job) {
-                            line.layout = Some(fonts.layout_job(job));
-                        }
-                        line.rendered = true;
-                    } else if line.rendered || line.layout.is_none() {
-                        let metrics = if line.tabs {
-                            // Tab stops must retain their original columns.
-                            let spaces = self.job.text[line.bytes.clone()]
-                                .chars()
-                                .map(|c| if c == '\t' { c } else { ' ' })
-                                .collect();
-                            fonts.layout_job(syntax::plain(spaces, dark))
-                        } else {
-                            Arc::clone(blank.entry(line.chars).or_insert_with(|| {
-                                fonts.layout_job(syntax::plain(" ".repeat(line.chars), dark))
-                            }))
-                        };
-                        line.layout = Some(metrics);
-                        line.rendered = false;
-                    }
-                    Arc::clone(line.layout.as_ref().unwrap())
-                })
-                .collect()
+        let previous = self.cache.as_ref().map_or(0..len, |c| c.rows.clone());
+        let leaving = previous.start..previous.end.min(rows.start);
+        let trailing = previous.start.max(rows.end)..previous.end;
+        let hidden = leaving.chain(trailing);
+        let mut keep_geometry = cached.is_some();
+        let mut set_layout = |line: &mut Line, new: Arc<Galley>| {
+            if let Some(c) = cached
+                && keep_geometry
+            {
+                keep_geometry = preserves_extent(line.layout.as_ref().unwrap(), &new, &c.galley);
+            }
+            line.layout = Some(new);
+        };
+        ui.fonts_mut(|fonts| {
+            let mut blank = HashMap::new();
+            for row in hidden.clone() {
+                let line = &mut self.lines[row];
+                if line.rendered || line.layout.is_none() {
+                    let metrics = if line.tabs {
+                        // Tab stops must retain their original columns.
+                        let spaces = self.job.text[line.bytes.clone()]
+                            .chars()
+                            .map(|c| if c == '\t' { c } else { ' ' })
+                            .collect();
+                        fonts.layout_job(syntax::plain(spaces, dark))
+                    } else {
+                        Arc::clone(blank.entry(line.chars).or_insert_with(|| {
+                            fonts.layout_job(syntax::plain(" ".repeat(line.chars), dark))
+                        }))
+                    };
+                    set_layout(line, metrics);
+                    line.rendered = false;
+                }
+            }
+            for line in &mut self.lines[entering.clone()] {
+                let job = if let Some(colors) = colors {
+                    let offsets = line.bytes.start - scope.start..line.bytes.end - scope.start;
+                    colors.layout(text, offsets, dark)
+                } else {
+                    syntax::plain(self.job.text[line.bytes.clone()].into(), dark)
+                };
+                if line.layout.as_ref().is_none_or(|g| *g.job != job) {
+                    set_layout(line, fonts.layout_job(job));
+                }
+                line.rendered = true;
+            }
         });
-        let galley = Arc::new(Galley::concat(Arc::clone(&self.job), &galleys, pixels));
-        let hidden_width = galleys[..rows.start]
+        // Scrolling a fixed-height script changes meshes, usually without
+        // changing its dimensions. Keep the native cursor geometry in place.
+        let changed = hidden.chain(entering);
+        if let Some(cache) = &mut self.cache
+            && keep_geometry
+        {
+            if let Some(view) = &mut cache.passive {
+                view.painted = None;
+            }
+            let galley = Arc::make_mut(&mut cache.galley);
+            for i in changed {
+                galley.rows[i].row =
+                    Arc::clone(&self.lines[i].layout.as_ref().unwrap().rows[0].row);
+            }
+            cache.rows = rows;
+            cache.colored = ready;
+            cache.hidden_width = None;
+            cache.spare = None;
+            update_mesh_bounds(galley, cache.rows.clone());
+            return Arc::clone(&cache.galley);
+        }
+        let galleys: Vec<_> = self
+            .lines
             .iter()
-            .chain(&galleys[rows.end..])
-            .map(|g| g.rect.width())
-            .fold(0., f32::max);
+            .map(|l| Arc::clone(l.layout.as_ref().unwrap()))
+            .collect();
+        let galley = Arc::new(Galley::concat(Arc::clone(&self.job), &galleys, pixels));
+        let passive = self.cache.take().and_then(|c| c.passive).map(|mut saved| {
+            saved.painted = None;
+            saved
+        });
         self.cache = Some(Cached {
             galley: Arc::clone(&galley),
             spare: None,
             dirty: None,
-            hidden_width,
+            hidden_width: None,
             dark,
             rows,
             colored: ready,
-            passive: None,
+            passive,
         });
         galley
+    }
+}
+
+fn update_mesh_bounds(galley: &mut Galley, rows: Range<usize>) {
+    galley.num_vertices = 0;
+    galley.num_indices = 0;
+    galley.mesh_bounds = Rect::NOTHING;
+    for row in &galley.rows[rows] {
+        galley.mesh_bounds |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
+        galley.num_vertices += row.visuals.mesh.vertices.len();
+        galley.num_indices += row.visuals.mesh.indices.len();
     }
 }
 
@@ -397,7 +483,13 @@ impl Cached {
     /// Alternate two row vectors so a burst of typing only replaces visible
     /// rows and leaves offscreen character counts and placement untouched.
     fn patch(&mut self, job: &Arc<LayoutJob>, lines: &[Line]) {
-        let mut width = self.hidden_width;
+        let mut width = *self.hidden_width.get_or_insert_with(|| {
+            lines[..self.rows.start]
+                .iter()
+                .chain(&lines[self.rows.end..])
+                .map(|l| l.layout.as_ref().unwrap().rect.width())
+                .fold(0., f32::max)
+        });
         let mut same_height = true;
         for i in self.rows.clone() {
             let old = &self.galley.rows[i];
@@ -429,17 +521,10 @@ impl Cached {
         };
         let galley = Arc::make_mut(&mut next);
         galley.job = Arc::clone(job);
-        galley.mesh_bounds = Rect::NOTHING;
-        galley.num_vertices = 0;
-        galley.num_indices = 0;
         for i in self.rows.clone() {
-            let row = &mut galley.rows[i];
-            let new = lines[i].layout.as_ref().unwrap();
-            row.row = Arc::clone(&new.rows[0].row);
-            galley.mesh_bounds |= row.visuals.mesh_bounds.translate(row.pos.to_vec2());
-            galley.num_vertices += new.num_vertices;
-            galley.num_indices += new.num_indices;
+            galley.rows[i].row = Arc::clone(&lines[i].layout.as_ref().unwrap().rows[0].row);
         }
+        update_mesh_bounds(galley, self.rows.clone());
         self.spare = Some(std::mem::replace(&mut self.galley, next));
     }
 }

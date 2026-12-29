@@ -164,11 +164,13 @@ fn ctrl_hover_and_click_follow_the_visible_glyphs_after_scrolling() {
         .shapes
         .iter()
         .find_map(|s| match &s.shape {
-            Shape::Text(t) if t.galley.text() == sql => Some(t),
+            Shape::Text(t) if t.galley.text().contains("tbvideos") => Some(t),
             _ => None,
         })
         .unwrap();
     let start = sql[..sql.find("tbvideos").unwrap()].chars().count();
+    let painted = text.galley.text();
+    let local_start = painted[..painted.find("tbvideos").unwrap()].chars().count();
     let at = |i| {
         text.pos
             + text
@@ -177,8 +179,8 @@ fn ctrl_hover_and_click_follow_the_visible_glyphs_after_scrolling() {
                 .center()
                 .to_vec2()
     };
-    let left = at(start);
-    let right = at(start + "tbvideos".len());
+    let left = at(local_start);
+    let right = at(local_start + "tbvideos".len());
     let pos = right - vec2(1., 0.);
     assert!(screen.contains(left) && screen.contains(right));
     let caret = editor.cursor();

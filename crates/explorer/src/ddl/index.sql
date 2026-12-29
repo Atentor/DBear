@@ -5,6 +5,7 @@ index_tree(oid, depth) AS (
     UNION ALL
     SELECT h.inhrelid, t.depth + 1 FROM index_tree t
     JOIN pg_catalog.pg_inherits h ON h.inhparent = t.oid
+    JOIN pg_catalog.pg_class child ON child.oid = h.inhrelid AND child.relnamespace = ctx.namespace
 ), indexes AS (
     SELECT t.depth, i.*, c.relname, c.reloptions, ts.spcname,
            pg_catalog.format('%I.%I', n.nspname, c.relname) AS qname,
@@ -40,7 +41,7 @@ index_tree(oid, depth) AS (
                 pg_catalog.format('COMMENT ON CONSTRAINT %I ON %s IS %L;',
                     i.conname, i.indrelid::pg_catalog.regclass, i.constraint_comment) END
         ) AS ddl,
-        CASE WHEN i.inhparent IS NOT NULL THEN
+        CASE WHEN EXISTS (SELECT FROM pg_catalog.pg_class parent WHERE parent.oid = i.inhparent AND parent.relnamespace = ctx.namespace) THEN
             pg_catalog.format('ALTER INDEX %s ATTACH PARTITION %s;', i.inhparent::pg_catalog.regclass, i.qname) END AS attach,
         pg_catalog.concat_ws(E'\n',
             CASE WHEN i.indisclustered THEN

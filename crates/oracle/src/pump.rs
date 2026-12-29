@@ -94,15 +94,15 @@ impl Job {
     }
 }
 
-// Bind even validated filenames. Scope is always the logged-in schema. An
+// Bind even validated filenames. Use the active schema of the private Data Pump connection. An
 // import never drops or replaces existing tables. Exports never reuse dumps.
 fn start_sql(oracle_10_1: bool) -> String {
     // Only 10g Release 1 may lack DBMS_ASSERT. In either case the schema
-    // comes from Oracle's USER and embedded single quotes are doubled.
+    // comes from CURRENT_SCHEMA and embedded single quotes are doubled.
     let scope = if oracle_10_1 {
-        "'IN (''' || REPLACE(USER,'''','''''') || ''')'"
+        "'IN (''' || REPLACE(SYS_CONTEXT('USERENV','CURRENT_SCHEMA'),'''','''''') || ''')'"
     } else {
-        "'IN (' || SYS.DBMS_ASSERT.ENQUOTE_LITERAL(REPLACE(USER,'''','''''')) || ')'"
+        "'IN (' || SYS.DBMS_ASSERT.ENQUOTE_LITERAL(REPLACE(SYS_CONTEXT('USERENV','CURRENT_SCHEMA'),'''','''''')) || ')'"
     };
     format!(
         r#"
@@ -173,11 +173,13 @@ trait Pump {
 
 fn connect(profile: &Profile, password: &str) -> crate::Result<Box<dyn Pump>> {
     if profile.oracle_legacy {
-        return Ok(Box::new(super::legacy::connect(profile, password, false)?));
+        let conn = super::legacy::connect(profile, password, false)?;
+        super::context::workspace(super::dictionary::Dictionary::Oci(&conn), profile)?;
+        return Ok(Box::new(conn));
     }
-    Ok(Box::new(
-        ClientConfig::new(profile, password)?.login(false)?,
-    ))
+    let conn = ClientConfig::new(profile, password)?.login(false)?;
+    super::context::workspace(super::dictionary::Dictionary::Native(&conn), profile)?;
+    Ok(Box::new(conn))
 }
 
 impl Pump for Connection {

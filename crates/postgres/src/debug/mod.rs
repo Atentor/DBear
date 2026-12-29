@@ -39,14 +39,14 @@ pub fn run(
     let events: Emit = Rc::new(emit);
     let mut ui = Ui::new(commands, events.clone(), &local);
     let output = match profile.tls {
-        TlsMode::Disable => local.block_on(&rt, serve(cfg, NoTls, target, &mut ui)),
+        TlsMode::Disable => local.block_on(&rt, serve(cfg, NoTls, &profile, target, &mut ui)),
         mode => {
             let connector = if mode == TlsMode::VerifyFull {
                 tls::verify_full(profile.ca_file.trim())?
             } else {
                 tls::require()?
             };
-            local.block_on(&rt, serve(cfg, connector, target, &mut ui))
+            local.block_on(&rt, serve(cfg, connector, &profile, target, &mut ui))
         }
     };
     // Release the proxy (and its global breakpoint, if any) before notifying the GUI.
@@ -133,7 +133,13 @@ where
     Ok(client)
 }
 
-async fn serve<T>(mut cfg: Config, tls: T, target: Target, ui: &mut Ui) -> Result<Output, String>
+async fn serve<T>(
+    mut cfg: Config,
+    tls: T,
+    profile: &Profile,
+    target: Target,
+    ui: &mut Ui,
+) -> Result<Output, String>
 where
     T: MakeTlsConnect<Socket> + Clone + 'static,
 {
@@ -146,6 +152,9 @@ where
             None,
         )
         .await?;
+        super::workspace_context(&client, profile)
+            .await?
+            .check_owner(&target.schema)?;
         client
             .batch_execute("SET search_path TO pg_catalog")
             .await
@@ -190,6 +199,9 @@ where
             Some(tx),
         )
         .await?;
+        super::workspace_context(&peer, profile)
+            .await?
+            .check_owner(&target.schema)?;
         routine::verify(&peer, &plan).await?;
         Ok::<_, String>(peer)
     };

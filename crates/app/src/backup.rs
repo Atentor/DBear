@@ -163,13 +163,12 @@ impl BackupDialog {
             .bin
             .clone()
             .ok_or("Selecione a pasta bin do PostgreSQL.")?;
-        let job = Job::start_with_password(
-            conn.profile.clone(),
-            conn.password_source()?,
-            bin,
-            file,
-            self.operation,
-        )?;
+        let mut profile = conn.profile.clone();
+        let context = &conn.live.as_ref().ok_or("Conexão encerrada.")?.info.context;
+        context.check_owner(&context.schema)?;
+        profile.schema.clone_from(&context.schema);
+        let job =
+            Job::start_with_password(profile, conn.password_source()?, bin, file, self.operation)?;
         self.stage = Stage::Running {
             job,
             start: Instant::now(),
@@ -235,7 +234,7 @@ impl BackupDialog {
                             ui.set_min_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 4.;
                             ui.label(
-                                RichText::new(format!("{label}  ·  {}", profile.database))
+                                RichText::new(format!("{label} · {}", conn.context_label()))
                                     .font(bold(14.))
                                     .color(p.accent),
                             );
@@ -363,7 +362,7 @@ impl BackupDialog {
                     ui.radio_value(scope, Scope::Schema, "Só estrutura");
                     ui.radio_value(scope, Scope::Data, "Só dados");
                 });
-                ui.colored_label(p.muted, "Formato personalizado compactado. Inclui apenas alterações já confirmadas no banco.");
+                ui.colored_label(p.muted, "Formato personalizado compactado. Inclui as alterações confirmadas no schema do workspace.");
             }
             Operation::Restore { clean, ownership } => {
                 ui.label(RichText::new("Opções de restauração").font(bold(15.)));
@@ -373,7 +372,7 @@ impl BackupDialog {
                 ui.colored_label(if *clean { p.danger } else { p.muted }, if *clean {
                     "Os dados atuais desses objetos serão perdidos."
                 } else {
-                    "Use um banco vazio para um backup completo. Um conflito interrompe a restauração."
+                    "Para restaurar estrutura e dados, use um schema vazio. Um conflito interrompe a restauração."
                 });
             }
         }

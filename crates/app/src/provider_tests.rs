@@ -263,6 +263,13 @@ fn postgres_editor_opens_the_selected_overload_from_properties_and_explorer() {
     };
     assert_eq!(profile.host, "127.0.0.1");
     assert_eq!(var("PGSSLMODE"), "disable");
+    use super::pg_test_schema as support;
+    let schema = format!("dbear_script_{}", std::process::id());
+    let _namespace = support::TestSchema::create(&profile, var("PGPASSWORD"), &schema);
+    let profile = Profile {
+        schema: schema.clone(),
+        ..profile
+    };
     let ctx = egui::Context::default();
     let mut app = App::new(
         &ctx,
@@ -272,10 +279,10 @@ fn postgres_editor_opens_the_selected_overload_from_properties_and_explorer() {
         }),
     );
     app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
-    let schema = format!("dbear_script_{}", std::process::id());
+
     // The definitions are visible only in this editor session and roll back on disconnect.
     app.new_tab(None, format!(
-        "BEGIN; CREATE SCHEMA {schema};
+        "BEGIN;
          CREATE FUNCTION {schema}.calcular(valor text) RETURNS integer LANGUAGE sql AS 'SELECT length(valor)';
          CREATE FUNCTION {schema}.calcular(valor integer) RETURNS integer LANGUAGE sql AS 'SELECT valor + 42';"
     ), Some(0));

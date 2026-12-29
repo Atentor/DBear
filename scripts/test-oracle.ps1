@@ -89,6 +89,8 @@ grant select on sys.v_`$sql to DBEAR;
 grant select on sys.v_`$sql_plan to DBEAR;
 grant select on sys.v_`$sql_plan_statistics_all to DBEAR;
 grant alter system to DBEAR;
+create user DBEAR_WS_DBA identified by "$env:APP_USER_PASSWORD" default tablespace users quota 10m on users;
+grant dba to DBEAR_WS_DBA;
 create user DBEAR_PUMP identified by "$env:APP_USER_PASSWORD" default tablespace users quota 100m on users;
 grant create session, create table, create procedure, create sequence to DBEAR_PUMP;
 grant read,write on directory data_pump_dir to DBEAR_PUMP;
@@ -110,7 +112,7 @@ exit
     Invoke-DbearCargo test --locked -p dbear --bin DBear oracle_reader_roundtrip '--' --ignored --test-threads=1 --show-output
     if ($ReleaseChecks) {
         # Reuse the loopback-only test cluster. These tests are opt-in locally.
-        Invoke-DbearCargo test --locked -p restgo-postgres --test native --test grid --test sessions '--' --ignored --test-threads=1
+        Invoke-DbearCargo test --locked -p restgo-postgres --test native --test grid --test sessions --test workspace '--' --ignored --test-threads=1
         Invoke-DbearCargo test --locked -p explorer '--' --ignored --test-threads=1
         Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --ignored 'designer::' 'model::csv_export::' 'model::catalog_reader::' --skip 'designer::oracle::' --skip oracle_reader_roundtrip --test-threads=1
     }

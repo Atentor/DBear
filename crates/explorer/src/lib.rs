@@ -23,11 +23,13 @@ pub use menu::{Action, Change, Group, ObjectIdentity, ObjectSpec, Target};
 struct Dialect {
     engine: Engine,
     oracle_legacy: bool,
+    delegated_schema: bool,
 }
 impl From<&Catalog> for Dialect {
     fn from(catalog: &Catalog) -> Self {
         Self {
             engine: catalog.engine,
+            delegated_schema: catalog.oracle_delegated_schema,
             oracle_legacy: catalog.engine == Engine::Oracle && catalog.oracle_legacy,
         }
     }

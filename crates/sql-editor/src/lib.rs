@@ -284,6 +284,7 @@ impl SqlEditor {
                         viewport,
                     )
                 };
+                let origin = ui.next_widget_position();
                 let out = TextEdit::multiline(&mut buffer)
                     .id(self.id)
                     .code_editor()
@@ -299,7 +300,7 @@ impl SqlEditor {
                 self.highlighted
                     .as_mut()
                     .unwrap()
-                    .remember_view(ui, viewport, &out);
+                    .remember_view(ui, origin, viewport, &out);
                 if input.scroll {
                     let mut target = popup::anchor(&out, self.selection);
                     if let Some(mark) = self.diagnostic_rect(&out)

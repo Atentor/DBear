@@ -3,10 +3,12 @@ use database::{Catalog, Schema};
 
 const MODERN: Dialect = Dialect {
     engine: Engine::Oracle,
+    delegated_schema: false,
     oracle_legacy: false,
 };
 const LEGACY: Dialect = Dialect {
     engine: Engine::Oracle,
+    delegated_schema: false,
     oracle_legacy: true,
 };
 

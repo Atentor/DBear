@@ -79,7 +79,11 @@ struct Snapshot {
 
 #[derive(PartialEq, Serialize, Deserialize)]
 struct SavedProfile {
+    #[serde(default)]
+    filter: Option<String>,
     target: Profile,
+    #[serde(default)]
+    context: Option<database::WorkspaceContext>,
     #[serde(default, rename = "open_nodes")]
     expansion: HashMap<u64, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -88,6 +92,8 @@ struct SavedProfile {
 
 #[derive(PartialEq, Serialize, Deserialize)]
 struct SavedTab {
+    #[serde(default)]
+    detached: bool,
     name: String,
     profile: Option<usize>,
     content: Content,
@@ -140,6 +146,8 @@ enum Content {
         collapsed: bool,
         messages: bool,
         refresh_after_success: bool,
+        #[serde(default)]
+        generated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oracle_editor: Option<Box<SavedOracleEditor>>,
     },
@@ -160,6 +168,8 @@ impl Snapshot {
             ids.push(c.id);
             profiles.push(SavedProfile {
                 target,
+                filter: Some(c.filter.clone()),
+                context: c.bound_context.clone(),
                 expansion: c.tree.expansion().clone(),
                 breakpoints: c.points.borrow().clone(),
             });
@@ -193,6 +203,7 @@ impl Snapshot {
                     collapsed: tab.collapsed,
                     messages: tab.messages,
                     refresh_after_success: tab.refresh_after_success,
+                    generated: tab.pristine_generated(),
                     oracle_editor: tab
                         .oracle_editor
                         .as_ref()
@@ -223,6 +234,7 @@ impl Snapshot {
                 active = Some(tabs.len());
             }
             tabs.push(SavedTab {
+                detached: tab.detached || (tab.connection.is_some() && profile.is_none()),
                 name: tab.name.clone(),
                 profile,
                 content,
@@ -232,7 +244,7 @@ impl Snapshot {
             version: VERSION,
             layout: app.layout,
             sidebar: app.sidebar,
-            filter: app.filter.clone(),
+            filter: app.unbound_filter.clone(),
             profiles,
             selected: index(app.selected),
             tabs,
@@ -244,12 +256,13 @@ impl Snapshot {
     fn restore(&self, app: &mut App) {
         app.layout = self.layout;
         app.sidebar = self.sidebar;
-        app.filter.clone_from(&self.filter);
+        app.unbound_filter.clone_from(&self.filter);
         app.next_sql = self.next_sql.clamp(1, usize::MAX / 2);
         let ids: Vec<_> = self
             .profiles
             .iter()
-            .map(|saved| {
+            .enumerate()
+            .map(|(index, saved)| {
                 let p = &saved.target;
                 let c = app.connections.iter_mut().find(|c| {
                     c.saved
@@ -258,6 +271,17 @@ impl Snapshot {
                         && c.profile.tls == p.tls
                         && c.profile.ca_file == p.ca_file
                 })?;
+                if c.bound_context.is_some() && c.bound_context != saved.context {
+                    return None;
+                }
+                if let Some(filter) = saved
+                    .filter
+                    .as_ref()
+                    .or_else(|| (Some(index) == self.selected).then_some(&self.filter))
+                {
+                    c.filter.clone_from(filter);
+                }
+                c.bound_context.clone_from(&saved.context);
                 c.tree.restore_expansion(saved.expansion.clone());
                 c.points.borrow_mut().clone_from(&saved.breakpoints);
                 Some(c.id)
@@ -284,6 +308,7 @@ impl Snapshot {
                     collapsed,
                     messages,
                     refresh_after_success,
+                    generated,
                     oracle_editor,
                 } => {
                     let tab = app.push_tab_with_original(
@@ -295,6 +320,11 @@ impl Snapshot {
                     );
                     if original.is_some() {
                         tab.refresh_sql_indicator();
+                    }
+                    tab.detached =
+                        saved.detached || (saved.profile.is_some() && connection.is_none());
+                    if *generated && connection.is_some() {
+                        tab.mark_generated();
                     }
                     tab.path.clone_from(path);
                     tab.editor.restore_selection(*selection);

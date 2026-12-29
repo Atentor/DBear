@@ -1449,10 +1449,9 @@ mod tests {
     #[ignore = "Requires a disposable loopback PostgreSQL instance"]
     fn populated_table_rejects_empty_bigint_and_second_pk_then_generates_ids() {
         use crate::designer::{Designer, Form};
-        crate::designer::test_db::run_with_catalog(|exec, load| {
+        crate::designer::test_db::run_with_catalog("designer_ids", |exec, load| {
             exec(
-                "CREATE SCHEMA designer_ids;
-                  CREATE TABLE designer_ids.videos (id uuid DEFAULT gen_random_uuid() PRIMARY KEY);
+                "                  CREATE TABLE designer_ids.videos (id uuid DEFAULT gen_random_uuid() PRIMARY KEY);
                   INSERT INTO designer_ids.videos DEFAULT VALUES",
             );
             let catalog = load();
@@ -1522,8 +1521,7 @@ mod tests {
     #[test]
     #[ignore = "Requires a disposable loopback PostgreSQL instance"]
     fn generated_columns_and_presets_follow_the_server() {
-        crate::designer::test_db::run_with_catalog(|exec, load| {
-            exec("CREATE SCHEMA generated_fields");
+        crate::designer::test_db::run_with_catalog("generated_fields", |exec, load| {
             let catalog = load();
             assert!(catalog.server_version_num >= 120000);
             let mut form = TableForm::new("TABLE", None);
@@ -1584,10 +1582,9 @@ mod tests {
     #[test]
     #[ignore = "Requires a disposable loopback PostgreSQL instance"]
     fn edit_preserves_modifiers_and_converts_existing_values() {
-        crate::designer::test_db::run_with_catalog(|exec, load| {
+        crate::designer::test_db::run_with_catalog("designer_mod", |exec, load| {
             exec(
-                "CREATE SCHEMA designer_mod;
-                CREATE TYPE designer_mod.cor AS ENUM ('azul', 'verde');
+                "                CREATE TYPE designer_mod.cor AS ENUM ('azul', 'verde');
                 CREATE TABLE designer_mod.items(codigo text, a timestamp(4) with time zone[],
                     b bit varying(9), c varchar DEFAULT '24', d numeric(2,-3), e numeric(3,5),
                     f interval day to second(2), g time(0) with time zone, h bit(2),

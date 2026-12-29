@@ -53,11 +53,12 @@ fn codes(kind: ObjectKind) -> &'static [&'static str] {
 
 pub(super) async fn load(
     client: &Client,
+    active_schema: &str,
     show_all_databases: bool,
     scope: CatalogScope,
 ) -> Result<Catalog, Error> {
     let mut catalog = Catalog {
-        default_schema: "public".into(),
+        default_schema: active_schema.into(),
         ..Catalog::default()
     };
     if let CatalogScope::Sizes(oids) = &scope {
@@ -68,8 +69,9 @@ pub(super) async fn load(
                 "SELECT c.oid, pg_catalog.pg_total_relation_size(c.oid)
                FROM pg_catalog.pg_class AS c
               WHERE c.oid = ANY($1::oid[]) AND c.relkind IN ('r','m','i')
+                AND c.relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname::text = $2)
                 AND pg_catalog.has_schema_privilege(c.relnamespace, 'USAGE')",
-                &[oids],
+                &[oids, &active_schema],
             )
             .await?;
         for row in rows {
@@ -84,18 +86,9 @@ pub(super) async fn load(
             .query_one("SELECT current_setting('server_version_num')::int", &[])
             .await?
             .get::<_, i32>(0) as u32;
-        for row in client
-            .query(
-                "SELECT nspname::text AS name FROM pg_catalog.pg_namespace
-            WHERE nspname NOT LIKE 'pg!_%' ESCAPE '!' AND nspname <> 'information_schema'
-            AND pg_catalog.has_schema_privilege(oid, 'USAGE')
-            ORDER BY (nspname='public') DESC, nspname COLLATE \"C\"",
-                &[],
-            )
-            .await?
-        {
+        if !active_schema.is_empty() {
             catalog.schemas.push(Schema {
-                name: row.try_get(0)?,
+                name: active_schema.to_owned(),
                 objects: Vec::new(),
             });
         }
@@ -104,16 +97,16 @@ pub(super) async fn load(
         }
         return Ok(catalog);
     }
-    let (schema, kinds, oid) = match &scope {
-        CatalogScope::Group(name, kind) => (Some(name), Some(codes(*kind)), None),
-        CatalogScope::Object(name, kind, oid, _) => (Some(name), Some(codes(*kind)), Some(*oid)),
-        CatalogScope::Sections => (None, Some(&[][..]), None),
-        _ => (None, None, None),
+    let (kinds, oid) = match &scope {
+        CatalogScope::Group(_, kind) => (Some(codes(*kind)), None),
+        CatalogScope::Object(_, kind, oid, _) => (Some(codes(*kind)), Some(*oid)),
+        CatalogScope::Sections => (Some(&[][..]), None),
+        _ => (None, None),
     };
     let details = matches!(scope, CatalogScope::Object(..) | CatalogScope::Full);
     let sections = matches!(scope, CatalogScope::Sections | CatalogScope::Full);
     let full = scope == CatalogScope::Full;
-    let args: [&(dyn ToSql + Sync); 6] = [&schema, &kinds, &oid, &details, &sections, &full];
+    let args: [&(dyn ToSql + Sync); 6] = [&active_schema, &kinds, &oid, &details, &sections, &full];
     let stream = client.query_raw(include_str!("catalog.sql"), args).await?;
     tokio::pin!(stream);
     while let Some(row) = stream.try_next().await? {

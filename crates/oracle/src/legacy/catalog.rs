@@ -7,6 +7,7 @@ pub(super) fn load(
     conn: &Connection,
     op: &Operation,
     scope: database::CatalogScope,
+    active_schema: &str,
 ) -> Result<Catalog> {
     let (version, _) = conn.server_version()?;
     let log = catalog_log();
@@ -22,7 +23,8 @@ pub(super) fn load(
     let mut catalog = Catalog {
         engine: Engine::Oracle,
         oracle_legacy: true,
-        default_schema: info.get(0)?,
+        default_schema: active_schema.into(),
+        oracle_delegated_schema: active_schema != user,
         server_version_num: (version.major() * 10000 + version.minor() * 100 + version.update())
             as u32,
         ..Default::default()

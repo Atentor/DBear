@@ -133,11 +133,12 @@ fn destination(p: &Profile) -> String {
 
 impl Debugger {
     fn new(target: Target, profile: &Profile) -> Self {
+        let destination = format!("{} · Schema {}", destination(profile), target.schema);
         Self {
             target,
             engine: profile.engine,
             production: profile.production,
-            destination: destination(profile),
+            destination,
             view: Default::default(),
             worker: None,
             state: State::Loading,

@@ -2,6 +2,27 @@ use super::*;
 use database::TlsMode;
 use std::env;
 
+impl Connection {
+    pub(crate) fn open_tables_for_test(&mut self, schema_name: &str) {
+        let root = egui::Id::unique("server");
+        let db = root.with(("db", self.live.as_ref().unwrap().info.database.as_str()));
+        let schema = egui::Id::unique(("schema", schema_name));
+        let path = [
+            root,
+            root.with("dbs"),
+            db,
+            db.with("schemas"),
+            schema,
+            schema.with(database::ObjectKind::Table),
+        ];
+        self.tree.restore_expansion(
+            path.windows(2)
+                .map(|pair| (pair[1].value(), pair[0].value()))
+                .collect(),
+        );
+    }
+}
+
 fn current(app: &App) -> &Live {
     app.connections[0].live.as_ref().unwrap()
 }
@@ -33,6 +54,87 @@ impl database::DatabaseSession for Probe {
 }
 
 #[test]
+fn late_catalog_cannot_open_an_object_in_another_tab_or_change_its_cache() {
+    use database::{Engine, Schema};
+    let mut app = App::new(
+        &egui::Context::default(),
+        Ok(Settings {
+            profiles: vec![Profile::default(), Profile::default()],
+            ..Default::default()
+        }),
+    );
+    app.sidebar = false;
+    for (conn, owner) in app.connections.iter_mut().zip(["compras", "vendas"]) {
+        conn.connecting = Some(Session::with_catalog(Catalog {
+            default_schema: owner.into(),
+            schemas: vec![Schema {
+                name: owner.into(),
+                ..Default::default()
+            }],
+            partial: Some([CatalogScope::Roots].into()),
+            ..Default::default()
+        }));
+    }
+    app.poll();
+    app.new_tab(None, "select 1".into(), Some(0));
+    let ctx = app.ctx.clone();
+    app.object_action(
+        &ctx,
+        0,
+        Action::Design(Box::new(explorer::Design::new(
+            "TABLE",
+            Some("compras"),
+            None,
+        ))),
+    );
+    assert!(current(&app).reader.action.is_some());
+    let source = Probe::default();
+    let live = app.connections[0].live.as_mut().unwrap();
+    live.reader.session = Some(Session::fixture(Engine::PostgreSql, source.clone()));
+    app.poll_catalogs();
+    assert_eq!(*source.commands.borrow(), [CatalogScope::Full]);
+    app.new_tab(None, "select 2".into(), Some(1));
+    let selected = app.active;
+    source
+        .replies
+        .borrow_mut()
+        .push_back(Event::Catalog(Catalog {
+            default_schema: "compras".into(),
+            schemas: vec![Schema {
+                name: "compras".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }));
+    app.poll_catalogs();
+    assert_eq!(
+        (app.active, app.selected, app.tabs.len()),
+        (selected, Some(1), 2)
+    );
+    assert!(current(&app).catalog.loaded(&CatalogScope::Full));
+    assert!(
+        !app.connections[1]
+            .live
+            .as_ref()
+            .unwrap()
+            .catalog
+            .loaded(&CatalogScope::Full)
+    );
+    let wrong = app.connections[1].live.as_ref().unwrap().info.clone();
+    assert!(app.connections[0].verify_context(&wrong).is_err());
+    let expected = app.connections[0].bound_context.clone().unwrap();
+    for reply in [
+        Event::Connected(wrong),
+        Event::Catalog(app.connections[1].live.as_ref().unwrap().catalog.clone()),
+    ] {
+        let reader = &mut app.connections[0].live.as_mut().unwrap().reader;
+        reader.outstanding = Some(CatalogScope::Names);
+        source.replies.borrow_mut().push_back(reply);
+        assert!(reader.receive(&ctx, &expected).is_err());
+    }
+}
+
+#[test]
 fn oracle_ddl_invalidates_an_already_queued_catalog_reply() {
     let worker = Probe::default();
     let reader = Reader {
@@ -58,7 +160,7 @@ fn oracle_ddl_invalidates_an_already_queued_catalog_reply() {
     assert!(worker.stopped.get());
     assert!(
         live.reader
-            .receive(&egui::Context::default())
+            .receive(&egui::Context::default(), &live.info.context)
             .unwrap()
             .is_none()
     );
@@ -87,11 +189,13 @@ fn oracle_f5_is_atomic_coalesced_and_recoverable_after_timeout() {
     let mut old = Catalog {
         engine: Oracle,
         default_schema: "APP".into(),
-        schemas: vec![schema("APP"), schema("OLD")],
+        schemas: vec![schema("APP")],
+        sections: [("Antes".into(), vec!["snapshot".into()])].into(),
         ..Default::default()
     };
     let roots = Catalog {
         schemas: vec![schema("APP")],
+        sections: Default::default(),
         ..old.clone()
     };
     old.partial = Some(
@@ -105,7 +209,7 @@ fn oracle_f5_is_atomic_coalesced_and_recoverable_after_timeout() {
     app.connections[0].open = true;
     app.connections[0].connecting = Some(Session::with_catalog(old));
     app.poll();
-    crate::interaction_tests::open_tables(&mut app.connections[0], "APP");
+    app.connections[0].open_tables_for_test("APP");
     let group = CatalogScope::Group("APP".into(), ObjectKind::Table);
     for attempt in 0..3 {
         let worker = Probe::default();
@@ -129,7 +233,7 @@ fn oracle_f5_is_atomic_coalesced_and_recoverable_after_timeout() {
             *worker.commands.borrow(),
             [CatalogScope::Roots, group.clone()]
         );
-        assert_eq!(current(&app).catalog.schemas.len(), 2);
+        assert!(current(&app).catalog.sections.contains_key("Antes"));
         assert!(
             current(&app)
                 .catalog_progress()
@@ -161,7 +265,7 @@ fn oracle_f5_is_atomic_coalesced_and_recoverable_after_timeout() {
         assert_eq!(live.catalog_failed(), attempt < 2);
         assert_eq!(live.reader.session.is_none(), attempt < 2);
         assert_eq!(worker.stopped.get(), attempt < 2);
-        assert_eq!(live.catalog.schemas.len(), if attempt < 2 { 2 } else { 1 });
+        assert_eq!(live.catalog.sections.contains_key("Antes"), attempt < 2);
         for _ in 0..3 {
             app.poll();
         }
@@ -224,7 +328,7 @@ fn oracle_reader_roundtrip() {
     let owner = current(&app).catalog.default_schema.clone();
     // Only expanded groups are refreshed by DDL. Exercise the same path the
     // explorer uses to display a new table, without loading every schema.
-    crate::interaction_tests::open_tables(&mut app.connections[0], &owner);
+    app.connections[0].open_tables_for_test(&owner);
     let group = CatalogScope::Group(owner.clone(), ObjectKind::Table);
     app.connections[0]
         .begin_metadata(group.clone(), &ctx)
@@ -315,7 +419,7 @@ fn oracle_reader_roundtrip() {
     wait(&mut app, |l| !l.loading && !l.reader.refresh_requested);
     assert!(current(&app).catalog.loaded(&scope));
     run_sql(&mut app, "ALTER SESSION SET CURRENT_SCHEMA = SYSTEM");
-    assert_eq!(current(&app).catalog.default_schema, "SYSTEM");
+    assert_eq!(current(&app).catalog.default_schema, owner);
     run_sql(
         &mut app,
         &format!("ALTER SESSION SET CURRENT_SCHEMA = {owner}"),
@@ -395,6 +499,11 @@ fn postgres_catalog_lock_does_not_delay_sql() {
     execute(&format!(
         "CREATE SCHEMA {schema}; DO $$ BEGIN FOR n IN 1..1000 LOOP EXECUTE format('CREATE TABLE {schema}.t%s (id int PRIMARY KEY, a text, b int, c numeric, d text)',n); END LOOP; END $$"
     ));
+    let profile = Profile {
+        schema: schema.clone(),
+        ..profile
+    };
+    app.connections[0].profile = profile.clone();
     app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
     wait(&mut app, |_| true);
     assert!(

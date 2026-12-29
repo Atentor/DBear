@@ -34,7 +34,8 @@ pub fn compile_definition(
     let replacement = (edited != original)
         .then(|| replacement(object, edited))
         .transpose()?;
-    with_connection(profile, password, context, |db| {
+    with_connection(profile, password, context, |db, workspace| {
+        workspace.check_owner(&object.owner)?;
         let current = snapshot(db, object.clone())?;
         if replacement.is_some() && current.source.sql != original {
             return Err("A definição no Oracle mudou desde a abertura desta aba. Salve uma cópia do rascunho, feche a aba e reabra o objeto para comparar as versões.".into());

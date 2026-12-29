@@ -12,30 +12,23 @@ mod search;
 pub(crate) mod trace;
 
 fn objects_query<'a>(
-    owners: &'a [String],
+    owner: &'a str,
     scope: &'a CatalogScope,
     user: &str,
 ) -> (&'static str, String, Vec<&'a str>) {
-    let mut args = owners.iter().map(String::as_str).collect::<Vec<_>>();
-    let (label, mut sql) = if owners.len() == 1 && owners[0] == user {
-        ("USER_OBJECTS", "SELECT USER, o.object_name, o.object_type, o.object_id FROM sys.user_objects o WHERE USER = :1".into())
+    let mut args = vec![owner];
+    let (label, query) = if owner == user {
+        (
+            "USER_OBJECTS",
+            "SELECT USER, o.object_name, o.object_type, o.object_id FROM sys.user_objects o WHERE USER = :1",
+        )
     } else {
-        let filter = if owners.len() == 1 {
-            "= :1".into()
-        } else {
-            let binds = (1..=owners.len())
-                .map(|i| format!(":{i}"))
-                .collect::<Vec<_>>()
-                .join(",");
-            format!("IN ({binds})")
-        };
         (
             "ALL_OBJECTS",
-            format!(
-                "SELECT o.owner, o.object_name, o.object_type, o.object_id FROM sys.all_objects o WHERE o.owner {filter}"
-            ),
+            "SELECT o.owner, o.object_name, o.object_type, o.object_id FROM sys.all_objects o WHERE o.owner = :1",
         )
     };
+    let mut sql = query.to_owned();
     sql.push_str(" AND o.subobject_name IS NULL AND o.object_id IS NOT NULL AND o.object_name NOT LIKE 'BIN$%'");
     if let CatalogScope::Group(_, kind) | CatalogScope::Object(_, kind, ..) = scope {
         args.push(oracle_type(*kind));
@@ -234,7 +227,12 @@ fn column(row: &Row) -> Result<Column> {
     })
 }
 
-pub(super) fn load(conn: &Connection, op: &Operation, scope: CatalogScope) -> Result<Catalog> {
+pub(super) fn load(
+    conn: &Connection,
+    op: &Operation,
+    scope: CatalogScope,
+    active_schema: &str,
+) -> Result<Catalog> {
     let log = catalog_log();
     let mut reader = CatalogReader {
         conn: Dictionary::Native(conn),
@@ -251,7 +249,8 @@ pub(super) fn load(conn: &Connection, op: &Operation, scope: CatalogScope) -> Re
     let version = conn.version()?;
     let mut catalog = Catalog {
         engine: Engine::Oracle,
-        default_schema: row.get(0)?,
+        default_schema: active_schema.into(),
+        oracle_delegated_schema: active_schema != user,
         server_version_num: (version.0 * 10_000 + version.1 * 100 + version.2) as u32,
         ..Default::default()
     };
@@ -327,82 +326,59 @@ pub(crate) fn populate(
     ) {
         field_types(catalog, major);
     }
-    let owners = match scope {
-        CatalogScope::Group(owner, _) | CatalogScope::Object(owner, ..) => vec![owner.clone()],
-        CatalogScope::Sections | CatalogScope::Sizes(_) => vec![],
-        _ => reader
-            .query("ALL_USERS", &user_sql(major), &[])?
-            .map(|r| r?.get::<String>(0))
-            .collect::<Result<Vec<_>>>()?,
-    };
-    if matches!(scope, CatalogScope::Roots) {
-        catalog.schemas = owners
-            .into_iter()
-            .map(|name| Schema {
-                name,
-                objects: Vec::new(),
-            })
-            .collect();
-        catalog.schemas.sort_by(|a, b| {
-            (a.name != catalog.default_schema, &a.name)
-                .cmp(&(b.name != catalog.default_schema, &b.name))
-        });
-        return Ok(());
+    let owner = &catalog.default_schema;
+    if matches!(
+        scope,
+        CatalogScope::Roots | CatalogScope::Sections | CatalogScope::Sizes(_)
+    ) {
+        catalog.schemas = vec![Schema {
+            name: owner.clone(),
+            objects: Vec::new(),
+        }];
+        return if matches!(scope, CatalogScope::Sections) {
+            sections(reader, catalog, major)
+        } else {
+            Ok(())
+        };
     }
     let single = match scope {
         CatalogScope::Object(_, _, _, name) => Some(name.as_str()),
         _ => None,
     };
-    let mut schemas = BTreeMap::<String, Objects>::new();
-    // A newly provisioned user can have no visible objects at all.
-    schemas.entry(catalog.default_schema.clone()).or_default();
-    if matches!(scope, CatalogScope::Names) {
-        for owner in &owners {
-            schemas.entry(owner.clone()).or_default();
+    let mut objects = Objects::new();
+    let (label, sql, args) = objects_query(owner, scope, reader.user);
+    for row in reader.query(label, &sql, &args)? {
+        let row = row?;
+        if row.get::<String>(0)? != *owner {
+            return Err("O dicionário retornou outro proprietário.".into());
         }
-    }
-    // Bind owners before walking ALL_OBJECTS. Older optimizer versions can
-    // otherwise evaluate visibility and comment joins for the entire dictionary.
-    for group in owners.chunks(32) {
-        let (label, sql, args) = objects_query(group, scope, reader.user);
-        for row in reader.query(label, &sql, &args)? {
-            let row = row?;
-            let owner: String = row.get(0)?;
-            let name: String = row.get(1)?;
-            let Some(kind) = kind(&row.get::<String>(2)?) else {
-                continue;
-            };
-            let oid = row.get::<u32>(3)?;
-            if let CatalogScope::Object(_, requested, current_id, _) = scope
-                && kind == *requested
-                && oid != *current_id
-            {
-                continue;
-            }
-            if kind == ObjectKind::DataType {
-                catalog.field_types.push(FieldType {
-                    schema: owner.clone(),
-                    name: name.clone(),
-                    ..Default::default()
-                });
-            }
-            let object = identity(&owner, kind, name.clone(), oid);
-            schemas
-                .entry(owner)
-                .or_default()
-                .entry(kind)
-                .or_default()
-                .insert(name, object);
+        let name: String = row.get(1)?;
+        let Some(kind) = kind(&row.get::<String>(2)?) else {
+            continue;
+        };
+        let oid = row.get::<u32>(3)?;
+        if let CatalogScope::Object(_, requested, current_id, _) = scope
+            && kind == *requested
+            && oid != *current_id
+        {
+            continue;
         }
+        if kind == ObjectKind::DataType {
+            catalog.field_types.push(FieldType {
+                schema: owner.clone(),
+                name: name.clone(),
+                ..Default::default()
+            });
+        }
+        let object = identity(owner, kind, name.clone(), oid);
+        objects.entry(kind).or_default().insert(name, object);
     }
 
     let mut keys = BTreeMap::new();
     let mut references = Vec::new();
-    for (owner, objects) in &mut schemas {
-        remove_backing_tables(objects, scope);
-        if objects.is_empty() || matches!(scope, CatalogScope::Names | CatalogScope::Group(..)) {
-            continue;
-        }
+    remove_backing_tables(&mut objects, scope);
+    if !objects.is_empty() && !matches!(scope, CatalogScope::Names | CatalogScope::Group(..)) {
+        let objects = &mut objects;
         let mut args = vec![owner.as_str()];
         args.extend(single);
         let own = reader.user == owner;
@@ -496,8 +472,7 @@ pub(crate) fn populate(
     }
     for (key, reference) in references {
         if let Some(table) = keys.get(&key)
-            && let Some(objects) = schemas.get_mut(&key.0)
-            && let Some(obj) = relation(objects, table)
+            && let Some(obj) = relation(&mut objects, table)
         {
             obj.sections
                 .entry("Referências".into())
@@ -505,23 +480,16 @@ pub(crate) fn populate(
                 .push(reference);
         }
     }
-    catalog.schemas = schemas
-        .into_iter()
-        .map(|(name, objects)| Schema {
-            name,
-            objects: objects
-                .into_values()
-                .flat_map(BTreeMap::into_values)
-                .collect(),
-        })
-        .collect();
-    catalog
-        .schemas
-        .sort_by_key(|schema| schema.name != catalog.default_schema);
-    if !matches!(scope, CatalogScope::Full | CatalogScope::Sections) {
+    catalog.schemas = vec![Schema {
+        name: owner.clone(),
+        objects: objects
+            .into_values()
+            .flat_map(BTreeMap::into_values)
+            .collect(),
+    }];
+    if !matches!(scope, CatalogScope::Full) {
         return Ok(());
     }
-
     sections(reader, catalog, major)
 }
 
@@ -581,18 +549,6 @@ fn sections(reader: CatalogReader<'_>, catalog: &mut Catalog, major: i32) -> Res
     reader.op.check()
 }
 
-fn user_sql(major: i32) -> String {
-    let app_user = if major >= 12 {
-        "oracle_maintained = 'N'"
-    } else {
-        // Before ORACLE_MAINTAINED there is no dictionary flag for supplied schemas.
-        "username NOT IN ('SYS','SYSTEM','XDB','CTXSYS','MDSYS','ORDSYS','ORDDATA','ORDPLUGINS','OLAPSYS','SYSMAN','DBSNMP','OUTLN','WMSYS','EXFSYS','DMSYS','TSMSYS','DIP','ANONYMOUS','FLOWS_FILES','APEX_PUBLIC_USER','ORACLE_OCM','SI_INFORMTN_SCHEMA','PERFSTAT') AND username NOT LIKE 'APEX\\_%' ESCAPE '\\' AND username NOT LIKE 'FLOWS\\_%' ESCAPE '\\'"
-    };
-    format!(
-        "SELECT username FROM sys.all_users WHERE ({app_user}) OR username = SYS_CONTEXT('USERENV','CURRENT_SCHEMA')"
-    )
-}
-
 fn incoming_references<'a>(
     reader: CatalogReader<'_>,
     owner: &str,
@@ -608,7 +564,7 @@ fn incoming_references<'a>(
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!("SELECT owner, table_name, constraint_name FROM sys.all_constraints
-                                      WHERE constraint_type = 'R' AND r_owner = :1 AND r_constraint_name IN ({binds})");
+                                      WHERE constraint_type = 'R' AND owner = r_owner AND r_owner = :1 AND r_constraint_name IN ({binds})");
         let mut params = vec![owner];
         params.extend_from_slice(chunk);
         for row in reader.query("ALL_CONSTRAINTS · referências", &sql, &params)? {
@@ -638,19 +594,18 @@ fn children(
     relations: bool,
     objects: &mut Objects,
 ) -> Result<()> {
-    // Index and trigger owners can differ from the table owner. Reading
-    // USER_* here would silently lose accessible cross-owner children.
+    // Indexes and triggers have their own owner, independent of the relation.
     if relations {
         for (label, section, sql) in [
             (
                 "ALL_INDEXES",
                 "Índices",
-                "SELECT table_name, index_name FROM sys.all_indexes WHERE table_owner = :1 ORDER BY index_name",
+                "SELECT table_name, index_name FROM sys.all_indexes WHERE owner = table_owner AND table_owner = :1 ORDER BY index_name",
             ),
             (
                 "ALL_TRIGGERS",
                 "Triggers",
-                "SELECT table_name, trigger_name FROM sys.all_triggers WHERE table_owner = :1 AND table_name IS NOT NULL ORDER BY trigger_name",
+                "SELECT table_name, trigger_name FROM sys.all_triggers WHERE owner = table_owner AND table_owner = :1 AND table_name IS NOT NULL ORDER BY trigger_name",
             ),
         ] {
             for row in reader.query(label, &by_object(sql, "table_name", single), args)? {
@@ -730,26 +685,20 @@ mod tests {
 
     #[test]
     fn own_view_is_based_on_session_user_and_keeps_identifiers_bound() {
-        let owners = vec!["Current".to_owned()];
-        let scope = CatalogScope::Object(owners[0].clone(), Table, 7, "A ' B".into());
-        let (_, foreign, args) = objects_query(&owners, &scope, "CURRENT");
+        let owner = "Current";
+        let scope = CatalogScope::Object(owner.into(), Table, 7, "A ' B".into());
+        let (_, foreign, args) = objects_query(owner, &scope, "CURRENT");
         assert!(foreign.contains("sys.all_objects") && foreign.contains("o.owner = :1"));
         assert!(foreign.contains("o.object_name = :3") && !foreign.contains("A ' B"));
         assert_eq!(args, ["Current", "TABLE", "A ' B"]);
-        let (_, own, args) = objects_query(&owners, &scope, "Current");
+        let (_, own, args) = objects_query(owner, &scope, "Current");
         assert!(own.contains("sys.user_objects") && own.contains("USER = :1"));
         assert!(!own.contains("sys.all_mviews") && !own.contains("EXISTS"));
         assert_eq!(args, ["Current", "TABLE", "A ' B"]);
-        let schemas = vec!["S1".into(), "S2".into()];
-        let (_, multiple, args) = objects_query(&schemas, &CatalogScope::Names, "S2");
-        assert!(multiple.contains("sys.all_objects") && multiple.contains("IN (:1,:2)"));
-        assert_eq!(args, ["S1", "S2"]);
     }
 
     #[test]
     fn oracle_11g_scopes_columns_and_constraints_without_correlated_queries() {
-        assert!(!user_sql(11).contains("oracle_maintained"));
-        assert!(user_sql(12).contains("oracle_maintained"));
         for (own, template) in [(true, OWN_COLUMNS), (false, COLUMNS)] {
             let sql = dictionary::scoped_columns_sql(template, 11, own);
             assert!(sql.contains("virtual_column") && !sql.contains("identity_cols"));

@@ -239,6 +239,14 @@ fn command(profile: &Profile, dir: &Path, operation: Operation) -> Result<Comman
         .args(["--no-password", "--format=custom"])
         .stdin(Stdio::null())
         .stdout(Stdio::null());
+    if !profile.schema.is_empty() {
+        // pg_dump takes a SQL identifier pattern, pg_restore compares a literal namespace.
+        let schema = match operation {
+            Operation::Dump(_) => format!("\"{}\"", profile.schema.replace('"', "\"\"")),
+            Operation::Restore { .. } => profile.schema.clone(),
+        };
+        cmd.arg(format!("--schema={schema}"));
+    }
     match operation {
         Operation::Dump(Scope::Schema) => {
             cmd.arg("--schema-only");

@@ -54,6 +54,26 @@ pub(super) fn catalog() -> Catalog {
 }
 
 #[test]
+fn same_table_name_and_oid_complete_only_from_the_supplied_workspace() {
+    for (owner, peer) in [("compras", "vendas"), ("vendas", "compras")] {
+        let cat = Catalog {
+            default_schema: owner.into(),
+            schemas: vec![Schema {
+                name: owner.into(),
+                objects: vec![table("items", &[owner])],
+            }],
+            ..Default::default()
+        };
+        let sql = "select a. from items a";
+        for manual in [true, false] {
+            let result = Completion::suggest(sql, "select a.".len(), Some(&cat), manual).unwrap();
+            assert!(result.items.iter().any(|entry| entry.insert == owner));
+            assert!(!result.items.iter().any(|entry| entry.insert == peer));
+        }
+    }
+}
+
+#[test]
 fn automatic_suggestions_keep_top_ranked_matches_and_manual_can_reach_every_table() {
     let limit = super::completion::AUTOMATIC_LIMIT;
     let mut cat = catalog();

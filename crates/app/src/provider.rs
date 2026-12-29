@@ -34,8 +34,16 @@ pub(crate) fn title(query: QuickQuery) -> &'static str {
     }
 }
 
-pub(crate) fn quick_sql_for(profile: &Profile, query: QuickQuery) -> &'static str {
-    provider(profile.engine).quick_sql(query)
+pub(crate) fn quick_sql_for(
+    profile: &Profile,
+    context: Option<&database::WorkspaceContext>,
+    query: QuickQuery,
+) -> &'static str {
+    let delegated = context.map_or_else(
+        || !profile.schema.is_empty() && profile.user != profile.schema,
+        |c| c.user != c.schema,
+    );
+    provider(profile.engine).workspace_quick_sql(query, delegated)
 }
 
 pub(crate) struct Session {
@@ -92,6 +100,17 @@ impl DatabaseSession for Saved {
             .get()
             .ok_or("A conexão ainda está em andamento.")?
             .send_with_autocommit(command, autocommit)
+    }
+    fn send_scoped(
+        &self,
+        expected: &database::SessionContext,
+        command: Command,
+        mode: Option<bool>,
+    ) -> Result<(), String> {
+        self.worker
+            .get()
+            .ok_or("A conexão ainda está em andamento.")?
+            .send_scoped(expected, command, mode)
     }
     fn cancel(&self) {
         if let Some(worker) = self.worker.get() {
@@ -154,7 +173,7 @@ impl Session {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_catalog(catalog: database::Catalog) -> Self {
+    pub(crate) fn with_catalog(mut catalog: database::Catalog) -> Self {
         use std::{cell::RefCell, collections::VecDeque};
 
         struct Worker(RefCell<VecDeque<Event>>);
@@ -172,10 +191,20 @@ impl Session {
             fn cancel(&self) {}
         }
 
+        if catalog.default_schema.is_empty()
+            && let [schema] = catalog.schemas.as_slice()
+        {
+            catalog.default_schema.clone_from(&schema.name);
+        }
         let info = database::ServerInfo {
             version: String::new(),
-            database: String::new(),
-            user: String::new(),
+            oracle_context: None,
+            context: database::WorkspaceContext {
+                engine: catalog.engine,
+                schema: catalog.default_schema.clone(),
+                ..Default::default()
+            }
+            .into(),
             connect_elapsed: Default::default(),
         };
         let engine = catalog.engine;
@@ -234,6 +263,15 @@ impl Session {
         self.worker.send_with_autocommit(command, autocommit)
     }
 
+    pub fn send_scoped(
+        &self,
+        context: &database::SessionContext,
+        command: Command,
+        mode: Option<bool>,
+    ) -> Result<(), String> {
+        self.validate(&command)?;
+        self.worker.send_scoped(context, command, mode)
+    }
     fn validate(&self, command: &Command) -> Result<(), String> {
         let caps = self.engine.capabilities();
         let supported = match command {

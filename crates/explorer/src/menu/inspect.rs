@@ -16,6 +16,8 @@ enum Key {
 /// A tab can be identified offline. Only a live catalog can supply its queries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectIdentity {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    group: Option<(String, Kind)>,
     key: Key,
     title: String,
     path: String,
@@ -24,9 +26,9 @@ pub struct ObjectIdentity {
 #[derive(Clone, Debug)]
 pub struct ObjectSpec {
     key: Key,
-    dialect: Dialect,
+    pub(super) dialect: Dialect,
     // Keep the known owner even if a DROP or a role change hides the OID.
-    oracle_group: Option<(String, Kind)>,
+    object_group: Option<(String, Kind)>,
     pub title: String,
     pub path: String,
     pub icon: Icon,
@@ -40,6 +42,7 @@ pub struct ObjectSpec {
 impl ObjectSpec {
     pub fn identity(&self) -> ObjectIdentity {
         ObjectIdentity {
+            group: self.object_group.clone(),
             key: self.key.clone(),
             title: self.title.clone(),
             path: self.path.clone(),
@@ -49,6 +52,7 @@ impl ObjectSpec {
     pub fn offline(identity: ObjectIdentity, profile: &Profile) -> Box<Self> {
         let dialect = Dialect {
             engine: profile.engine,
+            delegated_schema: !profile.schema.is_empty() && profile.user != profile.schema,
             oracle_legacy: profile.engine == Engine::Oracle && profile.oracle_legacy,
         };
         let title = if identity.key == Key::Database {
@@ -56,7 +60,9 @@ impl ObjectSpec {
         } else {
             identity.title
         };
-        Box::new(Self::empty(dialect, identity.key, title, identity.path))
+        let mut spec = Self::empty(dialect, identity.key, title, identity.path);
+        spec.object_group = identity.group;
+        Box::new(spec)
     }
 
     pub fn engine(&self) -> Engine {
@@ -93,8 +99,15 @@ impl ObjectSpec {
         })
     }
 
+    pub fn owner(&self) -> Option<&str> {
+        match &self.key {
+            Key::Schema(name) => Some(name),
+            _ => self.object_group.as_ref().map(|(owner, _)| owner.as_str()),
+        }
+    }
+
     pub fn same_object(&self, other: &Self) -> bool {
-        self.dialect == other.dialect && self.key == other.key
+        self.dialect == other.dialect && self.key == other.key && self.owner() == other.owner()
     }
 
     pub fn script_query(&self) -> Option<&str> {
@@ -143,18 +156,48 @@ impl ObjectSpec {
             Key::Column(oid, _) | Key::Item(Some(oid), _, _) => (*oid, None),
             _ => return None,
         };
-        catalog.schemas.iter().find_map(|schema| {
-            schema
-                .objects
-                .iter()
-                .find(|o| o.oid == oid && kind.map_or_else(|| readable(o.kind), |k| k == o.kind))
-                .map(|obj| (schema, obj))
-        })
+        catalog
+            .schemas
+            .iter()
+            .filter(|schema| {
+                self.object_group
+                    .as_ref()
+                    .is_none_or(|(owner, _)| *owner == schema.name)
+            })
+            .find_map(|schema| {
+                schema
+                    .objects
+                    .iter()
+                    .find(|o| {
+                        o.oid == oid && kind.map_or_else(|| readable(o.kind), |k| k == o.kind)
+                    })
+                    .filter(|obj| {
+                        // Version 1 bookmarks predate the structured owner. Match their
+                        // full displayed path before reusing an OID from a new catalog.
+                        if self.object_group.is_some() {
+                            return true;
+                        }
+                        let expected = match &self.key {
+                            Key::Object(kind, _) => {
+                                format!("{}  /  {}  /  {}", schema.name, group(*kind).0, self.title)
+                            }
+                            Key::Column(_, name) => {
+                                format!("{}  /  {}  /  Colunas  /  {name}", schema.name, obj.name)
+                            }
+                            Key::Item(Some(_), label, name) => {
+                                format!("{}  /  {}  /  {label}  /  {name}", schema.name, obj.name)
+                            }
+                            _ => return false,
+                        };
+                        self.path == expected
+                    })
+                    .map(|obj| (schema, obj))
+            })
     }
 
     /// Refresh the object's identity before requesting any of its details.
     pub fn group_scope(&self, catalog: &Catalog) -> Option<CatalogScope> {
-        if let Some((owner, kind)) = &self.oracle_group {
+        if let Some((owner, kind)) = &self.object_group {
             return Some(CatalogScope::Group(owner.clone(), *kind));
         }
         let (schema, object) = self.parent(catalog)?;
@@ -305,7 +348,7 @@ impl ObjectSpec {
         Self {
             key,
             dialect,
-            oracle_group: None,
+            object_group: None,
             title,
             path,
             icon,
@@ -360,25 +403,25 @@ impl ObjectSpec {
             Target::Folder(_) => unreachable!("folders navigate to their parent's page"),
         };
         let mut spec = Self::empty(dialect, key, title.to_owned(), path);
+        spec.object_group = match target {
+            Target::Object(owner, obj) | Target::Column(owner, obj, _) => {
+                Some((owner.to_owned(), obj.kind))
+            }
+            Target::Item(group, _) => group
+                .schema
+                .zip(group.parent)
+                .map(|(owner, obj)| (owner.to_owned(), obj.kind)),
+            _ => None,
+        };
         if dialect.engine == Engine::Oracle {
-            spec.oracle_group = match target {
-                Target::Object(owner, obj) | Target::Column(owner, obj, _) => {
-                    Some((owner.to_owned(), obj.kind))
-                }
-                Target::Item(group, _) => group
-                    .schema
-                    .zip(group.parent)
-                    .map(|(owner, obj)| (owner.to_owned(), obj.kind)),
-                _ => None,
-            };
             oracle::populate(&mut spec, target);
             return spec;
         }
         if let Target::Object(schema, obj) = target
             && readable(obj.kind)
         {
-            spec.summary = Some(relation::summary(obj));
-            spec.sections = relation::sections(obj);
+            spec.summary = Some(relation::summary(schema, obj));
+            spec.sections = relation::sections(schema, obj);
             spec.data = Some(select_relation(schema, obj, "*"));
             spec.diagram = Some(obj.oid);
             spec.can_drop = true;
@@ -407,7 +450,7 @@ impl ObjectSpec {
         match target {
             Target::Database(_) => {
                 spec.sections.extend([
-                    ("Esquemas", "SELECT schema_name AS esquema, schema_owner AS proprietario FROM information_schema.schemata ORDER BY 1;".into()),
+                    ("Esquemas", "SELECT schema_name AS esquema, schema_owner AS proprietario FROM information_schema.schemata WHERE schema_name = pg_catalog.current_schema();".into()),
                     ("Tamanho das tabelas", SIZES.into()),
                     ("Bloqueios", LOCKS.into()),
                 ]);
@@ -430,8 +473,8 @@ WHERE n.nspname = {name} AND c.relkind IN ({kinds}) ORDER BY 1;"#)));
 FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace
 JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE n.nspname = {name} ORDER BY 1,2;"#)));
             }
-            Target::Object(_, obj) => {
-                let oid = obj.oid;
+            Target::Object(schema, obj) => {
+                let oid = crate::ddl::scoped_oid(schema, obj);
                 match obj.kind {
                     Kind::Function | Kind::Procedure | Kind::Aggregate => {
                         spec.sections.push((

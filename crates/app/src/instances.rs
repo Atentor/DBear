@@ -87,7 +87,7 @@ impl Snapshot {
                 if let Some(index) = self
                     .profiles
                     .iter()
-                    .position(|p| p.target == profile.target)
+                    .position(|p| p.target == profile.target && p.context == profile.context)
                 {
                     for saved in profile.breakpoints {
                         saved.merge_into(&mut self.profiles[index].breakpoints);

@@ -34,6 +34,9 @@ pub enum TlsMode {
 /// Only nonsecret connection settings can be persisted.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
+    /// Supplied only to a new worker reconnecting on behalf of an existing workspace.
+    #[serde(skip)]
+    pub expected_workspace: Option<Box<WorkspaceContext>>,
     /// Profiles written before multi-engine support are PostgreSQL profiles.
     #[serde(default)]
     pub engine: Engine,
@@ -55,6 +58,9 @@ pub struct Profile {
     pub database: String,
     #[serde(default)]
     pub show_all_databases: bool,
+    /// Exact identifier selected in the login form. Empty uses the database login default.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub schema: String,
     /// Mark an environment explicitly. Never infer it from the profile name.
     #[serde(default)]
     pub production: bool,
@@ -77,6 +83,7 @@ fn default_autocommit() -> bool {
 impl Default for Profile {
     fn default() -> Self {
         Self {
+            expected_workspace: None,
             engine: Engine::default(),
             oracle_legacy: false,
             oracle_allow_10g: false,
@@ -87,6 +94,7 @@ impl Default for Profile {
             port: 5432,
             database: String::new(),
             show_all_databases: false,
+            schema: String::new(),
             production: false,
             autocommit: default_autocommit(),
             user: String::new(),
@@ -98,19 +106,127 @@ impl Default for Profile {
 }
 
 impl Profile {
+    pub fn verify_workspace(&self, actual: &WorkspaceContext) -> Result<(), String> {
+        if self
+            .expected_workspace
+            .as_deref()
+            .is_some_and(|expected| expected != actual)
+        {
+            return Err(format!(
+                "O destino, usuário, schema ou search_path da nova sessão difere do workspace {}.",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
     /// Profile eligibility only. The driver must verify the actual transport.
     pub fn can_allow_oracle_10g(&self) -> bool {
         self.engine == Engine::Oracle && !self.oracle_legacy && self.tls == TlsMode::VerifyFull
     }
 }
 
+/// Immutable identity established by the physical database session at login.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceContext {
+    pub engine: Engine,
+    pub host: String,
+    pub port: u16,
+    pub oracle_sid: bool,
+    pub search_path: Option<String>,
+    /// Oracle multitenant container, when supported by the server.
+    #[serde(default)]
+    pub container: Option<String>,
+    pub database: String,
+    pub user: String,
+    pub schema: String,
+}
+
+impl WorkspaceContext {
+    pub fn from_login(profile: &Profile, database: String, user: String, schema: String) -> Self {
+        Self {
+            engine: profile.engine,
+            host: profile.host.clone(),
+            port: profile.port,
+            oracle_sid: profile.oracle_sid,
+            database,
+            user,
+            schema,
+            ..Self::default()
+        }
+    }
+    pub fn check_owner(&self, owner: &str) -> Result<(), String> {
+        if !owner.is_empty() && owner == self.schema {
+            Ok(())
+        } else {
+            Err(format!(
+                "O objeto pertence ao schema {owner}. O workspace está vinculado a {}.",
+                self.schema
+            ))
+        }
+    }
+
+    pub fn check_scope(&self, scope: &CatalogScope) -> Result<(), String> {
+        match scope {
+            CatalogScope::Group(owner, _) | CatalogScope::Object(owner, ..) => {
+                self.check_owner(owner)
+            }
+            CatalogScope::Search(_, owners) => owners.iter().try_for_each(|s| self.check_owner(s)),
+            _ => Ok(()),
+        }
+    }
+
+    pub fn check_command(&self, command: &Command) -> Result<(), String> {
+        match command {
+            Command::LoadMetadata(scope) => self.check_scope(scope),
+            Command::SaveGrid(batch) => self.check_owner(&batch.target.schema),
+            Command::ApplyTableDdl { schema, .. } => self.check_owner(schema),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// An opaque handle shared only by the worker and the owner of this physical login.
+/// A reconnect to the same endpoint allocates a new handle.
+#[derive(Clone, Debug)]
+pub struct SessionContext(std::sync::Arc<WorkspaceContext>);
+
+impl From<WorkspaceContext> for SessionContext {
+    fn from(workspace: WorkspaceContext) -> Self {
+        Self(std::sync::Arc::new(workspace))
+    }
+}
+
+impl SessionContext {
+    pub fn same_session(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+    pub fn workspace(&self) -> &WorkspaceContext {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for SessionContext {
+    type Target = WorkspaceContext;
+    fn deref(&self) -> &Self::Target {
+        self.workspace()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ServerInfo {
     pub version: String,
-    pub database: String,
-    pub user: String,
+    pub context: SessionContext,
+    pub oracle_context: Option<OracleContext>,
     /// Time to open and authenticate the connection before catalog discovery.
     pub connect_elapsed: Duration,
+}
+
+impl std::ops::Deref for ServerInfo {
+    type Target = WorkspaceContext;
+    fn deref(&self) -> &Self::Target {
+        &self.context
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -125,6 +241,8 @@ pub struct Catalog {
     pub engine: Engine,
     /// Generate SQL usable by 10g/11g for an Instant Client profile.
     pub oracle_legacy: bool,
+    /// Segment sizes outside the login schema require DBA_SEGMENTS privileges.
+    pub oracle_delegated_schema: bool,
     pub default_schema: String,
     pub databases: Vec<String>,
     /// Provider version number. Zero until the first catalog load.

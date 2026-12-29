@@ -114,7 +114,7 @@ impl Pending {
             .clone()
             .transpose()?;
         let password = conn.password_source()?;
-        let profile = conn.profile.clone();
+        let profile = conn.worker_profile();
         let requested = object.clone();
         let (send, result) = mpsc::channel();
         std::thread::Builder::new()
@@ -255,7 +255,9 @@ impl App {
                     .script_reads
                     .front_mut()
                     .and_then(|read| read.query.take())
-                && let Err(error) = live.session.send(Command::Execute(sql))
+                && let Err(error) =
+                    live.session
+                        .send_scoped(&live.info.context, Command::Execute(sql), None)
             {
                 live.script_reads.pop_front();
                 self.notice = Some(error);
@@ -293,11 +295,13 @@ impl App {
                 tab.editor.text.clone_from(&sql);
                 tab.editor.restore_selection(selection);
                 tab.original = std::sync::Arc::new(sql);
+                tab.mark_generated();
                 tab.refresh_sql_indicator();
             }
             tab
         } else {
             let tab = self.push_tab(read.title, sql, Some(read.origin.profile), None);
+            tab.mark_generated();
             tab.script_origin = Some(Box::new(read.origin));
             tab.refresh_after_success = true;
             tab
@@ -536,6 +540,7 @@ mod tests {
         );
         app.connections[0].connecting = Some(crate::provider::Session::with_catalog(Catalog {
             engine: Engine::Oracle,
+            default_schema: "TESTE".into(),
             ..Default::default()
         }));
         app.poll();

@@ -124,10 +124,17 @@ pub(super) fn serve(
     if call_timeout {
         conn.set_call_timeout(Some(super::interrupt::timeout()))?;
     }
+    let workspace = database::SessionContext::from(super::context::workspace(
+        crate::dictionary::Dictionary::Oci(&conn),
+        profile,
+    )?);
     emit(Event::Connected(ServerInfo {
         version: version.to_string(),
-        database: profile.database.clone(),
-        user: profile.user.clone(),
+        context: workspace.clone(),
+        oracle_context: Some(crate::context::read_context(
+            crate::dictionary::Dictionary::Oci(&conn),
+            &Operation::default(),
+        )?),
         connect_elapsed: started.elapsed(),
     }));
     let mut cursor: Option<query::Active> = None;
@@ -155,15 +162,26 @@ pub(super) fn serve(
             .then(|| op.watch_legacy())
             .transpose()?;
         let outcome = op.check().and_then(|_| {
+            if op.expected.as_ref().is_some_and(|ctx| !ctx.same_session(&workspace)) {
+                return Err("A sessão Oracle pertence a outro workspace.".into());
+            }
+            workspace.check_command(&command)?;
             if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog) {
                 cursor.take();
+            }
+            if let Some(expected) = &op.context {
+                workspace.check_owner(&expected.schema)?;
+                if workspace.container != expected.container { return Err("Contêiner diferente do workspace.".into()); }
+            }
+            if op.expected.is_some() || matches!(command, Command::SaveGrid(_) | Command::ApplyDdl(_)) {
+                crate::context::check_write(crate::dictionary::Dictionary::Oci(&conn), &workspace)?;
             }
             op.configure_catalog(crate::dictionary::Dictionary::Oci(&conn), &mut configured)?;
             match command {
                 Command::Interactive { .. } => unreachable!(),
                 Command::LoadLobs(_) => Err("Operação exclusiva do Oracle nativo.".into()),
-                Command::LoadCatalog => catalog::load(&conn, &op, database::CatalogScope::Full).map(Event::Catalog),
-                Command::LoadMetadata(scope) => catalog::load(&conn, &op, scope).map(Event::Catalog),
+                Command::LoadCatalog => catalog::load(&conn, &op, database::CatalogScope::Full, &workspace.schema).map(Event::Catalog),
+                Command::LoadMetadata(scope) => catalog::load(&conn, &op, scope, &workspace.schema).map(Event::Catalog),
                 Command::CheckTransaction => transaction_open(&conn).map(Event::TransactionOpen),
                 Command::ListDatabases => Err("O Oracle usa o serviço ou SID definido no perfil.".into()),
                 Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_) => {
@@ -195,6 +213,14 @@ pub(super) fn serve(
         match outcome {
             Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {
                 result.notices.push_str("O Oracle concluiu o comando sem confirmar o cancelamento. Confira o resultado antes de repetir.\n");
+                emit(Event::Finished(result));
+            }
+            Ok(Event::Finished(mut result)) => {
+                if let Some(Ok(target)) = &result.grid
+                    && let Err(error) = workspace.check_owner(&target.schema)
+                {
+                    result.grid = Some(Err(error));
+                }
                 emit(Event::Finished(result));
             }
             Ok(event) => emit(event),

@@ -239,7 +239,7 @@ fn pointer_redraws_clip_selection_without_changing_copy_edit_undo_or_hit_targets
             out.shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    egui::Shape::Text(t) if t.galley.text() == text => {
+                    egui::Shape::Text(t) if t.galley.text().starts_with("select 'ação';") => {
                         Some((t.pos, Arc::clone(&t.galley)))
                     }
                     _ => None,
@@ -260,14 +260,7 @@ fn pointer_redraws_clip_selection_without_changing_copy_edit_undo_or_hit_targets
             passive.rows[0].visuals.mesh.vertices,
             selected.rows[0].visuals.mesh.vertices
         );
-        assert!(
-            passive
-                .rows
-                .iter()
-                .filter(|r| !r.visuals.mesh.is_empty())
-                .count()
-                < 32
-        );
+        assert!(passive.rows.len() < 32);
         assert_eq!(editor.selection_indices(), [end, 0]);
         let copied = frame(&mut editor, vec![Event::Copy]);
         assert!(
@@ -313,6 +306,153 @@ fn pointer_redraws_clip_selection_without_changing_copy_edit_undo_or_hit_targets
         frame(&mut editor, vec![Event::Text("á".into())]);
         assert_eq!(editor.text, format!("á{text}"));
     }
+}
+
+#[test]
+fn scrolling_in_both_directions_matches_fresh_layouts() {
+    let ctx = test_context();
+    ctx.set_pixels_per_point(1.37);
+    let engine = Engine::PostgreSql;
+    let sql = format!(
+        "{}{}{}",
+        "select\ta.id\r\nfrom loja a;\r\n".repeat(30),
+        "select $tag$\nlinha 🐻;\n$tag$;\n".repeat(20),
+        "select 'a\u{301}';\n".repeat(60)
+    );
+    let mut cache = None;
+    let mut index = Brackets::default();
+    Document::sync(&mut cache, &mut index, engine, &sql);
+    ctx.run_ui(Default::default(), |ui| {
+        for top in [0., 400., 700., 2240., 1980., 1500., 920., 3900., 0.] {
+            let viewport = Rect::from_min_size(pos2(0., top), vec2(640., 180.));
+            let actual = cache.as_mut().unwrap().layout(ui, engine, &index, viewport);
+            let mut fresh = ReadOnlyLayout::default();
+            let expected = fresh.layout(ui, engine, &sql, viewport);
+            assert_eq!(actual.rect, expected.rect);
+            assert_eq!(actual.intrinsic_size(), expected.intrinsic_size());
+            assert_eq!(actual.mesh_bounds, expected.mesh_bounds);
+            assert_eq!(actual.num_vertices, expected.num_vertices);
+            assert_eq!(actual.num_indices, expected.num_indices);
+            assert_eq!(actual.rows.len(), expected.rows.len());
+            assert!(actual.rows.iter().eq(&expected.rows), "viewport at {top}");
+        }
+    })
+    .drop_without_applying_deltas();
+}
+
+#[test]
+fn wheel_scroll_keeps_visible_glyphs_aligned_with_gutter_and_clicks() {
+    let ctx = test_context();
+    ctx.set_pixels_per_point(1.37);
+    let text: String = (1..=1800)
+        .map(|i| format!("select {i}, 'ação';\r\n"))
+        .collect();
+    let mut editor = SqlEditor::new(&text);
+    let end = text.chars().count();
+    editor.restore_selection([end, 0]);
+    editor.request_focus();
+    let frame = |editor: &mut SqlEditor, events| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(880., 240.))),
+                ..Default::default()
+            },
+            |ui| editor.show(ui),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    for _ in 0..3 {
+        frame(&mut editor, vec![]);
+    }
+    for delta in [-20_000., 2_000.] {
+        let wheel = |phase, dy| Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0., dy),
+            phase,
+            source: egui::MouseWheelSource::Trackpad,
+            modifiers: Modifiers::NONE,
+        };
+        frame(
+            &mut editor,
+            vec![
+                Event::PointerMoved(pos2(200., 100.)),
+                wheel(egui::TouchPhase::Start, 0.),
+                wheel(egui::TouchPhase::Move, delta),
+            ],
+        );
+    }
+    let out = frame(&mut editor, vec![]);
+    assert_eq!(editor.selection_indices(), [end, 0]);
+    let body = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().starts_with("select ") => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    assert!(body.galley.rows.len() < 40);
+    let row = body
+        .galley
+        .rows
+        .iter()
+        .find(|r| (60.0..150.).contains(&(body.pos.y + r.rect().center().y)))
+        .unwrap();
+    let number: usize = row
+        .text()
+        .strip_prefix("select ")
+        .unwrap()
+        .split_once(',')
+        .unwrap()
+        .0
+        .parse()
+        .unwrap();
+    assert!(number > 500);
+    let gutter = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == number.to_string() => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    let y = body.pos.y + row.rect().center().y;
+    assert!((gutter.pos.y + gutter.galley.size().y * 0.5 - y).abs() < 1.);
+    assert!(
+        row.visuals
+            .mesh
+            .vertices
+            .iter()
+            .any(|v| v.color == ctx.global_style().visuals.selection.bg_fill)
+    );
+
+    let click = pos2(body.pos.x + row.x_offset(CharIndex(7)) + 1., y);
+    for pressed in [true, false] {
+        frame(
+            &mut editor,
+            vec![
+                Event::PointerMoved(click),
+                Event::PointerButton {
+                    pos: click,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(editor.cursor(), (number, 8));
+    frame(&mut editor, vec![Event::Text("9".into())]);
+    assert!(
+        editor
+            .text
+            .lines()
+            .nth(number - 1)
+            .unwrap()
+            .starts_with(&format!("select 9{number},"))
+    );
 }
 
 #[test]

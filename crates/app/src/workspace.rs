@@ -217,7 +217,8 @@ impl App {
                                 if let Some(c) = self.connection(tab.connection) {
                                     ui.label(format!(
                                         "{}  ·  {}  ·  {path}",
-                                        c.profile.name, c.profile.database
+                                        c.profile.name,
+                                        c.context_label()
                                     ));
                                 } else {
                                     ui.label(format!("Sem conexão  ·  {path}"));
@@ -378,10 +379,7 @@ impl App {
         }
         if tab.oracle_editor.is_none() {
             let destination = profile.map_or_else(String::new, |c| {
-                format!(
-                    "{}  /  {}  /  {}",
-                    c.profile.name, c.profile.database, c.profile.user
-                )
+                format!("{}  /  {}", c.profile.name, c.context_label())
             });
             let collapsed = tab.collapsed;
             let panel = Panel::bottom(if collapsed {

@@ -78,10 +78,15 @@ pub(crate) fn editable(spec: &ObjectSpec, catalog: &Catalog) -> bool {
 }
 
 impl App {
-    pub(crate) fn start_design(&mut self, id: Id, spec: Design) {
+    pub(crate) fn start_design(&mut self, id: Id, mut spec: Design) {
         let Some(engine) = self.connection(Some(id)).map(|c| c.profile.engine) else {
             return;
         };
+        if spec.schema.is_none()
+            && let Some(live) = self.connection(Some(id)).and_then(|c| c.live.as_ref())
+        {
+            spec.schema = Some(live.info.schema.clone());
+        }
         let instance = self.design_id();
         self.attach_design(id, Designer::new_for(spec, instance, engine));
     }
@@ -285,6 +290,18 @@ impl App {
             || matches!(tab.output, Output::Waiting { .. } | Output::Running(_))
         {
             self.notice = Some("Aguarde a conexão ficar disponível e salve novamente.".into());
+            return;
+        }
+        if form.spec.schema.is_some()
+            && let Err(error) = live.info.check_owner(&form.schema)
+        {
+            form.error = Some(error);
+            return;
+        }
+        if let Some(source) = &form.source
+            && source.target(&live.catalog).is_none()
+        {
+            form.error = Some("O objeto de origem não está no catálogo deste workspace.".into());
             return;
         }
         self.notice = None;

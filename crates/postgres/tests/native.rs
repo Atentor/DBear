@@ -50,6 +50,8 @@ fn mandatory_tls_stops_before_login_if_the_server_declines_encryption() {
 #[test]
 #[ignore = "Requires PGHOST, PGPORT, PGDATABASE, PGUSER, PGPASSWORD and a disposable database"]
 fn native_session() {
+    #[path = "../test-support/schema.rs"]
+    mod support;
     let profile = Profile {
         host: env::var("PGHOST").unwrap(),
         port: env::var("PGPORT").unwrap().parse().unwrap(),
@@ -64,6 +66,15 @@ fn native_session() {
         },
         ca_file: env::var("PGSSLROOTCERT").unwrap_or_default(),
         ..Default::default()
+    };
+    let _schema = support::TestSchema::create(
+        &profile,
+        env::var("PGPASSWORD").unwrap(),
+        "dbadmin_native_test",
+    );
+    let profile = Profile {
+        schema: "dbadmin_native_test".into(),
+        ..profile
     };
     let (wake, events) = mpsc::channel();
     let started = Instant::now();
@@ -123,7 +134,6 @@ fn native_session() {
     execute(
         r#"BEGIN;
                SET LOCAL quote_all_identifiers = off;
-               CREATE SCHEMA dbadmin_native_test;
                CREATE TABLE dbadmin_native_test."Itens" (id bigint PRIMARY KEY, valor numeric(10,2));
                CREATE TABLE dbadmin_native_test.vendas (item bigint REFERENCES dbadmin_native_test."Itens");
                CREATE TYPE dbadmin_native_test.estado AS ENUM ('inativo', 'ativo');

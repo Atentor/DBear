@@ -30,11 +30,11 @@ fn sources(own: bool) -> [(&'static str, &'static str); 4] {
         // The index or trigger may belong to a different user than the table.
         (
             "ALL_INDEXES · pesquisa",
-            "SELECT DISTINCT table_owner, table_name FROM sys.all_indexes WHERE INSTR(LOWER(index_name), :1) > 0 AND table_owner IN ({owners})",
+            "SELECT DISTINCT table_owner, table_name FROM sys.all_indexes WHERE INSTR(LOWER(index_name), :1) > 0 AND owner = table_owner AND table_owner IN ({owners})",
         ),
         (
             "ALL_TRIGGERS · pesquisa",
-            "SELECT DISTINCT table_owner, table_name FROM sys.all_triggers WHERE table_name IS NOT NULL AND INSTR(LOWER(trigger_name), :1) > 0 AND table_owner IN ({owners})",
+            "SELECT DISTINCT table_owner, table_name FROM sys.all_triggers WHERE table_name IS NOT NULL AND INSTR(LOWER(trigger_name), :1) > 0 AND owner = table_owner AND table_owner IN ({owners})",
         ),
     ]
 }

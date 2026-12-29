@@ -9,5 +9,10 @@ relations AS (
     FROM tree t JOIN pg_catalog.pg_class c ON c.oid = t.oid
     JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
     LEFT JOIN pg_catalog.pg_class toast ON toast.oid = c.reltoastrelid
-    WHERE c.relkind IN ('r','p','f','v','m')
+    WHERE c.relnamespace = ctx.namespace
+      AND NOT EXISTS (
+          SELECT FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent
+          WHERE i.inhrelid = c.oid AND c.relispartition AND parent.relnamespace <> ctx.namespace
+      )
+      AND c.relkind IN ('r','p','f','v','m')
 )

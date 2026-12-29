@@ -91,7 +91,8 @@ pub fn read_definition(
     context: Option<database::OracleContext>,
     object: Object,
 ) -> std::result::Result<Source, String> {
-    with_connection(profile, password, context, |db| {
+    with_connection(profile, password, context, |db, workspace| {
+        workspace.check_owner(&object.owner)?;
         Ok(snapshot(db, object)?.source)
     })
     .map_err(|error| error.to_string())
@@ -105,10 +106,13 @@ pub fn run_with_progress(
     request: Request,
     progress: impl FnMut(i64, CompileStatus),
 ) -> std::result::Result<Output, String> {
-    with_connection(profile, password, context, |db| match request {
-        Request::List => Ok(Output::Listed(list(db)?)),
-        Request::Recompile(objects) => recompile(db, &objects, progress),
-        Request::Source(object) => Ok(Output::Source(snapshot(db, object)?.source)),
+    with_connection(profile, password, context, |db, workspace| match request {
+        Request::List => Ok(Output::Listed(list(db, workspace)?)),
+        Request::Recompile(objects) => recompile(db, workspace, &objects, progress),
+        Request::Source(object) => {
+            workspace.check_owner(&object.owner)?;
+            Ok(Output::Source(snapshot(db, object)?.source))
+        }
     })
     .map_err(|err| err.to_string())
 }
@@ -117,7 +121,7 @@ fn with_connection<T>(
     profile: &Profile,
     password: &str,
     context: Option<database::OracleContext>,
-    work: impl FnOnce(Dictionary<'_>) -> Result<T>,
+    work: impl FnOnce(Dictionary<'_>, &database::WorkspaceContext) -> Result<T>,
 ) -> Result<T> {
     if profile.engine != Engine::Oracle {
         return Err("A lista de objetos inválidos requer uma conexão Oracle.".into());
@@ -132,12 +136,16 @@ fn with_connection<T>(
         native.set_module("DBear - Objetos invalidos")?;
         Dictionary::Native(&native)
     };
+    let workspace = crate::context::workspace(db, profile)?;
+    if let Some(expected) = &context {
+        workspace.check_owner(&expected.schema)?;
+    }
     crate::Operation {
         context,
         ..Default::default()
     }
     .configure_catalog(db, &mut false)?;
-    work(db)
+    work(db, &workspace)
 }
 
 /// The driver receives a single Oracle statement; it never expands a script.
@@ -153,34 +161,40 @@ fn execute_one(db: Dictionary<'_>, sql: &str) -> Result<()> {
     Ok(())
 }
 
-fn list(db: Dictionary<'_>) -> Result<Vec<Object>> {
-    db.query_rows(
+fn list(db: Dictionary<'_>, workspace: &database::WorkspaceContext) -> Result<Vec<Object>> {
+    let sql = if workspace.schema == workspace.user {
+        "SELECT USER, object_name, object_type, object_id FROM sys.user_objects
+         WHERE USER = :1 AND status = 'INVALID' ORDER BY object_name, object_type"
+    } else {
         "SELECT owner, object_name, object_type, object_id FROM sys.all_objects
-         WHERE status = 'INVALID' ORDER BY owner, object_name, object_type",
-        &[],
-        Some(128),
-    )?
-    .map(|row| {
-        let row = row?;
-        Ok(Object {
-            owner: row.get(0)?,
-            name: row.get(1)?,
-            kind: row.get(2)?,
-            id: row.get(3)?,
+         WHERE owner = :1 AND status = 'INVALID' ORDER BY object_name, object_type"
+    };
+    db.query_rows(sql, &[&workspace.schema], Some(128))?
+        .map(|row| {
+            let row = row?;
+            Ok(Object {
+                owner: row.get(0)?,
+                name: row.get(1)?,
+                kind: row.get(2)?,
+                id: row.get(3)?,
+            })
         })
-    })
-    .collect()
+        .collect()
 }
 
 fn recompile(
     db: Dictionary<'_>,
+    workspace: &database::WorkspaceContext,
     objects: &[Object],
     mut progress: impl FnMut(i64, CompileStatus),
 ) -> Result<Output> {
+    for obj in objects {
+        workspace.check_owner(&obj.owner)?;
+    }
     let mut outcomes = HashMap::new();
     let mut previous = usize::MAX;
     let remaining = loop {
-        let rows = list(db)?;
+        let rows = list(db, workspace)?;
         let invalid: HashMap<_, _> = rows.iter().map(|obj| (obj.id, obj)).collect();
         let is_invalid = |obj: &Object| invalid.get(&obj.id) == Some(&obj);
         let count = objects.iter().filter(|obj| is_invalid(obj)).count();

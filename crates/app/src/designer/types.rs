@@ -400,10 +400,9 @@ mod tests {
     #[test]
     #[ignore = "Requires a disposable loopback PostgreSQL instance"]
     fn all_selectable_types_and_supported_arrays_can_be_created() {
-        crate::designer::test_db::run_with_catalog(|exec, load| {
+        crate::designer::test_db::run_with_catalog("type_picker", |exec, load| {
             exec(
-                r#"CREATE SCHEMA type_picker;
-                CREATE TYPE type_picker."Situação" AS ENUM ('Ativo', 'Em espera');
+                r#"                CREATE TYPE type_picker."Situação" AS ENUM ('Ativo', 'Em espera');
                 CREATE DOMAIN type_picker.codigo AS int CHECK (VALUE > 0);
                 CREATE TYPE type_picker.ponto AS (x int, y int);
                 CREATE TYPE type_picker.periodo AS RANGE (subtype = date)"#,

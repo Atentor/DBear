@@ -73,13 +73,9 @@ impl Changes {
     }
 }
 
-fn read_context(conn: Dictionary<'_>, op: &Operation) -> Result<OracleContext> {
+pub(super) fn read_context(conn: Dictionary<'_>, op: &Operation) -> Result<OracleContext> {
     // CON_NAME was introduced with multitenant databases in 12c.
-    let container = if conn.major()? >= 12 {
-        "SYS_CONTEXT('USERENV','CON_NAME')"
-    } else {
-        "CAST(NULL AS VARCHAR2(128))"
-    };
+    let container = container_expr(conn)?;
     let sql = format!(
         "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), {container}, r.role
         FROM sys.dual d LEFT JOIN sys.session_roles r ON 1=1"
@@ -108,6 +104,70 @@ fn read_context(conn: Dictionary<'_>, op: &Operation) -> Result<OracleContext> {
     let mut context = context.ok_or("Não foi possível conferir o contexto Oracle.")?;
     context.roles.sort_unstable();
     Ok(context)
+}
+
+fn container_expr(conn: Dictionary<'_>) -> Result<&'static str> {
+    Ok(if conn.major()? >= 12 {
+        "SYS_CONTEXT('USERENV','CON_NAME')"
+    } else {
+        "CAST(NULL AS VARCHAR2(128))"
+    })
+}
+
+fn identity(conn: Dictionary<'_>) -> Result<(String, String, Option<String>)> {
+    let container = container_expr(conn)?;
+    let sql = format!(
+        "SELECT SYS_CONTEXT('USERENV','SESSION_USER'), SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), {container} FROM sys.dual"
+    );
+    let row = conn
+        .query(&sql, &[])?
+        .next()
+        .ok_or("Contexto Oracle indisponível.")??;
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+}
+
+/// Resolve the authenticated owner on the server, including quoted users and proxy logins.
+pub(super) fn workspace(
+    conn: Dictionary<'_>,
+    profile: &database::Profile,
+) -> Result<database::WorkspaceContext> {
+    let (user, current, container) = identity(conn)?;
+    let schema = if profile.schema.is_empty() {
+        user.clone()
+    } else {
+        profile.schema.clone()
+    };
+    if current != schema {
+        let statement = format!("ALTER SESSION SET CURRENT_SCHEMA = {}", quoted(&schema));
+        match conn {
+            Dictionary::Native(c) => {
+                c.execute(&statement, &[])?;
+            }
+            Dictionary::Oci(c) => {
+                c.execute(&statement, &[])?;
+            }
+        }
+    }
+    let mut workspace =
+        database::WorkspaceContext::from_login(profile, profile.database.clone(), user, schema);
+    workspace.container = container;
+    profile.verify_workspace(&workspace)?;
+    Ok(workspace)
+}
+
+pub(super) fn check_write(
+    conn: Dictionary<'_>,
+    workspace: &database::WorkspaceContext,
+) -> Result<()> {
+    let (user, schema, container) = identity(conn)?;
+    if user != workspace.user {
+        return Err("O usuário autenticado difere do workspace.".into());
+    }
+    if container != workspace.container {
+        return Err("A sessão está em outro contêiner Oracle.".into());
+    }
+    workspace.check_owner(&schema)?;
+    Ok(())
 }
 
 fn quoted(name: &str) -> String {

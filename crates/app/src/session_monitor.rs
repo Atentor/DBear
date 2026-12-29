@@ -258,7 +258,7 @@ impl App {
                 if conn.profile.credential_id.is_some() {
                     let ctx = self.ctx.clone();
                     monitor.worker = Some(Session::saved(
-                        conn.profile.clone(),
+                        conn.worker_profile(),
                         database::SessionPurpose::Monitor,
                         move || ctx.request_repaint(),
                     ));
@@ -269,7 +269,7 @@ impl App {
                     Ok(password) => {
                         let ctx = self.ctx.clone();
                         monitor.worker = Some(Session::connect_monitor(
-                            conn.profile.clone(),
+                            conn.worker_profile(),
                             password,
                             move || ctx.request_repaint(),
                         ));

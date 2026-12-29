@@ -38,6 +38,7 @@ enum State {
 enum Request {
     Run {
         command: Command,
+        expected: Option<database::SessionContext>,
         autocommit: bool,
         save: Option<Arc<grid_save::Control>>,
     },
@@ -74,10 +75,10 @@ impl database::DatabaseProvider for Provider {
     fn quick_sql(&self, query: database::QuickQuery) -> &'static str {
         match query {
             database::QuickQuery::Tables => {
-                "SELECT table_schema, table_name\nFROM information_schema.tables\nWHERE table_type = 'BASE TABLE'\n  AND table_schema NOT IN ('pg_catalog', 'information_schema')\nORDER BY table_schema, table_name;"
+                "SELECT table_schema, table_name\nFROM information_schema.tables\nWHERE table_type = 'BASE TABLE'\n  AND table_schema = pg_catalog.current_schema()\nORDER BY table_schema, table_name;"
             }
             database::QuickQuery::Sizes => {
-                "SELECT schemaname AS schema, relname AS tabela,\n       pg_size_pretty(pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nORDER BY pg_total_relation_size(relid) DESC;"
+                "SELECT schemaname AS schema, relname AS tabela,\n       pg_size_pretty(pg_total_relation_size(relid)) AS tamanho\nFROM pg_catalog.pg_stat_user_tables\nWHERE schemaname = pg_catalog.current_schema()\nORDER BY pg_total_relation_size(relid) DESC;"
             }
         }
     }
@@ -89,6 +90,14 @@ impl database::DatabaseSession for Session {
     }
     fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String> {
         self.send_with_autocommit(command, autocommit)
+    }
+    fn send_scoped(
+        &self,
+        expected: &database::SessionContext,
+        command: Command,
+        mode: Option<bool>,
+    ) -> Result<(), String> {
+        self.submit(command, mode.unwrap_or(true), Some(expected.clone()))
     }
     fn try_recv(&self) -> Option<Event> {
         self.try_recv()
@@ -166,6 +175,14 @@ impl Session {
 
     /// No queuing or automatic replay, including after connection loss.
     pub fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String> {
+        self.submit(command, autocommit, None)
+    }
+    fn submit(
+        &self,
+        command: Command,
+        autocommit: bool,
+        expected: Option<database::SessionContext>,
+    ) -> Result<(), String> {
         if matches!(command, Command::LoadLobs(_)) {
             return Err("Operação exclusiva do Oracle nativo.".into());
         }
@@ -200,6 +217,7 @@ impl Session {
             .send(Request::Run {
                 command,
                 autocommit,
+                expected,
                 save: save.clone(),
             })
             .map_err(|_| "A conexão foi encerrada.".to_owned())?;
@@ -276,10 +294,10 @@ async fn connect(
         TlsMode::VerifyFull => tls::verify_full(profile.ca_file.trim())?,
         TlsMode::Require => tls::require()?,
         TlsMode::Disable => {
-            return serve(config, NoTls, inbox, emit, profile.show_all_databases).await;
+            return serve(config, NoTls, inbox, emit, &profile).await;
         }
     };
-    serve(config, tls, inbox, emit, profile.show_all_databases).await
+    serve(config, tls, inbox, emit, &profile).await
 }
 
 async fn serve<T: MakeTlsConnect<Socket> + Clone>(
@@ -287,33 +305,27 @@ async fn serve<T: MakeTlsConnect<Socket> + Clone>(
     tls: T,
     mut inbox: channel::UnboundedReceiver<Request>,
     emit: &impl Fn(Event),
-    show_all_databases: bool,
+    profile: &Profile,
 ) -> Result<(), String> {
     let login = async move {
         let started = Instant::now();
         let (client, connection) = config.connect(tls.clone()).await.map_err(describe)?;
-        let info = ServerInfo {
-            connect_elapsed: started.elapsed(),
-            version: connection
-                .parameter("server_version")
-                .unwrap_or_default()
-                .split_whitespace()
-                .next()
-                .unwrap_or_default()
-                .to_owned(),
-            user: config.get_user().unwrap_or_default().to_owned(),
-            database: config.get_dbname().unwrap_or_default().to_owned(),
-        };
-        Ok::<_, String>((client, connection, info, tls))
+        let version = connection
+            .parameter("server_version")
+            .unwrap_or_default()
+            .split_whitespace()
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        Ok::<_, String>((client, connection, version, started, tls))
     };
     // Until the first event, closing the window is the only possible input.
-    let (mut client, mut connection, info, tls) = tokio::select! {
+    let (mut client, mut connection, version, started, tls) = tokio::select! {
         _ = inbox.recv() => return Ok(()),
         result = timeout(CONNECT_TIMEOUT, login) => {
             result.map_err(|_| "Tempo esgotado ao conectar ao PostgreSQL.".to_owned())??
         }
     };
-    emit(Event::Connected(info));
     // The Connection future normally only logs notices. Poll messages directly
     // so INFO from VERBOSE stays with the single command in flight.
     let notices = RefCell::new(String::new());
@@ -340,8 +352,48 @@ async fn serve<T: MakeTlsConnect<Socket> + Clone>(
     };
     tokio::select! {
         result = drive => result,
-        result = process(&mut client, tls, inbox, emit, &notices, show_all_databases) => result,
+        result = async {
+            let context = database::SessionContext::from(workspace_context(&client, profile).await?);
+            emit(Event::Connected(ServerInfo { context: context.clone(), oracle_context: None, version, connect_elapsed: started.elapsed() }));
+            process(&mut client, tls, inbox, emit, &notices, profile.show_all_databases, &context).await
+        } => result,
     }
+}
+
+const SESSION_IDENTITY: &str = "SELECT pg_catalog.current_database()::text, session_user::text, pg_catalog.current_schema()::text, pg_catalog.current_setting('search_path')";
+
+async fn workspace_context(
+    client: &Client,
+    profile: &Profile,
+) -> Result<database::WorkspaceContext, String> {
+    let requested = profile.schema.as_str();
+    if !requested.is_empty() {
+        // set_config accepts a bound search_path. quote_ident keeps a comma or quote
+        // inside a schema name from introducing another search path entry.
+        let changed = client.query_opt(
+            "SELECT pg_catalog.set_config('search_path', pg_catalog.quote_ident(nspname), false)
+             FROM pg_catalog.pg_namespace WHERE nspname::text = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')",
+            &[&requested]).await.map_err(describe)?;
+        if changed.is_none() {
+            return Err("O schema escolhido não existe ou requer USAGE.".into());
+        }
+    }
+    let row = client
+        .query_one(SESSION_IDENTITY, &[])
+        .await
+        .map_err(describe)?;
+    let mut context = database::WorkspaceContext::from_login(
+        profile,
+        row.get(0),
+        row.get(1),
+        row.get::<_, Option<String>>(2).unwrap_or_default(),
+    );
+    context.search_path = Some(row.get(3));
+    profile.verify_workspace(&context)?;
+    if !requested.is_empty() {
+        context.check_owner(requested)?;
+    }
+    Ok(context)
 }
 
 async fn process<T: MakeTlsConnect<Socket> + Clone>(
@@ -351,6 +403,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
     emit: &impl Fn(Event),
     notices: &RefCell<String>,
     show_all_databases: bool,
+    workspace: &database::SessionContext,
 ) -> Result<(), String> {
     let token = client.cancel_token();
     let mut active: Option<Cursor> = None;
@@ -371,11 +424,25 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         let Request::Run {
             command,
             autocommit,
+            expected,
             save,
         } = request
         else {
             continue;
         };
+        if expected
+            .as_ref()
+            .is_some_and(|ctx| !ctx.same_session(workspace))
+        {
+            emit(Event::Error(
+                "A sessão PostgreSQL pertence a outro workspace.".into(),
+            ));
+            continue;
+        }
+        if let Err(error) = workspace.check_command(&command) {
+            emit(Event::Error(error));
+            continue;
+        }
         let (command, delivery) = command.into_request(database::Engine::PostgreSql);
         if let Command::FetchRows(handle) | Command::FetchBulkBatch(handle) = &command {
             if handle.lease.is_closed() || active.as_ref().is_none_or(|c| c.id != handle.id) {
@@ -415,6 +482,21 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             let operation = async {
                 // Close any automatic read cursor before testing the real session.
                 // Manual work belongs to the user even after a cursor or tab closes.
+                if expected.is_some()
+                    || matches!(
+                        &command,
+                        Command::ApplyDdl(_) | Command::ApplyTableDdl { .. } | Command::SaveGrid(_)
+                    )
+                {
+                    let current = client.query_one(SESSION_IDENTITY, &[]).await?;
+                    if current.get::<_, &str>(0) != workspace.database
+                        || current.get::<_, &str>(1) != workspace.user
+                        || current.get::<_, Option<&str>>(2).unwrap_or_default() != workspace.schema
+                        || Some(current.get::<_, &str>(3)) != workspace.search_path.as_deref()
+                    {
+                        return Ok(Event::Error("O usuário, schema ou search_path da sessão mudou. Restaure o contexto do workspace antes de usar esta ferramenta.".into()));
+                    }
+                }
                 let manual =
                     !autocommit && query::needs_transaction(&command, &mut notices.borrow_mut());
                 if manual && !cursor::transaction_open(client).await? {
@@ -437,13 +519,16 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                             Err(error) => Err(error),
                         },
                     },
-                    Command::LoadCatalog => {
-                        catalog::load(client, show_all_databases, database::CatalogScope::Full)
-                            .await
-                            .map(Event::Catalog)
-                    }
+                    Command::LoadCatalog => catalog::load(
+                        client,
+                        &workspace.schema,
+                        show_all_databases,
+                        database::CatalogScope::Full,
+                    )
+                    .await
+                    .map(Event::Catalog),
                     Command::LoadMetadata(scope) => {
-                        catalog::load(client, show_all_databases, scope)
+                        catalog::load(client, &workspace.schema, show_all_databases, scope)
                             .await
                             .map(Event::Catalog)
                     }
@@ -561,6 +646,11 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         }
         match outcome {
             Ok(Event::Finished(mut result)) => {
+                if let Some(Ok(target)) = &result.grid
+                    && let Err(error) = workspace.check_owner(&target.schema)
+                {
+                    result.grid = Some(Err(error));
+                }
                 result.notices.push_str(&notices.take());
                 emit(Event::Finished(result));
             }

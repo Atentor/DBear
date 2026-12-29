@@ -1,4 +1,5 @@
 //! Opt-in integration tests on a disposable loopback server.
+use crate::model::pg_test_schema as support;
 use database::{Command, Event, Profile, QueryResult, TlsMode};
 use restgo_postgres::Session;
 use std::{env, sync::mpsc, time::Duration};
@@ -37,7 +38,7 @@ fn object_drafts_follow_tabs_and_cannot_run_as_sql_or_close_silently() {
 }
 
 pub(super) fn run(test: impl FnOnce(&dyn Fn(&str) -> QueryResult)) {
-    run_with_catalog(|exec, _| test(exec));
+    run_with_catalog("", |exec, _| test(exec));
 }
 
 fn profile() -> Profile {
@@ -59,10 +60,16 @@ fn profile() -> Profile {
 }
 
 pub(super) fn run_with_catalog(
+    schema: &str,
     test: impl FnOnce(&dyn Fn(&str) -> QueryResult, &dyn Fn() -> database::Catalog),
 ) {
     let (tx, rx) = mpsc::channel();
-    let session = Session::connect(profile(), env::var("PGPASSWORD").unwrap(), move || {
+    let password = env::var("PGPASSWORD").unwrap();
+    let mut profile = profile();
+    let _namespace = (!schema.is_empty())
+        .then(|| support::TestSchema::create(&profile, password.clone(), schema));
+    profile.schema = schema.into();
+    let session = Session::connect(profile, password, move || {
         let _ = tx.send(());
     });
     let next = || {
