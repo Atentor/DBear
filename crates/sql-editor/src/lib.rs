@@ -24,7 +24,7 @@ pub use diagnostics::CompilerDiagnostic;
 pub use layout::ReadOnlyLayout;
 pub use metadata::CatalogRequest;
 pub use navigation::ObjectLink;
-pub use sql::{execution_warning, has_unfiltered_write};
+pub use sql::{execution_warning, has_unfiltered_write, tokens};
 pub use syntax::{highlight, highlight_for};
 pub use tools::shortcuts;
 

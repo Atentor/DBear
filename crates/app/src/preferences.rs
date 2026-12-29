@@ -70,6 +70,7 @@ impl App {
         let pos = slot.unwrap_or(profiles.len());
         (
             Settings {
+                parameter_values: self.parameter_values.clone(),
                 dark: self.dark,
                 profiles,
                 postgres_bin: self.postgres_bin.clone(),

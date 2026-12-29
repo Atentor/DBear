@@ -19,6 +19,8 @@ mod activity;
 mod catalog_reader;
 #[path = "debugger/mod.rs"]
 mod debugger;
+#[path = "parameters.rs"]
+mod parameters;
 #[path = "preferences.rs"]
 mod preferences;
 #[path = "query_progress.rs"]
@@ -505,6 +507,7 @@ pub enum ChooseAction {
 }
 
 pub enum Dialog {
+    Parameters(Box<parameters::Parameters>),
     Export(Box<csv_export::Export>),
     Backup(Box<crate::backup::BackupDialog>),
     DataPump(Box<crate::backup::DataPumpDialog>),
@@ -546,6 +549,7 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub notice: Option<String>,
     pub confirmation: Option<(String, Instant)>,
+    parameter_values: settings::ParameterValues,
     pub dark: bool,
     pub(crate) postgres_bin: Option<PathBuf>,
     unbound_filter: String,
@@ -640,6 +644,7 @@ impl App {
             settings_writer: notice.is_none().then_some(Settings::save),
             notice,
             confirmation: None,
+            parameter_values: settings.parameter_values,
             dark: settings.dark,
             postgres_bin: settings.postgres_bin,
             unbound_filter: String::new(),
@@ -1184,6 +1189,15 @@ impl App {
     }
 
     pub(crate) fn execute_checked(&mut self, all: bool, approved: Option<(Id, Id, &str)>) {
+        self.execute_with_parameters(all, approved, None);
+    }
+
+    fn execute_with_parameters(
+        &mut self,
+        all: bool,
+        approved: Option<(Id, Id, &str)>,
+        values: Option<&parameters::Parameters>,
+    ) {
         let requested = Instant::now();
         let (engine, legacy) = self
             .connection(self.tab().and_then(|tab| tab.connection))
@@ -1246,6 +1260,27 @@ impl App {
             self.notice = Some("Aguarde a consulta em andamento nesta conexão.".into());
             return;
         }
+        let Some(connection) = self.connection(Some(id)) else {
+            return;
+        };
+        let profile = &connection.profile;
+        let sql = if let Some(params) = values {
+            if !params.matches(profile) {
+                self.notice = Some("A conexão mudou. Revise e execute novamente.".into());
+                return;
+            }
+            let rendered = params.render(engine);
+            params.remember(&mut self.parameter_values);
+            self.persist();
+            rendered
+        } else if let Some(params) =
+            parameters::Parameters::new(profile, tab_id, id, all, &sql, &self.parameter_values)
+        {
+            self.dialog = Some(Dialog::Parameters(Box::new(params)));
+            return;
+        } else {
+            sql
+        };
         if !self.connect(id) {
             return;
         }

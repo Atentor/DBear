@@ -1205,6 +1205,10 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::Parameters(_) => {
+                self.parameter_dialog(ctx);
+                return;
+            }
             Dialog::Export(_) => {
                 self.export_dialog(ctx);
                 return;
