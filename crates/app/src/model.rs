@@ -19,6 +19,10 @@ mod activity;
 mod catalog_reader;
 #[path = "debugger/mod.rs"]
 mod debugger;
+#[path = "ide_command.rs"]
+mod ide_command;
+#[path = "ide_commands_ui.rs"]
+mod ide_commands_ui;
 #[path = "preferences.rs"]
 mod preferences;
 use database::CatalogScope;
@@ -272,6 +276,14 @@ impl Tab {
             && self.sessions.is_none()
             && self.debugger.is_none()
     }
+    pub(crate) fn can_save(&self) -> bool {
+        self.sql_tab()
+            || self.grid.dirty()
+            || self
+                .design
+                .as_ref()
+                .is_some_and(|form| form.shortcut_save())
+    }
     pub fn dirty(&self) -> bool {
         self.design.is_some() || self.original.as_str() != self.editor.text || self.grid.dirty()
     }
@@ -359,6 +371,7 @@ pub enum Dialog {
     DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
     Login(Box<Login>),
+    IdeCommand(Box<ide_commands_ui::CommandDialog>),
     Shortcuts,
     Discard(Id),
     StopDebug(Id),
@@ -700,10 +713,14 @@ impl App {
             }
             ChooseAction::Tab | ChooseAction::Execute(_) => {
                 let Some(tab) = self.tab_mut() else { return };
-                if tab.running() || !tab.sql_tab() || tab.grid.dirty() {
+                if tab.running()
+                    || !tab.sql_tab()
+                    || tab.grid.dirty()
+                    || tab.connection.is_some_and(|bound| bound != id)
+                {
                     return;
                 }
-                if tab.connection != Some(id) {
+                if tab.connection.is_none() {
                     tab.editor.dismiss_completion();
                     tab.connection = Some(id);
                     tab.output = Output::Idle;
@@ -1537,6 +1554,7 @@ impl App {
             }
         }
         self.poll_catalogs();
+        self.poll_ide_command();
         self.poll_session_monitors();
         self.poll_debuggers();
         for (conn, tab) in designed {
@@ -1953,6 +1971,9 @@ mod tests {
         app.cycle_tabs(false);
         assert_eq!(app.active, first);
         assert_eq!(app.selected, Some(0));
+        app.use_profile(1, ChooseAction::Tab);
+        assert_eq!(app.selected, Some(1));
+        assert_eq!(app.tab().unwrap().connection, Some(0));
         app.execute(true);
         assert!(matches!(app.dialog,Some(Dialog::Login(ref login)) if login.existing==Some(0)));
         assert!(matches!(app.tab().unwrap().output, Output::Idle));

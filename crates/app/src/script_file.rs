@@ -1,4 +1,4 @@
-use super::{App, Id};
+use super::{App, Id, Profile, same_target};
 use std::{
     fs,
     io::{self, BufRead, Write},
@@ -12,6 +12,7 @@ enum Completed {
         text: String,
         original: String,
         selected: Option<Id>,
+        profile: Option<Profile>,
         active: Option<Id>,
     },
     Save(PathBuf, Arc<String>, Id),
@@ -63,6 +64,7 @@ impl App {
             return;
         }
         let selected = self.selected;
+        let profile = self.connection(selected).map(|c| c.profile.clone());
         let active = self.active;
         self.script_job(None, move || {
             let sql = fs::read_to_string(&path)
@@ -73,6 +75,7 @@ impl App {
                 text: sql.clone(),
                 original: sql,
                 selected,
+                profile,
                 active,
             })
         });
@@ -140,6 +143,7 @@ impl App {
                 text,
                 original,
                 selected,
+                profile,
                 active,
             }) => {
                 let name = path
@@ -148,7 +152,10 @@ impl App {
                     .unwrap_or_default();
                 let foreground =
                     self.active == active && self.selected == selected && self.dialog.is_none();
-                let selected = self.connection(selected).map(|c| c.id);
+                let selected = self
+                    .connection(selected)
+                    .filter(|c| profile.as_ref().is_some_and(|p| same_target(p, &c.profile)))
+                    .map(|c| c.id);
                 let tab =
                     self.push_tab_with_original(name, text, Arc::new(original), selected, None);
                 tab.path = Some(path);
@@ -293,17 +300,34 @@ pub(crate) mod tests {
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
     #[test]
-    fn recovery_open_does_not_steal_focus_after_a_tab_switch() {
+    fn opening_a_script_keeps_its_original_profile_after_a_tab_switch() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("script.sql");
         fs::write(&path, "select 'ação';").unwrap();
-        let mut app = App::new(&Default::default(), Ok(Default::default()));
+        let mut app = App::new(
+            &Default::default(),
+            Ok(settings::Settings {
+                profiles: vec![
+                    Profile {
+                        database: "primeiro".into(),
+                        ..Default::default()
+                    },
+                    Profile {
+                        database: "segundo".into(),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        );
+        app.selected = Some(0);
         app.read_script(path.clone());
-        app.new_tab(None, "typing here".into(), None);
+        app.new_tab(None, "typing here".into(), Some(1));
         wait(&mut app);
         assert_eq!(app.tab().unwrap().editor.text, "typing here");
         let loaded = app.tabs.last().unwrap();
         assert_eq!(loaded.path, Some(path));
+        assert_eq!(loaded.connection, Some(0));
         assert_eq!(loaded.editor.text, "select 'ação';");
         assert!(!loaded.dirty());
     }

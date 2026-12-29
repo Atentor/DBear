@@ -119,9 +119,13 @@ impl Debugger {
         bar(ui, 37., 7., p.surface, |ui| {
             let compact = ui.available_width() < 645.;
             let (icon, label) = match self.state {
+                State::Finished | State::Failed if self.test.is_some() => {
+                    (Icon::RefreshCw, "Preparar novo teste")
+                }
                 State::Finished | State::Failed => (Icon::RefreshCw, "Recarregar"),
                 State::Running | State::Paused | State::Busy => (Icon::Play, "Continuar"),
                 _ if self.attach => (Icon::Link2, "Aguardar"),
+                _ if self.test.is_some() => (Icon::BugPlay, "Testar"),
                 _ => (Icon::BugPlay, "Depurar"),
             };
             let enabled = ready
@@ -265,7 +269,15 @@ impl Debugger {
             let width = ui.available_width();
             let narrow = width < 790.;
             for (page, icon, name) in [
-                (Page::Setup, Icon::SlidersHorizontal, "Parâmetros"),
+                (
+                    Page::Setup,
+                    Icon::SlidersHorizontal,
+                    if self.test.is_some() {
+                        "Caso de teste"
+                    } else {
+                        "Parâmetros"
+                    },
+                ),
                 (Page::Variables, Icon::Braces, "Variáveis"),
                 (Page::Watches, Icon::Eye, "Monitorar"),
                 (Page::Stack, Icon::ListTree, "Pilha"),

@@ -60,7 +60,7 @@ pub struct DataGrid {
     editor: Option<Editor>,
     intent: Option<Intent>,
     request: Option<GridRequest>,
-    review: Option<bool>,
+    review_save: bool,
     search: String,
     exact: Option<(usize, Option<String>)>,
     reveal: bool,

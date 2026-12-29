@@ -145,7 +145,7 @@ fn autocommit_switch_follows_the_active_tab_and_locks_while_busy_or_in_transacti
         click_label(&mut app, "Autocommit");
         assert!(!app.connections[1].profile.autocommit);
         if state == Transaction::Aborted {
-            click_label(&mut app, "Commit");
+            click_label(&mut app, &char::from(theme::Icon::Check).to_string());
             assert!(app.dialog.is_none());
         }
     }
@@ -210,7 +210,7 @@ fn postgres_status_controls_resolve_manual_work_across_tabs_without_exiting() {
     run(&mut app, "SELECT * FROM tx_test", false);
     assert_eq!(state(&app), Transaction::Open);
     assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 1);
-    click_label(&mut app, "Commit");
+    click_label(&mut app, &char::from(theme::Icon::Check).to_string());
     click_label(&mut app, "Confirmar (COMMIT)");
     wait(&mut app);
     assert!(app.dialog.is_none() && !app.exit);
@@ -222,7 +222,7 @@ fn postgres_status_controls_resolve_manual_work_across_tabs_without_exiting() {
     app.execute(false);
     wait(&mut app);
     assert_eq!(state(&app), Transaction::Aborted);
-    click_label(&mut app, "Rollback");
+    click_label(&mut app, &char::from(theme::Icon::Undo2).to_string());
     click_label(&mut app, "Reverter");
     wait(&mut app);
     assert!(app.dialog.is_none() && !app.exit);
@@ -715,8 +715,8 @@ fn concurrent_providers_keep_editor_tabs_catalogs_and_tools_isolated() {
     }
     app.activate(saved);
     app.use_profile(0, ChooseAction::Tab);
-    assert!(matches!(app.tab().unwrap().output, Output::Idle));
-    app.tab_mut().unwrap().editor = SqlEditor::new("SELECT 'other'::text");
+    assert_eq!(app.tab().unwrap().connection, Some(1));
+    app.new_tab(None, "SELECT 'other'::text".into(), Some(0));
     app.execute(true);
     wait(&mut app);
     assert_eq!(

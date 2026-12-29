@@ -202,12 +202,16 @@ impl App {
                             {
                                 close = Some(tab.id);
                             }
-                            let db = self
-                                .connection(tab.connection)
-                                .map_or("Sem conexão", |c| c.profile.name.as_str());
                             let path = tab.object.as_ref().map_or(&tab.name, |o| &o.spec.path);
                             resp.on_hover_ui(|ui| {
-                                ui.label(format!("{db}  ·  {path}"));
+                                if let Some(c) = self.connection(tab.connection) {
+                                    ui.label(format!(
+                                        "{}  ·  {}  ·  {path}",
+                                        c.profile.name, c.profile.database
+                                    ));
+                                } else {
+                                    ui.label(format!("Sem conexão  ·  {path}"));
+                                }
                             });
                         }
                         if overflow {
@@ -330,201 +334,6 @@ impl App {
             return;
         }
         let p = palette(ui);
-        let tab = self.tab().unwrap();
-        let running = tab.running();
-        let saving = tab.saving == Some(Saving::Sent);
-        let pending = tab.grid.dirty();
-        let conn = tab.connection;
-        let profile = self.connection(conn);
-        let destination = profile.map_or_else(String::new, |c| {
-            format!(
-                "{}  /  {}  /  {}",
-                c.profile.name, c.profile.database, c.profile.user
-            )
-        });
-        let busy = self
-            .tabs
-            .iter()
-            .any(|t| t.connection == conn && t.occupies_editor());
-        let can_run =
-            profile.is_some_and(|c| c.live.is_some() || c.profile.credential_id.is_some());
-        let mut target = conn;
-        let mut run = None;
-        let mut login = false;
-        let mut connect = false;
-        let mut reopen = None;
-        bar(ui, 36., 7., p.surface, |ui| {
-            let compact = ui.available_width() < 510.;
-            ui.add_enabled_ui(!running && !pending, |ui| {
-                let name = self
-                    .connection(conn)
-                    .map_or("Escolher conexão", |c| c.profile.name.as_str());
-                egui::ComboBox::from_id_salt("target")
-                    .width(if compact { 136. } else { 172. })
-                    .truncate()
-                    .selected_text(short(name, if compact { 15 } else { 22 }))
-                    .show_ui(ui, |ui| {
-                        for c in &self.connections {
-                            let title = format!(
-                                "{}  ·  {}  ·  {}",
-                                c.profile.name,
-                                profile_driver(&c.profile),
-                                if c.live.is_some() {
-                                    "Conectado"
-                                } else if c.connecting.is_some() {
-                                    "Conectando…"
-                                } else {
-                                    "Desconectado"
-                                }
-                            );
-                            if ui
-                                .selectable_value(&mut target, Some(c.id), title)
-                                .on_hover_text(format!(
-                                    "{} / {} {}",
-                                    c.profile.host,
-                                    target_kind(&c.profile),
-                                    c.profile.database
-                                ))
-                                .clicked()
-                            {
-                                connect = true;
-                            }
-                        }
-                        if ui.button("Nova conexão…").clicked() {
-                            login = true;
-                            ui.close();
-                        }
-                    });
-            });
-            ui::spacer(ui);
-            if saving {
-                ui::busy(ui);
-            } else if running {
-                if action(ui, Icon::Square, "Cancelar", Kind::Danger)
-                    .on_hover_text("Ctrl+.")
-                    .clicked()
-                {
-                    self.cancel();
-                }
-            } else if can_run {
-                ui.add_enabled_ui(!busy, |ui| {
-                    if action(ui, Icon::Play, "Executar", Kind::Primary)
-                        .on_hover_ui(|ui| {
-                            ui.set_max_width(430.);
-                            ui.label("Executar comando ou seleção  ·  Ctrl+Enter");
-                            if let Some(tab) = self.tab() {
-                                let sql = tab.editor.current_sql();
-                                if !sql.is_empty() {
-                                    ui.separator();
-                                    ui.monospace(short(&sql, 420));
-                                }
-                            }
-                        })
-                        .clicked()
-                    {
-                        run = Some(false);
-                    }
-                    if action(
-                        ui,
-                        Icon::ListVideo,
-                        if compact { "" } else { "Executar script" },
-                        Kind::Plain,
-                    )
-                    .on_hover_text("Executar todo o script  ·  Ctrl+Shift+Enter")
-                    .clicked()
-                    {
-                        run = Some(true);
-                    }
-                });
-            } else if action(
-                ui,
-                Icon::Plug,
-                if conn.is_some() {
-                    "Reconectar"
-                } else {
-                    "Conectar"
-                },
-                Kind::Primary,
-            )
-            .clicked()
-            {
-                connect = true;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button(theme::icon(Icon::History, 16., p.muted), |ui| {
-                    ui.set_width(350.);
-                    ui.spacing_mut().item_spacing.y = 4.;
-                    ui.label(RichText::new("Histórico desta conexão").font(bold(14.)));
-                    let mut count = 0;
-                    ScrollArea::vertical().max_height(320.).show(ui, |ui| {
-                        for entry in self.history.iter().filter(|item| item.connection == conn) {
-                            let sql = &entry.sql;
-                            ui.label(RichText::new(entry.caption()).color(p.muted).size(11.));
-                            count += 1;
-                            let line = short(
-                                &sql.split_whitespace()
-                                    .take(49)
-                                    .map(|word| short(word, 49))
-                                    .collect::<Vec<_>>()
-                                    .join(" "),
-                                48,
-                            );
-                            if ui
-                                .button(line)
-                                .on_hover_ui(|ui| {
-                                    ui.label(short(sql, 480));
-                                })
-                                .clicked()
-                            {
-                                reopen = Some(sql.clone());
-                                ui.close();
-                            }
-                        }
-                        if count == 0 {
-                            ui.colored_label(
-                                p.muted,
-                                "Nenhuma consulta executada nesta sessão do aplicativo.",
-                            );
-                        }
-                    });
-                })
-                .response
-                .on_hover_text("Histórico desta conexão");
-                if let Some(tab) = self.tab_mut() {
-                    if ui.available_width() >= 60. {
-                        ui.menu_button(theme::icon(Icon::TextCursorInput, 16., p.muted), |ui| {
-                            tab.editor.tools_menu(ui);
-                        })
-                        .response
-                        .on_hover_text("Ferramentas do editor SQL");
-                    }
-                    if tool(
-                        ui,
-                        Icon::Search,
-                        "Localizar e substituir  ·  Ctrl+F / Ctrl+H",
-                    ) {
-                        tab.editor.open_search();
-                    }
-                }
-            });
-        });
-        if login {
-            self.login(None);
-        } else if connect {
-            if let Some(id) = target {
-                self.use_profile(id, ChooseAction::Tab);
-            } else {
-                self.choose(ChooseAction::Tab);
-            }
-        }
-        if let Some(all) = run {
-            self.execute(all);
-        }
-        if let Some(sql) = reopen {
-            self.new_tab(None, sql, conn);
-        }
-        // The toolbar can change the active tab or its target in this frame.
-        // The Explorer may have a different profile selected.
         let tab = self
             .tabs
             .iter_mut()
@@ -534,6 +343,12 @@ impl App {
             .connections
             .iter()
             .find(|c| Some(c.id) == tab.connection);
+        let destination = profile.map_or_else(String::new, |c| {
+            format!(
+                "{}  /  {}  /  {}",
+                c.profile.name, c.profile.database, c.profile.user
+            )
+        });
         let (engine, legacy) = profile
             .map(|c| (c.profile.engine, c.profile.oracle_legacy))
             .unwrap_or_default();
@@ -575,8 +390,6 @@ impl App {
         if !collapsed {
             self.layout.results_height = Some(results.response.rect.height());
         }
-        let area = ui.available_rect_before_wrap();
-        ui::rule(ui, area.left_top(), area.right_top());
         if let Some(link) = tab.editor.show_with_catalog(ui, catalog)
             && let (Some(profile), Some(catalog)) = (profile, catalog)
         {

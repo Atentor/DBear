@@ -80,6 +80,7 @@ pub enum Kind {
     Outline,
     Primary,
     Danger,
+    DangerFilled,
     Selected,
 }
 pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
@@ -112,6 +113,11 @@ pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
             } else {
                 Color32::TRANSPARENT
             },
+            p.danger,
+        ),
+        Kind::DangerFilled => (
+            p.subtle
+                .lerp_to_gamma(p.danger, if hovered { 0.24 } else { 0.14 }),
             p.danger,
         ),
         Kind::Selected => (p.tint, p.accent),

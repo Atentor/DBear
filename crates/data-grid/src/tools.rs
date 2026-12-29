@@ -60,7 +60,7 @@ impl DataGrid {
                     })
                     .inner
                 {
-                    self.review = Some(false);
+                    self.intent = Some(Intent::Revert);
                 }
                 spacer(ui);
                 if ui

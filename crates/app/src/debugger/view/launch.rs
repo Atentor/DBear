@@ -25,6 +25,7 @@ impl Debugger {
         };
         let p = palette(ui);
         let ready = self.state == State::Ready;
+        let returns_values = self.routine_returns_values(routine);
         ScrollArea::vertical()
             .id_salt("debug-arguments")
             .auto_shrink([false; 2])
@@ -135,6 +136,28 @@ impl Debugger {
                             });
                         }
                     }
+                    if returns_values && let Some(test) = &mut self.test {
+                        ui.separator();
+                        ui.add_enabled_ui(ready, |ui| {
+                            ui.checkbox(
+                                &mut test.check_result,
+                                "Conferir a primeira célula do resultado",
+                            );
+                            if test.check_result {
+                                ui.checkbox(&mut test.expected_null, "Esperar NULL");
+                                if !test.expected_null {
+                                    ui.label("Valor esperado (comparação de texto)");
+                                    ui.add(
+                                        TextEdit::multiline(&mut *test.expected)
+                                            .id_salt("debug-test-expected")
+                                            .font(theme::script_font())
+                                            .desired_rows(1)
+                                            .desired_width(420.),
+                                    );
+                                }
+                            }
+                        });
+                    }
                 });
             });
     }
@@ -144,6 +167,7 @@ impl Debugger {
             (true, true) => "Aguardar chamada em produção?",
             (true, false) => "Aguardar chamada externa?",
             (false, true) => "Depurar em produção?",
+            (false, false) if self.test.is_some() => "Executar teste?",
             (false, false) => "Executar rotina?",
         };
         let response = ui::dialog(ui.ctx(), ui.scope_id().with("debug-confirm"), 478., |ui| {
@@ -171,6 +195,8 @@ impl Debugger {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let (icon, label) = if self.attach {
                     (Icon::Link2, "Aguardar")
+                } else if self.test.is_some() {
+                    (Icon::BugPlay, "Testar")
                 } else {
                     (Icon::BugPlay, "Depurar")
                 };

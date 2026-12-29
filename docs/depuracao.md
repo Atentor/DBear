@@ -23,6 +23,14 @@ O DBear pede confirmação para produção, chamadas externas, execução sem ro
 
 Em perfis salvos, o DBear guarda na área de trabalho as linhas marcadas na rotina de entrada e uma identificação da versão do fonte. Uma alteração no código invalida as marcações anteriores. Pontos adicionados em chamadas internas valem para a execução atual. O DBear não restaura abas de depuração, parâmetros, blocos de teste, identificadores de sessão, variáveis nem resultados. Evite dados sensíveis em scripts, mensagens ou logs do servidor.
 
+## Testar com depuração
+
+Em **Consulta → Testar com depuração…**, informe a rotina como em `test public.dbear_desconto`. Se houver mais de uma correspondência, selecione a assinatura. O DBear abre a aba **Teste** para a rotina escolhida.
+
+Em **Caso de teste**, preencha os parâmetros ou o bloco PL/SQL solicitado. Marque os pontos de parada no código e use **F5** para executar. A aba traz os mesmos controles de passo, pilha de chamadas, variáveis, monitoramento e mensagens do depurador.
+
+Nas chamadas diretas que retornam valores, marque **Conferir a primeira célula do resultado** para comparar o texto retornado com o valor esperado. Use **Esperar NULL** para conferir um nulo. Por exemplo, a chamada `dbear_desconto` com `840` e `Premium` pode verificar `714.00`. **Resultado** exibe a comparação e os valores retornados. **Preparar novo teste** recarrega a definição e mantém os valores informados enquanto ela for a mesma. Use **F5** novamente para executar.
+
 ## PostgreSQL e PL/pgSQL
 
 O administrador precisa instalar [pldebugger](https://github.com/EnterpriseDB/pldebugger) correspondente à versão do servidor. Use **pldebugger 1.11 ou posterior** com a API **pldbgapi 1.2** da série 1.x. A versão 1.11 corrige uma falha de autorização descrita no [aviso da EDB](https://www.enterprisedb.com/docs/security/advisories/cve2026145349/).

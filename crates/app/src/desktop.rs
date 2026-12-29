@@ -7,92 +7,13 @@ use egui::{
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
+#[path = "main_actions.rs"]
+mod main_actions;
 #[path = "title_bar.rs"]
 mod title_bar;
 
-const HEADER_HEIGHT: f32 = 42.;
+const WORKSPACE_BAR_HEIGHT: f32 = 32.;
 const STATUS_HEIGHT: f32 = 32.;
-
-fn transaction_buttons(ui: &mut Ui, state: Transaction, ready: bool) -> Option<TxRequest> {
-    let p = palette(ui);
-    let mut clicked = None;
-    ui.add_space(4.);
-    let mut button = |request, label: &str, icon, color: egui::Color32, hint: &str| {
-        let enabled = ready && state.allows(request);
-        let font = bold(13.);
-        let width = ui
-            .painter()
-            .layout_no_wrap(label.into(), font.clone(), p.text)
-            .size()
-            .x;
-        let response = ui.add_enabled(
-            enabled,
-            egui::Button::new("")
-                .frame(false)
-                .min_size(vec2(width + 40., 24.)),
-        );
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-        let rect = response.rect;
-        let active = response.hovered() || response.has_focus();
-        let (fill, ink) = if !enabled {
-            (color.gamma_multiply(0.09), p.muted)
-        } else if response.is_pointer_button_down_on() {
-            (color.gamma_multiply(0.76), egui::Color32::WHITE)
-        } else if active {
-            (
-                color.lerp_to_gamma(egui::Color32::BLACK, 0.16),
-                egui::Color32::WHITE,
-            )
-        } else {
-            (color, egui::Color32::WHITE)
-        };
-        ui.painter().rect_filled(rect, 5., fill);
-        if response.has_focus() {
-            ui.painter()
-                .rect_stroke(rect.expand(1.), 6., (1., p.text), egui::StrokeKind::Outside);
-        }
-        glyph(ui, rect.left_center() + vec2(16., 0.), icon, 15., ink);
-        ui.painter().text(
-            rect.left_center() + vec2(29., 0.),
-            egui::Align2::LEFT_CENTER,
-            label,
-            font,
-            ink,
-        );
-        if response
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(hint)
-            .clicked()
-        {
-            clicked = Some(request);
-        }
-    };
-    if state == Transaction::Unknown {
-        button(
-            TxRequest::Inspect,
-            "Verificar",
-            Icon::RefreshCw,
-            p.primary,
-            "Consultar novamente o estado da transação.",
-        );
-    } else {
-        button(
-            TxRequest::Commit,
-            "Commit",
-            Icon::Check,
-            p.primary,
-            "Confirmar as alterações de todas as abas desta conexão.",
-        );
-        button(
-            TxRequest::Rollback,
-            "Rollback",
-            Icon::Undo2,
-            egui::Color32::from_rgb(185, 48, 66),
-            "Reverter toda a transação desta conexão.",
-        );
-    }
-    clicked
-}
 
 /// Treat a discrete wheel notch as a complete movement in this frame.
 /// egui otherwise interpolates line deltas across many repaints. Marking
@@ -460,13 +381,18 @@ impl App {
                 .rect
                 .width();
         }
+        Panel::top("main-actions")
+            .exact_size(WORKSPACE_BAR_HEIGHT)
+            .frame(Frame::NONE.fill(p.subtle))
+            .show_separator_line(true)
+            .show(ui, |ui| self.main_actions(ui));
         Panel::top("header")
             .frame(Frame::NONE.fill(p.bg))
-            .exact_size(HEADER_HEIGHT)
+            .exact_size(WORKSPACE_BAR_HEIGHT)
             .show_separator_line(true)
             .show(ui, |ui| {
-                bar(ui, HEADER_HEIGHT, 0., p.bg, |ui| {
-                    ui.spacing_mut().interact_size.y = HEADER_HEIGHT;
+                bar(ui, WORKSPACE_BAR_HEIGHT, 0., p.bg, |ui| {
+                    ui.spacing_mut().interact_size.y = WORKSPACE_BAR_HEIGHT;
                     let widgets = &mut ui.visuals_mut().widgets;
                     for widget in [
                         &mut widgets.inactive,
@@ -537,7 +463,7 @@ impl App {
     fn status(&mut self, ui: &mut Ui) {
         let p = palette(ui);
         let mut change = None;
-        let mut transaction = None;
+        let mut inspect = None;
         bar(ui, STATUS_HEIGHT, 10., p.subtle, |ui| {
             let label = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).color(p.muted).size(12.));
             let conn = self.connection(self.tab().map_or(self.selected, |t| t.connection));
@@ -566,7 +492,7 @@ impl App {
                 });
                 let checkbox = egui::Checkbox::new(&mut enabled, label);
                 if ui.add_enabled(self.can_change_autocommit(c), checkbox)
-                    .on_hover_text(format!("{} · Desmarque para controlar a transação de todas as abas com Commit e Rollback.", c.profile.name))
+                    .on_hover_text(format!("{} · Desmarque para controlar a transação de todas as abas com Commit e Rollback na barra superior.", c.profile.name))
                     .on_disabled_hover_text("Aguarde o término da operação e finalize a transação antes de mudar o autocommit.")
                     .changed()
                 {
@@ -591,10 +517,18 @@ impl App {
                 ui.label(RichText::new(state.label()).size(12.).color(color)).on_hover_text(
                     format!("Sessão {} de {} · As abas SQL deste perfil compartilham a mesma transação.", state.number, c.profile.name)
                 );
-                if state.transaction != Transaction::Idle || !c.profile.autocommit {
-                    transaction =
-                        transaction_buttons(ui, state.transaction, self.transaction_ready(c))
-                            .map(|request| (c.id, request));
+                if state.transaction == Transaction::Unknown {
+                    ui.add_space(4.);
+                    if ui
+                        .add_enabled_ui(self.transaction_ready(c), |ui| {
+                            action(ui, Icon::RefreshCw, "Verificar", Kind::Primary)
+                                .on_hover_text("Consultar novamente o estado da transação.")
+                                .clicked()
+                        })
+                        .inner
+                    {
+                        inspect = Some(c.id);
+                    }
                 }
                 ui::spacer(ui);
                 let compact = ui.available_width() < 680.;
@@ -731,19 +665,40 @@ impl App {
         if let Some((id, enabled)) = change {
             self.set_autocommit(id, enabled);
         }
-        if let Some((id, request)) = transaction {
-            if request == TxRequest::Inspect {
-                if let Some(live) = self
-                    .connections
-                    .iter_mut()
-                    .find(|c| c.id == id)
-                    .and_then(|c| c.live.as_mut())
-                {
-                    self.notice = live.transaction_request(request).err();
-                }
-            } else {
-                self.dialog = Some(Dialog::ConfirmTransaction(id, request));
+        if let Some(id) = inspect {
+            self.request_transaction(id, TxRequest::Inspect);
+        }
+    }
+
+    fn request_transaction(&mut self, id: Id, request: TxRequest) {
+        if request == TxRequest::Inspect {
+            if let Some(live) = self
+                .connections
+                .iter_mut()
+                .find(|c| c.id == id)
+                .and_then(|c| c.live.as_mut())
+            {
+                self.notice = live.transaction_request(request).err();
             }
+        } else {
+            self.dialog = Some(Dialog::ConfirmTransaction(id, request));
+        }
+    }
+
+    fn request_disconnect(&mut self, id: Id) {
+        if self
+            .connection(Some(id))
+            .and_then(|c| c.live.as_ref())
+            .is_some_and(Live::busy)
+            || self
+                .tabs
+                .iter()
+                .any(|t| t.connection == Some(id) && t.controlling_session())
+        {
+            self.notice =
+                Some("Aguarde a operação ou cancele a consulta antes de desconectar.".into());
+        } else {
+            self.dialog = Some(Dialog::Disconnect(id));
         }
     }
 
@@ -840,13 +795,14 @@ impl App {
                     let selected = self.selected == Some(id);
                     let live = conn.live.is_some();
                     let connecting = conn.connecting.is_some();
+                    let loading = conn.live.as_ref().is_some_and(|live| live.loading);
                     let (r, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 28.), Sense::click());
+                        ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
                     if selected || resp.hovered() {
                         ui.painter()
                             .rect_filled(r, 6, if selected { p.tint } else { p.hover });
                     }
-                    let pt = r.left_center();
+                    let pt = r.left_top() + vec2(0., 12.);
                     glyph(
                         ui,
                         pt + vec2(9., 0.),
@@ -865,7 +821,6 @@ impl App {
                         15.,
                         if live { p.accent } else { p.muted },
                     );
-                    let paint = ui.painter_at(r.shrink2(vec2(19., 0.)));
                     let tx = conn.live.as_ref().map(|l| l.activity.transaction);
                     let prefix = if conn.profile.production {
                         "PRODUÇÃO · "
@@ -878,23 +833,23 @@ impl App {
                         Some(Transaction::Unknown) => "TX incerta · ",
                         _ => "",
                     };
-                    let name_rect = paint.text(
-                        pt + vec2(39., -0.5),
-                        egui::Align2::LEFT_CENTER,
-                        format!("{prefix}{state}{}", conn.profile.name),
-                        bold(13.),
-                        if conn.profile.production {
-                            p.danger
-                        } else if selected {
-                            p.accent
-                        } else {
-                            p.text
-                        },
-                    );
-                    if r.right() - name_rect.right() > 90. {
-                        paint.text(
-                            name_rect.right_center() + vec2(8., 0.),
-                            egui::Align2::LEFT_CENTER,
+                    let name_color = if conn.profile.production {
+                        p.danger
+                    } else if selected {
+                        p.accent
+                    } else {
+                        p.text
+                    };
+                    let paint = ui.painter_at(r);
+                    for (label, font, color, y, right_inset) in [
+                        (
+                            format!("{prefix}{state}{}", conn.profile.name),
+                            bold(13.),
+                            name_color,
+                            0.,
+                            20.,
+                        ),
+                        (
                             format!(
                                 "{} · {}:{}",
                                 profile_driver(&conn.profile),
@@ -903,19 +858,23 @@ impl App {
                             ),
                             egui::FontId::proportional(12.),
                             p.muted,
+                            18.,
+                            6.,
+                        ),
+                    ] {
+                        let mut text = egui::text::LayoutJob::simple_singleline(label, font, color);
+                        text.wrap = egui::text::TextWrapping::truncate_at_width(
+                            (r.width() - 39. - right_inset).max(1.),
                         );
+                        let line = paint.layout_job(text);
+                        paint.galley(pt + vec2(39., y - line.size().y * 0.5), line, color);
                     }
-                    if connecting {
-                        glyph(
-                            ui,
-                            r.right_center() - vec2(10., 0.),
-                            Icon::Clock,
-                            13.,
-                            p.accent,
-                        );
+                    let status = egui::pos2(r.right() - 10., pt.y);
+                    if connecting || loading {
+                        glyph(ui, status, Icon::Clock, 13., p.accent);
                     } else {
                         ui.painter().circle_filled(
-                            r.right_center() - vec2(10., 0.),
+                            status,
                             3.5,
                             if live {
                                 p.accent
@@ -958,6 +917,14 @@ impl App {
                         if connecting {
                             return;
                         }
+                        if loading
+                            && conn.profile.engine == database::Engine::Oracle
+                            && let Some(live) = &mut conn.live
+                            && ui.button("Cancelar leitura do catálogo").clicked()
+                        {
+                            live.cancel_catalog();
+                            ui.close();
+                        }
                         if ui.button("Copiar informações da conexão").clicked() {
                             nav = Some(Nav::Object(id, explorer::Action::CopyProfile));
                             ui.close();
@@ -981,40 +948,23 @@ impl App {
                         }
                     });
                     resp.on_hover_text(format!(
-                        "{} · {}\n{}@{}:{} / {} {}",
+                        "{} · {}\n{}@{}:{} / {} {}{}",
                         conn.profile.name,
                         profile_driver(&conn.profile),
                         conn.profile.user,
                         conn.profile.host,
                         conn.profile.port,
                         target_kind(&conn.profile),
-                        conn.profile.database
+                        conn.profile.database,
+                        if loading {
+                            "\nCarregando catálogo…"
+                        } else {
+                            ""
+                        },
                     ));
                     if conn.open
                         && let Some(live) = &mut conn.live
                     {
-                        bar(ui, 28., 3., p.subtle, |ui| {
-                            if action(ui, Icon::SquarePlus, "Consulta", Kind::Plain)
-                                .on_hover_text("Nova consulta")
-                                .clicked()
-                            {
-                                nav = Some(Nav::New(id));
-                            }
-                            if tool(ui, Icon::RefreshCw, "Atualizar catálogo") {
-                                nav = Some(Nav::Refresh(id));
-                            }
-                            if tool(ui, Icon::Unplug, "Desconectar") {
-                                nav = Some(Nav::Disconnect(id));
-                            }
-                            if live.loading {
-                                ui::busy(ui);
-                                if conn.profile.engine == database::Engine::Oracle
-                                    && tool(ui, Icon::Square, "Cancelar leitura do catálogo")
-                                {
-                                    live.cancel_catalog();
-                                }
-                            }
-                        });
                         if conn.profile.engine == database::Engine::Oracle {
                             if let Some(progress) = live.catalog_progress() {
                                 ui.ctx()
@@ -1068,23 +1018,7 @@ impl App {
                 Nav::New(id) => self.new_tab(None, String::new(), Some(id)),
                 Nav::Refresh(id) => self.use_profile(id, ChooseAction::Refresh),
                 Nav::Object(id, action) => self.object_action(ui.ctx(), id, action),
-                Nav::Disconnect(id) => {
-                    if self
-                        .connection(Some(id))
-                        .and_then(|c| c.live.as_ref())
-                        .is_some_and(Live::busy)
-                        || self
-                            .tabs
-                            .iter()
-                            .any(|t| t.connection == Some(id) && t.controlling_session())
-                    {
-                        self.notice = Some(
-                            "Aguarde a operação ou cancele a consulta antes de desconectar.".into(),
-                        );
-                    } else {
-                        self.dialog = Some(Dialog::Disconnect(id));
-                    }
-                }
+                Nav::Disconnect(id) => self.request_disconnect(id),
                 Nav::Forget(id) => {
                     if self.tabs.iter().any(|t| {
                         t.connection == Some(id)
@@ -1160,6 +1094,10 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::IdeCommand(_) => {
+                self.show_ide_command(ctx);
+                return;
+            }
             Dialog::Export(_) => {
                 self.export_dialog(ctx);
                 return;
@@ -1548,6 +1486,54 @@ mod tests {
     use egui::{Event, PointerButton, RawInput, Rect, Shape};
 
     #[test]
+    fn consulta_menu_opens_the_command_and_debug_test_dialogs() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.window_ui(ui),
+            )
+        };
+        let click = |app: &mut App, label| {
+            let output = frame(app, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        shape.clip_rect.contains_rect(rect).then_some(rect.center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Rótulo não encontrado: {label}"));
+            output.drop_without_applying_deltas();
+            let mut events = vec![Event::PointerMoved(pos)];
+            for pressed in [true, false] {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            frame(app, events).drop_without_applying_deltas();
+        };
+        for item in ["Comando da IDE…", "Testar com depuração…"] {
+            click(&mut app, "Consulta");
+            click(&mut app, item);
+            assert!(matches!(app.dialog, Some(Dialog::IdeCommand(_))));
+            app.dialog = None;
+            frame(&mut app, vec![]).drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
     fn exit_protects_pending_work_and_retries_failed_draft_saves() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("workspace.dat");
@@ -1679,6 +1665,8 @@ mod tests {
                 })
             };
             assert!(visible("PRODUÇÃO", true));
+            assert!(!visible("Commit", true));
+            assert!(!visible("Rollback", true));
             assert!(visible("Reverter", false));
             assert!(visible("Voltar", false));
             assert_eq!(
@@ -1687,6 +1675,277 @@ mod tests {
             );
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn explorer_shows_expanded_connection_on_two_lines_without_action_row() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![database::Profile {
+                    name: "Relatórios".into(),
+                    host: "api.relatorios.example.org".into(),
+                    port: 7777,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        app.sidebar = true;
+        app.layout.explorer_width = 300.;
+        app.connections[0].connecting =
+            Some(crate::provider::Session::with_catalog(Default::default()));
+        app.poll();
+        app.connections[0].open = true;
+        let mut output = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1100., 600.))),
+                ..Default::default()
+            },
+            |ui| app.shell(ui),
+        );
+        output.textures_delta.clear();
+        let line = |label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    (text.galley.text() == label && shape.clip_rect.contains_rect(rect))
+                        .then_some(rect)
+                })
+                .unwrap_or_else(|| panic!("Linha da conexão fora do Explorador: {label}"))
+        };
+        let name = line("Relatórios");
+        let endpoint = line("PostgreSQL · api.relatorios.example.org:7777");
+        assert_eq!(name.left(), endpoint.left());
+        assert!(name.bottom() <= endpoint.top());
+        assert!(!output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Consulta")
+        }));
+    }
+
+    #[test]
+    fn actions_and_tabs_share_the_space_beside_the_explorer() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        let screen = Rect::from_min_size(Default::default(), vec2(1100., 600.));
+        for sidebar in [true, false] {
+            app.sidebar = sidebar;
+            let mut frame = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            );
+            frame.textures_delta.clear();
+            let rects: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    Shape::Rect(r) => Some(r.rect),
+                    _ => None,
+                })
+                .collect();
+            let left = if sidebar {
+                app.layout.explorer_width
+            } else {
+                0.
+            };
+            for (top, bottom) in [
+                (0., WORKSPACE_BAR_HEIGHT),
+                (WORKSPACE_BAR_HEIGHT, 2. * WORKSPACE_BAR_HEIGHT),
+            ] {
+                assert!(rects.iter().any(|rect| {
+                    rect.min == egui::pos2(left, top)
+                        && rect.right() == screen.right()
+                        && (rect.bottom() - bottom).abs() <= 1.
+                }));
+            }
+            if sidebar {
+                assert!(rects.iter().any(|rect| {
+                    rect.min == screen.min
+                        && (rect.right() - left).abs() <= 1.
+                        && rect.bottom() > 2. * WORKSPACE_BAR_HEIGHT
+                }));
+            }
+            frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn transaction_toolbar_highlights_the_actions_available_for_each_state() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![database::Profile {
+                    autocommit: false,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        app.sidebar = false;
+        app.connections[0].connecting =
+            Some(crate::provider::Session::with_catalog(Default::default()));
+        app.poll();
+        app.new_tab(None, String::new(), Some(0));
+
+        for (state, commit, rollback) in [
+            (Transaction::Idle, false, false),
+            (Transaction::Open, true, true),
+            (Transaction::Aborted, false, true),
+        ] {
+            app.connections[0]
+                .live
+                .as_mut()
+                .unwrap()
+                .activity
+                .transaction = state;
+            let mut frame = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1100., 600.))),
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            );
+            frame.textures_delta.clear();
+            let toolbar_label = |label: &str| {
+                frame.shapes.iter().find_map(|s| {
+                    let Shape::Text(text) = &s.shape else {
+                        return None;
+                    };
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    (rect.bottom() <= WORKSPACE_BAR_HEIGHT && text.galley.text() == label)
+                        .then_some(rect)
+                })
+            };
+            let highlighted = |icon: Icon| {
+                let text = toolbar_label(&char::from(icon).to_string()).unwrap();
+                frame.shapes.iter().any(|s| {
+                    matches!(&s.shape, Shape::Rect(r) if r.rect.height() == ui::ACTION_HEIGHT
+                        && r.rect.contains_rect(text) && r.fill != egui::Color32::TRANSPARENT)
+                })
+            };
+            assert_eq!(highlighted(Icon::Check), commit);
+            assert_eq!(highlighted(Icon::Undo2), rollback);
+            for label in [
+                "Commit",
+                "Rollback",
+                "Transação aberta",
+                "Transação abortada",
+            ] {
+                assert!(toolbar_label(label).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn main_actions_fit_the_small_window_and_use_existing_confirmations() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![database::Profile {
+                    production: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        app.sidebar = true;
+        app.layout.explorer_width = 336.;
+        app.selected = Some(0);
+        app.connections[0].connecting =
+            Some(crate::provider::Session::with_catalog(Default::default()));
+        app.poll();
+        app.connections[0]
+            .live
+            .as_mut()
+            .unwrap()
+            .activity
+            .transaction = Transaction::Open;
+
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            )
+        };
+        let click = |app: &mut App, icon| {
+            let mut output = frame(app, vec![]);
+            output.textures_delta.clear();
+            let glyph = char::from(icon).to_string();
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    if let Shape::Text(text) = &s.shape
+                        && text.galley.text() == glyph
+                    {
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        if rect.bottom() <= WORKSPACE_BAR_HEIGHT
+                            && rect.left() > app.layout.explorer_width
+                            && s.clip_rect.contains_rect(rect)
+                        {
+                            return Some(rect.center());
+                        }
+                    }
+                    None
+                })
+                .unwrap_or_else(|| panic!("Toolbar icon {icon:?} is clipped"));
+            let mut events = vec![Event::PointerMoved(pos)];
+            for pressed in [true, false] {
+                events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            frame(app, events).drop_without_applying_deltas();
+            pos
+        };
+
+        click(&mut app, Icon::Play);
+        assert!(app.dialog.is_none() && app.active.is_none());
+        app.new_tab(None, "SELECT 1".into(), Some(0));
+        click(&mut app, Icon::History);
+        assert!(egui::Popup::is_any_open(&ctx));
+        egui::Popup::close_all(&ctx);
+        let run = click(&mut app, Icon::Play);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::ConfirmWrite { connection: 0, .. })
+        ));
+        app.dialog = None;
+        app.tab_mut().unwrap().output = Output::Waiting {
+            sql: "SELECT 1".into(),
+            script: true,
+        };
+        assert_eq!(click(&mut app, Icon::Square), run);
+        assert!(matches!(app.tab().unwrap().output, Output::Idle));
+        assert_eq!(click(&mut app, Icon::Play), run);
+        assert!(matches!(app.dialog, Some(Dialog::ConfirmWrite { .. })));
+        app.dialog = None;
+        click(&mut app, Icon::Check);
+        assert!(matches!(
+            app.dialog,
+            Some(Dialog::ConfirmTransaction(0, TxRequest::Commit))
+        ));
+        app.dialog = None;
+        click(&mut app, Icon::PanelLeft);
+        assert!(!app.sidebar);
     }
 
     #[test]
@@ -1713,7 +1972,10 @@ mod tests {
             out.shapes
                 .iter()
                 .find_map(|s| match &s.shape {
-                    Shape::Text(t) if t.pos.y < HEADER_HEIGHT && t.galley.text() == glyph => {
+                    Shape::Text(t)
+                        if (WORKSPACE_BAR_HEIGHT..2. * WORKSPACE_BAR_HEIGHT).contains(&t.pos.y)
+                            && t.galley.text() == glyph =>
+                    {
                         Some(Rect::from_min_size(t.pos, t.galley.size()).center())
                     }
                     _ => None,
@@ -1724,7 +1986,7 @@ mod tests {
         for s in &out.shapes {
             if let Shape::Rect(r) = &s.shape
                 && r.rect.contains(arrow)
-                && r.rect.height() <= HEADER_HEIGHT
+                && r.rect.height() <= WORKSPACE_BAR_HEIGHT
                 && r.rect.width() < 160.
             {
                 assert!(r.stroke.is_empty());
@@ -1799,7 +2061,9 @@ mod tests {
                     .find_map(|s| match &s.shape {
                         Shape::Text(t) if t.galley.text() == label => {
                             let rect = Rect::from_min_size(t.pos, t.galley.size());
-                            (s.clip_rect.contains_rect(rect) && rect.bottom() <= HEADER_HEIGHT)
+                            (s.clip_rect.contains_rect(rect)
+                                && rect.top() >= WORKSPACE_BAR_HEIGHT
+                                && rect.bottom() <= 2. * WORKSPACE_BAR_HEIGHT)
                                 .then_some(rect.center())
                         }
                         _ => None,

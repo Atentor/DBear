@@ -173,8 +173,19 @@ impl Tab {
 
 impl App {
     pub(crate) fn open_debugger(&mut self, id: Id, target: Target) {
+        self.open_routine_debugger(id, target, false);
+    }
+
+    pub(crate) fn open_debug_test(&mut self, id: Id, target: Target) {
+        self.open_routine_debugger(id, target, true);
+    }
+
+    fn open_routine_debugger(&mut self, id: Id, target: Target, test: bool) {
         if let Some(tab) = self.tabs.iter().find(|t| {
-            t.connection == Some(id) && t.debugger.as_ref().is_some_and(|d| d.target == target)
+            t.connection == Some(id)
+                && t.debugger
+                    .as_ref()
+                    .is_some_and(|d| d.target == target && d.test.is_some() == test)
         }) {
             self.activate(Some(tab.id));
             return;
@@ -182,8 +193,10 @@ impl App {
         let Some(conn) = self.connection(Some(id)) else {
             return;
         };
-        let label = format!("Depurar · {}", target.name);
-        let debug = Debugger::new(target, &conn.profile);
+        let action = if test { "Teste" } else { "Depurar" };
+        let label = format!("{action} · {}", target.name);
+        let mut debug = Debugger::new(target, &conn.profile);
+        debug.test = test.then(TestCase::default);
         self.add_tab(label, String::new(), Some(id), None);
         self.tab_mut().unwrap().debugger = Some(Box::new(debug));
         self.ctx.request_repaint();

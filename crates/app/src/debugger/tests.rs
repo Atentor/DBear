@@ -49,6 +49,105 @@ fn debug(app: &mut App) -> &mut Debugger {
 }
 
 #[test]
+fn debug_test_uses_typed_arguments_and_checks_the_result_without_reexecuting() {
+    let mut app = launch(Profile::default());
+    app.open_debug_test(0, target());
+    app.open_debug_test(0, target());
+    assert_eq!(app.tabs.len(), 1);
+    let test_tab = app.active;
+    app.open_debugger(0, target());
+    assert_eq!(app.tabs.len(), 2);
+    assert!(debug(&mut app).test.is_none());
+    app.activate(test_tab);
+
+    let (worker, mut commands) = worker::Worker::fixture();
+    let d = debug(&mut app);
+    d.worker = Some(worker);
+    d.prepare(routine());
+    let test = d.test.as_mut().unwrap();
+    test.check_result = true;
+    test.expected.push_str("2.00");
+    d.arguments[0].value = "20".into();
+    d.toggle_breakpoint(2);
+    assert!(commands.try_recv().is_err());
+    d.primary();
+    let Command::Start(launch) = commands.try_recv().unwrap() else {
+        panic!("O caso de teste precisa usar a chamada normal do depurador");
+    };
+    assert_eq!(launch.arguments, [ArgumentValue::Literal("20".into())]);
+    assert_eq!(
+        launch.breakpoints,
+        BTreeSet::from([Breakpoint { oid: 43, line: 2 }])
+    );
+    assert!(launch.rollback);
+    d.receive(Event::Finished(Output {
+        columns: vec!["resultado".into()],
+        rows: vec![vec![Some("2.00".into())]],
+        ..Default::default()
+    }));
+    assert!(matches!(d.test_result, Some(TestResult::Match)));
+
+    d.worker = None;
+    assert!(matches!(commands.try_recv(), Ok(Command::Stop)));
+    d.primary();
+    assert_eq!(d.state, State::Loading);
+    assert!(d.test_result.is_none());
+    let (worker, mut commands) = worker::Worker::fixture();
+    d.worker = Some(worker);
+    d.prepare(routine());
+    assert_eq!(d.arguments[0].value, "20");
+    assert_eq!(d.test.as_ref().unwrap().expected.as_str(), "2.00");
+    assert_eq!(d.state, State::Ready);
+    assert!(commands.try_recv().is_err());
+}
+
+#[test]
+fn debug_test_distinguishes_null_empty_text_and_missing_rows() {
+    let mut test = TestCase {
+        check_result: true,
+        expected_null: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        test.result(&Output::default()),
+        Some(TestResult::Missing)
+    ));
+    let mut output = Output {
+        rows: vec![vec![None]],
+        ..Default::default()
+    };
+    assert!(matches!(test.result(&output), Some(TestResult::Match)));
+    output.rows[0][0] = Some(String::new());
+    assert!(matches!(test.result(&output), Some(TestResult::Mismatch)));
+    test.expected_null = false;
+    assert!(matches!(test.result(&output), Some(TestResult::Match)));
+}
+
+#[test]
+fn test_and_debug_tabs_keep_independent_inputs_and_preserve_saved_points() {
+    let mut app = launch(Profile::default());
+    let points = app.connections[0].points.clone();
+    app.open_debug_test(0, target());
+    let test_tab = app.active;
+    let d = debug(&mut app);
+    d.points = points.clone();
+    d.prepare(routine());
+    d.arguments[0].value = "20".into();
+
+    app.open_debugger(0, target());
+    let d = debug(&mut app);
+    d.points = points.clone();
+    d.prepare(routine());
+    assert!(d.arguments[0].value.is_empty());
+    d.toggle_breakpoint(2);
+    app.activate(test_tab);
+    debug(&mut app).toggle_breakpoint(3);
+    assert_eq!(points.borrow()[0].lines, BTreeSet::from([2, 3]));
+    debug(&mut app).toggle_breakpoint(3);
+    assert_eq!(points.borrow()[0].lines, BTreeSet::from([2]));
+}
+
+#[test]
 fn external_oracle_needs_a_private_id_and_never_sends_the_direct_block() {
     let mut d = Debugger::new(
         target(),
@@ -394,15 +493,14 @@ $$"
     .parse()
     .unwrap();
     let ctx = app.ctx.clone();
-    app.object_action(
-        &ctx,
+    app.open_debug_test(
         0,
-        explorer::Action::Debug(Target {
+        Target {
             name: name.clone(),
             oid,
             schema: "public".into(),
             kind: ObjectKind::Function,
-        }),
+        },
     );
     let tab = app.active;
     let at = |state| {
@@ -417,6 +515,9 @@ $$"
     wait(&mut app, at(State::Ready));
     let d = debug(&mut app);
     d.arguments[0].value = "12".into();
+    let test = d.test.as_mut().unwrap();
+    test.check_result = true;
+    test.expected.push_str("25");
     d.toggle_breakpoint(6);
     d.primary();
     wait(&mut app, at(State::Paused));
@@ -448,6 +549,10 @@ $$"
     );
     debug(&mut app).primary();
     wait(&mut app, at(State::Finished));
+    assert!(matches!(
+        debug(&mut app).test_result,
+        Some(TestResult::Match)
+    ));
     assert_eq!(
         debug(&mut app).output.as_ref().unwrap().rows[0][0].as_deref(),
         Some("25")
@@ -501,7 +606,7 @@ END;"
     .unwrap()
     .parse()
     .unwrap();
-    app.open_debugger(
+    app.open_debug_test(
         0,
         Target {
             name: name.clone(),
@@ -523,6 +628,9 @@ END;"
     let d = debug(&mut app);
     assert_eq!(d.arguments.len(), 1);
     d.arguments[0].value = "12".into();
+    let test = d.test.as_mut().unwrap();
+    test.check_result = true;
+    test.expected.push_str("38");
     d.toggle_breakpoint(4);
     d.primary();
     assert!(d.confirm);
@@ -545,6 +653,10 @@ END;"
     );
     debug(&mut app).primary();
     wait(&mut app, at(State::Finished));
+    assert!(matches!(
+        debug(&mut app).test_result,
+        Some(TestResult::Match)
+    ));
     assert_eq!(
         debug(&mut app).output.as_ref().unwrap().rows[0][0].as_deref(),
         Some("38")

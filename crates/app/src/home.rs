@@ -1,4 +1,4 @@
-use crate::model::{App, ChooseAction};
+use crate::model::{App, ChooseAction, Tab};
 use crate::provider::QuickQuery;
 use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
 use theme::{Icon, bold};
@@ -133,15 +133,10 @@ impl App {
                         {
                             self.open_file();
                         }
-                        let can_save = |tab: &crate::model::Tab| {
-                            tab.sql_tab()
-                                || tab.grid.dirty()
-                                || tab.design.as_ref().is_some_and(|f| f.shortcut_save())
-                        };
                         let mut target = None;
-                        ui.add_enabled_ui(self.tabs.iter().any(can_save), |ui| {
+                        ui.add_enabled_ui(self.tabs.iter().any(Tab::can_save), |ui| {
                             ui.menu_button("Salvar", |ui| {
-                                for tab in self.tabs.iter().filter(|t| can_save(t)) {
+                                for tab in self.tabs.iter().filter(|t| t.can_save()) {
                                     if ui.button(&tab.name).clicked() {
                                         target = Some(tab.id);
                                         ui.close();

@@ -1,4 +1,4 @@
-use crate::model::{App, Dialog};
+use crate::model::{App, Dialog, Tab};
 use egui::menu::{MenuBar, MenuButton};
 use egui::{
     Align, Button, Color32, CursorIcon, Frame, Layout, Margin, Panel, PointerButton, Rect,
@@ -125,9 +125,7 @@ impl App {
         }
         ui.separator();
         let tab = self.tab();
-        let can_save = tab.is_some_and(|t| {
-            t.sql_tab() || t.grid.dirty() || t.design.as_ref().is_some_and(|f| f.shortcut_save())
-        });
+        let can_save = tab.is_some_and(Tab::can_save);
         let can_save_as = tab.is_some_and(|t| t.sql_tab()) && !self.script_pending();
         if item(ui, "Salvar", "Ctrl+S", can_save) {
             self.save_active();
@@ -180,6 +178,13 @@ impl App {
     }
 
     fn query_menu(&mut self, ui: &mut Ui) {
+        if item(ui, "Comando da IDE…", "", true) {
+            self.open_ide_command(false);
+        }
+        if item(ui, "Testar com depuração…", "", true) {
+            self.open_ide_command(true);
+        }
+        ui.separator();
         let can_run = self.tab().is_some_and(|t| t.sql_tab() && !t.running());
         if item(ui, "Executar comando ou seleção", "Ctrl+Enter", can_run) {
             self.execute(false);

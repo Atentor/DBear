@@ -16,6 +16,7 @@ pub(super) enum Intent {
     Delete,
     Null,
     Reset,
+    Revert,
     Paste(String),
     Match,
     Clear,
@@ -47,7 +48,7 @@ impl DataGrid {
             if let Some(editor) = &mut self.editor {
                 editor.apply = true;
             }
-            self.review = Some(true);
+            self.review_save = true;
         }
     }
 
@@ -147,10 +148,11 @@ impl DataGrid {
             }
             ui.ctx().request_repaint();
         }
-        if let Some(save) = self.review.take()
+        if std::mem::take(&mut self.review_save)
             && self.changes.len() > 0
+            && let Some(target) = target
         {
-            self.confirm(ui, set, save, target, destination);
+            self.confirm_save(ui, set, target, destination);
         }
     }
 
@@ -167,6 +169,15 @@ impl DataGrid {
     ) -> Result<(), String> {
         let cell = self.cell();
         match intent {
+            Intent::Revert => {
+                self.changes.revert(set);
+                self.reset_view(set);
+                self.review_save = false;
+                if !self.uncertain {
+                    self.status = Some(Ok("Alterações locais descartadas.".into()));
+                }
+                return Ok(());
+            }
             Intent::Match | Intent::Clear => {
                 self.exact = if matches!(intent, Intent::Match) {
                     cell.map(|(r, c)| (c, set.rows[r][c].clone()))
@@ -504,31 +515,15 @@ impl DataGrid {
         }
     }
 
-    fn confirm(
-        &mut self,
-        ui: &Ui,
-        set: &mut ResultSet,
-        save: bool,
-        target: Option<&GridTarget>,
-        destination: &str,
-    ) {
+    fn confirm_save(&mut self, ui: &Ui, set: &ResultSet, target: &GridTarget, destination: &str) {
         let p = ui::palette(ui);
         let [added, modified, deleted] = self.changes.counts();
         let mut accept = false;
         let modal = ui::dialog(ui.ctx(), egui::Id::unique("grid-review"), 480., |ui| {
-            ui.label(
-                RichText::new(if save {
-                    "Salvar alterações?"
-                } else {
-                    "Descartar alterações?"
-                })
-                .font(theme::bold(20.)),
-            );
-            if let Some(t) = target {
-                ui.add(Label::new(RichText::new(destination).color(p.muted)).truncate())
-                    .on_hover_text(destination);
-                ui.label(RichText::new(format!("{}.{}", t.schema, t.table)).color(p.accent));
-            }
+            ui.label(RichText::new("Salvar alterações?").font(theme::bold(20.)));
+            ui.add(Label::new(RichText::new(destination).color(p.muted)).truncate())
+                .on_hover_text(destination);
+            ui.label(RichText::new(format!("{}.{}", target.schema, target.table)).color(p.accent));
             ui.columns(3, |cols| {
                 for (col, (label, count)) in cols.iter_mut().zip([
                     ("Novas", added),
@@ -540,45 +535,30 @@ impl DataGrid {
                     col.label(RichText::new(count.to_string()).font(theme::bold(18.)));
                 }
             });
-            if save && deleted > 0 {
+            if deleted > 0 {
                 ui.colored_label(p.warning, "As linhas marcadas serão excluídas do banco.");
             }
-            if save
-                && (self.order.len() != set.rows.len()
-                    || ((self.ordering.is_some() || self.deferred_order.is_some())
-                        && (!self.search.trim().is_empty() || self.exact.is_some())))
+            if self.order.len() != set.rows.len()
+                || ((self.ordering.is_some() || self.deferred_order.is_some())
+                    && (!self.search.trim().is_empty() || self.exact.is_some()))
             {
                 ui.colored_label(
                     p.warning,
                     "A gravação inclui todas as alterações, inclusive as ocultas pelo filtro.",
                 );
             }
-            if !save {
-                ui.label("As mudanças pendentes desta grade serão perdidas.");
-            }
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                accept = if save {
-                    action(ui, Icon::Save, "Salvar", Kind::Primary).clicked()
-                } else {
-                    action(ui, Icon::Undo2, "Descartar", Kind::Danger).clicked()
-                };
+                accept = action(ui, Icon::Save, "Salvar", Kind::Primary).clicked();
                 if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
                     ui.close();
                 }
             });
         });
         if accept {
-            if save && target.is_some() {
-                self.request = Some(GridRequest::Save);
-            } else if !save {
-                self.changes.revert(set);
-                self.uncertain = false;
-                self.reset_view(set);
-                self.status = None;
-            }
+            self.request = Some(GridRequest::Save);
         } else if !modal.should_close() {
-            self.review = Some(save);
+            self.review_save = true;
         }
     }
 }
@@ -622,6 +602,62 @@ mod tests {
         grid.prepare(&set);
         (grid, set, target)
     }
+
+    #[test]
+    fn revert_button_discards_local_edits_without_a_dialog_or_save_request() {
+        use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
+
+        let (mut grid, mut set, target) = sample();
+        let original = set.rows.clone();
+        grid.changes.put(&mut set, 0, 1, Some("Alterado".into()));
+        grid.changes.toggle_delete(&mut set, 1);
+        grid.changes.add(&mut set, &target, Some(0));
+        grid.reset_view(&set);
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, true);
+        let source = Ok(target);
+        let render = |grid: &mut DataGrid, set: &mut ResultSet, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1100., 500.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| grid.interactive(ui, set, Some(&source), false, "Banco de teste"),
+            )
+        };
+        let mut frame = render(&mut grid, &mut set, vec![]);
+        frame.textures_delta.clear();
+        let pos = frame
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                if let Shape::Text(text) = &shape.shape
+                    && text.galley.text() == "Reverter"
+                {
+                    Some(Rect::from_min_size(text.pos, text.galley.size()).center())
+                } else {
+                    None
+                }
+            })
+            .unwrap();
+        let mut events = vec![Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        render(&mut grid, &mut set, events).drop_without_applying_deltas();
+        assert_eq!(set.rows, original);
+        assert!(!grid.dirty());
+        assert!(grid.take_request().is_none());
+        assert!(ctx.memory(|m| m.top_modal_layer().is_none()));
+    }
+
     #[test]
     fn edits_keep_original_values_for_conflict_checks_and_deletion() {
         let (mut grid, mut set, target) = sample();

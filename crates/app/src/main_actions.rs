@@ -1,0 +1,276 @@
+use super::{WORKSPACE_BAR_HEIGHT, short};
+use crate::model::{App, ChooseAction, Tab, Transaction, TxRequest};
+use egui::{Popup, RichText, Role, ScrollArea, Ui, WidgetInfo, vec2};
+use theme::Icon;
+use ui::{Kind, action, bar, palette, spacer};
+
+impl App {
+    pub(super) fn main_actions(&mut self, ui: &mut Ui) {
+        let colors = palette(ui);
+        bar(ui, WORKSPACE_BAR_HEIGHT, 4., colors.subtle, |ui| {
+            let wide = ui.available_width() >= 700.;
+            ui.spacing_mut().interact_size.y = ui::ACTION_HEIGHT;
+            ui.spacing_mut().item_spacing = vec2(1., 0.);
+
+            let hint = if self.sidebar {
+                "Ocultar Explorador · Ctrl+B"
+            } else {
+                "Mostrar Explorador · Ctrl+B"
+            };
+            if button(ui, Icon::PanelLeft, None, hint, true, Kind::Plain) {
+                self.sidebar = !self.sidebar;
+            }
+            if button(
+                ui,
+                Icon::DatabasePlus,
+                None,
+                "Nova conexão · Ctrl+Shift+N",
+                true,
+                Kind::Plain,
+            ) {
+                self.login(None);
+            }
+            self.connection_action(ui);
+            spacer(ui);
+
+            let tab = self.tab();
+            let can_cancel = tab.is_some_and(|tab| tab.running() || tab.debug_active());
+            let can_run = !can_cancel && tab.is_some_and(|tab| tab.sql_tab() && !tab.grid.dirty());
+            let (icon, label, hint, kind) = if can_cancel {
+                (
+                    Icon::Square,
+                    "Cancelar",
+                    "Cancelar operação · Ctrl+.",
+                    Kind::DangerFilled,
+                )
+            } else {
+                (
+                    Icon::Play,
+                    "Executar",
+                    "Executar comando ou seleção · Ctrl+Enter",
+                    if can_run { Kind::Primary } else { Kind::Plain },
+                )
+            };
+            if button(
+                ui,
+                icon,
+                wide.then_some(label),
+                hint,
+                can_run || can_cancel,
+                kind,
+            ) {
+                if can_cancel {
+                    self.cancel();
+                } else {
+                    self.execute(false);
+                }
+            }
+            if button(
+                ui,
+                Icon::ListVideo,
+                None,
+                "Executar script completo · Ctrl+Shift+Enter",
+                can_run,
+                Kind::Plain,
+            ) {
+                self.execute(true);
+            }
+            if button(
+                ui,
+                Icon::Search,
+                None,
+                "Localizar e substituir no SQL · Ctrl+F / Ctrl+H",
+                self.tab().is_some_and(Tab::sql_tab),
+                Kind::Plain,
+            ) && let Some(tab) = self.tab_mut()
+            {
+                tab.editor.open_search();
+            }
+            self.sql_history(ui);
+            self.transaction_actions(ui);
+            spacer(ui);
+
+            if button(
+                ui,
+                Icon::RefreshCw,
+                None,
+                "Atualizar seção ou catálogo · F5",
+                true,
+                Kind::Plain,
+            ) {
+                self.refresh_current_view();
+            }
+            if button(
+                ui,
+                Icon::Activity,
+                None,
+                "Gerenciador de sessões",
+                true,
+                Kind::Plain,
+            ) {
+                let profile = self.tab().and_then(|tab| tab.connection).or(self.selected);
+                if let Some(id) = profile {
+                    self.use_profile(id, ChooseAction::Sessions);
+                } else {
+                    self.choose(ChooseAction::Sessions);
+                }
+            }
+        });
+    }
+
+    fn sql_history(&mut self, ui: &mut Ui) {
+        let Some(tab) = self.tab().filter(|tab| tab.sql_tab()) else {
+            return;
+        };
+        let conn = tab.connection;
+        let muted = palette(ui).muted;
+        let mut reopen = None;
+        let label = "Histórico desta conexão";
+        let response = action(ui, Icon::History, "", Kind::Plain).on_hover_text(label);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+        Popup::menu(&response).show(|ui| {
+            ui.set_width(350.);
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.label(RichText::new(label).strong());
+            let mut entries = self
+                .history
+                .iter()
+                .filter(|item| item.connection == conn)
+                .peekable();
+            if entries.peek().is_none() {
+                ui.colored_label(
+                    muted,
+                    "Nenhuma consulta executada nesta sessão do aplicativo.",
+                );
+            }
+            ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                for entry in entries {
+                    let sql = &entry.sql;
+                    ui.label(RichText::new(entry.caption()).color(muted).size(11.));
+                    let line = short(
+                        &sql.split_whitespace()
+                            .take(49)
+                            .map(|word| short(word, 49))
+                            .collect::<Vec<_>>()
+                            .join(" "),
+                        48,
+                    );
+                    if ui
+                        .button(line)
+                        .on_hover_ui(|ui| {
+                            ui.label(short(sql, 480));
+                        })
+                        .clicked()
+                    {
+                        reopen = Some(sql.clone());
+                        ui.close();
+                    }
+                }
+            });
+        });
+        if let Some(sql) = reopen {
+            self.new_tab(None, sql, conn);
+        }
+    }
+
+    fn connection_action(&mut self, ui: &mut Ui) {
+        let profile = self.connection(self.selected);
+        let live = profile.and_then(|conn| conn.live.as_ref());
+        let connecting = profile.is_some_and(|conn| conn.connecting.is_some());
+        let (icon, hint) = if live.is_some() {
+            (Icon::Unplug, "Desconectar perfil selecionado")
+        } else if connecting {
+            (Icon::Plug, "Conectando ao perfil selecionado…")
+        } else {
+            (Icon::Plug, "Conectar ao banco")
+        };
+        if button(ui, icon, None, hint, !connecting, Kind::Plain) {
+            match profile.map(|conn| conn.id) {
+                Some(id) if live.is_some() => self.request_disconnect(id),
+                Some(id) => self.use_profile(id, ChooseAction::Connect),
+                None => self.choose(ChooseAction::Connect),
+            }
+        }
+    }
+
+    fn transaction_actions(&mut self, ui: &mut Ui) {
+        if self.tab().is_some_and(|tab| tab.debugger.is_some()) {
+            return;
+        }
+        let Some(conn) = self.connection(self.tab().map_or(self.selected, |tab| tab.connection))
+        else {
+            return;
+        };
+        let Some(live) = &conn.live else { return };
+        let state = live.activity.transaction;
+        if conn.profile.autocommit && state == Transaction::Idle {
+            return;
+        }
+        let id = conn.id;
+        let ready = self.transaction_ready(conn);
+        spacer(ui);
+        if state == Transaction::Unknown {
+            if button(
+                ui,
+                Icon::CircleHelp,
+                None,
+                "Verificar estado da transação",
+                ready,
+                Kind::Plain,
+            ) {
+                self.request_transaction(id, TxRequest::Inspect);
+            }
+        } else {
+            let can_commit = state.allows(TxRequest::Commit);
+            let can_rollback = state.allows(TxRequest::Rollback);
+            if button(
+                ui,
+                Icon::Check,
+                None,
+                "Commit · Confirmar a transação da conexão",
+                ready && can_commit,
+                if can_commit {
+                    Kind::Primary
+                } else {
+                    Kind::Plain
+                },
+            ) {
+                self.request_transaction(id, TxRequest::Commit);
+            }
+            if button(
+                ui,
+                Icon::Undo2,
+                None,
+                "Rollback · Reverter a transação da conexão",
+                ready && can_rollback,
+                if can_rollback {
+                    Kind::DangerFilled
+                } else {
+                    Kind::Plain
+                },
+            ) {
+                self.request_transaction(id, TxRequest::Rollback);
+            }
+        }
+    }
+}
+
+fn button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: Option<&str>,
+    hint: &str,
+    enabled: bool,
+    kind: Kind,
+) -> bool {
+    let response = ui
+        .add_enabled_ui(enabled, |ui| {
+            action(ui, icon, label.unwrap_or_default(), kind)
+        })
+        .inner;
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, enabled, hint));
+    response
+        .on_hover_text(hint)
+        .on_disabled_hover_text(hint)
+        .clicked()
+}

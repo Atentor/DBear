@@ -80,11 +80,17 @@ Marque **Produção** no formulário de conexão para destacar o perfil no Explo
 
 **Autocommit vem ligado por padrão**, inclusive em perfis antigos sem essa preferência. Você pode alterá-lo no formulário de conexão ou na barra inferior. A opção vale para as abas que usam a sessão SQL do perfil. O depurador usa sessões independentes. Se o perfil estiver salvo, o DBear lembra a escolha na próxima abertura.
 
-Para revisar alterações antes de gravá-las, desmarque **Autocommit**. Execute o SQL ou salve as edições da grade. Na barra inferior, use **Commit** para confirmar ou **Rollback** para reverter a transação inteira. Confira a conexão e as abas indicadas antes de prosseguir. Edições da grade ainda não enviadas ficam fora da transação. Depois de reverter, recarregue os dados e atualize o catálogo. O modo manual continua ativo até você ligar o autocommit novamente.
+Para revisar alterações antes de gravá-las, desmarque **Autocommit**. Execute o SQL ou salve as edições da grade. Na barra superior, use **Commit** para confirmar ou **Rollback** para reverter a transação inteira. Os botões disponíveis ficam destacados enquanto a transação estiver aberta ou abortada. Confira a conexão e as abas indicadas antes de prosseguir. Edições da grade ainda não enviadas ficam fora da transação. Depois de reverter, recarregue os dados e atualize o catálogo. O modo manual continua ativo até você ligar o autocommit novamente.
 
 O DBear bloqueia a troca de modo durante uma operação ou enquanto houver uma transação aberta, abortada ou de estado incerto. A barra inferior mostra o último estado consultado no servidor. Se necessário, clique em **Verificar**. No PostgreSQL, uma transação abortada permite reverter ou recuperar um ponto de salvamento pelo editor. Ao fechar a janela, escolha **Confirmar (COMMIT)**, **Reverter** ou **Voltar** para cada transação aberta. Cancelar a saída não desfaz uma decisão já enviada.
 
 No PostgreSQL, o modo manual abre a transação no primeiro comando do editor, inclusive `SELECT`, ou ao aplicar uma alteração na grade ou no designer. Para comandos como `VACUUM` e `CREATE DATABASE`, finalize a transação e ligue o autocommit. O DBear respeita os comandos explícitos de controle em scripts. Se houver mais alterações **no mesmo script** depois de `COMMIT` ou `ROLLBACK`, use outro `BEGIN` para mantê-las pendentes.
+
+## Comandos da IDE
+
+Em **Consulta → Comando da IDE…**, confira a conexão, digite `edit tbvideos` e pressione **Enter**. O DBear abre a seção **Dados** da tabela, onde você pode editar e salvar os registros com as permissões da conexão. Use `edit esquema.tbvideos` para indicar o esquema ou aspas duplas para preservar maiúsculas, minúsculas e espaços no nome.
+
+Sem esquema explícito, o DBear procura primeiro no esquema padrão do catálogo (`public` no PostgreSQL e o esquema atual no Oracle). Se houver várias correspondências candidatas, escolha o objeto na lista. Para testar uma função ou procedure, use `test esquema.rotina` ou **Consulta → Testar com depuração…**. [Guia de depuração](docs/depuracao.md#testar-com-depuração)
 
 ## Conectar ao Oracle
 
@@ -408,7 +414,7 @@ LIMIT 200;
 
 Em uma seleção descontínua, a cópia e a exportação mantêm as linhas e colunas selecionadas em ordem e deixam em branco as interseções fora da seleção. A colagem preserva essas células. Para duplicar ou excluir vários registros, selecione os números das linhas e use o menu do botão direito.
 
-**Salvar** ou **Ctrl + S** abre a confirmação da grade quando há alterações pendentes. Revise o destino e as quantidades antes de confirmar. A gravação inclui todas as alterações da grade, mesmo as ocultas por filtros. **Reverter** descarta as edições locais. Para trocar de página, mudar o perfil da aba ou executar outra consulta nela, salve ou reverta as alterações primeiro.
+**Salvar** ou **Ctrl + S** abre a confirmação da grade quando há alterações pendentes. Revise o destino e as quantidades antes de confirmar. A gravação inclui todas as alterações da grade, mesmo as ocultas por filtros. **Reverter** descarta as edições locais imediatamente, sem enviar comandos ao banco. Para trocar de página, mudar o perfil da aba ou executar outra consulta nela, salve ou reverta as alterações primeiro.
 
 Uma nova linha mostra `DEFAULT` nos campos ainda não informados. O banco resolve esses valores ao inserir. `NULL`, texto vazio e o texto literal `NULL` são valores distintos. Campos calculados e identidades `GENERATED ALWAYS` ficam protegidos.
 
