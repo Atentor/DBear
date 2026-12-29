@@ -156,6 +156,7 @@ pub fn install(ctx: &egui::Context) {
             use egui::{Stroke, TextStyle, vec2};
             s.animation_time = 0.;
             s.scroll_animation = egui::style::ScrollAnimation::none();
+            s.interaction.interact_radius = 0.;
             s.interaction.tooltip_grace_time = 0.;
             // Keep the tooltip delay, but let egui sleep until its deadline
             // instead of painting continuously to sample pointer velocity.

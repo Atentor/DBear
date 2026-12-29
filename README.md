@@ -10,7 +10,7 @@ IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultanea
 
 ## Executar no Windows
 
-**Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abrir `DBear.exe`. O PostgreSQL e o modo **Oracle nativo** dispensam a instalação de drivers. Apenas o modo [Oracle legado (10g e 11g)](docs/oracle-legado.md) usa o Instant Client de 64 bits instalado pelo usuário. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+**Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abrir `DBear.exe`. O PostgreSQL e o modo **Oracle nativo** dispensam a instalação de drivers. O modo [Legado (OCI)](docs/oracle-legado.md) detecta o Oracle Client ou Instant Client de 64 bits instalado no Windows. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
 
 ### Atualizações automáticas
 
@@ -90,7 +90,7 @@ No PostgreSQL, o modo manual abre a transação no primeiro comando do editor, i
 
 ## Conectar ao Oracle
 
-1. Em **Nova conexão**, selecione **Oracle** ao lado de **Conexão**. Para servidores modernos, mantenha o driver **Nativo**. Para Oracle 10g e 11g, siga o [guia de instalação do Instant Client](docs/oracle-legado.md). Preencha o host e a porta do listener e escolha **Service Name** ou **SID**. Para um Oracle Free local, um exemplo de serviço é `FREEPDB1`. Informe apenas o nome do serviço ou o SID da instância, sem URL ou descritor TNS.
+1. Em **Nova conexão**, selecione **Oracle** ao lado de **Conexão**. Para servidores modernos, mantenha o driver **Nativo**. Para Oracle 10g, 11g ou um serviço 19c com autenticação legada por TCP, consulte o [guia do driver Legado (OCI)](docs/oracle-legado.md). Preencha o host e a porta do listener e escolha **Service Name** ou **SID**. Para um Oracle Free local, um exemplo de serviço é `FREEPDB1`. Informe apenas o nome do serviço ou o SID da instância, sem URL ou descritor TNS.
 2. Informe usuário e senha. Para TCPS com o driver nativo, use o DNS do certificado e a porta TCPS definida pelo administrador. **Verificar certificado e host** começa selecionado. Uma CA privada pode ser fornecida em PEM, sem chave privada. A porta sugerida, 1521, é comum para TCP. Se o listener só oferecer TCP, **Desativado** permite acesso sem TLS em uma rede confiável. O DBear nunca muda de protocolo automaticamente.
 3. Use **Testar** e depois **Conectar**. O perfil antigo sem identificador de banco continua PostgreSQL. No Windows, **Salvar senha** vincula a credencial ao provedor, servidor, porta, serviço, usuário e política de TLS.
 4. Expanda a conexão no Explorador até **Esquemas**. O catálogo prioriza o esquema atual e lista objetos de aplicação acessíveis. Abra uma tabela para examinar propriedades, registros, chaves e diagrama. A aba **DDL** consulta o servidor sob demanda. **F5** recarrega o catálogo após alterações externas.

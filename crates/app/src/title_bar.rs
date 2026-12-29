@@ -12,6 +12,15 @@ const FRAME_INSET: i8 = 4;
 
 impl App {
     pub(super) fn window_ui(&mut self, ui: &mut Ui) {
+        if self.native_frame {
+            Panel::top("title-bar")
+                .exact_size(HEIGHT)
+                .frame(Frame::NONE.fill(palette(ui).bg))
+                .show_separator_line(true)
+                .show(ui, |ui| self.title_menus(ui, false));
+            self.workspace_ui(ui);
+            return;
+        }
         let (maximized, fullscreen) = ui.input(|i| {
             (
                 i.viewport().maximized == Some(true),
@@ -99,6 +108,9 @@ impl App {
                         self.dialog = Some(Dialog::Shortcuts);
                     }
                 });
+                if self.native_frame {
+                    return;
+                }
                 let drag = ui.interact(
                     ui.available_rect_before_wrap(),
                     ui.scope_id().with("drag-window"),

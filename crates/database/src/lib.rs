@@ -49,7 +49,7 @@ pub struct Profile {
     /// Interpret database as an Oracle SID. Existing profiles use Service Name.
     #[serde(default)]
     pub oracle_sid: bool,
-    /// Trusted Instant Client location for legacy Oracle. Empty selects PATH.
+    /// Trusted Oracle Client location for OCI. Empty enables local discovery.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub oracle_client_dir: String,
     pub name: String,

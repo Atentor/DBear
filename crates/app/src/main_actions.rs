@@ -132,7 +132,9 @@ impl App {
                     self.choose(ChooseAction::Sessions);
                 }
             }
-            let target = self.tab().and_then(|tab| tab.connection).or(self.selected);
+            let target = self
+                .selected
+                .or_else(|| self.tab().and_then(|tab| tab.connection));
             if let Some(conn) = self.connection(target)
                 && conn.profile.engine == database::Engine::Oracle
                 && button(

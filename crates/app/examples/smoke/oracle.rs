@@ -132,14 +132,7 @@ impl eframe::App for OracleSmoke {
                 l.form.remember_password = self.check_vault;
             }
             7 => {
-                editor_label(
-                    &ctx,
-                    if legacy {
-                        "Legado · 10g e 11g"
-                    } else {
-                        "Nativo"
-                    },
-                );
+                editor_label(&ctx, if legacy { "Legado (OCI)" } else { "Nativo" });
                 editor_label(&ctx, if self.sid { "SID" } else { "Service Name" });
                 if legacy {
                     editor_label(&ctx, "Conectar por TCP sem TCPS");

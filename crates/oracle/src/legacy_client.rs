@@ -32,41 +32,88 @@ fn local_dir(path: &Path) -> bool {
     true
 }
 
-fn locate(explicit: &str, path: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
-    let dir = if explicit.trim().is_empty() {
-        path.into_iter()
-            .flat_map(env::split_paths)
-            .filter(|folder| local_dir(folder))
-            .find(|folder| folder.join(LIBRARY).is_file())
-            .ok_or_else(|| {
-                format!(
-                    "Oracle Instant Client não encontrado no PATH. Instale o pacote Basic de 64 bits \
-                     e indique a pasta que contém {LIBRARY}."
-                )
-            })?
-    } else {
-        let dir = PathBuf::from(explicit.trim());
-        if !local_dir(&dir) {
-            return Err(
-                "Indique o caminho absoluto de uma pasta local confiável do Oracle Instant Client."
-                    .into(),
-            );
-        }
-        if !dir.join(LIBRARY).is_file() {
-            return Err(format!(
-                "Não encontrei {LIBRARY} em {}. Informe a pasta do pacote Basic do Oracle Instant Client de 64 bits.",
-                dir.display()
-            ));
-        }
-        dir
-    };
-    let dir = dir
-        .canonicalize()
-        .map_err(|e| format!("Pasta do Oracle Instant Client inacessível. {e}"))?;
+fn library_dir(dir: &Path) -> Result<PathBuf, String> {
+    if !local_dir(dir) {
+        return Err("Selecione uma pasta local do Oracle Client.".into());
+    }
+    if !dir.join(LIBRARY).is_file() {
+        return Err(format!(
+            "Não encontrei {LIBRARY} em {}. Selecione a pasta do Oracle Client ou Instant Client de 64 bits.",
+            dir.display()
+        ));
+    }
+    #[cfg(windows)]
+    let canonical = dunce::canonicalize(dir);
+    #[cfg(not(windows))]
+    let canonical = dir.canonicalize();
+    let dir = canonical.map_err(|e| format!("Pasta do Oracle Instant Client inacessível. {e}"))?;
     if !local_dir(&dir) {
         return Err("Use uma pasta local para o Oracle Instant Client.".into());
     }
+    #[cfg(windows)]
+    check_dll(&dir)?;
     Ok(dir)
+}
+
+fn locate(explicit: &str) -> Result<PathBuf, String> {
+    if !explicit.trim().is_empty() {
+        let dir = Path::new(explicit.trim());
+        #[cfg(windows)]
+        if local_dir(dir) && !dir.join(LIBRARY).is_file() && dir.join("bin").join(LIBRARY).is_file()
+        {
+            return library_dir(&dir.join("bin"));
+        }
+        return library_dir(dir);
+    }
+    let path = env::var_os("PATH").unwrap_or_default();
+    let candidates = env::split_paths(&path);
+    #[cfg(windows)]
+    let candidates = env::var_os("ORACLE_HOME")
+        .map(PathBuf::from)
+        .map(|p| p.join("bin"))
+        .into_iter()
+        .chain(candidates)
+        .chain(std::iter::once_with(registered_and_private_clients).flatten());
+    first_client(candidates)
+}
+
+fn first_client(mut candidates: impl Iterator<Item = PathBuf>) -> Result<PathBuf, String> {
+    candidates.find_map(|dir| library_dir(&dir).ok())
+        .ok_or_else(|| "O DBear não encontrou um Oracle Client de 64 bits. Se já estiver instalado, selecione a pasta do cliente. Caso contrário, instale o Instant Client Basic de 64 bits.".into())
+}
+
+#[cfg(windows)]
+fn registered_and_private_clients() -> Vec<PathBuf> {
+    let mut clients = Vec::new();
+    if let Ok(oracle) = windows_registry::LOCAL_MACHINE.open(r"SOFTWARE\ORACLE")
+        && let Ok(keys) = oracle.keys()
+    {
+        for name in keys {
+            if let Ok(home) = oracle
+                .open(name)
+                .and_then(|key| key.get_string("ORACLE_HOME"))
+            {
+                clients.push(PathBuf::from(home).join("bin"));
+            }
+        }
+    }
+    if let Some(local) = env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| local_dir(p))
+        && let Ok(entries) = local.join(r"Atentor\RestGO DBAdmin\oracle").read_dir()
+    {
+        let mut private: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("instantclient_"))
+            })
+            .collect();
+        private.sort();
+        clients.extend(private.into_iter().rev());
+    }
+    clients
 }
 
 #[cfg(windows)]
@@ -89,10 +136,13 @@ fn check_dll(dir: &Path) -> Result<(), String> {
 }
 
 pub(super) fn initialize(profile: &Profile) -> Result<(), String> {
-    let dir = locate(&profile.oracle_client_dir, env::var_os("PATH").as_deref())?;
     let mut active = ACTIVE
         .lock()
         .map_err(|_| "Falha ao iniciar o Oracle Instant Client.")?;
+    if active.is_some() && profile.oracle_client_dir.trim().is_empty() {
+        return Ok(());
+    }
+    let dir = locate(&profile.oracle_client_dir)?;
     if let Some(current) = active.as_ref() {
         if *current != dir {
             return Err(format!(
@@ -102,11 +152,11 @@ pub(super) fn initialize(profile: &Profile) -> Result<(), String> {
         }
         return Ok(());
     }
-    #[cfg(windows)]
-    check_dll(&dir)?;
     let mut init = oracle::InitParams::new();
     init.oracle_client_lib_dir(&dir)
         .map_err(|e| format!("Caminho do Oracle Instant Client inválido. {e}"))?;
+    #[cfg(windows)]
+    let mut environment = ClientEnvironment::prepare(&dir)?;
     let initialized = init.init().map_err(|err| {
         format!(
             "Não foi possível carregar o Oracle Instant Client de {}. Confira a versão de 64 bits, \
@@ -119,30 +169,149 @@ pub(super) fn initialize(profile: &Profile) -> Result<(), String> {
             "Outra biblioteca já inicializou o Oracle Instant Client. Reinicie o DBear.".into(),
         );
     }
+    #[cfg(windows)]
+    environment.previous.clear(); // OCI also needs this environment for later logins.
     *active = Some(dir);
     Ok(())
+}
+
+#[cfg(windows)]
+struct ClientEnvironment {
+    previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+}
+
+#[cfg(windows)]
+impl ClientEnvironment {
+    fn prepare(dir: &Path) -> Result<Self, String> {
+        let mut environment = Self {
+            previous: Vec::new(),
+        };
+        let path = env::var_os("PATH").unwrap_or_default();
+        if env::split_paths(&path).next().as_deref() != Some(dir) {
+            let mut updated = env::join_paths([dir]).map_err(|err| err.to_string())?;
+            if !path.is_empty() {
+                updated.push(";");
+                updated.push(path);
+            }
+            environment.set("PATH", &updated);
+        }
+        // A full Oracle Home reads timezone data from oracore/zoneinfo. An
+        // Instant Client ships those resources in its own data library.
+        if dir
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+            && let Some(home) = dir.parent()
+            && home.join("oracore/zoneinfo").is_dir()
+        {
+            environment.set("ORACLE_HOME", home.as_os_str());
+        }
+        Ok(environment)
+    }
+
+    fn set(&mut self, key: &'static str, value: &std::ffi::OsStr) {
+        self.previous.push((key, env::var_os(key)));
+        // SAFETY: Windows supports process environment changes across threads.
+        unsafe { env::set_var(key, value) };
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ClientEnvironment {
+    fn drop(&mut self) {
+        for (key, value) in self.previous.drain(..).rev() {
+            // SAFETY: Windows only. ACTIVE serializes all OCI setup attempts.
+            unsafe {
+                match value {
+                    Some(value) => env::set_var(key, value),
+                    None => env::remove_var(key),
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn full_home_environment_is_scoped_to_oci_initialization() {
+        // Change the environment only in a dedicated test process.
+        const CASE: &str = "DBEAR_TEST_CLIENT_HOME";
+        let Some(home) = env::var_os(CASE).map(PathBuf::from) else {
+            let home = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "legacy_client::tests::full_home_environment_is_scoped_to_oci_initialization",
+                ])
+                .env(CASE, home.path())
+                .env_remove("ORACLE_HOME")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        };
+        let bin = home.join("bin");
+        std::fs::create_dir_all(home.join("oracore/zoneinfo")).unwrap();
+        std::fs::create_dir(&bin).unwrap();
+        let before = env::var_os("PATH");
+        {
+            let _environment = ClientEnvironment::prepare(&bin).unwrap();
+            assert_eq!(
+                env::var_os("ORACLE_HOME").as_deref(),
+                Some(home.as_os_str())
+            );
+            assert_eq!(
+                env::split_paths(&env::var_os("PATH").unwrap()).next(),
+                Some(bin)
+            );
+        }
+        assert_eq!(env::var_os("PATH"), before);
+        assert!(env::var_os("ORACLE_HOME").is_none());
+        let _environment = ClientEnvironment::prepare(&home).unwrap();
+        assert!(env::var_os("ORACLE_HOME").is_none());
+    }
+
     #[test]
     fn lookup_skips_relative_directories_and_never_overrides_explicit_path() {
         let client = tempfile::tempdir().unwrap();
         let empty = tempfile::tempdir().unwrap();
-        let path = env::join_paths([Path::new("."), empty.path(), client.path()]).unwrap();
-        assert!(locate("", Some(&path)).is_err());
-        std::fs::write(client.path().join(LIBRARY), b"not a dll").unwrap();
-        assert_eq!(
-            locate("", Some(&path)).unwrap(),
-            client.path().canonicalize().unwrap()
-        );
-        assert!(locate("relative/path", Some(&path)).is_err());
-        assert!(locate(empty.path().to_str().unwrap(), Some(&path)).is_err());
+        let candidates = || {
+            [Path::new("."), empty.path(), client.path()]
+                .map(Path::to_owned)
+                .into_iter()
+        };
+        assert!(first_client(candidates()).is_err());
+        assert!(locate("relative/path").is_err());
+        assert!(locate(empty.path().to_str().unwrap()).is_err());
+        let mut dll = [0; 70];
+        dll[..2].copy_from_slice(b"MZ");
+        dll[60] = 64;
+        dll[64..].copy_from_slice(b"PE\0\0\x64\x86");
+        std::fs::write(client.path().join(LIBRARY), dll).unwrap();
         #[cfg(windows)]
         {
-            assert!(check_dll(client.path()).is_err());
-            assert!(locate(r"\\server\share", None).is_err());
+            dll[68..].copy_from_slice(b"\x4c\x01");
+            std::fs::write(empty.path().join(LIBRARY), dll).unwrap();
+            assert!(locate(empty.path().to_str().unwrap()).is_err());
+            assert!(locate(r"\\server\share").is_err());
+            let home = tempfile::tempdir().unwrap();
+            std::fs::create_dir(home.path().join("bin")).unwrap();
+            std::fs::copy(
+                client.path().join(LIBRARY),
+                home.path().join("bin").join(LIBRARY),
+            )
+            .unwrap();
+            assert_eq!(
+                locate(home.path().to_str().unwrap()).unwrap(),
+                library_dir(&home.path().join("bin")).unwrap()
+            );
         }
+        assert_eq!(
+            first_client(candidates()).unwrap(),
+            library_dir(client.path()).unwrap()
+        );
     }
 }
