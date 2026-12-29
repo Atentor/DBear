@@ -16,7 +16,7 @@ fn actions(menu: Menu) -> Vec<Action> {
         match entry.command {
             Command::One(action) => result.push(action),
             Command::Sub(children) => result.extend(actions(children)),
-            Command::Divider => {}
+            Command::Divider | Command::OpenScript => {}
         }
     }
     result
@@ -42,6 +42,61 @@ fn table() -> DbObject {
         table_options: None,
         size: None,
         sections: Default::default(),
+    }
+}
+
+#[test]
+fn script_entry_opens_the_ddl_for_the_selected_routine_in_either_dialect() {
+    let mut obj = table();
+    let pg = Dialect::default();
+    for dialect in [pg, MODERN, LEGACY] {
+        for kind in [Kind::Function, Kind::Procedure] {
+            obj.kind = kind;
+            let target = Target::Object("Owner", &obj);
+            let menu = target.menu(dialect);
+            assert_eq!(
+                menu.0
+                    .iter()
+                    .filter(|entry| entry.title == "Abrir script"
+                        && matches!(entry.command, Command::OpenScript))
+                    .count(),
+                1
+            );
+            let Some(Action::OpenScript(spec)) = target.script_action(dialect) else {
+                panic!("missing script action");
+            };
+            assert!(spec.has_script());
+            if dialect.engine == Engine::Oracle {
+                assert!(spec.replaceable_definition());
+                assert_eq!(spec.oracle_legacy(), dialect.oracle_legacy);
+            } else {
+                let ddl = spec.script_query().unwrap();
+                assert!(ddl.contains("pg_get_functiondef") && ddl.contains("99::pg_catalog.oid"));
+                let mut overload = obj.clone();
+                overload.oid = 101;
+                let Some(Action::OpenScript(other)) =
+                    Target::Object("Owner", &overload).script_action(dialect)
+                else {
+                    panic!("missing overload");
+                };
+                assert!(!spec.same_object(&other));
+                assert!(
+                    other
+                        .script_query()
+                        .unwrap()
+                        .contains("101::pg_catalog.oid")
+                );
+            }
+        }
+        let monitor = Target::Item(Group::new("Sessões"), "123 · teste · idle");
+        assert!(monitor.script_action(dialect).is_none());
+        assert!(
+            !monitor
+                .menu(dialect)
+                .0
+                .iter()
+                .any(|entry| matches!(entry.command, Command::OpenScript))
+        );
     }
 }
 

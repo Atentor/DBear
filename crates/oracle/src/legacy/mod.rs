@@ -160,6 +160,8 @@ pub(super) fn serve(
             }
             op.configure_catalog(crate::dictionary::Dictionary::Oci(&conn), &mut configured)?;
             match command {
+                Command::Interactive { .. } => unreachable!(),
+                Command::LoadLobs(_) => Err("Operação exclusiva do Oracle nativo.".into()),
                 Command::LoadCatalog => catalog::load(&conn, &op, database::CatalogScope::Full).map(Event::Catalog),
                 Command::LoadMetadata(scope) => catalog::load(&conn, &op, scope).map(Event::Catalog),
                 Command::CheckTransaction => transaction_open(&conn).map(Event::TransactionOpen),

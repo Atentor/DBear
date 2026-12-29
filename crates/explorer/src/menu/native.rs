@@ -12,7 +12,7 @@ fn actions(menu: Menu) -> Vec<Action> {
         match entry.command {
             Command::One(action) => items.push(action),
             Command::Sub(menu) => items.extend(actions(menu)),
-            Command::Divider => {}
+            Command::Divider | Command::OpenScript => {}
         }
     }
     items

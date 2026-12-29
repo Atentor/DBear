@@ -94,11 +94,18 @@ fn oracle_f5_is_atomic_coalesced_and_recoverable_after_timeout() {
         schemas: vec![schema("APP")],
         ..old.clone()
     };
-    old.partial = Some([CatalogScope::Roots].into());
+    old.partial = Some(
+        [
+            CatalogScope::Roots,
+            CatalogScope::Group("APP".into(), ObjectKind::Table),
+        ]
+        .into(),
+    );
     app.sidebar = true;
     app.connections[0].open = true;
     app.connections[0].connecting = Some(Session::with_catalog(old));
     app.poll();
+    crate::interaction_tests::open_tables(&mut app.connections[0], "APP");
     let group = CatalogScope::Group("APP".into(), ObjectKind::Table);
     for attempt in 0..3 {
         let worker = Probe::default();
@@ -215,6 +222,14 @@ fn oracle_reader_roundtrip() {
             .all(|s| s.objects.is_empty())
     );
     let owner = current(&app).catalog.default_schema.clone();
+    // Only expanded groups are refreshed by DDL. Exercise the same path the
+    // explorer uses to display a new table, without loading every schema.
+    crate::interaction_tests::open_tables(&mut app.connections[0], &owner);
+    let group = CatalogScope::Group(owner.clone(), ObjectKind::Table);
+    app.connections[0]
+        .begin_metadata(group.clone(), &ctx)
+        .unwrap();
+    wait(&mut app, |l| !l.loading && l.catalog.loaded(&group));
     let table = format!("DBEAR_READER_{}", std::process::id());
     let find = |app: &App| {
         current(app)

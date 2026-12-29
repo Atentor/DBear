@@ -79,6 +79,70 @@ fn restored_caret_scrolls_into_view_on_first_display() {
 }
 
 #[test]
+fn compiler_error_reveals_marked_line_and_clears_after_edit() {
+    let ctx = crate::test_context();
+    let sql = format!(
+        "CREATE OR REPLACE PROCEDURE p AS\nBEGIN\n{}{}  ação inválida; -- {}\nEND;",
+        "  null;\n".repeat(38),
+        " ".repeat(100),
+        "fim ".repeat(50),
+    );
+    let mut editor = SqlEditor::new(&sql);
+    editor.set_engine(database::Engine::Oracle);
+    editor.set_compiler_diagnostics(vec![
+        crate::CompilerDiagnostic {
+            line: 0,
+            column: 0,
+            message: "Falha de compilação".into(),
+        },
+        crate::CompilerDiagnostic {
+            line: 41,
+            column: 108,
+            message: "PLS-00201: identificador inválido".into(),
+        },
+    ]);
+    frame(&ctx, &mut editor, vec![]);
+    let shapes = frame(&ctx, &mut editor, vec![]);
+    assert_eq!(editor.cursor(), (41, 108));
+    assert_eq!(editor.current_sql(), sql);
+    assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text() == "Erro 2 de 2")));
+    assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text().contains("Linha 41, coluna 108") && s.clip_rect.contains(t.pos))));
+    assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Circle(c)
+        if c.radius == 3. && s.clip_rect.contains(c.center))));
+    let text = shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.text() == sql => Some(t),
+            _ => None,
+        })
+        .unwrap();
+    let start = sql[..sql.find("inválida;").unwrap()].chars().count();
+    let cursor = |at| {
+        text.galley
+            .pos_from_cursor(CCursor::new(at))
+            .translate(text.pos.to_vec2())
+    };
+    let left = cursor(start);
+    let right = cursor(start + "inválida".chars().count());
+    assert_eq!(editor.selection_indices(), [start; 2]);
+    assert!(
+        shapes.iter().any(|s| matches!(&s.shape, Shape::Path(p)
+            if p.points.len() == 3
+            && (p.points[1].x - left.center().x).abs() < 1.
+            && (p.points[2].x - right.center().x).abs() < 1.
+            && (p.points[1].y - (left.bottom() - 2.)).abs() < 1.
+            && p.points.iter().all(|point| s.clip_rect.contains(*point))
+        )),
+        "O traço deve cobrir o identificador visível entre {left:?} e {right:?}"
+    );
+    frame(&ctx, &mut editor, vec![Event::Text("X".into())]);
+    assert!(editor.text.contains("  ação Xinválida;"));
+    assert!(editor.diagnostics.is_empty());
+}
+
+#[test]
 fn find_navigates_and_reveals_matches_offscreen() {
     let sql = format!("select 'área';\n{}select 'ÁREA';", "select 2;\n".repeat(30));
     let (ctx, mut ed) = setup(&sql);

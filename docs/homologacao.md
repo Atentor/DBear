@@ -15,6 +15,9 @@ Use uma cópia dos dados e perfis de teste. Guarde o número da versão, o SHA-2
 | Iniciar uma exclusão e, em outra sessão, renomear a tabela ou coluna e criar uma substituta | O designer recusa a alteração e preserva ambos os objetos. Repetir com renomeação e limpeza da tabela |
 | Abrir uma transação em um perfil e consultar em outra aba do mesmo perfil | O estado fica visível. Na saída, voltar preserva a transação. Confirmar e reverter têm o efeito esperado, verificado de outra sessão |
 | Fazer uma função PostgreSQL escrever por linha de uma consulta paginada automática | A função não deixa uma gravação parcial em tabelas permanentes. Validar separadamente a execução integral de um script revisado |
+| Restaurar uma aba de definição PostgreSQL e executar `SELECT generate_series(1, 150)` | A rolagem alcança 150 linhas. Um SELECT curto não dispara a atualização completa do catálogo. Um DDL seguinte ainda atualiza a árvore |
+| Executar uma projeção simples com chave em uma conexão de maior latência | Se a prévia aparecer, apenas a leitura está disponível durante a verificação das colunas. Cancelar e consultar em outra aba não mistura as respostas. Confira os tempos no cabeçalho |
+| No Oracle nativo, marcar **LOBs sob demanda** e consultar uma tabela com duas páginas, textos Unicode, valores vazios e nulos | Os valores pendentes ficam identificados. **Carregar LOBs** substitui cada indicação na linha correta. A exportação só fica disponível após o carregamento. Repita com outra consulta na sessão para conferir a indicação de expiração |
 | Bloquear a segunda linha de um lote em outra conexão e solicitar cancelamento | Nenhuma alteração do lote persiste. Uma transação anterior do usuário continua aberta. Se o servidor não confirmar o resultado, a grade impede o reenvio |
 | Salvar rascunhos diferentes em duas instâncias e interromper uma delas após o salvamento | Os dois textos reaparecem na próxima abertura da instância principal. Nenhum SQL é repetido |
 | Ordenar valores negativos, nulos, 2,00 e 10,00 em uma coluna decimal | A ordem numérica das linhas carregadas corresponde à consulta ordenada pelo banco, observada a posição de nulos |
@@ -22,6 +25,8 @@ Use uma cópia dos dados e perfis de teste. Guarde o número da versão, o SHA-2
 | Executar DDL manual no Oracle após uma alteração pendente | O aviso explica o efeito sobre as outras abas antes do envio. Cancele e resolva a transação antes de prosseguir |
 
 ## Volume e desempenho
+
+Veja [o ensaio comparativo do editor SQL](diagnostico-execucao-sql.md). Ao comparar versões, guarde separadamente a primeira execução e as repetições aquecidas. Separe o tempo de leitura das linhas, a disponibilidade da edição e a liberação da sessão. Para medir o custo dos LOBs, compare o mesmo SQL com a opção ligada e desligada e registre também o tempo necessário para obter o conteúdo completo.
 
 Como referência para repetir a validação local, o teste `postgres_editor_csv_and_bounded_grid` usa 100.000 registros sintéticos com uma coluna de 512 bytes, um identificador e um decimal. No Windows x64 com PostgreSQL 18.7, a grade do editor reteve 54.068 linhas com o limite padrão de 32 MiB. A exportação integral por cursor e pela aba **Dados** gerou 100.000 linhas de dados e um cabeçalho. A grade da tabela manteve 200 linhas. Os limites e escopos estão descritos em [Grades e exportação CSV](grades.md).
 

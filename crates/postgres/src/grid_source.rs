@@ -56,13 +56,9 @@ impl Visitor for SingleSelect {
     }
 }
 
-fn single_query(sql: &str) -> Result<Box<Query>, &'static str> {
-    super::query::single_query(sql).ok_or(SIMPLE)
-}
-
 #[cfg(test)]
 fn projection(sql: &str) -> Result<Projection, &'static str> {
-    direct_projection(single_query(sql)?.as_ref())
+    direct_projection(super::query::single_query(sql).as_deref().ok_or(SIMPLE)?)
 }
 
 fn direct_projection(query: &Query) -> Result<Projection, &'static str> {
@@ -143,9 +139,10 @@ fn direct_projection(query: &Query) -> Result<Projection, &'static str> {
 pub(super) async fn identify(
     client: &Client,
     sql: &str,
+    query: Option<&Query>,
     set: &mut ResultSet,
 ) -> Result<GridTarget, String> {
-    let query = single_query(sql)?;
+    let query = query.ok_or(SIMPLE)?;
     if set.columns.is_empty() {
         return Err(SIMPLE.into());
     }
@@ -176,7 +173,7 @@ pub(super) async fn identify(
         .collect();
     let (keys, target) = tokio::join!(
         column_keys(client, fields),
-        editable_target(client, &query, fields, set)
+        editable_target(client, query, fields, set)
     );
     set.column_keys = keys?;
     target

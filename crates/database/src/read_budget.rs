@@ -1,6 +1,6 @@
 //! Bound retained grid data across all providers and open tabs. These limits
 //! cover projected cell values and row storage, not total process RSS.
-use crate::{QueryResult, ResultSet};
+use crate::{LobValue, QueryResult, ResultSet};
 use std::sync::{
     LazyLock,
     atomic::{AtomicUsize, Ordering},
@@ -77,6 +77,54 @@ impl ReadBudget {
 }
 
 impl QueryResult {
+    /// A locator batch is indivisible. Validate lease, physical indices and
+    /// retained bytes before making any column editable or exportable.
+    pub fn apply_lobs(&mut self, id: u64, cells: Vec<LobValue>) -> Result<(), String> {
+        let mismatch = "Os LOBs não correspondem à consulta. Execute a consulta novamente.";
+        if self.pending_lobs.as_ref().is_none_or(|c| c.id != id) || cells.is_empty() {
+            return Err(mismatch.into());
+        }
+        let [set] = self.sets.as_mut_slice() else {
+            return Err(mismatch.into());
+        };
+        let mut extra = 0usize;
+        let mut previous = None;
+        for cell in &cells {
+            let key = (cell.row, cell.col);
+            if previous.is_some_and(|p| p >= key) {
+                return Err(mismatch.into());
+            }
+            previous = Some(key);
+            if self.truncated && cell.row >= set.rows.len() {
+                continue;
+            }
+            let old = set
+                .rows
+                .get(cell.row)
+                .and_then(|row| row.get(cell.col))
+                .and_then(Option::as_ref)
+                .ok_or(mismatch)?;
+            extra = extra.saturating_add(cell.value.capacity().saturating_sub(old.capacity()));
+        }
+        if extra > ReadBudget::query_limit().saturating_sub(self.budget.0)
+            || USED
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                    used.checked_add(extra).filter(|&n| n <= *ALL)
+                })
+                .is_err()
+        {
+            return Err(ReadBudget::NOTICE.into());
+        }
+        self.budget.0 += extra;
+        for cell in cells {
+            if let Some(row) = set.rows.get_mut(cell.row) {
+                row[cell.col] = Some(cell.value);
+            }
+        }
+        self.pending_lobs = None;
+        Ok(())
+    }
+
     /// Charge only incoming rows. Never rescan the existing grid or retain
     /// incomplete rows. Dropping a cursor handle also releases the server portal.
     pub fn retain_grid(&mut self) {
@@ -105,6 +153,30 @@ impl QueryResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_stale_or_invalid_lobs_before_replacing_any_cell() {
+        let (lease, _receiver) = tokio::sync::oneshot::channel();
+        let mut result = QueryResult {
+            pending_lobs: Some(crate::GridCursor { id: 1, lease }),
+            sets: vec![ResultSet {
+                rows: vec![vec![Some("preview".into())]],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let value = |row| LobValue {
+            row,
+            col: 0,
+            value: "complete".into(),
+        };
+        assert!(result.apply_lobs(2, vec![value(0)]).is_err());
+        assert!(result.apply_lobs(1, vec![value(0), value(1)]).is_err());
+        assert!(result.apply_lobs(1, vec![value(0), value(0)]).is_err());
+        assert_eq!(result.sets[0].rows[0][0].as_deref(), Some("preview"));
+        assert!(result.pending_lobs.is_some());
+        assert_eq!(result.budget.bytes(), 0);
+    }
 
     #[test]
     fn aggregate_limit_is_released_and_only_complete_rows_survive() {

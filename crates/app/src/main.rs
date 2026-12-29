@@ -8,9 +8,11 @@ mod diagram;
 mod home;
 #[cfg(test)]
 mod interaction_tests;
+mod invalid_objects;
 mod model;
 mod native;
 mod object;
+mod oracle_object_editor;
 mod provider;
 mod session_monitor;
 mod sessions;

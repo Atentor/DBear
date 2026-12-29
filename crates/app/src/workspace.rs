@@ -101,6 +101,7 @@ fn tab_button(
             .map(|o| o.spec.icon)
             .or_else(|| tab.design.as_ref().map(|d| d.icon()))
             .or_else(|| tab.sessions.as_ref().map(|_| Icon::Activity))
+            .or_else(|| tab.invalid_objects.as_ref().map(|_| Icon::FileWarning))
             .or_else(|| tab.debugger.as_ref().map(|_| Icon::Bug))
             .unwrap_or(Icon::FileCode),
         14.,
@@ -113,11 +114,14 @@ fn tab_button(
     } else {
         tab.dirty_indicator(active)
     };
-    if tab.running() || (!close_hovered && (show_changes || tab.debug_active())) {
+    if tab.running()
+        || tab.recompiling_oracle_object()
+        || (!close_hovered && (show_changes || tab.debug_active()))
+    {
         ui.painter().circle_filled(
             close_at,
             3.5,
-            if tab.running() || tab.debug_active() {
+            if tab.running() || tab.recompiling_oracle_object() || tab.debug_active() {
                 p.accent
             } else {
                 p.muted
@@ -272,6 +276,10 @@ impl App {
     }
 
     pub fn workspace(&mut self, ui: &mut Ui) {
+        if self.tab().is_some_and(|tab| tab.invalid_objects.is_some()) {
+            self.invalid_objects_workspace(ui);
+            return;
+        }
         if let Some(tab) = self.tab_mut()
             && let Some(debugger) = &mut tab.debugger
         {
@@ -339,6 +347,9 @@ impl App {
             self.object_workspace(ui);
             return;
         }
+        if self.tab().is_some_and(|tab| tab.oracle_editor.is_some()) {
+            self.oracle_object_toolbar(ui);
+        }
         let p = palette(ui);
         let tab = self
             .tabs
@@ -349,12 +360,6 @@ impl App {
             .connections
             .iter()
             .find(|c| Some(c.id) == tab.connection);
-        let destination = profile.map_or_else(String::new, |c| {
-            format!(
-                "{}  /  {}  /  {}",
-                c.profile.name, c.profile.database, c.profile.user
-            )
-        });
         let (engine, legacy) = profile
             .map(|c| (c.profile.engine, c.profile.oracle_legacy))
             .unwrap_or_default();
@@ -371,32 +376,46 @@ impl App {
         {
             tab.editor.open_search();
         }
-        let collapsed = tab.collapsed;
-        let panel = Panel::bottom(if collapsed {
-            "results-collapsed"
-        } else {
-            "results"
-        })
-        .frame(Frame::NONE.fill(p.surface))
-        .show_separator_line(true);
-        let panel = if collapsed {
-            panel.exact_size(RESULTS_HEADER_HEIGHT).resizable(false)
-        } else {
-            panel
-                .resizable(true)
-                .default_size(
-                    self.layout
-                        .results_height
-                        .unwrap_or_else(|| (h * 0.46).max(130.)),
+        if tab.oracle_editor.is_none() {
+            let destination = profile.map_or_else(String::new, |c| {
+                format!(
+                    "{}  /  {}  /  {}",
+                    c.profile.name, c.profile.database, c.profile.user
                 )
-                .size_range(105.0..=(h - 86.).max(110.))
-        };
-        let results = panel.show(ui, |ui| {
-            ui.set_min_height(ui.available_height());
-            ui.push_id(tab.id, |ui| tab.results(ui, &destination));
-        });
-        if !collapsed {
-            self.layout.results_height = Some(results.response.rect.height());
+            });
+            let collapsed = tab.collapsed;
+            let panel = Panel::bottom(if collapsed {
+                "results-collapsed"
+            } else {
+                "results"
+            })
+            .frame(Frame::NONE.fill(p.surface))
+            .show_separator_line(true);
+            let panel = if collapsed {
+                panel.exact_size(RESULTS_HEADER_HEIGHT).resizable(false)
+            } else {
+                panel
+                    .resizable(true)
+                    .default_size(
+                        self.layout
+                            .results_height
+                            .unwrap_or_else(|| (h * 0.46).max(130.)),
+                    )
+                    .size_range(105.0..=(h - 86.).max(110.))
+            };
+            let results = panel.show(ui, |ui| {
+                ui.set_min_height(ui.available_height());
+                ui.push_id(tab.id, |ui| {
+                    tab.results(
+                        ui,
+                        &destination,
+                        engine == database::Engine::Oracle && !legacy,
+                    )
+                });
+            });
+            if !collapsed {
+                self.layout.results_height = Some(results.response.rect.height());
+            }
         }
         let link = ui
             .add_enabled_ui(editor_enabled, |ui| {
@@ -425,7 +444,7 @@ impl App {
 }
 
 impl Tab {
-    fn results(&mut self, ui: &mut Ui, destination: &str) {
+    fn results(&mut self, ui: &mut Ui, destination: &str, native_oracle: bool) {
         let p = palette(ui);
         let mut show_all = false;
         bar(ui, RESULTS_HEADER_HEIGHT, 6., p.subtle, |ui| {
@@ -461,6 +480,15 @@ impl Tab {
                 self.messages = true;
                 self.collapsed = false;
             }
+            if native_oracle {
+                let label = if ui.available_width() >= 540. {
+                    "LOBs sob demanda"
+                } else {
+                    "LOBs"
+                };
+                ui.checkbox(&mut self.defer_lobs, label)
+                    .on_hover_text("Na próxima consulta desta aba, adiar a leitura de CLOB, NCLOB e BLOB. Carregue os valores para editar ou exportar.");
+            }
             if let Output::Finished(result) = &self.output
                 && result.sets.len() > 1
             {
@@ -493,11 +521,21 @@ impl Tab {
                 if let Output::Finished(result) = &self.output {
                     let more = result.cursor.is_some() || self.fetch.is_some();
                     if !more || ui.available_width() > 315. {
-                        ui.label(
-                            RichText::new(milliseconds(result.elapsed))
+                        let elapsed = self
+                            .query_progress
+                            .as_ref()
+                            .and_then(|progress| progress.elapsed())
+                            .unwrap_or(result.elapsed);
+                        let time = ui.label(
+                            RichText::new(milliseconds(elapsed))
                                 .size(12.5)
                                 .color(p.muted),
                         );
+                        if let Some(progress) = &self.query_progress {
+                            time.on_hover_ui(|ui| {
+                                ui.label(progress.details(result.elapsed));
+                            });
+                        }
                     }
                     if let Some(set) = result.sets.get(self.set)
                         && ui.available_width() > if more { 185. } else { 85. }
@@ -514,7 +552,7 @@ impl Tab {
                     if more {
                         if self.fetch.is_some() {
                             ui::busy(ui);
-                        } else {
+                        } else if result.pending_lobs.is_none() {
                             show_all = show_all_button(ui);
                             if show_all {
                                 self.messages = false;
@@ -544,6 +582,27 @@ impl Tab {
                 p.accent,
             ),
             Output::Running(start) => {
+                if let Some(progress) = &mut self.query_progress
+                    && let Some(set) = progress.preview()
+                {
+                    bar(ui, 28., 10., p.subtle, |ui| {
+                        ui.label(RichText::new("Verificando colunas…").color(p.muted));
+                        if let Some(elapsed) = progress.elapsed() {
+                            ui.label(
+                                RichText::new(milliseconds(elapsed))
+                                    .size(12.5)
+                                    .color(p.muted),
+                            )
+                            .on_hover_ui(|ui| {
+                                ui.label(progress.details(std::time::Duration::ZERO));
+                            });
+                        }
+                    });
+                    // No editing or cursor controls before the final result.
+                    ui.push_id(self.set, |ui| self.grid.show(ui, set));
+                    progress.grid_drawn(ui);
+                    return;
+                }
                 // A provider response wakes the window immediately. The
                 // timer is only needed when the visible second changes.
                 let elapsed = start.elapsed();
@@ -597,14 +656,37 @@ impl Tab {
                     placeholder(ui, Icon::CircleCheck, "Execução concluída", &s, p.accent);
                 } else if let Some(set) = result.sets.get_mut(self.set) {
                     ui.push_id(self.set, |ui| {
-                        self.grid.interactive(
-                            ui,
-                            set,
-                            result.grid.as_ref(),
-                            self.saving.is_some(),
-                            destination,
-                        )
+                        if let Some(handle) = &result.pending_lobs {
+                            bar(ui, 32., 8., p.subtle, |ui| {
+                                if matches!(self.fetch, Some(Fetch::Lobs | Fetch::LoadingLobs)) {
+                                    ui::busy(ui);
+                                    ui.label("Carregando LOBs…");
+                                } else if handle.lease.is_closed() {
+                                    ui.label("Prévia incompleta. Execute a consulta novamente para carregar os LOBs.");
+                                } else {
+                                    ui.add_enabled_ui(self.fetch.is_none(), |ui| {
+                                        if action(ui, Icon::ChevronsDown, "Carregar LOBs", Kind::Plain).clicked() {
+                                            self.fetch = Some(Fetch::Lobs);
+                                            ui.ctx().request_repaint();
+                                        }
+                                    });
+                                    ui.add(egui::Label::new("Prévia · Carregue os valores para editar ou exportar.").truncate());
+                                }
+                            });
+                            self.grid.show(ui, set);
+                        } else {
+                            self.grid.interactive(
+                                ui,
+                                set,
+                                result.grid.as_ref(),
+                                self.saving.is_some(),
+                                destination,
+                            );
+                        }
                     });
+                    if let Some(progress) = &mut self.query_progress {
+                        progress.grid_drawn(ui);
+                    }
                     if (show_all || self.grid.near_end())
                         && (show_all || ui.ctx().memory(|m| m.top_modal_layer().is_none()))
                         && result.cursor.is_some()

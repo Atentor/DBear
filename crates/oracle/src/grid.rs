@@ -44,17 +44,6 @@ SELECT t.owner, t.table_name, o.object_id, c.column_name, c.column_id, c.data_ty
  ORDER BY c.column_id
 "#;
 
-const FOREIGN_KEYS: &str = r#"
-SELECT s.column_name, d.owner, d.table_name, d.column_name, o.object_id
-  FROM sys.all_constraints f JOIN sys.all_cons_columns s
-    ON s.owner = f.owner AND s.constraint_name = f.constraint_name
-  JOIN sys.all_cons_columns d ON d.owner = f.r_owner AND d.constraint_name = f.r_constraint_name
-    AND d.position = s.position
-  JOIN sys.all_objects o ON o.owner = d.owner AND o.object_name = d.table_name
-    AND o.object_type = 'TABLE' AND o.subobject_name IS NULL
- WHERE f.constraint_type = 'R' AND f.owner = :1 AND f.table_name = :2
-"#;
-
 pub(super) fn identify(
     conn: &Connection,
     sql: &str,
@@ -122,34 +111,9 @@ fn column(row: &dictionary::Row) -> Result<GridColumn> {
     })
 }
 
-fn describe(
-    conn: Dictionary<'_>,
-    schema: Option<&str>,
-    table: &str,
-    with_references: bool,
-) -> Result<Metadata> {
-    // Saves always re-read the original dictionary query under the table lock.
-    if let Dictionary::Oci(client) = conn
-        && with_references
-    {
-        return oci::describe(client, schema, table);
-    }
+// Saves always re-read the original dictionary query under the table lock.
+fn describe_locked(conn: Dictionary<'_>, schema: &str, table: &str) -> Result<Metadata> {
     let mut meta = Metadata::default();
-    let current_schema;
-    let schema = if let Some(owner) = schema {
-        owner
-    } else {
-        current_schema = conn
-            .query(
-                "SELECT SYS_CONTEXT('USERENV','CURRENT_SCHEMA') FROM sys.dual",
-                &[],
-            )?
-            .next()
-            .transpose()?
-            .ok_or(CHANGED)?
-            .get::<String>(0)?;
-        &current_schema
-    };
     let metadata = dictionary::columns_sql(METADATA, conn.major()?);
     for row in conn.query(&metadata, &[schema, table, schema, table])? {
         let row = row?;
@@ -164,20 +128,6 @@ fn describe(
         }
         meta.columns.insert(column.name.clone(), column);
     }
-    if with_references && !meta.columns.is_empty() {
-        for row in conn.query(FOREIGN_KEYS, &[&meta.owner, table])? {
-            let row = row?;
-            meta.references
-                .entry(row.get(0)?)
-                .or_default()
-                .push(ForeignReference {
-                    schema: row.get(1)?,
-                    table: row.get(2)?,
-                    column: row.get(3)?,
-                    oid: row.get(4)?,
-                });
-        }
-    }
     Ok(meta)
 }
 
@@ -188,7 +138,11 @@ fn resolve(
     names: &[String],
     set: Option<&mut ResultSet>,
 ) -> Result<GridTarget> {
-    let mut meta = describe(conn, schema, table, set.is_some())?;
+    let mut meta = if set.is_some() {
+        oci::describe(conn, schema, table)?
+    } else {
+        describe_locked(conn, schema.ok_or(CHANGED)?, table)?
+    };
     if meta.columns.is_empty() {
         return Err("A edição exige uma tabela comum acessível, sem sinônimo ou view.".into());
     }

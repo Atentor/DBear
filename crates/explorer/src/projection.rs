@@ -30,6 +30,7 @@ enum Owner {
 pub(super) struct Folder {
     pub depth: usize,
     pub key: Id,
+    pub parent: Id,
     pub open: bool,
     pub forced: bool,
     name: &'static str,
@@ -179,10 +180,7 @@ impl SchemaIndex {
             } else {
                 ranges.push((i..i + 1, all));
             }
-            if !tree.toggled.is_empty()
-                && expandable(obj.kind)
-                && tree.expanded(schema_id.with(obj.kind).with(obj.oid), false)
-            {
+            if expandable(obj.kind) && tree.expanded(schema_id.with(obj.kind).with(obj.oid)) {
                 index.expanded.insert(i);
             }
         }
@@ -260,12 +258,6 @@ fn kinds(engine: Engine) -> impl Iterator<Item = Kind> {
     })
 }
 
-fn default_schema(catalog: &Catalog, name: &str) -> bool {
-    name == catalog.default_schema
-        || (catalog.engine == Engine::PostgreSql && name == "public")
-        || catalog.schemas.len() == 1
-}
-
 impl Tree {
     /// Resolve a staged Oracle refresh against its fresh identities. The
     /// displayed projection may still refer to the previous catalog.
@@ -281,13 +273,14 @@ impl Tree {
 
     /// Refresh the user's expansion, not the temporary expansion forced by a
     /// filter. A restored off-screen branch still waits for viewport demand.
-    pub fn expanded_scopes(&self, catalog: &Catalog) -> Vec<CatalogScope> {
+    pub fn expanded_scopes(&self, database: &str, catalog: &Catalog) -> Vec<CatalogScope> {
         let root = Id::unique("server");
-        let db = root.with(("db", self.index.database.as_str()));
+        let db = root.with(("db", database));
+        let expanded = |key: Id| self.open_nodes.contains_key(&key.value());
         if catalog.engine != Engine::Oracle
-            || !self.expanded(root.with("dbs"), true)
-            || !self.expanded(db, true)
-            || !self.expanded(db.with("schemas"), true)
+            || !expanded(root.with("dbs"))
+            || !expanded(db)
+            || !expanded(db.with("schemas"))
         {
             return Vec::new();
         }
@@ -306,33 +299,25 @@ impl Tree {
         let mut scopes = Vec::new();
         for schema in &catalog.schemas {
             let id = schema_key(&schema.name);
-            if !self.expanded(id, default_schema(catalog, &schema.name)) {
+            if !expanded(id) {
                 continue;
             }
             let mut open = BTreeSet::new();
             for kind in kinds(catalog.engine) {
-                let table = kind == Kind::Table;
-                let expanded = self.expanded(id.with(kind), table);
-                if !expanded && !table {
+                if !expanded(id.with(kind)) {
                     continue;
                 }
                 let group = CatalogScope::Group(schema.name.clone(), kind);
-                let loaded = catalog.loaded(&group);
-                // A previously empty Tables folder can gain its first object
-                // after a CREATE, even though it was collapsed by default.
-                let empty = table && loaded && !schema.objects.iter().any(|o| o.kind == kind);
-                if (empty || expanded)
-                    && (loaded || visible.contains(&group) || table && self.projection.is_none())
-                {
+                if catalog.loaded(&group) || visible.contains(&group) {
                     scopes.push(group);
                     open.insert(kind);
                 }
             }
-            if !self.toggled.is_empty() && !open.is_empty() {
+            if !open.is_empty() {
                 for obj in &schema.objects {
                     if expandable(obj.kind)
                         && open.contains(&obj.kind)
-                        && self.expanded(id.with(obj.kind).with(obj.oid), false)
+                        && expanded(id.with(obj.kind).with(obj.oid))
                     {
                         let scope = details(&schema.name, obj);
                         if catalog.loaded(&scope) || visible.contains(&scope) {
@@ -423,13 +408,13 @@ impl Projection {
         } else {
             "Bancos de dados"
         };
-        if view.folder(tree, 1, root.with("dbs"), label, true, search) {
+        if view.folder(tree, 1, root.with("dbs"), label, root, search) {
             let multiple = catalog.databases.iter().any(|name| name != database);
-            let open = search || tree.expanded(db, !multiple);
+            let open = search || tree.expanded(db);
             found |= search && contains(database, needle);
             view.rows.push(Row::Database { open, multiple });
             if open {
-                if view.folder(tree, 3, db.with("schemas"), "Esquemas", true, search) {
+                if view.folder(tree, 3, db.with("schemas"), "Esquemas", db, search) {
                     let mut index = std::mem::take(&mut tree.index);
                     found |= view.schemas(tree, catalog, &mut index);
                     tree.index = index;
@@ -441,7 +426,8 @@ impl Projection {
                         "Assinaturas",
                         "Extensões",
                     ] {
-                        found |= view.section(tree, catalog, 3, db.with(name), name, Owner::Root);
+                        found |=
+                            view.section(tree, catalog, 3, (db.with(name), name), Owner::Root, db);
                     }
                 }
                 let storage: &[&str] = if oracle {
@@ -450,14 +436,35 @@ impl Projection {
                     &["Espaços de tabelas", "Servidores estrangeiros"]
                 };
                 if visible(storage)
-                    && view.folder(tree, 3, db.with("storage"), "Armazenamento", false, search)
+                    && view.folder(tree, 3, db.with("storage"), "Armazenamento", db, search)
                 {
                     for &name in storage {
-                        found |= view.section(tree, catalog, 4, db.with(name), name, Owner::Root);
+                        found |= view.section(
+                            tree,
+                            catalog,
+                            4,
+                            (db.with(name), name),
+                            Owner::Root,
+                            db.with("storage"),
+                        );
                     }
                 }
-                found |= view.section(tree, catalog, 3, db.with("info"), "Banco", Owner::Root);
-                found |= view.section(tree, catalog, 3, db.with("roles"), "Papéis", Owner::Root);
+                found |= view.section(
+                    tree,
+                    catalog,
+                    3,
+                    (db.with("info"), "Banco"),
+                    Owner::Root,
+                    db,
+                );
+                found |= view.section(
+                    tree,
+                    catalog,
+                    3,
+                    (db.with("roles"), "Papéis"),
+                    Owner::Root,
+                    db,
+                );
             }
             if catalog.engine.capabilities().list_databases {
                 for (i, name) in catalog.databases.iter().enumerate() {
@@ -476,13 +483,26 @@ impl Projection {
         } else {
             &["Sessões", "Bloqueios"]
         };
-        if visible(admin) && view.folder(tree, 1, root.with("admin"), "Administrar", false, search)
-        {
+        if visible(admin) && view.folder(tree, 1, root.with("admin"), "Administrar", root, search) {
             for &name in admin {
-                found |= view.section(tree, catalog, 2, root.with(name), name, Owner::Root);
+                found |= view.section(
+                    tree,
+                    catalog,
+                    2,
+                    (root.with(name), name),
+                    Owner::Root,
+                    root.with("admin"),
+                );
             }
         }
-        found |= view.section(tree, catalog, 1, root.with("info"), "Servidor", Owner::Root);
+        found |= view.section(
+            tree,
+            catalog,
+            1,
+            (root.with("info"), "Servidor"),
+            Owner::Root,
+            root,
+        );
         if search && view.request.is_some() {
             view.rows.push(Row::Loading(1));
         } else if search && !found {
@@ -504,16 +524,17 @@ impl Projection {
         depth: usize,
         key: Id,
         name: &'static str,
-        default: bool,
+        parent: Id,
         forced: bool,
     ) -> bool {
         self.add_folder(Folder {
             depth,
             key,
             name,
+            parent,
             owner: Owner::Root,
             forced,
-            open: forced || tree.expanded(key, default),
+            open: forced || tree.expanded(key),
         })
     }
 
@@ -522,9 +543,9 @@ impl Projection {
         tree: &Tree,
         catalog: &Catalog,
         depth: usize,
-        key: Id,
-        name: &'static str,
+        (key, name): (Id, &'static str),
         owner: Owner,
+        parent: Id,
     ) -> bool {
         let needle = match owner {
             Owner::Object { show_all: true, .. } => "",
@@ -534,10 +555,11 @@ impl Projection {
         let folder = Folder {
             depth,
             key,
+            parent,
             owner,
             name,
             forced,
-            open: forced || tree.expanded(key, false),
+            open: forced || tree.expanded(key),
         };
         let items = folder.items(catalog);
         let all = !forced || contains(folder.group(catalog).label, needle);
@@ -610,8 +632,7 @@ impl Projection {
         let mut found = false;
         for (i, schema) in catalog.schemas.iter().enumerate() {
             let schema_id = schema_key(&schema.name);
-            let default = default_schema(catalog, &schema.name);
-            if !searching && !tree.expanded(schema_id, default) {
+            if !searching && !tree.expanded(schema_id) {
                 self.rows.push(Row::Schema(i, false));
                 continue;
             }
@@ -638,13 +659,13 @@ impl Projection {
                 let key = schema_id.with(kind);
                 let loaded =
                     all_names || catalog.loaded(&CatalogScope::Group(schema.name.clone(), kind));
-                let default = kind == Kind::Table && (!loaded || !objects.is_empty());
                 if !self.add_folder(Folder {
                     key,
+                    parent: schema_id,
                     depth: 5,
                     name: group(kind).0,
                     owner: Owner::Schema(i),
-                    open: searching || tree.expanded(key, default),
+                    open: searching || tree.expanded(key),
                     forced: searching,
                 }) {
                     continue;
@@ -710,9 +731,9 @@ impl Projection {
                 tree,
                 catalog,
                 7,
-                key.with("procedures"),
-                "Procedimentos",
+                (key.with("procedures"), "Procedimentos"),
                 owner,
+                key,
             );
             return;
         }
@@ -728,8 +749,9 @@ impl Projection {
                 key: cols_key,
                 name: "Colunas",
                 owner,
+                parent: key,
                 depth: 7,
-                open: !all || tree.expanded(cols_key, true),
+                open: !all || tree.expanded(cols_key),
                 forced: !all,
             })
         {
@@ -748,7 +770,7 @@ impl Projection {
             if catalog.engine == Engine::Oracle && matches!(name, "Regras" | "Políticas") {
                 continue;
             }
-            self.section(tree, catalog, 7, key.with(name), name, owner);
+            self.section(tree, catalog, 7, (key.with(name), name), owner, key);
         }
     }
 }

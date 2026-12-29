@@ -4,6 +4,7 @@ mod brackets;
 mod completion;
 #[cfg(test)]
 mod completion_tests;
+mod diagnostics;
 mod dialect;
 mod edit;
 #[cfg(test)]
@@ -19,6 +20,7 @@ mod syntax;
 mod tools;
 mod undo;
 
+pub use diagnostics::CompilerDiagnostic;
 pub use layout::ReadOnlyLayout;
 pub use metadata::CatalogRequest;
 pub use navigation::ObjectLink;
@@ -57,6 +59,9 @@ pub struct SqlEditor {
     complete_after: Option<f64>,
     reveal_cursor: bool,
     passive_text_rect: Option<egui::Rect>,
+    diagnostics: Vec<CompilerDiagnostic>,
+    current_diagnostic: usize,
+    diagnostic_width: usize,
 }
 
 impl Default for SqlEditor {
@@ -87,6 +92,9 @@ impl SqlEditor {
             complete_after: None,
             reveal_cursor: false,
             passive_text_rect: None,
+            diagnostics: Vec::new(),
+            current_diagnostic: 0,
+            diagnostic_width: 0,
         }
     }
 
@@ -104,6 +112,7 @@ impl SqlEditor {
             self.dismiss_completion();
             self.demand = Default::default();
             self.highlighted = None;
+            self.diagnostics.clear();
         }
     }
 
@@ -166,7 +175,7 @@ impl SqlEditor {
             && (self.text.len() >= 128 * 1024 || doc.count() >= 2048)
         {
             self.brackets = Default::default();
-            if self.tools.needs_text_snapshot() {
+            if self.tools.needs_text_snapshot() || !self.diagnostics.is_empty() {
                 // Preserve scoped search when re-opening the tab. An external
                 // edit while inactive must still invalidate the old scope.
                 doc.release_rows();
@@ -198,11 +207,6 @@ impl SqlEditor {
             self.set_dialect(catalog.engine, catalog.oracle_legacy);
         }
         let palette = Palette::new(ui.visuals().dark_mode);
-        let can_focus = ui.is_enabled() && ui.memory(|m| m.allows_interaction(ui.layer_id()));
-        let focus_requested = can_focus && std::mem::take(&mut self.focus);
-        if focus_requested {
-            ui.memory_mut(|m| m.request_focus(self.id));
-        }
         if Document::sync(
             &mut self.highlighted,
             &mut self.brackets,
@@ -210,6 +214,12 @@ impl SqlEditor {
             &self.text,
         ) {
             self.text_changed();
+        }
+        self.show_diagnostic(ui);
+        let can_focus = ui.is_enabled() && ui.memory(|m| m.allows_interaction(ui.layer_id()));
+        let focus_requested = can_focus && std::mem::take(&mut self.focus);
+        if focus_requested {
+            ui.memory_mut(|m| m.request_focus(self.id));
         }
         // TextEdit collapses selections whenever it lacks focus. Apply the
         // range before it processes the first focused frame's keystrokes.
@@ -291,7 +301,18 @@ impl SqlEditor {
                     .unwrap()
                     .remember_view(ui, viewport, &out);
                 if input.scroll {
-                    ui.scroll_to_rect(popup::anchor(&out, self.selection), None);
+                    let mut target = popup::anchor(&out, self.selection);
+                    if let Some(mark) = self.diagnostic_rect(&out)
+                        && mark.expand(1.).contains(target.center())
+                    {
+                        // Keep the reported position visible even for a token wider than the viewport.
+                        let margin = f32::from(PADDING) + ui.spacing().scroll.bar_width;
+                        target.max.x = mark
+                            .right()
+                            .min(target.left() + (viewport.width() - 2. * margin).max(0.));
+                        target = target.expand(margin);
+                    }
+                    ui.scroll_to_rect(target, None);
                 }
                 out
             });
@@ -363,18 +384,41 @@ impl SqlEditor {
         let y = out.galley_pos.y;
         let start = rows.partition_point(|r| y + r.rect().bottom() < area.top());
         markers.set(marks, self.markers(&out, start, result.inner_rect, palette));
+        if let Some(mark) = self.diagnostic_rect(&out) {
+            let clip = result.inner_rect.intersect(out.text_clip_rect);
+            if clip.intersects(mark) {
+                let at = pos2(mark.left(), mark.bottom() - 2.);
+                let pen = ui.painter_at(clip);
+                pen.add(Shape::line(
+                    vec![at - vec2(0., 3.), at, pos2(mark.right(), at.y)],
+                    Stroke::new(2., palette.danger),
+                ));
+            }
+        }
         for (index, row) in rows.iter().enumerate().skip(start) {
             let mut bounds = row.rect().translate(out.galley_pos.to_vec2());
             if bounds.top() >= result.inner_rect.bottom() {
                 break;
             }
+            let error_line = self
+                .diagnostics
+                .get(self.current_diagnostic)
+                .is_some_and(|d| d.line == index + 1);
             let active = index == caret.row && out.response.has_focus();
             if active && self.selection.is_empty() {
                 bounds.min.x = area.left();
                 bounds.max.x = result.inner_rect.right();
                 painter.set(
                     line_bg,
-                    Shape::rect_filled(bounds, 0.0, palette.accent.gamma_multiply(0.06)),
+                    Shape::rect_filled(
+                        bounds,
+                        0.0,
+                        if error_line {
+                            palette.danger.gamma_multiply(0.10)
+                        } else {
+                            palette.accent.gamma_multiply(0.06)
+                        },
+                    ),
                 );
             } else if let Some([from, to]) = blurred
                 && (from.row..=to.row).contains(&index)
@@ -395,12 +439,21 @@ impl SqlEditor {
                     );
                 }
             }
+            if error_line {
+                painter.circle_filled(
+                    pos2(area.left() + 5., bounds.center().y),
+                    3.,
+                    palette.danger,
+                );
+            }
             painter.text(
                 pos2(body.left() - 9.0, bounds.center().y),
                 Align2::RIGHT_CENTER,
                 (index + 1).to_string(),
                 theme::editor_font(),
-                if active {
+                if error_line {
+                    palette.danger
+                } else if active {
                     palette.accent
                 } else {
                     palette.muted

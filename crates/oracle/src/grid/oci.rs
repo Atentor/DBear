@@ -1,8 +1,8 @@
-//! Fetch the editor's column and key information in one round trip. On 11g,
+//! Fetch the editor's column and key information in one query. On 11g,
 //! joining all these dictionary views lets the optimizer scan constraints
 //! across the database. Filter each branch by owner and table first.
-use super::{ForeignReference, Metadata, Result, column, dictionary};
-use oracle::{Connection, sql_type::OracleType};
+use super::{Dictionary, ForeignReference, Metadata, Result, column, dictionary};
+use oracle::sql_type::OracleType;
 
 const LOOKUP: &str = r#"
 SELECT c.owner, 'COLUMN' kind, NULL object_id, c.column_name, c.column_id,
@@ -45,17 +45,38 @@ SELECT k.owner, k.constraint_type,
    AND d.constraint_name = k.r_constraint_name AND d.position = k.position
 "#;
 
-pub(super) fn describe(conn: &Connection, schema: Option<&str>, table: &str) -> Result<Metadata> {
-    let sql = dictionary::columns_sql(LOOKUP, conn.server_version()?.0.major());
-    let mut stmt = conn.statement(&sql).prefetch_rows(100).build()?;
-    // The driver's default for strings is NVARCHAR2. Match the dictionary
-    // columns and SYS_CONTEXT to avoid charset conversion on indexed names.
-    let name = OracleType::Varchar2(128);
-    let rows = stmt.query_named(&[("sch", &(&schema, &name)), ("tab", &(&table, &name))])?;
+pub(super) fn describe(
+    conn: Dictionary<'_>,
+    schema: Option<&str>,
+    table: &str,
+) -> Result<Metadata> {
+    let sql = dictionary::columns_sql(LOOKUP, conn.major()?);
+    match conn {
+        Dictionary::Native(client) => {
+            let rows = client
+                .statement(&sql)?
+                .prefetch_rows(100)
+                .build()?
+                .query_named(&[("sch", &schema), ("tab", &table)])?;
+            decode(rows.map(|row| Ok(dictionary::Row::Native(row?))))
+        }
+        Dictionary::Oci(client) => {
+            let mut stmt = client.statement(&sql).prefetch_rows(100).build()?;
+            // OCI defaults to NVARCHAR2. Match the dictionary columns and
+            // SYS_CONTEXT to avoid charset conversion on indexed names.
+            let name = OracleType::Varchar2(128);
+            let rows =
+                stmt.query_named(&[("sch", &(&schema, &name)), ("tab", &(&table, &name))])?;
+            decode(rows.map(|row| Ok(dictionary::Row::Oci(row?))))
+        }
+    }
+}
+
+fn decode(rows: impl Iterator<Item = Result<dictionary::Row>>) -> Result<Metadata> {
     let mut meta = Metadata::default();
     let mut ordinary = false;
     for row in rows {
-        let row = dictionary::Row::Oci(row?);
+        let row = row?;
         match row.get::<String>(1)?.as_str() {
             "ORDINARY" => ordinary = true,
             "TABLE" => {

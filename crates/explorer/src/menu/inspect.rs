@@ -97,6 +97,17 @@ impl ObjectSpec {
         self.dialect == other.dialect && self.key == other.key
     }
 
+    pub fn script_query(&self) -> Option<&str> {
+        self.sections
+            .iter()
+            .find(|(page, _)| *page == "DDL")
+            .map(|(_, query)| query.as_str())
+    }
+
+    pub fn has_script(&self) -> bool {
+        self.script_query().is_some()
+    }
+
     pub fn is_database(&self) -> bool {
         matches!(self.key, Key::Database)
     }

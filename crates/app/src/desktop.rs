@@ -156,7 +156,7 @@ impl eframe::App for App {
         let shift = ctrl | Modifiers::SHIFT;
         let in_editor_tool = self
             .tab()
-            .is_some_and(|tab| tab.sql_tab() && tab.editor.tools_focused(ctx));
+            .is_some_and(|tab| tab.script_editor() && tab.editor.tools_focused(ctx));
         if pressed(shift, Key::N) {
             self.login(None);
         } else if pressed(ctrl, Key::N) {
@@ -226,7 +226,9 @@ impl App {
     }
 
     fn refresh_current_view(&mut self) {
-        if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
+        if self.tab().is_some_and(|tab| tab.invalid_objects.is_some()) {
+            self.refresh_invalid_objects();
+        } else if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
             self.refresh_sessions();
         } else if self.tab().is_some_and(|tab| tab.object.is_some()) {
             self.reload_object();
@@ -244,6 +246,10 @@ impl App {
     }
 
     pub(crate) fn request_exit(&mut self) -> bool {
+        if self.tabs.iter().any(Tab::compiling_oracle) {
+            self.notice = Some("Aguarde a conclusão da recompilação antes de sair.".into());
+            return false;
+        }
         if self.writing_preferences() {
             self.notice = Some("Aguarde a gravação das configurações antes de sair.".into());
             return false;
@@ -502,7 +508,7 @@ impl App {
             && ui.memory(|m| m.top_modal_layer().is_some())
             && self
                 .tab()
-                .is_some_and(|tab| tab.sql_tab() && tab.editor.has_focus(ui.ctx()))
+                .is_some_and(|tab| tab.script_editor() && tab.editor.has_focus(ui.ctx()))
         {
             // egui releases the modal layer at the end of the pass.
             ui.ctx()
@@ -510,7 +516,7 @@ impl App {
             ui.ctx().request_repaint();
         }
         if self.pointer.area.get().is_none()
-            && let Some(tab) = self.tab().filter(|tab| tab.sql_tab())
+            && let Some(tab) = self.tab().filter(|tab| tab.script_editor())
             && let Some(rect) = tab.editor.passive_text_rect()
         {
             self.pointer.area.set(Some(
@@ -684,7 +690,13 @@ impl App {
                 }
                 if ui.available_width() > 420. {
                     ui::spacer(ui);
-                    if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
+                    if self.tab().is_some_and(|tab| tab.invalid_objects.is_some()) {
+                        label(ui, "Objetos inválidos")
+                            .on_hover_text("A recompilação usa uma conexão própria com o Oracle.");
+                    } else if self.tab().is_some_and(|tab| tab.oracle_editor.is_some()) {
+                        label(ui, "Editor de objeto")
+                            .on_hover_text("A recompilação usa uma conexão própria com o Oracle.");
+                    } else if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
                         label(ui, "Monitor de sessões")
                             .on_hover_text("O monitor usa uma conexão própria com o servidor.");
                     } else {
@@ -719,6 +731,9 @@ impl App {
                 } else if let Some(object) = self.tab().and_then(|tab| tab.object.as_ref()) {
                     label(ui, object.page_label());
                     ui.label(theme::icon(object.spec.icon, 14., p.muted));
+                } else if self.tab().is_some_and(|tab| tab.invalid_objects.is_some()) {
+                    label(ui, "Objetos inválidos");
+                    ui.label(theme::icon(Icon::FileWarning, 14., p.muted));
                 } else if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
                     label(ui, "Sessões");
                     ui.label(theme::icon(Icon::Activity, 14., p.muted));
@@ -763,10 +778,9 @@ impl App {
             .connection(Some(id))
             .and_then(|c| c.live.as_ref())
             .is_some_and(Live::busy)
-            || self
-                .tabs
-                .iter()
-                .any(|t| t.connection == Some(id) && t.controlling_session())
+            || self.tabs.iter().any(|t| {
+                t.connection == Some(id) && (t.controlling_session() || t.compiling_oracle())
+            })
         {
             self.notice =
                 Some("Aguarde a operação ou cancele a consulta antes de desconectar.".into());
@@ -870,21 +884,22 @@ impl App {
                     let connecting = conn.connecting.is_some();
                     let loading = conn.live.as_ref().is_some_and(|live| live.loading);
                     let (r, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click());
+                        ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::click());
                     if selected || resp.hovered() {
                         ui.painter()
                             .rect_filled(r, 6, if selected { p.tint } else { p.hover });
                     }
                     let pt = r.left_top() + vec2(0., 12.);
+                    let arrow_center = pt + vec2(9., 0.);
                     glyph(
                         ui,
-                        pt + vec2(9., 0.),
+                        arrow_center,
                         if conn.open {
                             Icon::ChevronDown
                         } else {
                             Icon::ChevronRight
                         },
-                        14.,
+                        ui::TREE_ARROW_SIZE,
                         p.muted,
                     );
                     glyph(
@@ -923,6 +938,13 @@ impl App {
                             20.,
                         ),
                         (
+                            format!("{} {}", target_kind(&conn.profile), conn.profile.database),
+                            egui::FontId::proportional(12.),
+                            p.muted,
+                            18.,
+                            6.,
+                        ),
+                        (
                             format!(
                                 "{} · {}:{}",
                                 profile_driver(&conn.profile),
@@ -931,7 +953,7 @@ impl App {
                             ),
                             egui::FontId::proportional(12.),
                             p.muted,
-                            18.,
+                            34.,
                             6.,
                         ),
                     ] {
@@ -957,18 +979,22 @@ impl App {
                         );
                     }
                     if resp.clicked() {
+                        let arrow_clicked = ui::tree_arrow_clicked(&resp, arrow_center);
+                        self.selected = Some(id);
                         if live || connecting {
-                            self.selected = Some(id);
                             if let Some(tab) =
                                 self.tabs.iter_mut().find(|t| Some(t.id) == self.active)
                                 && tab.connection.is_none()
                             {
                                 tab.connection = Some(id);
                             }
-                            if !resp.double_clicked() {
+                            if arrow_clicked && !resp.double_clicked() {
                                 conn.open = !conn.open;
+                                if !conn.open {
+                                    conn.tree.collapse_all();
+                                }
                             }
-                        } else {
+                        } else if arrow_clicked || resp.double_clicked() {
                             nav = Some(Nav::Connect(id));
                         }
                     }
@@ -1099,6 +1125,7 @@ impl App {
                                 || t.grid.dirty()
                                 || t.running()
                                 || t.controlling_session()
+                                || t.compiling_oracle()
                                 || t.debug_active())
                     }) {
                         self.notice=Some("Conclua as operações e salve ou reverta as alterações antes de remover o perfil.".into());
@@ -1128,6 +1155,7 @@ impl App {
             Action::Backup => self.open_backup(id, false),
             Action::Restore => self.open_backup(id, true),
             Action::Edit(object) => self.start_edit(id, object),
+            Action::OpenScript(object) => self.open_object_script(id, object),
             Action::Inspect { spec, page } => self.open_object(id, spec, page),
             Action::OpenFile => self.open_file(),
             Action::CopyProfile => {
@@ -1830,13 +1858,14 @@ mod tests {
     }
 
     #[test]
-    fn explorer_shows_expanded_connection_on_two_lines_without_action_row() {
+    fn explorer_shows_profile_database_and_endpoint_without_action_row() {
         let ctx = egui::Context::default();
         let mut app = App::new(
             &ctx,
             Ok(settings::Settings {
                 profiles: vec![database::Profile {
                     name: "Relatórios".into(),
+                    database: "analytics".into(),
                     host: "api.relatorios.example.org".into(),
                     port: 7777,
                     ..Default::default()
@@ -1873,9 +1902,12 @@ mod tests {
                 .unwrap_or_else(|| panic!("Linha da conexão fora do Explorador: {label}"))
         };
         let name = line("Relatórios");
+        let database = line("Banco analytics");
         let endpoint = line("PostgreSQL · api.relatorios.example.org:7777");
+        assert_eq!(name.left(), database.left());
         assert_eq!(name.left(), endpoint.left());
-        assert!(name.bottom() <= endpoint.top());
+        assert!(name.bottom() <= database.top());
+        assert!(database.bottom() <= endpoint.top());
         assert!(!output.shapes.iter().any(|shape| {
             matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Consulta")
         }));
@@ -2098,6 +2130,21 @@ mod tests {
         app.dialog = None;
         click(&mut app, Icon::PanelLeft);
         assert!(!app.sidebar);
+        let postgres = frame(&mut app, vec![]);
+        let warning_icon = char::from(Icon::FileWarning).to_string();
+        assert!(!postgres.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(t) if t.pos.y < WORKSPACE_BAR_HEIGHT && t.galley.text() == warning_icon)
+        }));
+        postgres.drop_without_applying_deltas();
+        app.sidebar = true;
+        app.connections[0].profile.engine = database::Engine::Oracle;
+        click(&mut app, Icon::FileWarning);
+        let tab = app.tab().unwrap();
+        assert!(tab.invalid_objects.is_some() && !tab.sql_tab());
+        assert_eq!(tab.connection, Some(0));
+        let id = tab.id;
+        click(&mut app, Icon::FileWarning);
+        assert_eq!(app.active, Some(id));
     }
 
     #[test]

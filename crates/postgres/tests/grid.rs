@@ -320,11 +320,13 @@ fn grid_fetches_only_when_requested_on_the_original_session() {
     let mut result = db.query(Command::GridQuery(
         "select * from stream order by id limit 7012;".into(),
     ));
+    assert!(result.read_query);
     assert!(matches!(result.grid, Some(Ok(_))));
     let mut rows = result.sets.remove(0).rows;
     assert_eq!(rows.len(), 100);
     while let Some(cursor) = result.cursor.take() {
         result = db.query(Command::FetchRows(cursor));
+        assert!(result.read_query);
         assert!(result.sets[0].rows.len() <= 100);
         rows.extend(result.sets.remove(0).rows);
     }
@@ -338,6 +340,7 @@ fn grid_fetches_only_when_requested_on_the_original_session() {
     // Bulk reads keep the same cursor and can be followed by normal scrolling.
     let mut page = db.query(Command::GridQuery("SELECT generate_series(1,1205)".into()));
     let mut bulk = db.query(Command::FetchBulkBatch(page.cursor.take().unwrap()));
+    assert!(bulk.read_query);
     assert_eq!(bulk.sets[0].rows.len(), 1000);
     assert_eq!(bulk.sets[0].rows[0][0], cell("101"));
     let next = db.query(Command::FetchRows(bulk.cursor.take().unwrap()));
@@ -355,6 +358,107 @@ fn grid_fetches_only_when_requested_on_the_original_session() {
         .unwrap();
     assert!(matches!(db.next(), Event::Error(e) if e.contains("22012")));
     assert_eq!(db.execute("select 42").sets[0].rows[0][0], cell("42"));
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn only_a_single_read_select_marks_the_grid_as_a_query() {
+    let db = Worker::connect();
+    db.execute("CREATE TEMP TABLE query_kind(id int PRIMARY KEY)");
+    let sql = "/* editor */ SELECT id AS code FROM query_kind;";
+    for command in [
+        Command::GridQuery(sql.into()),
+        Command::GridScript(sql.into()),
+    ] {
+        let result = db.query(command);
+        assert!(result.read_query && result.cursor.is_none());
+        assert!(matches!(result.grid, Some(Ok(_))));
+        assert_eq!(result.sets[0].columns, ["code"]);
+    }
+    for sql in [
+        "SELECT 1; CREATE TEMP TABLE second_command(n int)",
+        "WITH added AS (INSERT INTO query_kind VALUES (1) RETURNING id) SELECT * FROM added",
+        "SELECT * FROM query_kind FOR UPDATE",
+        "SELECT * INTO TEMP copied_query_kind FROM query_kind",
+    ] {
+        let result = db.query(Command::GridScript(sql.into()));
+        assert!(!result.read_query, "{sql}");
+    }
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn pipelined_declare_reports_the_original_error_and_preserves_the_outer_transaction() {
+    let db = Worker::connect();
+    let invalid = || Command::GridQuery("SELECT dbear_missing_column".into());
+    // A failed DECLARE is followed by a FETCH rejected with 25P02.
+    // The editor must report the undefined column from the first command.
+    for autocommit in [true, false] {
+        if !autocommit {
+            db.execute("BEGIN; SAVEPOINT before_error");
+        }
+        let event = db.submit(invalid(), autocommit);
+        assert!(
+            matches!(&event, Event::Error(e) if e.starts_with("[42703]")),
+            "{event:?}"
+        );
+        if !autocommit {
+            assert!(matches!(
+                db.submit(Command::CheckTransaction, true),
+                Event::TransactionAborted
+            ));
+            db.execute("ROLLBACK TO before_error");
+            assert!(matches!(
+                db.submit(Command::CheckTransaction, true),
+                Event::TransactionOpen(true)
+            ));
+            db.execute("ROLLBACK");
+        }
+        assert!(matches!(
+            db.submit(Command::CheckTransaction, true),
+            Event::TransactionOpen(false)
+        ));
+        assert_eq!(
+            db.execute("SELECT count(*) FROM pg_cursors").sets[0].rows[0][0],
+            cell("0")
+        );
+    }
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database with two connections"]
+fn cancelling_the_pipelined_first_fetch_keeps_the_session_usable() {
+    let db = Worker::connect();
+    let observer = Worker::connect();
+    let pid = db.execute("SELECT pg_backend_pid()").sets[0].rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    db.session
+        .send(Command::GridQuery("SELECT pg_catalog.pg_sleep(10)".into()))
+        .unwrap();
+    // Cancel the initial FETCH itself, not a transaction probe or DECLARE.
+    let waiting = format!(
+        "SELECT count(*) FROM pg_catalog.pg_stat_activity
+         WHERE pid = {pid} AND query LIKE 'FETCH FORWARD %' AND wait_event = 'PgSleep'"
+    );
+    let start = std::time::Instant::now();
+    while observer.execute(&waiting).sets[0].rows[0][0] != cell("1") {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "initial FETCH did not start"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    db.session.cancel();
+    assert!(matches!(db.next(), Event::Error(e) if e.contains("57014")));
+    assert!(matches!(
+        db.submit(Command::CheckTransaction, true),
+        Event::TransactionOpen(false)
+    ));
+    let result = db.query(Command::GridQuery("SELECT 42".into()));
+    assert_eq!(result.sets[0].rows[0][0], cell("42"));
 }
 
 #[test]
@@ -482,7 +586,7 @@ fn grid_scripts_run_once_and_preserve_later_errors() {
          SELECT i, NULL, '', E'ação\\n\\t' FROM generate_series(1, 1030) i LIMIT 1010;"
             .into(),
     ));
-    assert!(!result.truncated && result.cursor.is_none());
+    assert!(!result.read_query && !result.truncated && result.cursor.is_none());
     assert_eq!(result.sets.len(), 2);
     assert_eq!(result.sets[0].rows.len(), 7231);
     assert_eq!(

@@ -21,7 +21,10 @@ mod catalog_reader;
 mod debugger;
 #[path = "preferences.rs"]
 mod preferences;
+#[path = "query_progress.rs"]
+mod query_progress;
 use database::CatalogScope;
+use query_progress::QueryProgress;
 #[path = "csv_export.rs"]
 mod csv_export;
 #[path = "recovery.rs"]
@@ -73,12 +76,16 @@ pub struct Live {
     pub session: Session,
     pub info: ServerInfo,
     pub catalog: Catalog,
-    oracle_context: Option<Result<database::OracleContext, String>>,
+    pub(crate) oracle_context: Option<Result<database::OracleContext, String>>,
+    pub(crate) definition_reads: Vec<crate::designer::definition::Pending>,
+    pub(crate) script_reads: std::collections::VecDeque<crate::designer::definition::ScriptRead>,
     reader: catalog_reader::Reader,
     pub loading: bool,
     pub activity: Activity,
     pub designing: Option<Id>,
     pub running: Option<Id>,
+    // The result is visible while transaction and catalog checks finish.
+    finishing_tab: Option<Id>,
 }
 
 impl Live {
@@ -88,6 +95,8 @@ impl Live {
             session_password: session.manual_password.take(),
             reader: Default::default(),
             oracle_context: None,
+            definition_reads: Vec::new(),
+            script_reads: Default::default(),
             catalog: Catalog {
                 partial: Some(Default::default()),
                 engine: session.engine,
@@ -100,11 +109,13 @@ impl Live {
             activity: Activity::default(),
             designing: None,
             running: None,
+            finishing_tab: None,
         }
     }
 
     pub fn busy(&self) -> bool {
         self.running.is_some()
+            || self.reading_script_on_session()
             || self.loading
                 && self.session.engine == database::Engine::PostgreSql
                 && !self.reader.active()
@@ -145,9 +156,13 @@ impl Connection {
             live.fail_refreshing_design(tabs, "Conexão encerrada.");
         }
         self.live = None;
-        self.tree.invalidate_catalog();
+        self.tree.collapse_all();
         self.open = false;
         for tab in tabs.iter_mut().filter(|t| t.connection == Some(self.id)) {
+            tab.query_progress = None;
+            if matches!(tab.fetch, Some(Fetch::Lobs | Fetch::LoadingLobs)) {
+                tab.finish_fetch(Err("A conexão foi encerrada.".into()));
+            }
             tab.editor.dismiss_completion();
             if let Some(debugger) = tab.debugger.as_mut() {
                 debugger.disconnect();
@@ -203,6 +218,8 @@ pub enum Saving {
 pub enum Fetch {
     Next,
     All,
+    Lobs,
+    LoadingLobs,
 }
 
 pub struct Tab {
@@ -211,6 +228,9 @@ pub struct Tab {
     pub connection: Option<Id>,
     pub object: Option<Box<ObjectState>>,
     pub sessions: Option<Box<crate::session_monitor::SessionMonitor>>,
+    pub(crate) invalid_objects: Option<Box<crate::invalid_objects::InvalidObjects>>,
+    pub(crate) oracle_editor: Option<Box<crate::oracle_object_editor::OracleObjectEditor>>,
+    pub(crate) script_origin: Option<Box<crate::designer::definition::ScriptOrigin>>,
     pub(crate) debugger: Option<Box<debugger::Debugger>>,
     pub design: Option<Box<crate::designer::Designer>>,
     pub editor: SqlEditor,
@@ -220,6 +240,8 @@ pub struct Tab {
     // Only the tab strip uses this value. Closing and recovery check the live text.
     inactive_sql_dirty: bool,
     pub output: Output,
+    pub(crate) query_progress: Option<Box<QueryProgress>>,
+    pub defer_lobs: bool,
     pub grid: DataGrid,
     pub saving: Option<Saving>,
     pub fetch: Option<Fetch>,
@@ -232,12 +254,20 @@ pub struct Tab {
 
 impl Tab {
     fn finish_fetch(&mut self, batch: Result<QueryResult, String>) {
-        let all = self.fetch.take() == Some(Fetch::All);
+        let fetch = self.fetch.take();
+        let all = fetch == Some(Fetch::All);
         let Output::Finished(result) = &mut self.output else {
             return;
         };
         let mut batch = match batch {
             Ok(batch) => batch,
+            Err(err) if matches!(fetch, Some(Fetch::Lobs | Fetch::LoadingLobs)) => {
+                result
+                    .notices
+                    .push_str(&format!("\nFalha ao carregar os LOBs. {err}"));
+                self.messages = true;
+                return;
+            }
             Err(err) => {
                 result.cursor = None;
                 result.truncated = true;
@@ -254,6 +284,9 @@ impl Tab {
             return;
         }
         result.retain_more(&mut batch);
+        if let Some(handle) = batch.pending_lobs.take() {
+            result.pending_lobs = Some(handle);
+        }
         self.grid
             .append(&mut result.sets[0], batch.sets.remove(0).rows);
         result.elapsed += batch.elapsed;
@@ -270,10 +303,15 @@ impl Tab {
         self.object.is_none()
             && self.design.is_none()
             && self.sessions.is_none()
+            && self.invalid_objects.is_none()
+            && self.oracle_editor.is_none()
             && self.debugger.is_none()
     }
+    pub(crate) fn script_editor(&self) -> bool {
+        self.sql_tab() || self.oracle_editor.is_some()
+    }
     pub(crate) fn can_save(&self) -> bool {
-        self.sql_tab()
+        self.script_editor()
             || self.grid.dirty()
             || self
                 .design
@@ -283,7 +321,7 @@ impl Tab {
     pub fn dirty(&self) -> bool {
         self.design.is_some() || self.original.as_str() != self.editor.text || self.grid.dirty()
     }
-    fn refresh_sql_indicator(&mut self) {
+    pub(crate) fn refresh_sql_indicator(&mut self) {
         self.inactive_sql_dirty = self.original.as_str() != self.editor.text;
     }
     pub(crate) fn dirty_indicator(&self, active: bool) -> bool {
@@ -303,6 +341,10 @@ impl Tab {
 
     pub(crate) fn occupies_editor(&self) -> bool {
         self.running() && !self.design.as_ref().is_some_and(|form| form.refreshing())
+    }
+
+    pub(crate) fn compiling_oracle(&self) -> bool {
+        self.recompiling_invalid_objects() || self.recompiling_oracle_object()
     }
 }
 
@@ -448,6 +490,11 @@ impl PassiveArea {
 }
 
 impl App {
+    pub(crate) fn saving_script(&self, id: Id) -> bool {
+        self.script_task
+            .as_ref()
+            .is_some_and(|task| task.saving == Some(id))
+    }
     pub fn new(ctx: &egui::Context, settings: std::io::Result<Settings>) -> Self {
         let notice = settings
             .as_ref()
@@ -540,7 +587,7 @@ impl App {
     }
 
     // Restoring a tab must not start a session or show a login dialog.
-    fn push_tab(
+    pub(crate) fn push_tab(
         &mut self,
         name: String,
         sql: String,
@@ -568,6 +615,9 @@ impl App {
             name,
             object,
             sessions: None,
+            invalid_objects: None,
+            oracle_editor: None,
+            script_origin: None,
             debugger: None,
             design: None,
             editor,
@@ -576,6 +626,8 @@ impl App {
             path: None,
             connection,
             output: Output::Idle,
+            query_progress: None,
+            defer_lobs: false,
             grid: DataGrid::default(),
             saving: None,
             fetch: None,
@@ -610,7 +662,7 @@ impl App {
         }
         self.active = id;
         self.reveal_tab = true;
-        if let Some(tab) = self.tab_mut().filter(|tab| tab.sql_tab()) {
+        if let Some(tab) = self.tab_mut().filter(|tab| tab.script_editor()) {
             tab.editor.request_focus();
         }
         if let Some(connection) = self.tab().and_then(|t| t.connection) {
@@ -632,11 +684,7 @@ impl App {
         self.activate(Some(self.tabs[next].id));
     }
     pub fn close_tab(&mut self, id: Id, force: bool) {
-        if self
-            .script_task
-            .as_ref()
-            .is_some_and(|task| task.saving == Some(id))
-        {
+        if self.saving_script(id) {
             self.notice = Some("Aguarde a gravação do script antes de fechar a aba.".into());
             return;
         }
@@ -651,6 +699,10 @@ impl App {
             } else {
                 self.dialog = Some(Dialog::StopDebug(id));
             }
+            return;
+        }
+        if self.tabs[index].compiling_oracle() {
+            self.notice = Some("Aguarde a conclusão da recompilação antes de fechar a aba.".into());
             return;
         }
         if self.tabs[index].controlling_session() {
@@ -982,10 +1034,15 @@ impl App {
     }
 
     pub fn execute(&mut self, all: bool) {
-        self.execute_checked(all, None);
+        if !all && self.tab().is_some_and(|tab| tab.oracle_editor.is_some()) {
+            self.recompile_oracle_object();
+        } else {
+            self.execute_checked(all, None);
+        }
     }
 
     pub(crate) fn execute_checked(&mut self, all: bool, approved: Option<(Id, Id, &str)>) {
+        let requested = Instant::now();
         let (engine, legacy) = self
             .connection(self.tab().and_then(|tab| tab.connection))
             .map(|c| (c.profile.engine, c.profile.oracle_legacy))
@@ -1046,6 +1103,7 @@ impl App {
         if !self.connect(id) {
             return;
         }
+        self.tab_mut().unwrap().query_progress = Some(Box::new(QueryProgress::new(requested)));
         if self
             .connection(Some(id))
             .and_then(|c| c.live.as_ref())
@@ -1072,8 +1130,19 @@ impl App {
         };
         let history = (tab.sql_tab() && sql.len() <= 256 * 1024).then(|| sql.clone());
         let command = match &tab.object {
-            None if script && live.session.engine == database::Engine::PostgreSql => {
-                Command::GridScript(sql)
+            None if tab.sql_tab() => {
+                let defer_lobs = live.session.engine == database::Engine::Oracle
+                    && !connection.profile.oracle_legacy
+                    && tab.defer_lobs;
+                let delivery = tab
+                    .query_progress
+                    .get_or_insert_with(|| Box::new(QueryProgress::new(Instant::now())))
+                    .delivery(self.ctx.clone(), defer_lobs);
+                Command::Interactive {
+                    sql,
+                    script,
+                    delivery,
+                }
             }
             None => Command::GridQuery(sql),
             Some(o) if o.all_rows() => Command::GridQuery(sql),
@@ -1087,6 +1156,7 @@ impl App {
             live.session.send(command)
         };
         if let Err(e) = sent {
+            tab.query_progress = None;
             tab.output = Output::Error(e);
             return;
         }
@@ -1111,7 +1181,12 @@ impl App {
         }
         if let Some(tab) = self.tab_mut()
             && tab.fetch.is_some()
+            && tab.fetch != Some(Fetch::LoadingLobs)
         {
+            if tab.fetch == Some(Fetch::Lobs) {
+                tab.fetch = None;
+                return;
+            }
             if let Output::Finished(result) = &mut tab.output
                 && result.cursor.is_some()
             {
@@ -1145,8 +1220,15 @@ impl App {
         if let Some(tab) = self.tab_mut()
             && matches!(tab.output, Output::Waiting { .. })
         {
+            tab.query_progress = None;
             tab.output = Output::Idle;
             return;
+        }
+        if let Some(tab) = self.tab_mut()
+            && matches!(tab.output, Output::Running(_))
+            && let Some(progress) = &mut tab.query_progress
+        {
+            progress.clear_preview();
         }
         if let Some(tab) = self.tab()
             && let Some(live) = self
@@ -1265,23 +1347,43 @@ impl App {
         }
     }
 
-    fn poll_cursors(&mut self) {
+    fn poll_query_pages(&mut self) {
         for tab in &mut self.tabs {
+            if let Some(progress) = &mut tab.query_progress
+                && matches!(tab.output, Output::Running(_))
+            {
+                progress.poll();
+            }
             let Output::Finished(result) = &mut tab.output else {
                 continue;
             };
-            let Some(handle) = &result.cursor else {
-                continue;
-            };
-            if handle.lease.is_closed() {
-                result.cursor = None;
-                result.truncated = true;
-                result.notices.push_str("\nCursor encerrado por inatividade ou por outra operação na sessão. Execute a consulta novamente para ler mais linhas.");
-                tab.fetch = None;
+            if tab.fetch == Some(Fetch::LoadingLobs) {
                 continue;
             }
-            if tab.fetch.is_none() {
-                continue;
+            let load_lobs = tab.fetch == Some(Fetch::Lobs);
+            if load_lobs {
+                if result
+                    .pending_lobs
+                    .as_ref()
+                    .is_none_or(|h| h.lease.is_closed())
+                {
+                    tab.finish_fetch(Err("Leitura expirada. Execute a consulta novamente.".into()));
+                    continue;
+                }
+            } else {
+                let Some(handle) = &result.cursor else {
+                    continue;
+                };
+                if handle.lease.is_closed() {
+                    result.cursor = None;
+                    result.truncated = true;
+                    result.notices.push_str("\nCursor encerrado por inatividade ou por outra operação na sessão. Execute a consulta novamente para ler mais linhas.");
+                    tab.fetch = None;
+                    continue;
+                }
+                if tab.fetch.is_none() {
+                    continue;
+                }
             }
             let Some(live) = self
                 .connections
@@ -1295,11 +1397,13 @@ impl App {
             if live.busy() {
                 continue;
             }
-            let cursor = result.cursor.take().unwrap();
-            let command = if tab.fetch == Some(Fetch::All) {
-                Command::FetchBulkBatch(cursor)
+            let command = if load_lobs {
+                tab.fetch = Some(Fetch::LoadingLobs);
+                Command::LoadLobs(result.pending_lobs.as_ref().unwrap().id)
+            } else if tab.fetch == Some(Fetch::All) {
+                Command::FetchBulkBatch(result.cursor.take().unwrap())
             } else {
-                Command::FetchRows(cursor)
+                Command::FetchRows(result.cursor.take().unwrap())
             };
             match live.session.send(command) {
                 Ok(()) => live.running = Some(tab.id),
@@ -1311,9 +1415,10 @@ impl App {
     pub fn poll(&mut self) {
         self.poll_preferences();
         self.poll_script();
-        self.poll_cursors();
+        self.poll_query_pages();
         let mut failed_login = None;
         let mut designed = Vec::new();
+        let mut scripts = Vec::new();
         for conn in &mut self.connections {
             if let Some(event) = conn.connecting.as_ref().and_then(Session::try_recv) {
                 let session = conn.connecting.take().unwrap();
@@ -1353,6 +1458,8 @@ impl App {
                     && live.oracle_context.as_ref() != Some(&context)
                 {
                     live.oracle_context = Some(context);
+                    live.definition_reads.clear();
+                    live.script_reads.clear();
                     live.reader.reset_session();
                     invalidate = true;
                 }
@@ -1400,6 +1507,10 @@ impl App {
                 // leave it aborted even if it came from an inspector or DDL.
                 if matches!(event, Event::Error(_)) {
                     live.activity.inspect_after_refresh = true;
+                }
+                if let Some(script) = live.finish_script_read(&event) {
+                    scripts.push(script);
+                    continue;
                 }
                 if let Some(id) = live.designing
                     && let Some(tab) = self
@@ -1462,6 +1573,14 @@ impl App {
                             if tab.sql_tab() || tab.object.as_ref().is_some_and(|o| o.data_page()) {
                                 result.retain_grid();
                             }
+                            if let Some(progress) = &mut tab.query_progress {
+                                progress.finish(&result);
+                                live.finishing_tab = Some(tab.id);
+                            }
+                            // A definition tab may now contain a SELECT, including
+                            // after restoration. Loading the catalog on the editor
+                            // session would close its freshly opened PostgreSQL cursor.
+                            let refresh = tab.refresh_after_success && !result.read_query;
                             if result.cursor.is_some()
                                 && tab.object.as_ref().is_some_and(|o| o.all_rows())
                             {
@@ -1475,12 +1594,27 @@ impl App {
                             } else {
                                 Output::Finished(result)
                             };
-                            if tab.refresh_after_success
+                            if refresh
                                 && !invalidate
                                 && let Err(error) = live.refresh()
                             {
                                 self.notice = Some(error);
                             }
+                        }
+                    }
+                    Event::LobsLoaded { id, cells } => {
+                        if let Some(tab) = tab
+                            && tab.fetch == Some(Fetch::LoadingLobs)
+                            && let Output::Finished(result) = &mut tab.output
+                        {
+                            match result.apply_lobs(id, cells) {
+                                Ok(()) => {
+                                    tab.grid = Default::default();
+                                    tab.fetch = None;
+                                }
+                                Err(err) => tab.finish_fetch(Err(err)),
+                            }
+                            self.ctx.request_repaint();
                         }
                     }
                     Event::GridSaved(saved) => {
@@ -1506,6 +1640,7 @@ impl App {
                             } else if tab.saving.take().is_some() {
                                 tab.grid.failed(err, false);
                             } else {
+                                tab.query_progress = None;
                                 tab.output = Output::Error(err);
                             }
                         } else {
@@ -1551,9 +1686,25 @@ impl App {
                     live.activity.transaction = Transaction::Unknown;
                 }
             }
+            if let Some(live) = &mut conn.live
+                && live.finishing_tab.is_some()
+                && !live.busy()
+                && let Some(id) = live.finishing_tab.take()
+                && let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id)
+                && let Some(progress) = &mut tab.query_progress
+            {
+                progress.session_ready();
+            }
         }
         self.poll_catalogs();
+        for (read, result) in scripts {
+            self.show_object_script(read, result);
+        }
+        self.send_script_reads();
         self.poll_session_monitors();
+        self.poll_invalid_objects();
+        self.poll_oracle_definitions();
+        self.poll_oracle_object_editors();
         self.poll_debuggers();
         for (conn, tab) in designed {
             self.finish_design(conn, tab);
@@ -1615,6 +1766,7 @@ impl App {
                 continue;
             };
             if let Output::Finished(result) = &tab.output
+                && result.pending_lobs.is_none()
                 && let Some(Ok(target)) = &result.grid
                 && let Some(batch) = tab.grid.batch(&result.sets[tab.set], target)
             {
@@ -1652,6 +1804,7 @@ impl App {
                 continue;
             }
             if conn.is_none_or(|c| c.live.is_none()) {
+                self.tabs[i].query_progress = None;
                 self.tabs[i].output =
                     Output::Error("Falha ao conectar. O SQL não foi enviado.".into());
             } else if let Output::Waiting { sql, script } =

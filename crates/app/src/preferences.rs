@@ -114,7 +114,10 @@ impl App {
             self.connections.retain(|c| c.id != id);
             self.tabs.retain(|t| {
                 t.connection != Some(id)
-                    || (t.object.is_none() && t.sessions.is_none() && t.debugger.is_none())
+                    || (t.object.is_none()
+                        && t.sessions.is_none()
+                        && t.invalid_objects.is_none()
+                        && t.debugger.is_none())
             });
             if self.tab().is_none() {
                 self.active = None;
@@ -129,6 +132,9 @@ impl App {
                 if tab.connection == Some(id) {
                     tab.editor.dismiss_completion();
                     tab.connection = None;
+                    if tab.oracle_editor.take().is_some() {
+                        tab.editor.set_compiler_diagnostics(Vec::new());
+                    }
                     // Old result rows must never be saved through the next profile.
                     if let Output::Finished(result) = &mut tab.output {
                         result.grid = Some(Err(
@@ -337,11 +343,14 @@ mod tests {
     }
 
     #[test]
-    fn forgetting_detaches_the_sql_tab_only_after_completion() {
+    fn forgetting_detaches_sql_and_oracle_object_drafts_only_after_completion() {
         let mut app = App::new(
             &egui::Context::default(),
             Ok(Settings {
-                profiles: vec![Profile::default()],
+                profiles: vec![Profile {
+                    engine: database::Engine::Oracle,
+                    ..Default::default()
+                }],
                 ..Default::default()
             }),
         );
@@ -350,11 +359,33 @@ mod tests {
             Ok(())
         });
         app.new_tab(None, "select 1".into(), Some(0));
+        app.new_tab(Some("CALCULAR".into()), "FUNCTION CALCULAR".into(), Some(0));
+        let tab = app.tab_mut().unwrap();
+        tab.oracle_editor = Some(Box::new(
+            crate::oracle_object_editor::OracleObjectEditor::new(
+                dbear_oracle::invalid::Object {
+                    owner: "FINANCEIRO".into(),
+                    name: "CALCULAR".into(),
+                    kind: "FUNCTION".into(),
+                    id: 42,
+                },
+                None,
+            ),
+        ));
+        tab.editor.text.push_str(" RETURN NUMBER");
         app.begin_forget(0, true);
-        assert_eq!(app.tab().unwrap().connection, Some(0));
+        assert!(app.tabs.iter().all(|tab| tab.connection == Some(0)));
+        assert!(app.tab().unwrap().oracle_editor.is_some());
         finish(&mut app);
         assert!(app.connections.is_empty() && app.dialog.is_none() && app.notice.is_none());
-        assert!(app.tab().unwrap().connection.is_none());
-        assert_eq!(app.tab().unwrap().editor.text, "select 1");
+        assert_eq!(app.tabs.len(), 2);
+        assert!(
+            app.tabs
+                .iter()
+                .all(|tab| tab.connection.is_none() && tab.sql_tab())
+        );
+        assert_eq!(app.tabs[0].editor.text, "select 1");
+        assert_eq!(app.tabs[1].editor.text, "FUNCTION CALCULAR RETURN NUMBER");
+        assert!(app.tabs[1].dirty());
     }
 }

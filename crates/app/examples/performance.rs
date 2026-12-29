@@ -12,10 +12,14 @@ mod desktop;
 mod diagram;
 #[path = "../src/home.rs"]
 mod home;
+#[path = "../src/invalid_objects.rs"]
+mod invalid_objects;
 #[path = "../src/model.rs"]
 mod model;
 #[path = "../src/object.rs"]
 mod object;
+#[path = "../src/oracle_object_editor.rs"]
+mod oracle_object_editor;
 #[path = "../src/provider.rs"]
 mod provider;
 #[path = "../src/session_monitor.rs"]

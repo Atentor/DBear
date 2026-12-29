@@ -199,6 +199,30 @@ impl ObjectState {
 }
 
 impl Tab {
+    pub(crate) fn displayed_ddl(&self) -> Option<&str> {
+        let object = self.object.as_ref()?;
+        let Output::Finished(result) = &self.output else {
+            return None;
+        };
+        if object.missing
+            || object.page_label() != "DDL"
+            || result.truncated
+            || result.cursor.is_some()
+        {
+            return None;
+        }
+        let [set] = result.sets.as_slice() else {
+            return None;
+        };
+        let [row] = set.rows.as_slice() else {
+            return None;
+        };
+        let [Some(ddl)] = row.as_slice() else {
+            return None;
+        };
+        (!ddl.trim().is_empty()).then_some(ddl.as_str())
+    }
+
     pub(crate) fn finish_more(&mut self, result: Result<QueryResult, String>) {
         let Some(o) = &mut self.object else { return };
         o.fetching = false;
@@ -517,12 +541,11 @@ impl App {
         {
             self.editor_metadata(connection, sql_editor::CatalogRequest::Objects);
         }
-        let catalog = self
+        let live = self
             .connections
             .iter()
             .find(|c| c.id == connection)
-            .and_then(|c| c.live.as_ref())
-            .map(|l| &l.catalog);
+            .and_then(|c| c.live.as_ref());
         let command = ui
             .push_id(("object", id), |ui| {
                 ui.set_width(ui.available_width());
@@ -530,7 +553,7 @@ impl App {
                     .iter_mut()
                     .find(|tab| tab.id == id)
                     .unwrap()
-                    .show_object(ui, &path, catalog)
+                    .show_object(ui, &path, live)
             })
             .inner;
         match command {
@@ -541,9 +564,8 @@ impl App {
             Some(Task::Menu(cmd)) => self.object_action(ui.ctx(), connection, cmd),
             Some(Task::Relation(oid)) => self.open_relation(connection, oid),
             Some(Task::Metadata(scope)) => self.request_scope(connection, scope),
-            Some(Task::Editor(sql, ddl)) => {
+            Some(Task::SectionQuery(sql)) => {
                 self.new_tab(None, sql, Some(connection));
-                self.tab_mut().unwrap().refresh_after_success = ddl;
             }
             None => {}
         }
@@ -555,19 +577,22 @@ enum Task {
     Load(Page),
     More,
     Cancel,
-    Editor(String, bool),
+    SectionQuery(String),
     Menu(explorer::Action),
     Relation(u32),
 }
 
 impl Tab {
-    fn show_object(&mut self, ui: &mut Ui, path: &str, catalog: Option<&Catalog>) -> Option<Task> {
+    fn show_object(&mut self, ui: &mut Ui, path: &str, live: Option<&Live>) -> Option<Task> {
         let p = palette(ui);
         let busy = self.running();
+        let catalog = live.map(|l| &l.catalog);
+        let script_available = live.is_some() || self.displayed_ddl().is_some();
         let o = self.object.as_mut().unwrap();
         let mut task = None;
         bar(ui, 36., 6., p.bg, |ui| {
-            let narrow = ui.available_width() < 395.;
+            let has_script = o.spec.has_script();
+            let narrow = ui.available_width() < if has_script { 535. } else { 395. };
             for (page, icon, title) in [
                 (Page::Properties(o.detail), Icon::ListTree, "Propriedades"),
                 (Page::Data(o.offset), Icon::Table2, "Dados"),
@@ -598,6 +623,27 @@ impl Tab {
                     task = Some(Task::Load(page));
                 }
             }
+            if has_script {
+                let reading = live.is_some_and(|live| live.reading_object_script(&o.spec));
+                let enabled = script_available && !o.missing && !reading;
+                let label = if reading {
+                    "Abrindo…"
+                } else {
+                    "Abrir script"
+                };
+                let open = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        action(ui, Icon::FileCode, label, Kind::Outline)
+                    })
+                    .inner;
+                open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+                if open
+                    .on_hover_text("Abrir a definição do objeto no editor de scripts")
+                    .clicked()
+                {
+                    task = Some(Task::Menu(explorer::Action::OpenScript(o.spec.clone())));
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if self.saving == Some(Saving::Sent) {
                     ui::busy(ui);
@@ -618,7 +664,7 @@ impl Tab {
                         Page::Properties(index) => o.spec.sections[index].1.clone(),
                         Page::Diagram | Page::All => o.query(),
                     };
-                    task = Some(Task::Editor(sql, false));
+                    task = Some(Task::SectionQuery(sql));
                 }
                 if let Some(catalog) = catalog
                     && !o.missing
@@ -868,13 +914,10 @@ impl Tab {
                                     task = Some(Task::Menu(cmd));
                                 }
                             }
-                            if let Some(sql) = ddl {
-                                if action(ui, Icon::FileCode, "Abrir SQL", Kind::Plain).clicked() {
-                                    task = Some(Task::Editor(sql.to_owned(), true));
-                                }
-                                if tool(ui, Icon::Copy, "Copiar DDL") {
-                                    ui.ctx().copy_text(sql.to_owned());
-                                }
+                            if let Some(sql) = ddl
+                                && tool(ui, Icon::Copy, "Copiar DDL")
+                            {
+                                ui.ctx().copy_text(sql.to_owned());
                             }
                             if ui.available_width() > 90. {
                                 ui.label(
@@ -1123,6 +1166,37 @@ mod tests {
             });
         }
         catalog
+    }
+
+    #[test]
+    fn offline_script_uses_only_a_complete_ddl_from_the_selected_section() {
+        let mut app = App::new(&egui::Context::default(), Ok(settings::Settings::default()));
+        let mut object = ObjectState::new(ObjectSpec::relation(&tables(), 10).unwrap());
+        object.page = object.requested("DDL");
+        app.add_tab("itens".into(), String::new(), None, Some(Box::new(object)));
+        let tab = app.tab_mut().unwrap();
+        let ddl = "CREATE TABLE vendas.itens (id integer);";
+        tab.output = Output::Finished(QueryResult {
+            sets: vec![ResultSet {
+                columns: vec!["DDL".into()],
+                rows: vec![vec![Some(ddl.into())]],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(tab.displayed_ddl(), Some(ddl));
+        let Output::Finished(result) = &mut tab.output else {
+            unreachable!()
+        };
+        result.truncated = true;
+        assert!(tab.displayed_ddl().is_none());
+        let Output::Finished(result) = &mut tab.output else {
+            unreachable!()
+        };
+        result.truncated = false;
+        let object = tab.object.as_mut().unwrap();
+        object.page = object.requested("Geral");
+        assert!(tab.displayed_ddl().is_none());
     }
 
     #[test]

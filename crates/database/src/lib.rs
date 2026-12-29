@@ -1,5 +1,7 @@
 //! Contracts shared by the desktop and the database providers.
 pub mod debug;
+mod delivery;
+pub use delivery::{FirstPage, PageDelivery};
 mod engine;
 mod metadata;
 pub use metadata::{CatalogScope, RelationSizes, SearchParents};
@@ -233,6 +235,10 @@ pub struct GridCursor {
 
 #[derive(Debug, Default)]
 pub struct QueryResult {
+    /// A single read query, even when its cursor is already exhausted.
+    pub read_query: bool,
+    /// Oracle locators belong to this result, independently of the paging cursor.
+    pub pending_lobs: Option<GridCursor>,
     /// Memory retained in loaded grids. Released when the result is replaced or closed.
     pub budget: ReadBudget,
     pub notices: String,
@@ -243,6 +249,13 @@ pub struct QueryResult {
     pub affected: u64,
     pub elapsed: Duration,
     pub truncated: bool,
+}
+
+#[derive(Debug)]
+pub struct LobValue {
+    pub row: usize,
+    pub col: usize,
+    pub value: String,
 }
 
 #[derive(Debug, Default)]
@@ -423,6 +436,12 @@ pub enum Command {
         column: Option<(String, i32)>,
     },
     GridQuery(String),
+    Interactive {
+        sql: String,
+        script: bool,
+        delivery: PageDelivery,
+    },
+    LoadLobs(u64),
     /// PostgreSQL: execute the whole editor script once, without an implicit cursor.
     GridScript(String),
     FetchRows(GridCursor),
@@ -444,6 +463,7 @@ pub enum Event {
     SessionPlan(Vec<String>),
     Catalog(Catalog),
     Finished(QueryResult),
+    LobsLoaded { id: u64, cells: Vec<LobValue> },
     GridSaved(GridSaved),
     GridSaveUncertain(String),
     Error(String),

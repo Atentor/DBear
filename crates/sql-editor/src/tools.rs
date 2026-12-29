@@ -128,6 +128,7 @@ impl SqlEditor {
     }
 
     pub(super) fn text_changed(&mut self) {
+        self.diagnostics.clear();
         self.undo.text_changed();
         self.dismiss_completion();
         self.demand = Default::default();

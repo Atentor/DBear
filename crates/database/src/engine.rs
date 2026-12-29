@@ -127,7 +127,7 @@ impl fmt::Display for Engine {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OracleContext {
     pub schema: String,
     pub roles: Vec<String>,

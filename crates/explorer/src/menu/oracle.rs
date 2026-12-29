@@ -349,26 +349,14 @@ fn object(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject) {
         }
         _ => {}
     }
-    if let Some(Action::Inspect { spec, .. }) = target.inspect_for(dialect, Some("DDL")) {
-        if spec.replaceable_definition() {
-            menu.add(
-                Icon::Pencil,
-                "Ver e editar definição…",
-                "",
-                Action::Edit(spec),
-            );
-        } else {
-            menu.add(
-                Icon::FileCode,
-                "Ver definição",
-                "",
-                Action::Inspect {
-                    spec,
-                    page: Some("DDL"),
-                },
-            );
-        }
-    }
+    inspect(
+        dialect,
+        menu,
+        target,
+        "DDL",
+        "Ver definição",
+        Icon::FileCode,
+    );
     menu.sub(Icon::Wrench, "Ferramentas", tools);
     menu.common(&obj.name, Some(&q), Some(format!("{kind} {q}")));
     if schema != "PUBLIC" {
@@ -561,15 +549,14 @@ fn item(dialect: Dialect, menu: &mut Menu, group: Group<'_>, name: &str) {
 pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
     let mut menu = Menu::default();
     menu.script(Icon::SquareTerminal, "Nova consulta SQL", "", false);
-    if !matches!(target, Target::Folder(_)) {
-        inspect(
-            dialect,
-            &mut menu,
-            target,
-            "Geral",
-            "Propriedades",
-            Icon::Info,
-        );
+    if !matches!(target, Target::Folder(_))
+        && let Some(action) = target.inspect_for(dialect, Some("Geral"))
+    {
+        let has_script = matches!(&action, Action::Inspect { spec, .. } if spec.has_script());
+        menu.add(Icon::Info, "Propriedades", "F4", action);
+        if has_script {
+            menu.open_script();
+        }
     }
     match target {
         Target::Database(name) => {

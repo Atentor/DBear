@@ -335,7 +335,9 @@ impl Connection {
         {
             Some(CatalogScope::Roots)
         } else if let Some(action) = &live.reader.action {
-            let scope = action_scope(action, catalog).unwrap();
+            let Some(scope) = action_scope(action, catalog) else {
+                return Ok(live.reader.action.take());
+            };
             if catalog.loaded(&scope) {
                 return Ok(live.reader.action.take());
             }
@@ -377,7 +379,16 @@ impl Connection {
 
 fn action_scope(action: &Action, catalog: &Catalog) -> Option<CatalogScope> {
     match action {
-        Action::Inspect { spec, .. } => Some(spec.scope(catalog)),
+        Action::Edit(spec) | Action::OpenScript(spec) if spec.replaceable_definition() => {
+            // The object editor reads and verifies its definition by OBJECT_ID.
+            // Its identity may already be present in a partially loaded schema.
+            if spec.target(catalog).is_some() {
+                None
+            } else {
+                Some(spec.group_scope(catalog).unwrap_or(CatalogScope::Names))
+            }
+        }
+        Action::Inspect { spec, .. } | Action::OpenScript(spec) => Some(spec.scope(catalog)),
         Action::Design(_) | Action::Edit(_)
             if catalog.engine == database::Engine::Oracle
                 && !catalog.loaded(&CatalogScope::Names) =>
@@ -495,7 +506,7 @@ impl App {
             }
             return None;
         }
-        if let Action::Inspect { spec, .. } = &mut action {
+        if let Action::Inspect { spec, .. } | Action::OpenScript(spec) = &mut action {
             spec.resolve_index(&live.catalog);
             if !spec.refresh(&live.catalog) {
                 self.notice = Some("Objeto indisponível. Atualize o catálogo com F5.".into());

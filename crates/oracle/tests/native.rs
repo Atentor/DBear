@@ -63,6 +63,23 @@ impl Db {
         }
     }
 
+    fn interactive(&self, sql: &str, defer_lobs: bool) -> QueryResult {
+        let (delivery, rx) = database::PageDelivery::new(Box::new(|| {}), defer_lobs);
+        let event = self.run(Command::Interactive {
+            sql: sql.to_owned(),
+            script: false,
+            delivery,
+        });
+        let Event::Finished(result) = event else {
+            panic!("interactive: {event:?}");
+        };
+        let first = rx.try_recv().unwrap();
+        assert!(first.elapsed > Duration::ZERO);
+        assert_eq!(first.set.rows, result.sets[0].rows);
+        assert!(result.read_query);
+        result
+    }
+
     fn edit(&self, target: &GridTarget, changes: Vec<GridChange>) -> Event {
         self.run(Command::SaveGrid(GridBatch {
             target: target.clone(),
@@ -210,6 +227,288 @@ fn statements_results_and_cursor() {
 }
 
 mod common;
+
+#[test]
+#[ignore = "requires disposable Oracle Free"]
+fn buffered_output_preserves_long_empty_and_unicode_lines() {
+    let db = Db::connect();
+    let text = db.sql(
+        "BEGIN DBMS_OUTPUT.PUT_LINE('olá'); DBMS_OUTPUT.NEW_LINE;
+             DBMS_OUTPUT.PUT_LINE(RPAD('x', 32767, 'x')); END;
+         /
+         BEGIN DBMS_OUTPUT.PUT_LINE('🐻界'); END;",
+    );
+    assert_eq!(
+        text.notices,
+        format!("olá\n\n{}\n🐻界\n", "x".repeat(32767))
+    );
+    let large = db.sql("BEGIN FOR i IN 1..1010 LOOP DBMS_OUTPUT.PUT_LINE(i); END LOOP; END;");
+    assert_eq!(large.notices.lines().nth(999), Some("1000"));
+    assert_eq!(large.notices.lines().count(), 1001);
+    assert!(large.notices.contains("limitada a 1.000 linhas"));
+    assert!(db.sql("BEGIN NULL; END;").notices.is_empty());
+
+    // A single supplementary character can cross the UTF-8 byte budget even
+    // when the CLOB is well below the server's UTF-16 transfer limit.
+    let unlimited = db.sql(
+        "DECLARE s VARCHAR2(32767) := '🐻';
+         BEGIN DBMS_OUTPUT.ENABLE(NULL);
+             FOR i IN 1..12 LOOP s := s || s; END LOOP;
+             FOR i IN 1..70 LOOP DBMS_OUTPUT.PUT_LINE(s); END LOOP;
+         END;",
+    );
+    let payload = unlimited
+        .notices
+        .strip_suffix("Saída DBMS_OUTPUT limitada a 1.000 linhas ou 1 MiB.\n")
+        .unwrap();
+    assert_eq!(payload.len(), 1024 * 1024);
+    assert_eq!(payload.lines().count(), 64);
+    assert_eq!(payload.lines().next().unwrap(), "🐻".repeat(4096));
+    assert_eq!(payload.lines().next_back().unwrap(), "🐻".repeat(4080));
+    assert_eq!(
+        db.sql("BEGIN DBMS_OUTPUT.PUT_LINE('ok'); END;").notices,
+        "ok\n"
+    );
+}
+
+#[test]
+#[ignore = "requires disposable Oracle Free with access to V$SESSTAT and V$STATNAME"]
+fn editor_round_trips() {
+    let db = Db::connect();
+    let observer = Db::connect();
+    let sid: u32 = db.sql("SELECT SYS_CONTEXT('USERENV','SID') FROM dual").sets[0].rows[0][0]
+        .as_deref()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let stats = format!(
+        "SELECT s.value FROM sys.v_$sesstat s JOIN sys.v_$statname n ON s.statistic# = n.statistic#
+         WHERE s.sid = {sid} AND n.name = 'SQL*Net roundtrips to/from client'"
+    );
+    let count = || -> u64 {
+        observer.sql(&stats).sets[0].rows[0][0]
+            .as_deref()
+            .unwrap()
+            .parse()
+            .unwrap()
+    };
+    let fixture = Fixture::new(&db, "TRIPS");
+    let table = &fixture.name;
+    db.sql(&format!(
+        r#"INSERT INTO {table} ("note") SELECT 'item ' || LEVEL FROM dual CONNECT BY LEVEL <= 205; COMMIT;"#
+    ));
+    let grid = format!(r#"SELECT id, "note", parent_id FROM {table} ORDER BY id"#);
+    for (name, sql, budget) in [
+        (
+            "select-100",
+            "SELECT level FROM dual CONNECT BY level <= 205",
+            1,
+        ),
+        ("grid-100", grid.as_str(), 2),
+        (
+            "plsql-200",
+            "BEGIN FOR i IN 1..200 LOOP DBMS_OUTPUT.PUT_LINE(i); END LOOP; END;",
+            10,
+        ),
+    ] {
+        // Count only the editor request. The observer never touches the
+        // editor's cursor, including during the following-page check.
+        let mut trips = Vec::new();
+        for i in 0..4 {
+            let before = count();
+            db.session
+                .send_with_autocommit(Command::GridQuery(sql.into()), true)
+                .unwrap();
+            let event = db.event();
+            let Event::Finished(result) = event else {
+                panic!("{name}: {event:?}")
+            };
+            let calls = count() - before;
+            if i != 0 {
+                trips.push(calls);
+            }
+            if name == "plsql-200" {
+                assert_eq!(result.notices.lines().count(), 200);
+                assert_eq!(result.notices.lines().next_back(), Some("200"));
+                continue;
+            }
+            assert_eq!(result.sets[0].rows.len(), database::QUERY_BATCH_SIZE);
+            if name == "grid-100" {
+                assert!(matches!(result.grid, Some(Ok(_))), "{:?}", result.grid);
+                assert!(result.sets[0].column_keys[0].primary);
+                assert_eq!(result.sets[0].column_keys[2].references.len(), 1);
+            }
+            let Event::Finished(next) = db.run(Command::FetchRows(result.cursor.unwrap())) else {
+                panic!("missing next page for {name}")
+            };
+            assert_eq!(next.sets[0].rows[0][0].as_deref(), Some("101"));
+        }
+        trips.sort_unstable();
+        println!("{name} median trips {}", trips[1]);
+        assert!((1..=budget).contains(&trips[1]), "{name}: {trips:?}");
+    }
+    let before = count();
+    let result = db.interactive(
+        "SELECT TO_CLOB('item ' || level) FROM dual CONNECT BY level <= 205",
+        true,
+    );
+    let calls = count() - before;
+    println!("deferred-clob-100 trips {calls}");
+    assert!(result.pending_lobs.is_some());
+    assert_eq!(result.sets[0].rows.len(), database::QUERY_BATCH_SIZE);
+    assert!((1..=4).contains(&calls), "deferred-clob-100: {calls}");
+}
+
+#[test]
+#[ignore = "requires disposable Oracle Free"]
+fn deferred_lobs_distinguish_null_and_empty_and_require_a_live_lease() {
+    let db = Db::connect();
+    let sql = "SELECT TO_CLOB('ação 🐻'), TO_NCLOB('界🐻'), TO_BLOB(HEXTORAW('00ABCD')),
+                      EMPTY_CLOB(), EMPTY_BLOB(), TO_CLOB(NULL) FROM dual";
+    let result = db.interactive(sql, true);
+    assert!(result.cursor.is_none());
+    let lease = result.pending_lobs.unwrap();
+    let row = &result.sets[0].rows[0];
+    for (cell, kind) in row.iter().zip(["CLOB", "NCLOB", "BLOB"]) {
+        let marker = cell.as_deref().unwrap();
+        assert!(
+            marker.starts_with(&format!("[{kind} não carregado")),
+            "{marker}"
+        );
+    }
+    assert_eq!(row[3].as_deref(), Some(""));
+    assert_eq!(row[4].as_deref(), Some(""));
+    assert_eq!(row[5], None);
+    assert!(matches!(db.run(Command::LoadLobs(0)), Event::Error(_)));
+    assert!(!lease.lease.is_closed());
+    let Event::LobsLoaded { id, cells } = db.run(Command::LoadLobs(lease.id)) else {
+        panic!("missing deferred LOB contents");
+    };
+    assert_eq!(id, lease.id);
+    assert_eq!(cells.len(), 3);
+    for (col, expected) in ["ação 🐻", "界🐻", "00ABCD"].iter().enumerate() {
+        let cell = &cells[col];
+        assert_eq!(
+            (cell.row, cell.col, cell.value.as_str()),
+            (0, col, *expected)
+        );
+    }
+    assert!(lease.lease.is_closed());
+    assert!(matches!(db.run(Command::LoadLobs(id)), Event::Error(_)));
+    let full = db.interactive(sql, false);
+    assert!(full.pending_lobs.is_none());
+    assert_eq!(full.sets[0].rows[0][0].as_deref(), Some("ação 🐻"));
+
+    let old = db.interactive(sql, true).pending_lobs.unwrap();
+    let current = db.interactive(sql, true).pending_lobs.unwrap();
+    assert!(old.lease.is_closed());
+    assert!(matches!(db.run(Command::LoadLobs(old.id)), Event::Error(_)));
+    assert!(!current.lease.is_closed());
+    let id = current.id;
+    drop(current);
+    assert!(matches!(db.run(Command::LoadLobs(id)), Event::Error(_)));
+}
+
+#[test]
+#[ignore = "requires disposable Oracle Free"]
+fn deferred_lobs_share_one_lease_and_use_global_row_offsets() {
+    let db = Db::connect();
+    let sql = "SELECT level, TO_CLOB('linha ' || level) FROM dual CONNECT BY level <= 205";
+    let first = db.interactive(sql, true);
+    let lease = first.pending_lobs.unwrap();
+    let cursor = first.cursor.unwrap();
+    assert_ne!(lease.id, cursor.id);
+    let Event::Finished(second) = db.run(Command::FetchRows(cursor)) else {
+        panic!("second page");
+    };
+    assert!(second.pending_lobs.is_none());
+    assert!(
+        second.sets[0].rows[0][1]
+            .as_deref()
+            .unwrap()
+            .starts_with("[CLOB não carregado")
+    );
+    let event = db.run(Command::LoadLobs(lease.id));
+    let Event::LobsLoaded { id, cells } = event else {
+        panic!("load failed: {event:?}");
+    };
+    assert_eq!(id, lease.id);
+    assert_eq!(cells.len(), 200);
+    for (row, cell) in cells.iter().enumerate() {
+        assert_eq!((cell.row, cell.col), (row, 1));
+        assert_eq!(cell.value, format!("linha {}", row + 1));
+    }
+    // Once editing can start, later pages never establish a new lease.
+    let Event::Finished(last) = db.run(Command::FetchRows(second.cursor.unwrap())) else {
+        panic!("last page");
+    };
+    assert!(last.pending_lobs.is_none() && last.cursor.is_none());
+    assert_eq!(last.sets[0].rows[4][1].as_deref(), Some("linha 205"));
+
+    let first = db.interactive(
+        "SELECT TO_CLOB(CASE WHEN level > 100 THEN TO_CHAR(level) END)
+           FROM dual CONNECT BY level <= 101",
+        true,
+    );
+    assert!(first.pending_lobs.is_none());
+    let Event::Finished(next) = db.run(Command::FetchRows(first.cursor.unwrap())) else {
+        panic!("first non-null LOB");
+    };
+    assert!(next.pending_lobs.is_none());
+    assert_eq!(next.sets[0].rows[0][0].as_deref(), Some("101"));
+
+    let first = db.interactive(sql, true);
+    let Event::Finished(bulk) = db.run(Command::FetchBulkBatch(first.cursor.unwrap())) else {
+        panic!("bulk read");
+    };
+    assert!(bulk.pending_lobs.is_none());
+    assert_eq!(bulk.sets[0].rows[0][1].as_deref(), Some("linha 101"));
+    assert_eq!(bulk.sets[0].rows[104][1].as_deref(), Some("linha 205"));
+    let id = first.pending_lobs.as_ref().unwrap().id;
+    assert!(
+        matches!(db.run(Command::LoadLobs(id)), Event::LobsLoaded { cells, .. } if cells.len() == 100)
+    );
+}
+
+#[test]
+#[ignore = "requires disposable Oracle Free"]
+fn deferred_lobs_enforce_the_combined_read_budget() {
+    // The budget is lazily initialized once per process. Keep this override
+    // isolated from all other editor and cursor tests.
+    if env::var("DBEAR_QUERY_LIMIT_MIB").as_deref() != Ok("1") {
+        let status = std::process::Command::new(env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "deferred_lobs_enforce_the_combined_read_budget",
+            ])
+            .env("DBEAR_QUERY_LIMIT_MIB", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let db = Db::connect();
+    let table = Fixture::new(&db, "LOBBUDGET");
+    let name = &table.name;
+    db.sql(&format!("ALTER TABLE {name} ADD payload BLOB"));
+    db.sql(&format!(r#"DECLARE data BLOB;
+        BEGIN
+            FOR i IN 1..2 LOOP
+                INSERT INTO {name} ("note", payload) VALUES ('budget', EMPTY_BLOB()) RETURNING payload INTO data;
+                SYS.DBMS_LOB.WRITE(data, 1, 300000, HEXTORAW('AB'));
+            END LOOP;
+        END;"#));
+    let first = db.interactive(&format!("SELECT id, payload FROM {name}"), true);
+    let pending = first.pending_lobs.unwrap();
+    let event = db.run(Command::LoadLobs(pending.id));
+    assert!(
+        matches!(event, Event::Error(ref e) if e.contains("limite de memória")),
+        "{event:?}"
+    );
+    assert!(pending.lease.is_closed());
+    db.sql("ROLLBACK");
+}
 
 #[test]
 #[ignore = "requires disposable Oracle Free"]
@@ -457,11 +756,35 @@ fn very_large_lob_is_rejected_before_loading_it() {
         INSERT INTO {t} ("note", payload) VALUES ('large', EMPTY_BLOB()) RETURNING payload INTO data;
         SYS.DBMS_LOB.WRITE(data, 1, 5000000, HEXTORAW('AB'));
     END;"#));
-    let result = db.run(Command::TableData(format!("SELECT * FROM {t}")));
+    for command in [Command::TableData, Command::GridQuery] {
+        let result = db.run(command(format!("SELECT * FROM {t}")));
+        assert!(
+            matches!(result, Event::Error(ref e) if e.contains("8 MiB")),
+            "{result:?}"
+        );
+    }
+    let first = db.interactive(&format!("SELECT * FROM {t}"), true);
+    let pending = first.pending_lobs.unwrap();
+    let result = db.run(Command::LoadLobs(pending.id));
     assert!(
         matches!(result, Event::Error(ref e) if e.contains("8 MiB")),
         "{result:?}"
     );
+    assert!(pending.lease.is_closed());
+    db.sql(&format!(
+        "DECLARE data BLOB;
+        BEGIN SELECT payload INTO data FROM {t} FOR UPDATE;
+              SYS.DBMS_LOB.TRIM(data, 3000000);
+        END;"
+    ));
+    let first = db.interactive(&format!("SELECT payload, payload, payload FROM {t}"), true);
+    let pending = first.pending_lobs.unwrap();
+    let event = db.run(Command::LoadLobs(pending.id));
+    assert!(
+        matches!(event, Event::Error(ref e) if e.contains("16 MiB")),
+        "{event:?}"
+    );
+    assert!(pending.lease.is_closed());
     db.sql("ROLLBACK");
     db.sql("SELECT 1 FROM dual");
 }

@@ -7,8 +7,10 @@ pub mod debug;
 mod dictionary;
 mod grid;
 mod interrupt;
+pub mod invalid;
 mod legacy;
 mod legacy_client;
+mod lobs;
 mod projection;
 pub mod pump;
 mod query;
@@ -148,6 +150,7 @@ struct Target {
 
 #[derive(Default)]
 struct Operation {
+    delivery: Option<database::PageDelivery>,
     metadata_query: Mutex<Option<&'static str>>,
     metadata_deadline: Option<Instant>,
     context: Option<OracleContext>,
@@ -302,6 +305,7 @@ impl Session {
         command: Command,
         autocommit: bool,
     ) -> std::result::Result<(), String> {
+        let (command, delivery) = command.into_request(database::Engine::Oracle);
         match self.state.get() {
             State::Connecting => return Err("A conexão ainda está em andamento.".into()),
             State::Closed => return Err("A conexão foi encerrada.".into()),
@@ -329,6 +333,7 @@ impl Session {
         // Saves check cancellation between rows and before commit. Never send a
         // network break while a rollback or commit is in progress.
         let op = Arc::new(Operation {
+            delivery,
             metadata_deadline: matches!(command, Command::LoadCatalog | Command::LoadMetadata(_))
                 .then(|| Instant::now() + catalog_timeout()),
             context: match &self.purpose {
@@ -480,14 +485,16 @@ fn serve(
     emit: &impl Fn(Event),
 ) -> Result<()> {
     let mut cursor: Option<query::Active> = None;
+    let mut lobs = lobs::Store::default();
     let mut configured = false;
     conn.set_call_timeout(Some(interrupt::timeout()))?;
     loop {
-        let request = if let Some(c) = &mut cursor {
+        let request = if cursor.is_some() || !lobs.is_empty() {
             match inbox.recv_timeout(Duration::from_millis(250)) {
                 Ok(request) => request,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if c.expired() {
+                    lobs.reap();
+                    if cursor.as_mut().is_some_and(|c| c.expired()) {
                         cursor.take();
                     }
                     continue;
@@ -500,11 +507,14 @@ fn serve(
         };
         let (command, op) = request;
         let result = op.check().and_then(|_| {
-            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog) {
+            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog | Command::LoadLobs(_)) {
                 cursor.take();
+                lobs = lobs::Store::default();
             }
             op.configure_catalog(dictionary::Dictionary::Native(conn), &mut configured)?;
             match command {
+                Command::Interactive { .. } => unreachable!(),
+                Command::LoadLobs(id) => lobs.load(id, &mut cursor, &op),
                 Command::LoadCatalog => catalog::load(conn, &op, database::CatalogScope::Full).map(Event::Catalog),
                 Command::LoadMetadata(scope) => catalog::load(conn, &op, scope).map(Event::Catalog),
                 Command::CheckTransaction => grid::transaction_open(conn).map(Event::TransactionOpen),
@@ -513,7 +523,7 @@ fn serve(
                 | Command::ControlSession(..)
                 | Command::ExplainSession(_) => sessions::run(conn, command).map_err(Into::into),
                 Command::Execute(sql) => {
-                    query::run(conn, &sql, query::Mode::Execute, &mut cursor, &op)
+                    query::run(conn, &sql, query::Mode::Execute, &mut cursor, &mut lobs, &op)
                 }
                 Command::ApplyTableDdl { .. } | Command::GridScript(_) => {
                     Err("Operação exclusiva do PostgreSQL.".into())
@@ -522,16 +532,16 @@ fn serve(
                     if grid::transaction_open(conn)? {
                         return Err("Há uma transação aberta. O DDL Oracle pode confirmar alterações pendentes. Execute COMMIT ou ROLLBACK antes de continuar.".into());
                     }
-                    query::run(conn, &sql, query::Mode::Designer, &mut cursor, &op)
+                    query::run(conn, &sql, query::Mode::Designer, &mut cursor, &mut lobs, &op)
                 }
                 Command::GridQuery(sql) => {
-                    query::run(conn, &sql, query::Mode::Editor, &mut cursor, &op)
+                    query::run(conn, &sql, query::Mode::Editor, &mut cursor, &mut lobs, &op)
                 }
                 Command::TableData(sql) => {
-                    query::run(conn, &sql, query::Mode::Table, &mut cursor, &op)
+                    query::run(conn, &sql, query::Mode::Table, &mut cursor, &mut lobs, &op)
                 }
-                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, database::QUERY_BATCH_SIZE, &op),
-                Command::FetchBulkBatch(handle) => query::fetch(&mut cursor, handle, database::MAX_ROWS, &op),
+                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, database::QUERY_BATCH_SIZE, &mut lobs, &op),
+                Command::FetchBulkBatch(handle) => query::fetch(&mut cursor, handle, database::MAX_ROWS, &mut lobs, &op),
                 Command::SaveGrid(batch) => grid::apply(conn, batch, &op).map(Event::GridSaved),
             }
         });

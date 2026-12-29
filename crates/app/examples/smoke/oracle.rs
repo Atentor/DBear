@@ -168,6 +168,26 @@ impl eframe::App for OracleSmoke {
                 approve_ddl(app);
             }
             15 => {
+                // The catalog now loads groups on viewport demand. Show the
+                // tables branch before navigating to the newly created object.
+                let conn = &mut app.connections[0];
+                let live = conn.live.as_ref().unwrap();
+                let root = egui::Id::unique("server");
+                let db = root.with(("db", live.info.database.as_str()));
+                let schema = egui::Id::unique(("schema", live.catalog.default_schema.as_str()));
+                let path = [
+                    root,
+                    root.with("dbs"),
+                    db,
+                    db.with("schemas"),
+                    schema,
+                    schema.with(database::ObjectKind::Table),
+                ];
+                conn.tree.restore_expansion(
+                    path.windows(2)
+                        .map(|p| (p[1].value(), p[0].value()))
+                        .collect(),
+                );
                 app.new_tab(Some("Produtos".into()),format!("BEGIN\n    DBMS_OUTPUT.PUT_LINE('Catálogo de produtos');\nEND;\n/\n\nSELECT id, produto, valor\nFROM {}\nORDER BY id;",self.name),Some(0));
                 app.execute(true);
             }
@@ -179,8 +199,36 @@ impl eframe::App for OracleSmoke {
                 assert_eq!(result.sets[0].rows.len(), 2);
                 capture("sql");
             }
+            19 if !legacy => {
+                app.new_tab(
+                    Some("LOBs".into()),
+                    format!(
+                        "SELECT id, TO_CLOB(produto) AS descricao FROM {} ORDER BY id",
+                        self.name
+                    ),
+                    Some(0),
+                );
+                app.tab_mut().unwrap().defer_lobs = true;
+                app.execute(false);
+            }
+            20 if !legacy => {
+                let tab = app.tab_mut().unwrap();
+                assert!(matches!(&tab.output, Output::Finished(r) if r.pending_lobs.is_some()));
+                capture("lobs");
+                tab.fetch = Some(crate::model::Fetch::Lobs);
+            }
             21 | 27 | 33 => {
+                if self.tick == 21 && !legacy {
+                    assert!(matches!(&app.tab().unwrap().output, Output::Finished(r)
+                        if r.pending_lobs.is_none() && r.sets[0].rows[1][1].as_deref() == Some("Caneta")));
+                }
                 let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
+                if !catalog.loaded(&database::CatalogScope::Group(
+                    catalog.default_schema.clone(),
+                    database::ObjectKind::Table,
+                )) {
+                    return;
+                }
                 let object = catalog
                     .schemas
                     .iter()

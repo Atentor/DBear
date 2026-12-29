@@ -12,9 +12,10 @@ pub(super) struct Refresh {
 
 impl Refresh {
     pub fn new(conn: &Connection, tabs: &[Tab], visible: bool) -> Self {
-        let old = &conn.live.as_ref().unwrap().catalog;
+        let live = conn.live.as_ref().unwrap();
+        let old = &live.catalog;
         let mut work = if visible {
-            conn.tree.expanded_scopes(old)
+            conn.tree.expanded_scopes(&live.info.database, old)
         } else {
             Vec::new()
         };

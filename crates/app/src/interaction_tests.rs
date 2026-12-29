@@ -3,6 +3,28 @@ use database::{Catalog, DbObject, ObjectKind, Profile, QueryResult, ResultSet, S
 use egui::{Context, Event, RawInput, Rect, Shape, pos2, vec2};
 use std::time::Instant;
 
+#[path = "oracle_invalid_roundtrip.rs"]
+mod oracle_invalid_roundtrip;
+
+pub(crate) fn open_tables(conn: &mut Connection, schema_name: &str) {
+    let root = egui::Id::unique("server");
+    let db = root.with(("db", conn.live.as_ref().unwrap().info.database.as_str()));
+    let schema = egui::Id::unique(("schema", schema_name));
+    let path = [
+        root,
+        root.with("dbs"),
+        db,
+        db.with("schemas"),
+        schema,
+        schema.with(ObjectKind::Table),
+    ];
+    conn.tree.restore_expansion(
+        path.windows(2)
+            .map(|pair| (pair[1].value(), pair[0].value()))
+            .collect(),
+    );
+}
+
 fn workspace(ctx: &Context, lines: usize, tables: u32) -> App {
     let mut app = App::new(
         ctx,
@@ -40,6 +62,7 @@ fn workspace(ctx: &Context, lines: usize, tables: u32) -> App {
     }));
     app.connections[0].open = true;
     app.poll();
+    open_tables(&mut app.connections[0], "public");
     let sql = "select a.id, 'ação' from pedidos_00001 a where a.id = 1;\n".repeat(lines);
     let end = sql.chars().count();
     app.new_tab(None, sql, Some(0));

@@ -65,7 +65,7 @@ impl Writer {
             .map_err(|_| io::Error::other("Sessão encerrada."))?;
         self.progress.check()?;
         let result = result.map_err(io::Error::other)?;
-        if result.truncated || result.sets.len() != 1 {
+        if result.truncated || result.sets.len() != 1 || result.pending_lobs.is_some() {
             return Err(io::Error::other(format!(
                 "O servidor retornou um lote parcial. Restrinja a consulta. {}",
                 result.notices
@@ -76,6 +76,11 @@ impl Writer {
 
     fn save(&mut self, source: &mut Source, path: &Path) -> io::Result<()> {
         self.progress.check()?;
+        if source.result.pending_lobs.is_some() {
+            return Err(io::Error::other(
+                "Carregue os LOBs antes de exportar a grade.",
+            ));
+        }
         let mut file =
             tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
         let mut out = BufWriter::with_capacity(128 * 1024, &mut file);
@@ -276,7 +281,9 @@ impl Export {
 impl App {
     pub(super) fn begin_export(&mut self, scope: CsvScope) {
         let Some(tab) = self.tab() else { return };
-        if tab.running() {
+        if matches!(&tab.output, Output::Finished(result) if result.pending_lobs.is_some()) {
+            self.notice = Some("Carregue os LOBs antes de exportar a grade.".into());
+        } else if tab.running() {
             self.notice = Some("Aguarde a leitura terminar antes de exportar a grade.".into());
         } else {
             self.dialog = Some(Dialog::Export(Box::new(Export {

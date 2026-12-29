@@ -221,6 +221,11 @@ impl Document {
         self.lines[row].first_char
     }
 
+    pub(super) fn source_position(&self, line: usize, column: usize) -> Option<usize> {
+        let row = self.lines.get(line.checked_sub(1)?)?;
+        Some(row.first_char + column.saturating_sub(1).min(row.chars))
+    }
+
     pub(super) fn matches(&self, text: &str) -> bool {
         self.job.text == text
     }

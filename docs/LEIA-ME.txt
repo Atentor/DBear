@@ -20,6 +20,15 @@ em scripts grandes.
 O Explorador pode usar uma sessão adicional por perfil. Se o servidor
 recusar essa sessão, use F5 após o aviso para carregar o catálogo.
 
+O editor pode mostrar as primeiras linhas enquanto verifica as colunas.
+Passe o ponteiro sobre o tempo da grade para consultar as etapas da leitura
+e saber quando a sessão ficou livre.
+
+No Oracle nativo, marque LOBs sob demanda antes da consulta para adiar a
+leitura de CLOB, NCLOB e BLOB. O padrão continua sendo a leitura integral.
+Use Carregar LOBs antes de editar ou exportar. Outra consulta na sessão ou
+dois minutos de inatividade podem expirar a prévia.
+
 Atualizações automáticas
 
 Se você usa o ZIP manual da v0.1.3, baixe e verifique uma versão estável

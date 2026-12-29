@@ -6,6 +6,20 @@ No editor SQL, uma consulta compatível busca até 100 linhas por lote. Na aba *
 
 Na aba **Dados**, **Exibir todos** inicia a leitura desde o começo do objeto. No editor, o DBear continua o cursor atual. Use **Ctrl + .** para interromper a leitura. Confira o contador e o aviso de resultado parcial antes de interpretar a grade como o resultado completo.
 
+### Quando a primeira página aparece
+
+Em uma consulta de leitura compatível no PostgreSQL ou Oracle, você pode ver as primeiras linhas enquanto o DBear mostra **Verificando colunas…**. Nessa etapa, a grade permite leitura. A edição depende da confirmação da tabela, das colunas e da chave. O DBear mantém o cursor, a transação e o esquema da própria sessão. Cancelar, fechar ou executar outro comando descarta a prévia daquela execução.
+
+O tempo no cabeçalho indica quando a primeira página chegou à IDE. Passe o ponteiro sobre ele para ver a espera por conexão, a chegada do lote ao driver, o primeiro desenho da grade em CPU, a conclusão dos metadados e a liberação da sessão após a verificação da transação. O primeiro desenho depende de a aba estar visível. O histórico registra a conclusão do comando. Resultados sem linhas, páginas com mais de 100 linhas ou acima de 1 MiB de dados para a prévia aguardam a resposta definitiva.
+
+### LOBs sob demanda no Oracle nativo
+
+Por padrão, o DBear lê os valores completos. Antes de executar uma consulta individual no editor, marque **LOBs sob demanda** na barra de resultados da aba. Em painéis estreitos, o rótulo é **LOBs**. Se a primeira página incluir CLOB, NCLOB ou BLOB não vazio, a grade indica o tipo e o tamanho dos valores pendentes. Um valor nulo permanece nulo. O tamanho dos textos usa unidades UTF-16 e o dos binários usa bytes.
+
+Use **Carregar LOBs** para buscar o conteúdo das linhas já recebidas. O DBear usa os localizadores da sessão original sem executar o SQL outra vez. A edição, a exportação e **Exibir todos** aguardam a leitura integral. As próximas páginas passam a trazer os valores completos. Se nenhum LOB precisar de leitura na primeira página, as demais também chegam completas.
+
+Cada sessão mantém até 4.096 localizadores. Ao atingir o limite, os próximos valores são lidos integralmente. Outra execução na sessão, a desconexão ou dois minutos de inatividade podem encerrar a leitura. Se a prévia expirar ou ocorrer uma falha, confira **Mensagens** e execute novamente a consulta quando for seguro. Para restringir o volume, selecione menos linhas ou use uma projeção explícita como `DBMS_LOB.SUBSTR(observacao, 250, 1)` para obter apenas um trecho do texto.
+
 ### Limites
 
 Os padrões contabilizam 32 MiB por resultado de uma execução e 256 MiB somando as grades de resultados e dados da instância. A conta inclui o espaço reservado pelas células e as estruturas das linhas recebidas. Ela não mede a memória total do processo. O driver, os lotes em trânsito, as edições locais e a interface ocupam espaço adicional. Fechar a aba ou substituir o resultado libera sua reserva.

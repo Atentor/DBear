@@ -16,6 +16,7 @@ enum Completed {
         active: Option<Id>,
     },
     Save(PathBuf, Arc<String>, Id),
+    Copy(PathBuf),
 }
 
 pub(super) struct Task {
@@ -85,7 +86,7 @@ impl App {
         if self.script_pending() {
             return;
         }
-        let Some(tab) = self.tab().filter(|tab| tab.sql_tab()) else {
+        let Some(tab) = self.tab().filter(|tab| tab.script_editor()) else {
             return;
         };
         let path = tab.path.clone().filter(|_| !as_new).or_else(|| {
@@ -105,6 +106,7 @@ impl App {
         }
         let original = (!as_new && tab.path.is_some()).then(|| Arc::clone(&tab.original));
         let id = tab.id;
+        let copy = tab.oracle_editor.is_some();
         let text = if tab.original.as_str() == tab.editor.text {
             Arc::clone(&tab.original)
         } else {
@@ -122,7 +124,7 @@ impl App {
             }
             save(&path, expected, |out| out.write_all(text.as_bytes()))
                 .map_err(|e| format!("Não foi possível salvar o script. {e}"))?;
-            Ok(Completed::Save(path, text, id))
+            if copy { Ok(Completed::Copy(path)) } else { Ok(Completed::Save(path, text, id)) }
         });
     }
 
@@ -185,6 +187,12 @@ impl App {
                         .into_owned();
                     tab.path = Some(path);
                 }
+            }
+            Ok(Completed::Copy(path)) => {
+                self.confirmation = Some((
+                    format!("Cópia do script salva em {}.", path.display()),
+                    std::time::Instant::now(),
+                ));
             }
             Err(e) => self.notice = Some(e),
         }

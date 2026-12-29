@@ -11,12 +11,16 @@ mod desktop;
 mod diagram;
 #[path = "../src/home.rs"]
 mod home;
+#[path = "../src/invalid_objects.rs"]
+mod invalid_objects;
 #[path = "../src/model.rs"]
 mod model;
 #[path = "../src/object.rs"]
 mod object;
 #[path = "smoke/oracle.rs"]
 mod oracle;
+#[path = "../src/oracle_object_editor.rs"]
+mod oracle_object_editor;
 #[path = "../src/provider.rs"]
 mod provider;
 #[path = "../src/session_monitor.rs"]
@@ -121,6 +125,14 @@ fn screenshot(ctx: &Context, file: &str) {
 // Find the rightmost matching label so the editor wins over the table grid.
 // The default selector moves when the primary-key hint wraps in a narrow pane.
 fn editor_label(ctx: &Context, label: &str) -> egui::Pos2 {
+    visible_label(ctx, label, |_| true).unwrap_or_else(|| panic!("expected visible label {label}"))
+}
+
+fn visible_label(
+    ctx: &Context,
+    label: &str,
+    region: impl Fn(egui::Pos2) -> bool,
+) -> Option<egui::Pos2> {
     let layers = ctx.memory(|m| m.layer_ids().collect::<Vec<_>>());
     ctx.graphics(|g| {
         layers
@@ -133,10 +145,10 @@ fn editor_label(ctx: &Context, label: &str) -> egui::Pos2 {
                     return None;
                 };
                 let pos = t.pos + t.galley.size() * 0.5;
-                (t.galley.text().starts_with(label) && entry.clip_rect.contains(pos)).then_some(pos)
+                (t.galley.text().starts_with(label) && entry.clip_rect.contains(pos) && region(pos))
+                    .then_some(pos)
             })
             .max_by(|a, b| a.x.total_cmp(&b.x))
-            .unwrap_or_else(|| panic!("expected visible label {label}"))
     })
 }
 
@@ -172,18 +184,8 @@ impl eframe::App for Smoke {
             202 => Some((101., 157., egui::PointerButton::Secondary)),
             273 => Some((101., 237., egui::PointerButton::Secondary)),
             316 | 344 | 365 | 381 => Some((140., 237., egui::PointerButton::Primary)),
-            501 => Some((480., 60., egui::PointerButton::Primary)),
-            507 => Some((570., 60., egui::PointerButton::Primary)),
-            513 => Some((390., 60., egui::PointerButton::Primary)),
-            // The compact inspector shows icons without text.
-            519 if self.small => Some((348., 512., egui::PointerButton::Primary)),
             525 | 526 => Some((140., 277., egui::PointerButton::Primary)),
             533 | 534 => Some((140., 237., egui::PointerButton::Primary)),
-            540 => Some((
-                if self.small { 720. } else { 1180. },
-                60.,
-                egui::PointerButton::Primary,
-            )),
             _ => self
                 .click_next
                 .take()
@@ -204,9 +206,14 @@ impl eframe::App for Smoke {
                 });
             }
         }
-        if self.small && matches!(self.tick, 1000 | 1001 | 1008 | 1009) {
-            // The footer stays fixed while the lower column fields scroll.
-            raw.events.push(Event::PointerMoved(egui::pos2(758., 359.)));
+        if self.small && matches!(self.tick, 517 | 518 | 1000 | 1001 | 1008 | 1009) {
+            // Scroll the compact inspector to DDL, or the column form to its lower fields.
+            let pos = if self.tick <= 518 {
+                egui::pos2(348., 485.)
+            } else {
+                egui::pos2(758., 359.)
+            };
+            raw.events.push(Event::PointerMoved(pos));
             raw.events.extend(
                 [
                     (egui::TouchPhase::Start, egui::Vec2::ZERO),
@@ -1120,8 +1127,29 @@ impl eframe::App for Smoke {
         match self.tick {
             141 if self.check_vault => self.click_next = Some(editor_label(&ctx, "Loja local")),
             302 => self.click_next = Some(editor_label(&ctx, "Contar linhas")),
+            500 | 506 | 512 | 539 => {
+                let icon = match self.tick {
+                    500 => theme::Icon::Table2,
+                    506 => theme::Icon::Network,
+                    512 => theme::Icon::ListTree,
+                    _ => theme::Icon::Ellipsis,
+                };
+                let row = editor_label(&ctx, "Abrir script").y;
+                self.click_next = Some(
+                    visible_label(&ctx, &char::from(icon).to_string(), |p| {
+                        (row - p.y).abs() < 3.
+                    })
+                    .expect("visible object inspector tab"),
+                );
+            }
+            518 if self.small => {
+                self.click_next =
+                    visible_label(&ctx, &char::from(theme::Icon::FileCode).to_string(), |p| {
+                        p.y > 170.
+                    })
+            }
             518 if !self.small => self.click_next = Some(editor_label(&ctx, "DDL")),
-            537 => self.click_next = Some(editor_label(&ctx, "Abrir SQL")),
+            537 => self.click_next = Some(editor_label(&ctx, "Abrir script")),
             647 => self.click_next = Some(editor_label(&ctx, "Salvar")),
             825 => self.click_next = Some(editor_label(&ctx, "Prévia SQL")),
             828 => {
@@ -1153,6 +1181,7 @@ impl eframe::App for Smoke {
         }
         // Poll the real server without assuming a fixed login or query latency.
         let waiting = match self.tick {
+            518 if self.small => self.click_next.is_none(),
             52 | 58 if env::var_os("DBADMIN_TEST_TOOLS").is_some() => {
                 matches!(&self.app.dialog, Some(Dialog::Backup(d)) if d.preparing_tools())
             }
@@ -1160,6 +1189,16 @@ impl eframe::App for Smoke {
                 self.app.tab().unwrap().running()
                     || PENDING_SCREENSHOTS.load(Ordering::Relaxed) != 0
             }
+            538 => self
+                .app
+                .tab()
+                .and_then(|tab| tab.object.as_ref())
+                .is_some_and(|obj| {
+                    self.app.connections[0]
+                        .live
+                        .as_ref()
+                        .is_some_and(|live| live.reading_object_script(&obj.spec))
+                }),
             816 => self.app.tabs.last().is_some_and(|t| t.running()),
             936 | 963 | 982 => self.app.tab().is_some_and(|t| t.running()),
             819 | 839 | 859 | 876 | 901 | 1032 | 1102 | 1105 => {

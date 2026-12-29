@@ -2,10 +2,11 @@
 //! sessions, query results, history, credentials, or pending database changes.
 use super::{App, Id, ObjectState, Profile, same_target};
 use crate::object::ObjectBookmark;
+use crate::oracle_object_editor::OracleObjectEditor;
 use serde::{Deserialize, Serialize};
 use settings::WorkspaceFile;
 use std::{
-    collections::HashSet,
+    collections::HashMap,
     io,
     path::PathBuf,
     sync::Arc,
@@ -79,7 +80,8 @@ struct Snapshot {
 #[derive(PartialEq, Serialize, Deserialize)]
 struct SavedProfile {
     target: Profile,
-    expansion: HashSet<u64>,
+    #[serde(default, rename = "open_nodes")]
+    expansion: HashMap<u64, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     breakpoints: Vec<super::debugger::SavedPoints>,
 }
@@ -123,6 +125,12 @@ impl SavedText {
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
+struct SavedOracleEditor {
+    object: dbear_oracle::invalid::Object,
+    context: Option<database::OracleContext>,
+}
+
+#[derive(PartialEq, Serialize, Deserialize)]
 enum Content {
     Sql {
         text: SavedText,
@@ -132,9 +140,12 @@ enum Content {
         collapsed: bool,
         messages: bool,
         refresh_after_success: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oracle_editor: Option<Box<SavedOracleEditor>>,
     },
     Object(ObjectBookmark),
     Sessions(crate::sessions::SessionPreferences),
+    InvalidObjects,
 }
 
 impl Snapshot {
@@ -159,7 +170,7 @@ impl Snapshot {
         let previous = app.recovery.as_ref().and_then(|w| w.saved.as_ref());
         for tab in &app.tabs {
             let profile = index(tab.connection);
-            let content = if tab.sql_tab() {
+            let content = if tab.script_editor() {
                 // The original is immutable and can outlive the tab, including
                 // while a background write is still serializing this snapshot.
                 let base = SavedText(Arc::clone(&tab.original));
@@ -182,6 +193,16 @@ impl Snapshot {
                     collapsed: tab.collapsed,
                     messages: tab.messages,
                     refresh_after_success: tab.refresh_after_success,
+                    oracle_editor: tab
+                        .oracle_editor
+                        .as_ref()
+                        .filter(|_| profile.is_some())
+                        .map(|editor| {
+                            Box::new(SavedOracleEditor {
+                                object: editor.object.clone(),
+                                context: editor.context.clone(),
+                            })
+                        }),
                 }
             } else if let Some(object) = &tab.object
                 && profile.is_some()
@@ -191,6 +212,8 @@ impl Snapshot {
                 && (profile.is_some() || tab.connection.is_none())
             {
                 Content::Sessions(monitor.preferences())
+            } else if tab.invalid_objects.is_some() && profile.is_some() {
+                Content::InvalidObjects
             } else {
                 // A standalone designer or inspector on a temporary profile
                 // cannot be resumed safely without its original catalog.
@@ -261,6 +284,7 @@ impl Snapshot {
                     collapsed,
                     messages,
                     refresh_after_success,
+                    oracle_editor,
                 } => {
                     let tab = app.push_tab_with_original(
                         name,
@@ -277,6 +301,14 @@ impl Snapshot {
                     tab.collapsed = *collapsed;
                     tab.messages = *messages;
                     tab.refresh_after_success = *refresh_after_success;
+                    if let Some(editor) = oracle_editor
+                        && connection.is_some()
+                    {
+                        tab.oracle_editor = Some(Box::new(OracleObjectEditor::new(
+                            editor.object.clone(),
+                            editor.context.clone(),
+                        )));
+                    }
                     tab
                 }
                 Content::Object(bookmark) => {
@@ -289,6 +321,11 @@ impl Snapshot {
                 Content::Sessions(prefs) => {
                     let tab = app.push_tab(name, String::new(), connection, None);
                     tab.sessions = Some(crate::session_monitor::SessionMonitor::reopen(*prefs));
+                    tab
+                }
+                Content::InvalidObjects => {
+                    let tab = app.push_tab(name, String::new(), connection, None);
+                    tab.invalid_objects = Some(Box::default());
                     tab
                 }
             };
@@ -504,7 +541,11 @@ impl App {
 
     pub(crate) fn flush_workspace(&mut self) -> io::Result<()> {
         let Some(workspace) = &mut self.recovery else {
-            return if self.tabs.iter().any(|tab| tab.sql_tab() && tab.dirty()) {
+            return if self
+                .tabs
+                .iter()
+                .any(|tab| tab.script_editor() && tab.dirty())
+            {
                 Err(io::Error::other(
                     "A gravação da área de trabalho está suspensa.",
                 ))

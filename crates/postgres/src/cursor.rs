@@ -72,9 +72,23 @@ impl Cursor {
         // Extended protocol rejects multiple statements even if the SQL
         // parser and server disagree on statement boundaries.
         let declare = format!("DECLARE dbear_grid_{id} NO SCROLL CURSOR FOR {sql}");
-        client.execute_typed(&declare, &[]).await?;
-        let mut result =
-            Self::fetch(client, active, GridCursor { id, lease }, QUERY_BATCH_SIZE).await?;
+        // tokio-postgres sends requests in first-poll order. Drain both
+        // responses, but prefer the original error if DECLARE aborted the
+        // transaction and FETCH consequently failed with 25P02.
+        let (declared, fetched) = tokio::join!(
+            biased;
+            client.execute_typed(&declare, &[]),
+            Self::read_batch(client, id, QUERY_BATCH_SIZE),
+        );
+        declared?;
+        let mut result = Self::finish_fetch(
+            client,
+            active,
+            GridCursor { id, lease },
+            QUERY_BATCH_SIZE,
+            fetched?,
+        )
+        .await?;
         result.elapsed = start.elapsed();
         Ok(result)
     }
@@ -85,8 +99,23 @@ impl Cursor {
         handle: GridCursor,
         batch_size: usize,
     ) -> Result<QueryResult, Error> {
-        let sql = format!("FETCH FORWARD {batch_size} FROM dbear_grid_{}", handle.id);
-        let mut result = query::run(client, &sql, Mode::Batch).await?;
+        let mut result = Self::read_batch(client, handle.id, batch_size).await?;
+        result.read_query = true;
+        Self::finish_fetch(client, active, handle, batch_size, result).await
+    }
+
+    async fn read_batch(client: &Client, id: u64, batch_size: usize) -> Result<QueryResult, Error> {
+        let sql = format!("FETCH FORWARD {batch_size} FROM dbear_grid_{id}");
+        query::run(client, &sql, Mode::Batch).await
+    }
+
+    async fn finish_fetch(
+        client: &Client,
+        active: &mut Option<Self>,
+        handle: GridCursor,
+        batch_size: usize,
+        mut result: QueryResult,
+    ) -> Result<QueryResult, Error> {
         if result
             .sets
             .first()

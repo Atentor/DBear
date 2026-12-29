@@ -3,7 +3,7 @@
 use database::{Catalog, CatalogScope, Engine, ObjectKind};
 use egui::Id;
 use egui::{Align2, Color32, FontId, Pos2, Rect, Response, Sense, Ui, vec2};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use theme::Icon;
 use ui::{glyph, palette};
@@ -36,7 +36,7 @@ impl From<&Catalog> for Dialect {
 #[derive(Default)]
 pub struct Tree {
     dialect: Dialect,
-    toggled: HashSet<u64>,
+    open_nodes: HashMap<u64, u64>,
     selected: Option<Id>,
     hovered_row: Option<Rect>,
     pointer_moving: bool,
@@ -55,6 +55,7 @@ pub struct Tree {
 
 #[derive(Default)]
 struct Search {
+    open_nodes: Option<HashMap<u64, u64>>,
     requested: String,
     active: String,
     deadline: Option<f64>,
@@ -89,6 +90,14 @@ impl Search {
 }
 
 const ROW_HEIGHT: f32 = 20.;
+
+fn arrow_center(row: Rect, depth: usize) -> Pos2 {
+    row.left_center() + vec2(9. + depth as f32 * 13., 0.)
+}
+
+fn arrow_clicked(resp: &Response, depth: usize) -> bool {
+    ui::tree_arrow_clicked(resp, arrow_center(resp.rect, depth))
+}
 
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
@@ -182,7 +191,7 @@ impl Tree {
         if resp.has_focus() || resp.is_pointer_button_down_on() {
             ui.painter().rect_filled(r, 5, p.hover);
         }
-        let at = r.left_center() + vec2(9. + depth as f32 * 13., 0.);
+        let at = arrow_center(r, depth);
         if let Some(open) = expanded {
             glyph(
                 ui,
@@ -192,7 +201,7 @@ impl Tree {
                 } else {
                     Icon::ChevronRight
                 },
-                13.,
+                ui::TREE_ARROW_SIZE,
                 p.muted,
             );
         }
@@ -253,26 +262,59 @@ impl Tree {
         self.hovered_row
     }
 
-    /// Only explicit changes to the default expansion survive a restart.
-    /// Search results can temporarily open other branches.
-    pub fn expansion(&self) -> &HashSet<u64> {
-        &self.toggled
+    /// Each open node records its parent, including off-screen and unloaded branches.
+    pub fn expansion(&self) -> &HashMap<u64, u64> {
+        &self.open_nodes
     }
 
-    pub fn restore_expansion(&mut self, toggled: HashSet<u64>) {
-        self.toggled = toggled;
+    pub fn restore_expansion(&mut self, nodes: HashMap<u64, u64>) {
+        self.open_nodes = nodes;
         self.invalidate_catalog();
     }
 
-    fn expanded(&self, key: Id, default: bool) -> bool {
-        default ^ self.toggled.contains(&key.value())
+    pub fn collapse_all(&mut self) {
+        self.open_nodes.clear();
+        if let Some(nodes) = self.search.open_nodes.as_mut() {
+            nodes.clear();
+        }
+        self.invalidate_catalog();
     }
 
-    fn toggle(&mut self, key: Id) {
+    fn expanded(&self, key: Id) -> bool {
+        self.search
+            .open_nodes
+            .as_ref()
+            .unwrap_or(&self.open_nodes)
+            .contains_key(&key.value())
+    }
+
+    fn toggle(&mut self, key: Id, parent: Id) {
         self.dirty = true;
-        let key = key.value();
-        if !self.toggled.remove(&key) {
-            self.toggled.insert(key);
+        let nodes = self
+            .search
+            .open_nodes
+            .as_mut()
+            .unwrap_or(&mut self.open_nodes);
+        if nodes.remove(&key.value()).is_none() {
+            nodes.insert(key.value(), parent.value());
+            return;
+        }
+        let remaining = nodes.len();
+        let mut parents = HashSet::from([key.value()]);
+        while !parents.is_empty() {
+            let mut children = HashSet::new();
+            nodes.retain(|child, parent| {
+                if parents.contains(parent) {
+                    children.insert(*child);
+                    false
+                } else {
+                    true
+                }
+            });
+            parents = children;
+        }
+        if nodes.len() != remaining {
+            self.index = Default::default();
         }
     }
 
@@ -366,6 +408,8 @@ impl Tree {
         self.scope = ui.scope_id().value();
         let previous_menu = self.menu_request.take();
         if self.search.update(ui, filter) {
+            self.search.open_nodes =
+                (!self.search.active.is_empty()).then(|| self.open_nodes.clone());
             self.invalidate_catalog();
         }
         let cached = self
@@ -421,7 +465,10 @@ impl Tree {
         {
             ui.ctx().request_repaint();
         }
-        if !self.dirty {
+        if self.dirty {
+            self.visible_request = None;
+            self.size_request = None;
+        } else {
             self.projection = Some(view);
         }
         if self.menu_request.is_none() {
@@ -449,8 +496,8 @@ impl Tree {
                     if multiple { "Conectado" } else { "" },
                 );
                 self.context(&resp, key, Target::Database(db), catalog);
-                if resp.clicked() && !resp.double_clicked() && !searching {
-                    self.toggle(key);
+                if arrow_clicked(&resp, 2) && !resp.double_clicked() && !searching {
+                    self.toggle(key, Id::unique("server").with("dbs"));
                 }
             }
             Row::Other(i) => {
@@ -468,8 +515,13 @@ impl Tree {
                 let key = projection::schema_key(name);
                 let resp = self.row(ui, 4, Some(open), Icon::Layers, name, "");
                 self.context(&resp, key, Target::Schema(name), catalog);
-                if resp.clicked() && !resp.double_clicked() && !searching {
-                    self.toggle(key);
+                if arrow_clicked(&resp, 4) && !resp.double_clicked() && !searching {
+                    self.toggle(
+                        key,
+                        Id::unique("server")
+                            .with(("db", view.database.as_str()))
+                            .with("schemas"),
+                    );
                 }
             }
             Row::Folder(index) => {
@@ -486,15 +538,12 @@ impl Tree {
                 let resp = self.row(ui, folder.depth, Some(folder.open), icon, group.label, "");
                 self.context(&resp, folder.key, Target::Folder(group), catalog);
                 if resp.clicked() && !resp.double_clicked() {
-                    let chevron_right = resp.rect.left() + 18. + folder.depth as f32 * 13.;
-                    if sessions
-                        && resp
-                            .interact_pointer_pos()
-                            .is_some_and(|p| p.x > chevron_right)
-                    {
+                    if arrow_clicked(&resp, folder.depth) {
+                        if !folder.forced {
+                            self.toggle(folder.key, folder.parent);
+                        }
+                    } else if sessions {
                         self.action = Some(Action::Sessions(None));
-                    } else if !folder.forced {
-                        self.toggle(folder.key);
                     }
                 }
                 if sessions && self.tooltip_ready(ui, &resp) {
@@ -541,8 +590,12 @@ impl Tree {
                     obj.size.as_deref().unwrap_or(""),
                 );
                 self.context(&resp, key, Target::Object(schema, obj), catalog);
-                if expandable && resp.clicked() && !resp.double_clicked() {
-                    self.toggle(key);
+                if expandable
+                    && (!searching || !open || self.expanded(key))
+                    && arrow_clicked(&resp, 6)
+                    && !resp.double_clicked()
+                {
+                    self.toggle(key, projection::schema_key(schema).with(obj.kind));
                     self.index.toggle(at);
                 }
                 if self.tooltip_ready(ui, &resp) {
@@ -612,18 +665,19 @@ mod tests {
             action: Some(Action::Select),
             ..Default::default()
         };
-        tree.toggle(root.with("dbs"));
-        tree.toggle(root.with("admin"));
+        tree.toggle(root.with("dbs"), root);
+        tree.toggle(root.with("dbs"), root);
+        tree.toggle(root.with("admin"), root);
 
         let mut reopened = Tree::default();
         reopened.restore_expansion(tree.expansion().clone());
         let root = Id::unique("server");
-        assert!(!reopened.expanded(root.with("dbs"), true));
-        assert!(reopened.expanded(root.with("admin"), false));
-        assert!(!reopened.expanded(root.with("info"), false));
+        assert!(!reopened.expanded(root.with("dbs")));
+        assert!(reopened.expanded(root.with("admin")));
+        assert!(!reopened.expanded(root.with("info")));
         assert!(reopened.selected.is_none() && reopened.action.is_none());
-        reopened.toggle(root.with("admin"));
-        assert!(!reopened.expanded(root.with("admin"), false));
+        reopened.toggle(root.with("admin"), root);
+        assert!(!reopened.expanded(root.with("admin")));
     }
 
     #[test]

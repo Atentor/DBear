@@ -142,26 +142,13 @@ impl App {
         }
         if catalog.engine == Engine::Oracle {
             if object.replaceable_definition() {
-                let ddl = self
-                    .tab()
-                    .filter(|tab| tab.connection == Some(id))
-                    .filter(|tab| {
-                        tab.object
-                            .as_ref()
-                            .is_some_and(|o| o.page_label() == "DDL" && o.spec.same_object(&object))
-                    })
-                    .and_then(|tab| match &tab.output {
-                        Output::Finished(result) => {
-                            result.sets.first()?.rows.first()?.first()?.clone()
-                        }
-                        _ => None,
-                    });
-                if let Some(sql) = ddl {
-                    self.new_tab(Some(format!("Editar {}", object.title)), sql, Some(id));
-                    self.tab_mut().unwrap().refresh_after_success = true;
-                } else {
-                    self.open_object(id, object, Some("DDL"));
-                }
+                let Some(Target::Object(owner, unit)) = object.target(catalog) else {
+                    self.notice =
+                        Some("O objeto não está no catálogo. Atualize o Explorador.".into());
+                    return;
+                };
+                let target = dbear_oracle::invalid::Object::from_catalog(owner, unit);
+                self.read_oracle_definition(id, target);
             }
             return;
         }

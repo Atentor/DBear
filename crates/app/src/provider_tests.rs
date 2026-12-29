@@ -49,6 +49,304 @@ fn result(tab: &Tab) -> &QueryResult {
     }
 }
 
+#[test]
+fn editor_preview_is_read_only_until_completion_and_does_not_survive_cancellation() {
+    use std::{cell::RefCell, collections::VecDeque, rc::Rc};
+
+    #[derive(Clone, Default)]
+    struct Worker {
+        commands: Rc<RefCell<VecDeque<Command>>>,
+        replies: Rc<RefCell<VecDeque<Event>>>,
+    }
+    impl database::DatabaseSession for Worker {
+        fn send(&self, command: Command) -> Result<(), String> {
+            self.commands.borrow_mut().push_back(command);
+            Ok(())
+        }
+        fn send_with_autocommit(&self, command: Command, _: bool) -> Result<(), String> {
+            self.send(command)
+        }
+        fn try_recv(&self) -> Option<Event> {
+            self.replies.borrow_mut().pop_front()
+        }
+        fn cancel(&self) {}
+    }
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &ctx,
+        Ok(Settings {
+            profiles: vec![Profile::default()],
+            ..Default::default()
+        }),
+    );
+    app.sidebar = false;
+    app.connections[0].connecting = Some(Session::with_catalog(Catalog::default()));
+    app.poll();
+    let worker = Worker::default();
+    app.connections[0].live.as_mut().unwrap().session =
+        Session::fixture(Engine::PostgreSql, worker.clone());
+    let next = || worker.commands.borrow_mut().pop_front().unwrap();
+    let reply = |event| worker.replies.borrow_mut().push_back(event);
+    let preview_cleared = |app: &App| {
+        let progress = app.tab().unwrap().query_progress.as_ref().unwrap();
+        progress.preview().is_none()
+    };
+    let page = || database::ResultSet {
+        columns: vec!["id".into()],
+        rows: vec![vec![Some("42".into())]],
+        ..Default::default()
+    };
+    app.new_tab(None, "SELECT 42".into(), Some(0));
+    app.tab_mut().unwrap().refresh_after_success = true;
+    app.execute(false);
+    let Command::Interactive {
+        delivery,
+        script: false,
+        ..
+    } = next()
+    else {
+        panic!("expected a single editor query")
+    };
+    delivery.preview(&page());
+    app.poll();
+    frame(&mut app, &ctx);
+    let tab = app.tab().unwrap();
+    assert!(matches!(tab.output, Output::Running(_)));
+    assert!(!tab.grid.dirty());
+    let progress = tab.query_progress.as_ref().unwrap();
+    assert_eq!(progress.preview().unwrap().rows, page().rows);
+    let details = progress.details(Duration::ZERO);
+    assert!(details.contains("Primeiro desenho") && !details.contains("SELECT 42"));
+    reply(Event::Finished(QueryResult {
+        sets: vec![page()],
+        read_query: true,
+        grid: Some(Err("Somente leitura".into())),
+        ..Default::default()
+    }));
+    app.poll();
+    assert!(matches!(next(), Command::CheckTransaction));
+    let tab = app.tab().unwrap();
+    assert!(result(tab).grid.is_some());
+    let progress = tab.query_progress.as_ref().unwrap();
+    assert!(progress.preview().is_none());
+    assert!(!progress.details(Duration::ZERO).contains("Sessão livre"));
+    reply(Event::TransactionOpen(false));
+    app.poll();
+    let progress = app.tab().unwrap().query_progress.as_ref().unwrap();
+    assert!(progress.details(Duration::ZERO).contains("Sessão livre"));
+
+    app.execute(true);
+    let Command::Interactive {
+        delivery,
+        script: true,
+        ..
+    } = next()
+    else {
+        panic!("expected an editor script")
+    };
+    delivery.preview(&page());
+    app.poll();
+    app.cancel();
+    assert!(preview_cleared(&app));
+    reply(Event::Error("Cancelado".into()));
+    app.poll();
+    assert!(app.tab().unwrap().query_progress.is_none());
+    assert!(matches!(next(), Command::CheckTransaction));
+    app.execute(false);
+    assert!(matches!(app.tab().unwrap().output, Output::Waiting { .. }));
+    reply(Event::TransactionOpen(false));
+    app.poll();
+    let Command::Interactive { delivery, .. } = next() else {
+        panic!("expected the queued editor query")
+    };
+    app.cancel();
+    delivery.preview(&page());
+    app.poll();
+    assert!(preview_cleared(&app));
+    reply(Event::Disconnected("Conexão encerrada".into()));
+    app.poll();
+    assert!(app.tab().unwrap().query_progress.is_none());
+    assert!(matches!(app.tab().unwrap().output, Output::Error(_)));
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
+fn postgres_restored_definition_tab_keeps_select_cursor_without_reloading_catalog() {
+    let var = |k| env::var(k).unwrap();
+    assert_eq!(var("PGHOST"), "127.0.0.1");
+    assert_eq!(var("PGSSLMODE"), "disable");
+    let profile = Profile {
+        host: var("PGHOST"),
+        port: var("PGPORT").parse().unwrap(),
+        database: var("PGDATABASE"),
+        user: var("PGUSER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = settings::WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let launch = || {
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(Settings {
+                profiles: vec![profile.clone()],
+                ..Default::default()
+            }),
+        );
+        app.resume_workspace(recovery::Workspace::open(file.clone()));
+        app
+    };
+    let count = database::QUERY_BATCH_SIZE + 50;
+    let mut app = launch();
+    app.sidebar = false;
+    app.new_tab(None, format!("SELECT generate_series(1, {count})"), Some(0));
+    app.tab_mut().unwrap().refresh_after_success = true;
+    app.flush_workspace().unwrap();
+    drop(app);
+
+    let mut app = launch();
+    assert!(app.tab().unwrap().refresh_after_success);
+    assert!(app.tab().unwrap().query_progress.is_none());
+    app.connections[0].connecting =
+        Some(Session::connect(profile.clone(), var("PGPASSWORD"), || {}));
+    app.execute(false);
+    assert!(matches!(app.tab().unwrap().output, Output::Waiting { .. }));
+    wait(&mut app);
+    let first = result(app.tab().unwrap());
+    assert!(first.read_query && first.cursor.is_some());
+    assert_eq!(first.sets[0].rows.len(), database::QUERY_BATCH_SIZE);
+    app.tab_mut().unwrap().fetch = Some(Fetch::Next);
+    wait(&mut app);
+    let full = result(app.tab().unwrap());
+    assert_eq!(full.sets[0].rows.len(), count);
+    assert!(full.cursor.is_none() && !full.truncated);
+
+    app.tab_mut().unwrap().editor = SqlEditor::new("SELECT 42");
+    for script in [false, true] {
+        app.execute(script);
+        wait(&mut app);
+        let tab = app.tab().unwrap();
+        assert!(tab.refresh_after_success && result(tab).read_query);
+        assert_eq!(result(tab).sets[0].rows[0][0].as_deref(), Some("42"));
+        let live = app.connections[0].live.as_ref().unwrap();
+        assert!(!live.catalog.loaded(&CatalogScope::Full));
+    }
+    // The same restored editor must still refresh after an actual DDL.
+    app.tab_mut().unwrap().editor = SqlEditor::new("CREATE TEMP TABLE dbear_refresh_test(id int)");
+    app.execute(false);
+    wait(&mut app);
+    assert!(!result(app.tab().unwrap()).read_query);
+    assert!(
+        app.connections[0]
+            .live
+            .as_ref()
+            .unwrap()
+            .catalog
+            .loaded(&CatalogScope::Full)
+    );
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
+fn postgres_editor_opens_the_selected_overload_from_properties_and_explorer() {
+    use database::ObjectKind;
+    use explorer::{Action, Target};
+
+    let var = |key| env::var(key).unwrap();
+    let profile = Profile {
+        host: var("PGHOST"),
+        port: var("PGPORT").parse().unwrap(),
+        database: var("PGDATABASE"),
+        user: var("PGUSER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    assert_eq!(profile.host, "127.0.0.1");
+    assert_eq!(var("PGSSLMODE"), "disable");
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &ctx,
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
+    let schema = format!("dbear_script_{}", std::process::id());
+    // The definitions are visible only in this editor session and roll back on disconnect.
+    app.new_tab(None, format!(
+        "BEGIN; CREATE SCHEMA {schema};
+         CREATE FUNCTION {schema}.calcular(valor text) RETURNS integer LANGUAGE sql AS 'SELECT length(valor)';
+         CREATE FUNCTION {schema}.calcular(valor integer) RETURNS integer LANGUAGE sql AS 'SELECT valor + 42';"
+    ), Some(0));
+    app.execute(true);
+    wait(&mut app);
+    result(app.tab().unwrap());
+    let history = app.history.len();
+    app.refresh(0);
+    wait(&mut app);
+    let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
+    let schema = catalog.schemas.iter().find(|s| s.name == schema).unwrap();
+    let [text_function, integer_function] = ["calcular(valor text)", "calcular(valor integer)"]
+        .map(|signature| {
+            let object = schema
+                .objects
+                .iter()
+                .find(|obj| obj.name == signature && obj.kind == ObjectKind::Function)
+                .unwrap();
+            let Some(Action::Inspect { spec, .. }) =
+                Target::Object(&schema.name, object).open(catalog)
+            else {
+                panic!("Função sem propriedades")
+            };
+            spec
+        });
+    app.object_action(
+        &ctx,
+        0,
+        Action::Inspect {
+            spec: text_function.clone(),
+            page: Some("Geral"),
+        },
+    );
+    wait(&mut app);
+    assert_eq!(
+        app.tab().unwrap().object.as_ref().unwrap().page_label(),
+        "Geral"
+    );
+    click_label(&mut app, "Abrir script");
+    wait(&mut app);
+    let tab = app.tab().unwrap();
+    assert!(tab.sql_tab() && matches!(tab.output, Output::Idle));
+    assert_eq!(tab.connection, Some(0));
+    assert!(
+        tab.editor.text.contains("CREATE OR REPLACE FUNCTION")
+            && tab.editor.text.contains("SELECT length(valor)")
+    );
+    let first = tab.id;
+    app.tab_mut().unwrap().editor.text.push_str("\n-- rascunho");
+
+    app.object_action(&ctx, 0, Action::OpenScript(integer_function));
+    wait(&mut app);
+    let tab = app.tab().unwrap();
+    assert_ne!(tab.id, first);
+    assert!(tab.sql_tab() && tab.editor.text.contains("SELECT valor + 42"));
+    app.object_action(&ctx, 0, Action::OpenScript(text_function));
+    wait(&mut app);
+    assert_eq!(app.active, Some(first));
+    assert!(app.tab().unwrap().editor.text.ends_with("-- rascunho"));
+    assert_eq!(app.history.len(), history);
+    assert_eq!(
+        app.connections[0]
+            .live
+            .as_ref()
+            .unwrap()
+            .activity
+            .transaction,
+        Transaction::Open
+    );
+}
+
 fn click_label(app: &mut App, label: &str) {
     use egui::{Event, PointerButton, RawInput, Rect, Shape, vec2};
     let ctx = app.ctx.clone();
@@ -615,6 +913,71 @@ fn postgres_editor_cancel_reaches_a_grid_save_already_waiting_for_a_row() {
         Some("antes")
     );
     execute(&format!("DROP TABLE {table}"));
+}
+
+#[test]
+#[ignore = "Requires disposable native Oracle on loopback"]
+fn oracle_loads_pending_lobs_in_place_before_export() {
+    if env::var_os("DBEAR_TEST_OCI").is_some() {
+        return;
+    }
+    let var = |k| env::var(k).unwrap();
+    assert_eq!(var("ORACLE_HOST"), "127.0.0.1");
+    let profile = Profile {
+        engine: Engine::Oracle,
+        host: var("ORACLE_HOST"),
+        port: var("ORACLE_PORT").parse().unwrap(),
+        database: var("ORACLE_SERVICE"),
+        user: var("ORACLE_USER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let mut app = App::new(
+        &ctx,
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    app.settings_writer = None;
+    app.connections[0].connecting = Some(Session::connect(profile, var("ORACLE_PASSWORD"), || {}));
+    app.new_tab(
+        None,
+        "SELECT level, to_clob('texto-' || level) FROM dual CONNECT BY level <= 125".into(),
+        Some(0),
+    );
+    assert!(!app.tab().unwrap().defer_lobs);
+    app.tab_mut().unwrap().defer_lobs = true;
+    app.execute(false);
+    wait(&mut app);
+    frame(&mut app, &ctx);
+    assert!(result(app.tab().unwrap()).pending_lobs.is_some());
+    app.begin_export(data_grid::CsvScope::Visible);
+    assert!(app.notice.take().unwrap().contains("LOBs"));
+    assert!(app.dialog.is_none());
+    app.tab_mut().unwrap().fetch = Some(Fetch::Next);
+    wait(&mut app);
+    let pending = result(app.tab().unwrap());
+    assert!(pending.cursor.is_none() && pending.pending_lobs.is_some());
+    assert_eq!(pending.sets[0].rows.len(), 125);
+    assert!(
+        pending.sets[0].rows[124][1]
+            .as_ref()
+            .unwrap()
+            .contains("não carregado")
+    );
+    app.tab_mut().unwrap().fetch = Some(Fetch::Lobs);
+    wait(&mut app);
+    frame(&mut app, &ctx);
+    let loaded = result(app.tab().unwrap());
+    assert!(loaded.pending_lobs.is_none(), "{:?}", loaded.notices);
+    for (i, row) in loaded.sets[0].rows.iter().enumerate() {
+        assert_eq!(row[1], Some(format!("texto-{}", i + 1)));
+    }
+    assert_eq!(app.history.len(), 1);
+    app.begin_export(data_grid::CsvScope::Visible);
+    assert!(matches!(app.dialog, Some(Dialog::Export(_))));
 }
 
 #[test]

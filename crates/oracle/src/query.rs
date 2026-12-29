@@ -1,5 +1,6 @@
 pub(crate) mod compile;
-use super::{Operation, Result, autocommit::SqlCommit, grid, values};
+pub(crate) mod output;
+use super::{Operation, Result, autocommit::SqlCommit, grid, lobs};
 use database::{
     Event, GridCursor, MAX_ROWS, QueryResult, ResultSet, oracle_sql::checked_statements,
 };
@@ -11,7 +12,7 @@ use std::{
 use tokio::sync::oneshot;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-const IDLE: Duration = Duration::from_secs(120);
+pub(super) const IDLE: Duration = Duration::from_secs(120);
 const MAX_SETS: usize = 100;
 const MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 64 * 1024 * 1024;
@@ -32,9 +33,21 @@ pub(super) struct Active {
     released: oneshot::Receiver<()>,
     last_used: Instant,
     remaining: usize,
+    rows_sent: usize,
+}
+
+pub(super) fn new_handle() -> (GridCursor, oneshot::Receiver<()>) {
+    let (lease, released) = oneshot::channel();
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    (GridCursor { id, lease }, released)
 }
 
 impl Active {
+    pub(super) fn account_for_lobs(&mut self, bytes: usize) {
+        self.remaining = self.remaining.saturating_sub(bytes);
+        self.last_used = Instant::now();
+    }
+
     pub(super) fn expired(&mut self) -> bool {
         self.last_used.elapsed() >= IDLE
             || !matches!(
@@ -49,6 +62,7 @@ fn batch(
     op: &Operation,
     limit: usize,
     remaining: &mut usize,
+    page: &mut lobs::Page,
 ) -> Result<(ResultSet, bool)> {
     let mut set = ResultSet {
         columns: cursor
@@ -64,7 +78,7 @@ fn batch(
         let Some(row) = cursor.next() else {
             return Ok((set, false));
         };
-        let cells = values::row(row?)?;
+        let (cells, pending) = page.decode(row?, set.rows.len(), op)?;
         let bytes: usize = cells
             .iter()
             .map(|cell| size_of::<Option<String>>() + cell.as_ref().map_or(0, String::len))
@@ -75,6 +89,7 @@ fn batch(
             return Ok((set, true));
         }
         *remaining -= bytes;
+        page.push(pending);
         set.rows.push(cells);
     }
     Ok((set, true))
@@ -84,6 +99,7 @@ pub(super) fn fetch(
     active: &mut Option<Active>,
     handle: GridCursor,
     batch_size: usize,
+    lobs: &mut lobs::Store,
     op: &Operation,
 ) -> Result<Event> {
     if handle.lease.is_closed() || active.as_ref().is_none_or(|c| c.id != handle.id) {
@@ -94,9 +110,13 @@ pub(super) fn fetch(
     if c.expired() {
         return Err("Cursor encerrado. Execute a consulta novamente.".into());
     }
-    let (set, more) = batch(&mut c.cursor, op, batch_size, &mut c.remaining)?;
+    // Explicit bulk reads and CSV export always need the complete values.
+    let mut page = lobs.page(batch_size == database::QUERY_BATCH_SIZE, c.rows_sent);
+    let (set, more) = batch(&mut c.cursor, op, batch_size, &mut c.remaining, &mut page)?;
+    c.rows_sent += set.rows.len();
     let mut result = QueryResult {
         sets: vec![set],
+        pending_lobs: lobs.retain(page, c.remaining),
         elapsed: started.elapsed(),
         ..Default::default()
     };
@@ -111,34 +131,12 @@ pub(super) fn fetch(
     Ok(Event::Finished(result))
 }
 
-// DBMS_OUTPUT is session-local. Bound both output and server round trips.
-fn output(conn: &Connection, op: &Operation, text: &mut String) -> Result<()> {
-    let buffer = " ".repeat(32767);
-    let mut stmt = conn
-        .statement("BEGIN SYS.DBMS_OUTPUT.GET_LINE(:line, :status); END;")?
-        .build()?;
-    for _ in 0..1000 {
-        op.check()?;
-        let row = stmt.execute(&[&buffer, &0])?.out_bind_data();
-        if row.get::<i32>(1)? != 0 {
-            return Ok(());
-        }
-        text.push_str(row.get::<Option<&str>>(0)?.unwrap_or_default());
-        text.push('\n');
-        if text.len() >= 1024 * 1024 {
-            break;
-        }
-    }
-    text.push_str("Saída DBMS_OUTPUT limitada a 1.000 linhas ou 1 MiB.\n");
-    conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[])?;
-    Ok(())
-}
-
 pub(super) fn run(
     conn: &Connection,
     sql: &str,
     mode: Mode,
     active: &mut Option<Active>,
+    lobs: &mut lobs::Store,
     op: &Operation,
 ) -> Result<Event> {
     let started = Instant::now();
@@ -159,11 +157,13 @@ pub(super) fn run(
     for (index, &sql) in statements.iter().enumerate() {
         op.check()?;
         // Never use ensure_fully_parsed() here. It executes DDL on the server.
-        let mut stmt = conn
-            .statement(sql)?
-            .fetch_lobs()
-            .exclude_from_cache()
-            .build()?;
+        let mut builder = conn.statement(sql)?.fetch_lobs().exclude_from_cache();
+        if paged {
+            // Fetch exactly one editor page. Keep LOB locators and the existing
+            // fetch array size so the cursor never buffers an extra page here.
+            builder = builder.prefetch_rows(database::QUERY_BATCH_SIZE as u32);
+        }
+        let mut stmt = builder.build()?;
         if stmt.is_query() {
             let mut cursor = stmt.query(&[])?;
             if result.sets.len() >= MAX_SETS || remaining == 0 {
@@ -177,25 +177,33 @@ pub(super) fn run(
             } else {
                 MAX_ROWS
             };
-            let (mut set, full) = batch(&mut cursor, op, limit, &mut remaining)?;
+            let defer = paged && op.delivery.as_ref().is_some_and(|d| d.defer_lobs);
+            let mut page = lobs.page(defer, 0);
+            let (mut set, full) = batch(&mut cursor, op, limit, &mut remaining, &mut page)?;
             if single && matches!(mode, Mode::Editor | Mode::Table) {
+                result.read_query = true;
+                if let Some(delivery) = &op.delivery {
+                    delivery.preview(&set);
+                }
                 result.grid = Some(grid::identify(conn, sql, &mut set));
                 op.check()?;
             }
+            result.pending_lobs = lobs.retain(page, remaining);
+            let rows_sent = set.rows.len();
             result.sets.push(set);
             if full && remaining == 0 {
                 result.truncated = true;
             } else if full && paged {
-                let (lease, released) = oneshot::channel();
-                let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+                let (handle, released) = new_handle();
                 *active = Some(Active {
                     cursor,
-                    id,
+                    id: handle.id,
                     released,
                     last_used: Instant::now(),
                     remaining,
+                    rows_sent,
                 });
-                result.cursor = Some(GridCursor { id, lease });
+                result.cursor = Some(handle);
             } else if full {
                 result.truncated |= cursor.next().transpose()?.is_some()
                     || result.sets.last().is_some_and(|set| set.rows.len() < limit);
@@ -253,7 +261,11 @@ pub(super) fn run(
                 result.notices.push_str(&warning);
                 result.notices.push('\n');
             }
-            if plsql && let Err(err) = output(conn, op, &mut result.notices) {
+            if plsql && let Err(err) = output::drain(conn, op, &mut result.notices) {
+                if err.disconnected() {
+                    return Err(err);
+                }
+                let _ = conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[]);
                 result.notices.push_str(&format!(
                     "Bloco executado. Falha ao ler DBMS_OUTPUT. {err}\n"
                 ));

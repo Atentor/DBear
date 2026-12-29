@@ -10,6 +10,7 @@ database.workspace = true
 oracledb = { path = "../../vendor/oracledb", version = "=26.0.0-beta.7" }
 oracle = "=0.6.3"
 rustls-pki-types = "1"
+serde.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio = { version = "1", features = ["sync"] }

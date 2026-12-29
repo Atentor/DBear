@@ -126,8 +126,13 @@ impl App {
         ui.separator();
         let tab = self.tab();
         let can_save = tab.is_some_and(Tab::can_save);
-        let can_save_as = tab.is_some_and(|t| t.sql_tab()) && !self.script_pending();
-        if item(ui, "Salvar", "Ctrl+S", can_save) {
+        let can_save_as = tab.is_some_and(Tab::script_editor) && !self.script_pending();
+        let save_label = if tab.is_some_and(|t| t.oracle_editor.is_some()) {
+            "Salvar cópia do script…"
+        } else {
+            "Salvar"
+        };
+        if item(ui, save_label, "Ctrl+S", can_save) {
             self.save_active();
         }
         if item(ui, "Salvar script como…", "Ctrl+Shift+S", can_save_as) {
@@ -178,6 +183,17 @@ impl App {
     }
 
     fn query_menu(&mut self, ui: &mut Ui) {
+        if self.tab().is_some_and(|t| t.oracle_editor.is_some()) {
+            if item(
+                ui,
+                "Recompilar objeto",
+                "Ctrl+Enter",
+                self.can_recompile_oracle_object(),
+            ) {
+                self.recompile_oracle_object();
+            }
+            return;
+        }
         let can_run = self.tab().is_some_and(|t| t.sql_tab() && !t.running());
         if item(ui, "Executar comando ou seleção", "Ctrl+Enter", can_run) {
             self.execute(false);

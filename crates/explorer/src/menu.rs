@@ -24,6 +24,7 @@ pub enum Action {
     Backup,
     Restore,
     Edit(Box<ObjectSpec>),
+    OpenScript(Box<ObjectSpec>),
     OpenFile,
     CopyProfile,
     Refresh,
@@ -160,6 +161,8 @@ struct Entry {
 }
 enum Command {
     One(Action),
+    // Build the inspector and its DDL query only when the user opens the script.
+    OpenScript,
     Sub(Menu),
     Divider,
 }
@@ -208,8 +211,17 @@ impl Menu {
     fn properties(&mut self, target: Target<'_>, sql: impl Into<String>) {
         self.query(Icon::Info, "Propriedades", sql);
         if let Some(sql) = crate::ddl::query(target) {
+            self.open_script();
             self.query(Icon::FileCode, "Ver definição", sql);
         }
+    }
+    fn open_script(&mut self) {
+        self.0.push(Entry {
+            icon: Icon::FileCode,
+            title: "Abrir script",
+            shortcut: "",
+            command: Command::OpenScript,
+        });
     }
     fn script(&mut self, icon: Icon, label: &'static str, sql: impl Into<String>, ddl: bool) {
         self.add(
@@ -1082,7 +1094,7 @@ fn build(target: Target<'_>) -> Menu {
 }
 
 impl Menu {
-    fn show(self, ui: &mut Ui, action: &mut Option<Action>) {
+    fn show(self, ui: &mut Ui, target: Target<'_>, dialect: Dialect, action: &mut Option<Action>) {
         ui.set_min_width(217.);
         ui.spacing_mut().item_spacing = egui::vec2(6., 2.);
         ui.spacing_mut().interact_size.y = 21.;
@@ -1102,7 +1114,13 @@ impl Menu {
                     ui.separator();
                 }
                 Command::Sub(sub) => {
-                    ui.menu_button(label, |ui| sub.show(ui, action));
+                    ui.menu_button(label, |ui| sub.show(ui, target, dialect, action));
+                }
+                Command::OpenScript => {
+                    if ui.button(label).clicked() {
+                        *action = target.script_action(dialect);
+                        ui.close();
+                    }
                 }
                 Command::One(cmd) => {
                     let mut button = egui::Button::new(label);
@@ -1126,6 +1144,13 @@ impl Menu {
 }
 
 impl Target<'_> {
+    fn script_action(self, dialect: Dialect) -> Option<Action> {
+        let Action::Inspect { spec, .. } = self.inspect_for(dialect, None)? else {
+            return None;
+        };
+        spec.has_script().then_some(Action::OpenScript(spec))
+    }
+
     fn menu(self, dialect: Dialect) -> Menu {
         match dialect.engine {
             Engine::PostgreSql => build(self),
@@ -1134,7 +1159,7 @@ impl Target<'_> {
     }
 
     fn show_menu(self, dialect: Dialect, ui: &mut Ui, action: &mut Option<Action>) {
-        self.menu(dialect).show(ui, action);
+        self.menu(dialect).show(ui, self, dialect, action);
         if dialect.engine == Engine::Oracle {
             return;
         }

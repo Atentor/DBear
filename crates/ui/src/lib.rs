@@ -55,6 +55,15 @@ pub fn glyph(ui: &Ui, at: Pos2, icon: Icon, size: f32, color: Color32) {
         color,
     );
 }
+pub const TREE_ARROW_SIZE: f32 = 17.;
+
+pub fn tree_arrow_clicked(row: &Response, center: Pos2) -> bool {
+    row.clicked_by(egui::PointerButton::Primary)
+        && row
+            .interact_pointer_pos()
+            .is_some_and(|pos| Rect::from_center_size(center, vec2(18., 18.)).contains(pos))
+}
+
 pub fn text(ui: &Ui, at: Pos2, label: &str, font: FontId, color: Color32) -> Rect {
     ui.painter()
         .text(at, Align2::LEFT_CENTER, label, font, color)

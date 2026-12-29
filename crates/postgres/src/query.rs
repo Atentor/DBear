@@ -70,9 +70,12 @@ pub(super) fn single_query(sql: &str) -> Option<Box<Query>> {
 }
 
 pub(super) fn is_read_query(sql: &str) -> bool {
-    let Some(query) = single_query(sql) else {
-        return false;
-    };
+    single_query(sql).as_deref().is_some_and(is_read_select)
+}
+
+// This is a syntactic classification only. A SELECT can invoke a function
+// with side effects, so the server must still enforce READ ONLY for paging.
+pub(super) fn is_read_select(query: &Query) -> bool {
     matches!(
         query.body.as_ref(),
         SetExpr::Select(_) | SetExpr::SetOperation { .. } | SetExpr::Query(_)

@@ -5,6 +5,27 @@ use egui::{Context, Event, Id, Modifiers, PointerButton, Pos2, RawInput, Rect, S
 use explorer::{Action, Group, Target, Tree};
 use std::time::Instant;
 
+fn tables_open() -> Tree {
+    let root = Id::unique("server");
+    let db = root.with(("db", "db"));
+    let schema = Id::unique(("schema", "public"));
+    let path = [
+        root,
+        root.with("dbs"),
+        db,
+        db.with("schemas"),
+        schema,
+        schema.with(ObjectKind::Table),
+    ];
+    let mut tree = Tree::default();
+    tree.restore_expansion(
+        path.windows(2)
+            .map(|pair| (pair[1].value(), pair[0].value()))
+            .collect(),
+    );
+    tree
+}
+
 fn catalog(count: u32) -> Catalog {
     let objects = (1..=count)
         .map(|oid| DbObject {
@@ -42,7 +63,7 @@ fn catalog(count: u32) -> Catalog {
 fn scroll_and_search() {
     let ctx = Context::default();
     theme::install(&ctx);
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let catalog = catalog(50_000);
     let mut time = 0.;
     for filter in ["", "pedidos", "PEDIDOS_50000", "CÓD"] {
@@ -96,7 +117,7 @@ fn scroll_and_search() {
 fn hover_and_tessellate() {
     let ctx = Context::default();
     theme::install(&ctx);
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let mut catalog = catalog(50_000);
     for obj in &mut catalog.schemas[0].objects {
         obj.size = Some("16 MB".into());
@@ -152,7 +173,7 @@ fn hover_batches_rows_and_keeps_clipped_names_readable() {
     }
     let long = "pedidos_com_um_nome_extremamente_longo_que_nao_cabe";
     catalog.schemas[0].objects[0].name = long.into();
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let mut render = |time, events, moving| {
         tree.set_pointer_moving(moving);
         ctx.run_ui(
@@ -236,7 +257,7 @@ fn hover_batches_rows_and_keeps_clipped_names_readable() {
         );
     }
     hovered.drop_without_applying_deltas();
-    assert!(tree.expansion().is_empty());
+    assert_eq!(tree.expansion(), tables_open().expansion());
     assert!(tree.request().is_none());
 }
 
@@ -245,7 +266,7 @@ fn hovered_row_is_clipped_and_cleared_on_exit_or_refresh() {
     let ctx = Context::default();
     theme::install(&ctx);
     let catalog = catalog(5);
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let clip = Rect::from_min_size(egui::pos2(16., 8.), vec2(240., 200.));
     let draw = |tree: &mut Tree, event| {
         ctx.run_ui(
@@ -286,8 +307,24 @@ impl Frame {
         self.text.iter().any(|(label, _)| label == name)
     }
 
+    fn click_arrow(&self, label: &str) -> Vec<Event> {
+        let row = self.text.iter().find(|(name, _)| name == label).unwrap().1;
+        let right = char::from(theme::Icon::ChevronRight).to_string();
+        let down = char::from(theme::Icon::ChevronDown).to_string();
+        let (_, pos) = self
+            .text
+            .iter()
+            .find(|(icon, pos)| (icon == &right || icon == &down) && (pos.y - row.y).abs() < 2.)
+            .unwrap();
+        Self::click_at(*pos, PointerButton::Primary)
+    }
+
     fn click(&self, label: &str, button: PointerButton) -> Vec<Event> {
         let pos = self.text.iter().find(|(name, _)| name == label).unwrap().1;
+        Self::click_at(pos, button)
+    }
+
+    fn click_at(pos: Pos2, button: PointerButton) -> Vec<Event> {
         let mut events = vec![Event::PointerMoved(pos)];
         for pressed in [true, false] {
             events.push(Event::PointerButton {
@@ -360,7 +397,7 @@ fn virtual_scroll_keeps_height_identity_and_keyboard_focus() {
     let ctx = Context::default();
     theme::install(&ctx);
     let mut catalog = catalog(20_000);
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let first = frame(&ctx, &mut tree, &catalog, 0., 0., "", vec![]);
     assert!(first.has("pedidos_00001"));
     let middle = frame(&ctx, &mut tree, &catalog, 1., 200_000., "", vec![]);
@@ -382,11 +419,11 @@ fn virtual_scroll_keeps_height_identity_and_keyboard_focus() {
         2.,
         200_000.,
         "",
-        middle.click("pedidos_10000", PointerButton::Primary),
+        middle.click_arrow("pedidos_10000"),
     );
     assert!(matches!(clicked.action, Some(Action::Select)));
     let expanded = frame(&ctx, &mut tree, &catalog, 3., 200_020., "", vec![]);
-    assert!(expanded.height > first.height && expanded.has("código"));
+    assert!(expanded.height > first.height && expanded.has("Colunas"));
     let open = frame(
         &ctx,
         &mut tree,
@@ -408,7 +445,44 @@ fn virtual_scroll_keeps_height_identity_and_keyboard_focus() {
     catalog.schemas[0].objects.drain(..9_999);
     tree.invalidate_catalog();
     let refreshed = frame(&ctx, &mut tree, &catalog, 5., 0., "", vec![]);
-    assert!(refreshed.has("pedidos_10000") && refreshed.has("código"));
+    assert!(refreshed.has("pedidos_10000") && refreshed.has("Colunas"));
+}
+
+#[test]
+fn reopening_a_branch_only_reveals_its_immediate_children() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let catalog = catalog(1);
+    let mut tree = Tree::default();
+    let mut now = 0.;
+    let mut draw = |events| {
+        now += 1.;
+        frame(&ctx, &mut tree, &catalog, now, 0., "", events)
+    };
+    let mut screen = draw(vec![]);
+    assert!(!screen.has("db"));
+    for (label, visible, hidden) in [
+        ("Bancos de dados", "db", "Esquemas"),
+        ("db", "Esquemas", "public"),
+        ("Esquemas", "public", "Tabelas"),
+        ("public", "Tabelas", "pedidos_00001"),
+        ("Tabelas", "pedidos_00001", "Colunas"),
+        ("pedidos_00001", "Colunas", "código"),
+        ("Colunas", "código", "Nenhum item"),
+        ("public", "Esquemas", "Tabelas"),
+        ("public", "Tabelas", "pedidos_00001"),
+        ("Tabelas", "pedidos_00001", "Colunas"),
+        ("pedidos_00001", "Colunas", "código"),
+    ] {
+        let before = screen.height;
+        draw(screen.click(label, PointerButton::Primary));
+        screen = draw(vec![]);
+        assert_eq!(screen.height, before, "label click toggled {label}");
+        draw(screen.click_arrow(label));
+        screen = draw(vec![]);
+        assert!(screen.has(visible), "{visible} after clicking {label}");
+        assert!(!screen.has(hidden), "{hidden} after clicking {label}");
+    }
 }
 
 #[test]
@@ -419,7 +493,7 @@ fn mixed_groups_preserve_positions_after_expansion_collapse_and_filter() {
     for i in [2, 4] {
         catalog.schemas[0].objects[i].kind = ObjectKind::View;
     }
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let mut now = 0.;
     let mut draw = |events, filter: &str| {
         now += 1.;
@@ -428,12 +502,14 @@ fn mixed_groups_preserve_positions_after_expansion_collapse_and_filter() {
     let mut screen = draw(vec![], "");
     assert!(!screen.has("pedidos_00003"));
     for (label, show_column) in [
-        ("pedidos_00004", true),
+        ("pedidos_00004", false),
+        ("Colunas", true),
         ("pedidos_00004", false),
         ("Views", false),
-        ("pedidos_00005", true),
+        ("pedidos_00005", false),
+        ("Colunas", true),
     ] {
-        draw(screen.click(label, PointerButton::Primary), "");
+        draw(screen.click_arrow(label), "");
         screen = draw(vec![], "");
         assert_eq!(screen.has("código"), show_column);
     }
@@ -461,11 +537,13 @@ fn debounce_defers_full_search_and_clearing_restores_collapsed_groups() {
     theme::install(&ctx);
     let mut catalog = catalog(2);
     catalog.partial = Some([CatalogScope::Roots, CatalogScope::Names].into());
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let collapsed = Id::unique(("schema", "public"))
         .with(ObjectKind::Table)
         .value();
-    tree.restore_expansion([collapsed].into());
+    let mut nodes = tree.expansion().clone();
+    nodes.remove(&collapsed);
+    tree.restore_expansion(nodes.clone());
     for (t, filter) in [(0., "C"), (0.1, "CÓD"), (0.22, "CÓD")] {
         let pending = frame(&ctx, &mut tree, &catalog, t, 0., filter, vec![]);
         assert!(!pending.has("pedidos_00001"));
@@ -479,7 +557,7 @@ fn debounce_defers_full_search_and_clearing_restores_collapsed_groups() {
     assert!(matches.has("código") && matches.has("pedidos_00002"));
     let restored = frame(&ctx, &mut tree, &catalog, 0.41, 0., "", vec![]);
     assert!(!restored.has("pedidos_00002"));
-    assert_eq!(tree.expansion(), &[collapsed].into());
+    assert_eq!(tree.expansion(), &nodes);
 }
 
 #[test]
@@ -487,7 +565,7 @@ fn oracle_filter_loads_identities_and_only_visible_matching_children() {
     for legacy in [false, true] {
         let ctx = Context::default();
         theme::install(&ctx);
-        let mut tree = Tree::default();
+        let mut tree = tables_open();
         let mut snapshot = Catalog {
             engine: Engine::Oracle,
             oracle_legacy: legacy,
@@ -574,7 +652,7 @@ fn oracle_filter_loads_identities_and_only_visible_matching_children() {
 fn oracle_manual_refresh_respects_user_expansion_and_pending_viewport() {
     let ctx = Context::default();
     theme::install(&ctx);
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let mut snapshot = Catalog {
         engine: Engine::Oracle,
         oracle_legacy: true,
@@ -583,13 +661,10 @@ fn oracle_manual_refresh_respects_user_expansion_and_pending_viewport() {
     };
     let group = |kind| CatalogScope::Group("public".into(), kind);
     let tables = group(ObjectKind::Table);
-    assert_eq!(
-        tree.expanded_scopes(&snapshot),
-        std::slice::from_ref(&tables)
-    );
+    assert!(tree.expanded_scopes("db", &snapshot).is_empty());
     snapshot.merge(tables.clone(), catalog(0));
     assert_eq!(
-        tree.expanded_scopes(&snapshot),
+        tree.expanded_scopes("db", &snapshot),
         std::slice::from_ref(&tables)
     );
     snapshot.merge(tables.clone(), catalog(3_000));
@@ -606,23 +681,25 @@ fn oracle_manual_refresh_respects_user_expansion_and_pending_viewport() {
     snapshot.partial.as_mut().unwrap().insert(detail(2_000));
     let schema = Id::unique(("schema", "public"));
     let table = schema.with(ObjectKind::Table);
-    let expanded = [
-        table.with(2_u32).value(),
-        table.with(2_000_u32).value(),
-        table.with(2_999_u32).value(),
-        schema.with(ObjectKind::View).value(),
-        schema.with(ObjectKind::Index).value(),
-    ];
-    tree.restore_expansion(expanded.into());
+    let mut expanded = tree.expansion().clone();
+    for id in [2_u32, 2_000, 2_999] {
+        expanded.insert(table.with(id).value(), table.value());
+    }
+    for kind in [ObjectKind::View, ObjectKind::Index] {
+        expanded.insert(schema.with(kind).value(), schema.value());
+    }
+    tree.restore_expansion(expanded.clone());
     frame(&ctx, &mut tree, &snapshot, 0., 0., "", vec![]);
     assert_eq!(
-        tree.expanded_scopes(&snapshot),
+        tree.expanded_scopes("db", &snapshot),
         [tables, views.clone(), detail(2), detail(2_000)]
     );
-    tree.restore_expansion(expanded.into_iter().chain([table.value()]).collect());
-    assert_eq!(tree.expanded_scopes(&snapshot), [views]);
-    tree.restore_expansion(expanded.into_iter().chain([schema.value()]).collect());
-    assert!(tree.expanded_scopes(&snapshot).is_empty());
+    expanded.remove(&table.value());
+    tree.restore_expansion(expanded.clone());
+    assert_eq!(tree.expanded_scopes("db", &snapshot), [views]);
+    expanded.remove(&schema.value());
+    tree.restore_expansion(expanded);
+    assert!(tree.expanded_scopes("db", &snapshot).is_empty());
 }
 
 #[test]
@@ -638,7 +715,7 @@ fn requests_only_open_groups_and_visible_object_details() {
         catalog.engine = engine;
         catalog.oracle_legacy = legacy;
         catalog.partial = Some([CatalogScope::Roots].into());
-        let mut tree = Tree::default();
+        let mut tree = tables_open();
         let group = CatalogScope::Group("public".into(), ObjectKind::Table);
         let pending = frame(&ctx, &mut tree, &catalog, 1., 0., "", vec![]);
         assert!(pending.has("Metadados pendentes"));
@@ -655,7 +732,7 @@ fn requests_only_open_groups_and_visible_object_details() {
             3.,
             0.,
             "",
-            names.click("pedidos_00002", PointerButton::Primary),
+            names.click_arrow("pedidos_00002"),
         );
         frame(&ctx, &mut tree, &catalog, 4., 0., "", vec![]);
         let details = CatalogScope::Object(
@@ -668,7 +745,7 @@ fn requests_only_open_groups_and_visible_object_details() {
         catalog.partial.as_mut().unwrap().insert(details);
         tree.invalidate_catalog();
         let loaded = frame(&ctx, &mut tree, &catalog, 5., 0., "", vec![]);
-        assert!(loaded.has("código"));
+        assert!(loaded.has("Colunas") && !loaded.has("código"));
         assert_eq!(tree.request(), None);
     }
 }
@@ -682,7 +759,7 @@ fn oracle_legacy_defers_menu_until_columns_arrive() {
     catalog.oracle_legacy = true;
     catalog.partial = Some([CatalogScope::Roots, CatalogScope::Names].into());
     let columns = std::mem::take(&mut catalog.schemas[0].objects[0].columns);
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let names = frame(&ctx, &mut tree, &catalog, 0., 0., "", vec![]);
     frame(
         &ctx,
@@ -703,7 +780,7 @@ fn oracle_legacy_defers_menu_until_columns_arrive() {
         "pedidos_00001".into(),
     );
     assert_eq!(tree.request(), Some(&details));
-    assert!(tree.expansion().is_empty());
+    assert_eq!(tree.expansion(), tables_open().expansion());
     catalog.schemas[0].objects[0].columns = columns;
     catalog.partial.as_mut().unwrap().insert(details);
     tree.invalidate_catalog();
@@ -724,16 +801,16 @@ fn oracle_restores_package_and_global_sections_in_order() {
     catalog.schemas[0].objects[0].kind = ObjectKind::Package;
     let packages = Id::unique(("schema", "public")).with(ObjectKind::Package);
     let package = packages.with(1_u32);
-    let mut tree = Tree::default();
-    tree.restore_expansion(
-        [
-            packages.value(),
-            package.value(),
-            package.with("procedures").value(),
-            Id::unique("server").with("info").value(),
-        ]
-        .into(),
-    );
+    let mut tree = tables_open();
+    let mut nodes = tree.expansion().clone();
+    let root = Id::unique("server");
+    nodes.extend([
+        (packages.value(), Id::unique(("schema", "public")).value()),
+        (package.value(), packages.value()),
+        (package.with("procedures").value(), package.value()),
+        (root.with("info").value(), root.value()),
+    ]);
+    tree.restore_expansion(nodes);
     frame(&ctx, &mut tree, &catalog, 1., 0., "", vec![]);
     let details = CatalogScope::Object(
         "public".into(),
@@ -809,13 +886,11 @@ fn restored_expansions_only_fetch_the_current_viewport_and_refresh_discards_deta
     let ctx = Context::default();
     theme::install(&ctx);
     let mut snapshot = catalog(2_000);
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     let tables = Id::unique(("schema", "public")).with(ObjectKind::Table);
-    tree.restore_expansion(
-        (1..=2_000_u32)
-            .map(|oid| tables.with(oid).value())
-            .collect(),
-    );
+    let mut nodes = tree.expansion().clone();
+    nodes.extend((1..=2_000_u32).map(|oid| (tables.with(oid).value(), tables.value())));
+    tree.restore_expansion(nodes);
     snapshot.partial = Some([CatalogScope::Roots, CatalogScope::Names].into());
     frame(&ctx, &mut tree, &snapshot, 1., 0., "", vec![]);
     assert!(matches!(
@@ -869,7 +944,7 @@ fn postgres_sizes_follow_visible_rows_and_cache_missing_answers() {
     theme::install(&ctx);
     let mut catalog = catalog(2_000);
     catalog.partial = Some([CatalogScope::Roots, CatalogScope::Names].into());
-    let mut tree = Tree::default();
+    let mut tree = tables_open();
     for (time, offset) in [(0., 0.), (0.08, 400.), (0.16, 2000.)] {
         frame(&ctx, &mut tree, &catalog, time, offset, "", vec![]);
         assert_eq!(tree.request(), None);

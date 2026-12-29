@@ -2,6 +2,7 @@
 //! refresh. The SQL editor is optional.
 mod alter;
 mod alter_component;
+pub(crate) mod definition;
 pub(crate) mod editor;
 mod fixed_value;
 mod general;

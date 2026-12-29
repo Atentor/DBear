@@ -435,10 +435,7 @@ impl DataGrid {
                     } else if let Some(text) = value {
                         draw_text(painter, rect, text, FontId::proportional(13.0), p.text);
                     } else {
-                        let label =
-                            painter.layout_no_wrap("NULL".into(), FontId::monospace(11.0), p.muted);
-                        let origin = rect.center() - label.mesh_bounds.center().to_vec2();
-                        painter.galley(origin, label, p.muted);
+                        draw_text(painter, rect, "NULL", FontId::monospace(11.0), p.muted);
                     }
                     if deleted {
                         painter.hline(rect.x_range(), rect.center().y, (1., p.danger));

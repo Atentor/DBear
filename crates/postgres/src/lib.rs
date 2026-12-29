@@ -166,6 +166,9 @@ impl Session {
 
     /// No queuing or automatic replay, including after connection loss.
     pub fn send_with_autocommit(&self, command: Command, autocommit: bool) -> Result<(), String> {
+        if matches!(command, Command::LoadLobs(_)) {
+            return Err("Operação exclusiva do Oracle nativo.".into());
+        }
         match self.state.get() {
             State::Connecting => return Err("A conexão ainda está em andamento.".into()),
             State::Closed => return Err("A conexão foi encerrada.".into()),
@@ -182,6 +185,7 @@ impl Session {
             return Err("Operação incompatível com o tipo de conexão.".into());
         }
         if let Command::Execute(sql)
+        | Command::Interactive { sql, .. }
         | Command::ApplyDdl(sql)
         | Command::ApplyTableDdl { sql, .. }
         | Command::GridQuery(sql)
@@ -372,6 +376,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         else {
             continue;
         };
+        let (command, delivery) = command.into_request(database::Engine::PostgreSql);
         if let Command::FetchRows(handle) | Command::FetchBulkBatch(handle) = &command {
             if handle.lease.is_closed() || active.as_ref().is_none_or(|c| c.id != handle.id) {
                 emit(Event::Error(
@@ -416,6 +421,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                     client.batch_execute("BEGIN").await?;
                 }
                 match command {
+                    Command::Interactive { .. } | Command::LoadLobs(_) => unreachable!(),
                     Command::CheckTransaction => match &active {
                         Some(cursor) => Ok(Event::TransactionOpen(!cursor.owned())),
                         None => match cursor::transaction_open(client).await {
@@ -477,17 +483,31 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                     Command::GridQuery(sql)
                     | Command::GridScript(sql)
                     | Command::TableData(sql) => {
+                        let parsed = query::single_query(&sql);
+                        let read_query = parsed.as_deref().is_some_and(query::is_read_select);
                         let mut result = if table {
                             query::run(client, &sql, query::Mode::Batch).await?
-                        } else if !script && query::is_read_query(&sql) {
+                        } else if !script && read_query {
                             Cursor::open(client, &sql, &mut active, manual).await?
                         } else {
                             query::run(client, &sql, query::Mode::Script).await?
                         };
+                        result.read_query = read_query;
+                        if read_query
+                            && let Some(delivery) = &delivery
+                            && let [set] = result.sets.as_slice()
+                        {
+                            delivery.preview(set);
+                        }
                         result.grid = Some(match result.sets.as_mut_slice() {
-                            [set] => grid_source::identify(client, &sql, set).await,
+                            [set] => {
+                                grid_source::identify(client, &sql, parsed.as_deref(), set).await
+                            }
                             _ => Err("A edição requer um único resultado de uma tabela.".into()),
                         });
+                        if let Some(delivery) = &delivery {
+                            result.elapsed = delivery.elapsed();
+                        }
                         Ok(Event::Finished(result))
                     }
                     Command::SaveGrid(batch) => Ok(

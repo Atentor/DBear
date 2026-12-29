@@ -25,6 +25,42 @@ impl Row {
 }
 
 impl Dictionary<'_> {
+    pub(crate) fn unit_text(self, owner: &str, name: &str, kind: &str) -> Result<String> {
+        let key = &[owner, name, kind];
+        let title = format!("{owner}.{name}");
+        let mut text = String::new();
+        let rows = self.query(
+            "SELECT line,text FROM sys.all_source WHERE owner=:1 AND name=:2 AND type=:3 ORDER BY line",
+            key,
+        )?;
+        for (i, row) in rows.enumerate() {
+            let row = row?;
+            let number = row.get::<u32>(0)? as usize;
+            let line = row.get::<Option<String>>(1)?.unwrap_or_default();
+            let line = line.trim_end_matches(['\r', '\n']);
+            if number != i + 1 || line.contains('\n') {
+                return Err(format!(
+                    "Numeração inconsistente em ALL_SOURCE para {title}, linha {number}."
+                )
+                .into());
+            }
+            text.push_str(line);
+            text.push('\n');
+            if text.len() > 8 * 1024 * 1024 {
+                return Err("O código da rotina excede 8 MiB.".into());
+            }
+        }
+        if text.is_empty()
+            || text
+                .lines()
+                .next()
+                .is_some_and(|line| line.trim_end().to_ascii_lowercase().ends_with(" wrapped"))
+        {
+            return Err(format!("Código de {title} protegido ou indisponível.").into());
+        }
+        Ok(text)
+    }
+
     pub(crate) fn major(self) -> Result<i32> {
         match self {
             Self::Native(conn) => Ok(conn.version()?.0 as i32),

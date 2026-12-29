@@ -36,7 +36,20 @@ impl App {
             let tab = self.tab();
             let can_cancel = tab.is_some_and(|tab| tab.running() || tab.debug_active());
             let can_run = !can_cancel && tab.is_some_and(|tab| tab.sql_tab() && !tab.grid.dirty());
-            let (icon, label, hint, kind) = if can_cancel {
+            let object_editor = tab.is_some_and(|tab| tab.oracle_editor.is_some());
+            let can_compile = object_editor && self.can_recompile_oracle_object();
+            let (icon, label, hint, kind) = if object_editor {
+                (
+                    Icon::Play,
+                    "Recompilar",
+                    "Recompilar a definição inteira no Oracle · Ctrl+Enter",
+                    if can_compile {
+                        Kind::Primary
+                    } else {
+                        Kind::Plain
+                    },
+                )
+            } else if can_cancel {
                 (
                     Icon::Square,
                     "Cancelar",
@@ -54,9 +67,9 @@ impl App {
             if button(
                 ui,
                 icon,
-                wide.then_some(label),
+                (wide || object_editor).then_some(label),
                 hint,
-                can_run || can_cancel,
+                can_run || can_cancel || can_compile,
                 kind,
             ) {
                 if can_cancel {
@@ -65,14 +78,16 @@ impl App {
                     self.execute(false);
                 }
             }
-            if button(
-                ui,
-                Icon::ListVideo,
-                None,
-                "Executar script completo · Ctrl+Shift+Enter",
-                can_run,
-                Kind::Plain,
-            ) {
+            if !object_editor
+                && button(
+                    ui,
+                    Icon::ListVideo,
+                    None,
+                    "Executar script completo · Ctrl+Shift+Enter",
+                    can_run,
+                    Kind::Plain,
+                )
+            {
                 self.execute(true);
             }
             if button(
@@ -80,14 +95,16 @@ impl App {
                 Icon::Search,
                 None,
                 "Localizar e substituir no SQL · Ctrl+F / Ctrl+H",
-                self.tab().is_some_and(Tab::sql_tab),
+                self.tab().is_some_and(Tab::script_editor),
                 Kind::Plain,
             ) && let Some(tab) = self.tab_mut()
             {
                 tab.editor.open_search();
             }
             self.sql_history(ui);
-            self.transaction_actions(ui);
+            if !object_editor {
+                self.transaction_actions(ui);
+            }
             spacer(ui);
 
             if button(
@@ -114,6 +131,20 @@ impl App {
                 } else {
                     self.choose(ChooseAction::Sessions);
                 }
+            }
+            let target = self.tab().and_then(|tab| tab.connection).or(self.selected);
+            if let Some(conn) = self.connection(target)
+                && conn.profile.engine == database::Engine::Oracle
+                && button(
+                    ui,
+                    Icon::FileWarning,
+                    None,
+                    "Objetos inválidos do Oracle",
+                    true,
+                    Kind::Plain,
+                )
+            {
+                self.open_invalid_objects(conn.id);
             }
         });
     }

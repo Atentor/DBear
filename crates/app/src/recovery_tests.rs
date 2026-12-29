@@ -66,6 +66,13 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     app.new_tab(None, "SELECT 2 FROM dual".into(), Some(1));
     app.push_tab("Sessões · Compras".into(), String::new(), Some(1), None)
         .sessions = Some(Box::default());
+    app.push_tab(
+        "Objetos inválidos · Compras".into(),
+        String::new(),
+        Some(1),
+        None,
+    )
+    .invalid_objects = Some(Box::default());
     app.focus_tab(Some(active));
     app.selected = Some(1);
     app.sidebar = false;
@@ -82,7 +89,7 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     });
     app.connections[1]
         .tree
-        .restore_expansion(HashSet::from([12, 99]));
+        .restore_expansion(HashMap::from([(12, 99)]));
     app.connections[0].profile.credential_id = Some("vault-reference".into());
     app.flush_workspace().unwrap();
     let encoded = String::from_utf8(file.read().unwrap().unwrap()).unwrap();
@@ -99,14 +106,16 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     assert_eq!(again.selected, Some(0));
     assert_eq!(
         again.connections[0].tree.expansion(),
-        &HashSet::from([12, 99])
+        &HashMap::from([(12, 99)])
     );
-    assert_eq!(again.tabs.len(), 3);
+    assert_eq!(again.tabs.len(), 4);
     assert_eq!(again.active, Some(again.tabs[0].id));
     assert_eq!(again.tabs[1].connection, Some(0));
     assert!(!again.tabs[1].dirty());
     assert!(again.tabs[2].sessions.is_some());
     assert_eq!(again.tabs[2].connection, Some(0));
+    assert!(again.tabs[3].invalid_objects.is_some() && !again.tabs[3].sql_tab());
+    assert_eq!(again.tabs[3].connection, Some(0));
     frame(&mut again);
     let tab = again.tab().unwrap();
     assert_eq!(tab.name, "produção.sql");
@@ -211,6 +220,61 @@ fn temporary_and_replaced_profiles_never_retarget_tabs_or_replay_pending_work() 
     );
     assert!(again.history.is_empty() && again.dialog.is_none());
     assert!(again.notice.unwrap().contains("Perfil"));
+}
+
+#[test]
+fn oracle_object_draft_recovers_its_identity_and_loses_the_binding_with_its_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, profiles());
+    let object = dbear_oracle::invalid::Object {
+        owner: "FINANCEIRO".into(),
+        name: "CALCULAR".into(),
+        kind: "FUNCTION".into(),
+        id: 8123,
+    };
+    let context = database::OracleContext {
+        schema: "FINANCEIRO".into(),
+        roles: vec!["RELATORIOS".into()],
+        container: Some("XEPDB1".into()),
+    };
+    let original =
+        "CREATE OR REPLACE FUNCTION \"FINANCEIRO\".CALCULAR RETURN NUMBER IS BEGIN RETURN 1; END;";
+    let draft = original.replace("RETURN 1", "RETURN 2");
+    app.new_tab(Some("Editar função".into()), original.into(), Some(1));
+    let tab = app.tab_mut().unwrap();
+    tab.oracle_editor = Some(Box::new(OracleObjectEditor::new(
+        object.clone(),
+        Some(context.clone()),
+    )));
+    tab.editor.text.clone_from(&draft);
+    tab.editor.restore_selection([5, 7]);
+    app.flush_workspace().unwrap();
+    drop(app);
+
+    let mut reordered = profiles();
+    reordered.reverse();
+    let mut again = launch(&file, reordered.clone());
+    again.poll();
+    let tab = again.tab().unwrap();
+    let editor = tab.oracle_editor.as_ref().unwrap();
+    assert_eq!(editor.object, object);
+    assert_eq!(editor.context.as_ref(), Some(&context));
+    assert_eq!(tab.connection, Some(0));
+    assert_eq!(tab.original.as_str(), original);
+    assert_eq!(tab.editor.text, draft);
+    assert_eq!(tab.editor.selection_indices(), [5, 7]);
+    assert!(tab.dirty() && !tab.running());
+    assert!(again.dialog.is_none() && again.connections[0].connecting.is_none());
+    drop(again);
+
+    reordered[0].user = "OUTRO".into();
+    let detached = launch(&file, reordered);
+    let tab = detached.tab().unwrap();
+    assert!(tab.sql_tab() && tab.oracle_editor.is_none() && tab.connection.is_none());
+    assert_eq!(tab.editor.text, draft);
+    assert_eq!(tab.original.as_str(), original);
+    assert!(tab.dirty() && !tab.running());
 }
 
 #[test]
