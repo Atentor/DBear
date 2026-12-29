@@ -11,9 +11,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub type ParameterValues =
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "ParameterValues::is_empty")]
+    pub parameter_values: ParameterValues,
     pub dark: bool,
     pub profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -77,6 +82,7 @@ mod tests {
                 ..Default::default()
             }],
             postgres_bin: Some("PostgreSQL 18/bin".into()),
+            ..Default::default()
         })
         .unwrap();
         for mode in ["Automatic", "High", "Legacy"] {
