@@ -94,9 +94,20 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     };
     assert!(area.contains(text * ctx.pixels_per_point()));
     assert!(!area.contains(pos * ctx.pixels_per_point()));
-    frame(&mut app, vec![Event::PointerMoved(pos2(560., 610.))]);
-    // At fractional scaling the sample point can fall on a cell boundary.
-    let cell = ctx.viewport(|v| v.hits.click.expect("grid cell").interact_rect);
+    // Locate a visible result cell from the grid layout at this scale.
+    let cell = ctx.viewport(|v| {
+        let widgets = &v.prev_pass.widgets;
+        widgets
+            .layers()
+            .flat_map(|(_, layer)| layer)
+            .find_map(|w| {
+                widgets
+                    .get(w.id.with((1_usize, 1_usize)))
+                    .filter(|cell| cell.interact_rect.is_positive())
+                    .map(|cell| cell.interact_rect)
+            })
+            .expect("second row and column of the result grid")
+    });
     let grid = cell.center();
     frame(&mut app, vec![Event::PointerMoved(grid)]);
     let Some(PassiveArea::Hover(area)) = app.pointer.area.get() else {
@@ -136,7 +147,7 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
 }
 
 #[test]
-fn moving_clears_the_old_hover_until_the_next_point_or_a_popup() {
+fn moving_updates_the_hover_and_completion_disables_passive_regions() {
     use egui::{Key, Modifiers};
     let ctx = Context::default();
     let mut app = workspace(&ctx, 120, 50);
@@ -146,12 +157,6 @@ fn moving_clears_the_old_hover_until_the_next_point_or_a_popup() {
         app.pointer.area.get(),
         Some(PassiveArea::Hover(_))
     ));
-    app.pointer.area.set(Some(PassiveArea::Moving));
-    frame(&mut app, vec![Event::PointerMoved(pos2(500., 412.))]);
-    frame(&mut app, vec![]);
-    assert!(ctx.pointer_hover_pos().is_none());
-    assert_eq!(app.pointer.area.get(), Some(PassiveArea::Moving));
-    app.pointer.area.set(None);
     let text = pos2(620., 180.);
     frame(&mut app, vec![Event::PointerMoved(text)]);
     assert_eq!(ctx.pointer_hover_pos(), Some(text));

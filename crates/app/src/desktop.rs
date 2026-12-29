@@ -89,13 +89,6 @@ pub(crate) fn direct_wheel_steps(input: &mut egui::RawInput) {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
-        // Clear the old highlight and tooltip once. The native cursor stays
-        // in the window, so eframe can restore the default arrow in transit.
-        if self.pointer.area.get() == Some(PassiveArea::Moving)
-            && let Some(event @ egui::Event::PointerMoved(_)) = input.events.last_mut()
-        {
-            *event = egui::Event::PointerGone;
-        }
         direct_wheel_steps(input);
     }
 
@@ -424,7 +417,7 @@ impl App {
     }
 
     pub fn shell(&mut self, ui: &mut Ui) {
-        let moving = self.pointer.area.take() == Some(PassiveArea::Moving);
+        self.pointer.area.set(None);
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         Panel::bottom("status")
@@ -531,8 +524,6 @@ impl App {
             || ui.input(|i| i.pointer.any_down() || !i.modifiers.is_none() || i.is_scrolling())
         {
             self.pointer.area.set(None);
-        } else if moving {
-            self.pointer.area.set(Some(PassiveArea::Moving));
         } else if self.pointer.area.get().is_none() {
             self.pointer
                 .area
@@ -1663,6 +1654,34 @@ mod tests {
             });
         }
         tab_focus_frame(app, events).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn file_menu_hit_starts_at_its_edge_at_fractional_scale() {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.5);
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        let output = tab_focus_frame(&mut app, vec![]);
+        let label = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(t) if t.galley.text() == "Arquivo" => {
+                    Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("file menu label");
+        output.drop_without_applying_deltas();
+        let mut hit = |pos| {
+            tab_focus_frame(&mut app, vec![Event::PointerMoved(pos)])
+                .drop_without_applying_deltas();
+            ctx.viewport(|v| v.hits.click)
+        };
+        let menu = hit(label).expect("file menu");
+        let edge = menu.interact_rect.left_center();
+        assert_ne!(hit(edge - vec2(1., 0.)).map(|w| w.id), Some(menu.id));
+        assert_eq!(hit(edge + vec2(1., 0.)).map(|w| w.id), Some(menu.id));
     }
 
     #[test]

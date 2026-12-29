@@ -537,6 +537,7 @@ pub enum Dialog {
 }
 
 pub struct App {
+    pub(crate) native_frame: bool,
     pub(crate) ctx: egui::Context,
     pub(crate) pointer: std::rc::Rc<PassivePointer>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -579,7 +580,6 @@ pub(crate) enum PassiveArea {
     Tree(egui::Rect),
     Text(egui::Rect),
     Hover(egui::Rect),
-    Moving,
 }
 
 impl PassiveArea {
@@ -589,7 +589,6 @@ impl PassiveArea {
             Self::Tree(r) => Self::Tree(pixels(r)),
             Self::Text(r) => Self::Text(pixels(r)),
             Self::Hover(r) => Self::Hover(pixels(r)),
-            Self::Moving => Self::Moving,
         }
     }
 }
@@ -626,6 +625,7 @@ impl App {
             })
             .collect();
         Self {
+            native_frame: false,
             ctx: ctx.clone(),
             pointer: Default::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
