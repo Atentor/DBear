@@ -77,40 +77,66 @@ impl SqlEditor {
         let total = self.diagnostics.len();
         let palette = Palette::new(ui.visuals().dark_mode);
         let mut target = None;
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("Erro {} de {total}", index + 1)).color(palette.danger));
-            if total > 1 {
-                for (icon, hint, dest) in [
-                    (
-                        Icon::ChevronLeft,
-                        "Erro anterior",
-                        (index + total - 1) % total,
-                    ),
-                    (Icon::ChevronRight, "Próximo erro", (index + 1) % total),
-                ] {
-                    if ui
-                        .add(Button::new(theme::icon(icon, 15., palette.text)))
-                        .on_hover_text(hint)
-                        .clicked()
-                    {
-                        target = Some(dest);
-                    }
+        egui::Frame::new()
+            .fill(palette.subtle)
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 2.;
+                let message = ui
+                    .add(
+                        Label::new(RichText::new(&error.message).color(palette.text).strong())
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(&error.message);
+                if message.clicked() {
+                    target = Some(index);
                 }
-            }
-            let location = match (error.line, error.column) {
-                (0, _) => String::new(),
-                (line, 0) => format!("Linha {line} · "),
-                (line, col) => format!("Linha {line}, coluna {col} · "),
-            };
-            let message = format!("{location}{}", error.message);
-            if ui
-                .add(Label::new(&message).truncate().sense(egui::Sense::click()))
-                .on_hover_text(&message)
-                .clicked()
-            {
-                target = Some(index);
-            }
-        });
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.;
+                    ui.label(
+                        RichText::new(format!("Erro {} de {total}", index + 1))
+                            .small()
+                            .color(palette.danger),
+                    );
+                    if total > 1 {
+                        for (icon, hint, dest) in [
+                            (
+                                Icon::ChevronLeft,
+                                "Erro anterior",
+                                (index + total - 1) % total,
+                            ),
+                            (Icon::ChevronRight, "Próximo erro", (index + 1) % total),
+                        ] {
+                            if ui
+                                .add(Button::new(theme::icon(icon, 14., palette.text)).frame(false))
+                                .on_hover_text(hint)
+                                .clicked()
+                            {
+                                target = Some(dest);
+                            }
+                        }
+                    }
+                    if error.line > 0 {
+                        ui.separator();
+                        let location = match error.column {
+                            0 => format!("Linha {}", error.line),
+                            col => format!("Linha {}, coluna {col}", error.line),
+                        };
+                        if ui
+                            .add(
+                                Label::new(RichText::new(location).small().color(palette.muted))
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text("Ir para o erro")
+                            .clicked()
+                        {
+                            target = Some(index);
+                        }
+                    }
+                });
+            });
         if let Some(index) = target {
             self.go_to_diagnostic(index);
         }
