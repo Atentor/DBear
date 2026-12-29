@@ -200,10 +200,29 @@ fn ctrl_hover_and_click_follow_the_visible_glyphs_after_scrolling() {
         modifiers,
     };
     assert!(!frame(&mut editor, vec![button(true, ctrl)]).1);
-    assert!(frame(&mut editor, vec![button(false, ctrl)]).1);
+    let space_pos = right + vec2(1., 0.);
+    assert!(
+        frame(
+            &mut editor,
+            vec![button(false, ctrl), Event::PointerMoved(space_pos)],
+        )
+        .1
+    );
     assert_eq!(editor.cursor(), caret);
-    let (space, _) = frame(&mut editor, vec![Event::PointerMoved(right + vec2(1., 0.))]);
+    let (space, _) = frame(&mut editor, vec![Event::PointerMoved(space_pos)]);
     assert_eq!(space.platform_output.cursor_icon, CursorIcon::Text);
+    assert!(!frame(&mut editor, vec![button(true, ctrl)]).1);
+    assert!(
+        frame(
+            &mut editor,
+            vec![
+                button(false, ctrl),
+                Event::ModifiersChanged(Modifiers::NONE)
+            ],
+        )
+        .1
+    );
+    assert_eq!(editor.cursor(), caret);
     frame(
         &mut editor,
         vec![
@@ -211,9 +230,17 @@ fn ctrl_hover_and_click_follow_the_visible_glyphs_after_scrolling() {
             Event::PointerMoved(pos),
         ],
     );
-    for pressed in [true, false] {
-        assert!(!frame(&mut editor, vec![button(pressed, Modifiers::NONE)]).1);
-    }
+    assert!(!frame(&mut editor, vec![button(true, Modifiers::NONE)]).1);
+    assert!(
+        !frame(
+            &mut editor,
+            vec![
+                button(false, Modifiers::NONE),
+                Event::ModifiersChanged(ctrl),
+            ],
+        )
+        .1
+    );
     assert!(editor.selection.is_empty());
     assert_eq!(editor.selection.primary.index.0, start + "tbvideos".len());
     assert_eq!(editor.text, sql);

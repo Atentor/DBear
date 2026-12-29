@@ -11,7 +11,7 @@ use crate::{
 };
 use database::{Catalog, Column, DbObject, Engine, ObjectKind as Kind};
 use egui::{
-    CursorIcon, Rect, Stroke, TextBuffer, Ui, pos2,
+    CursorIcon, Event, Modifiers, PointerButton, Rect, Stroke, TextBuffer, Ui, pos2,
     text::{CCursorRange, CharIndex},
     text_edit::TextEditOutput,
 };
@@ -205,16 +205,39 @@ pub(super) fn interact<'a>(
     catalog: &'a Catalog,
     demand: &mut Demand,
 ) -> Option<ObjectLink<'a>> {
-    let m = ui.input(|i| i.modifiers);
-    if !(m.ctrl || m.command)
-        || m.alt
-        || m.shift
-        || out.response.changed()
-        || out.response.dragged()
-    {
+    if out.response.changed() || out.response.dragged() {
         return None;
     }
-    let pos = out.response.hover_pos()?;
+    let clicked = out.response.clicked_by(PointerButton::Primary);
+    let pressed =
+        out.response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed());
+    let link_modifier = |m: Modifiers| (m.ctrl || m.command) && !m.alt && !m.shift;
+    let pos = if clicked || pressed {
+        // Later events in this frame can move the pointer or release Ctrl.
+        let is_press = !clicked;
+        let (pos, modifiers) = ui.input(|i| {
+            i.events.iter().rev().find_map(|event| match *event {
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed: down,
+                    modifiers,
+                } if down == is_press => Some((pos, modifiers)),
+                _ => None,
+            })
+        })?;
+        if !link_modifier(modifiers) {
+            return None;
+        }
+        ui.ctx()
+            .layer_transform_from_global(out.response.layer_id)
+            .map_or(pos, |transform| transform * pos)
+    } else {
+        if !ui.input(|i| link_modifier(i.modifiers)) {
+            return None;
+        }
+        out.response.hover_pos()?
+    };
     let clip = clip.intersect(out.text_clip_rect);
     if !clip.contains(pos) {
         return None;
@@ -238,7 +261,6 @@ pub(super) fn interact<'a>(
     let byte = text.byte_index_from_char_index(CharIndex(offset + col)).0;
     let ctx = link_context(catalog, text, byte)?;
     let range = &ctx.replace;
-    let clicked = out.response.clicked_by(egui::PointerButton::Primary);
     let pending = if clicked {
         demand.request(catalog, &ctx, Retry::Follow(byte))
     } else {
@@ -263,7 +285,7 @@ pub(super) fn interact<'a>(
     );
     ui.set_cursor_icon(CursorIcon::PointingHand);
     // TextEdit moves the caret on press, before the click is reported on release.
-    if clicked || ui.input(|i| i.pointer.primary_pressed()) {
+    if clicked || pressed {
         out.state.cursor.set_char_range(Some(previous));
         out.state.clone().store(ui.ctx(), out.response.id);
     }
