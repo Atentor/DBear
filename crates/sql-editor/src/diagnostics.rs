@@ -97,7 +97,7 @@ impl SqlEditor {
                     ui.spacing_mut().item_spacing.x = 5.;
                     ui.label(
                         RichText::new(format!("Erro {} de {total}", index + 1))
-                            .small()
+                            .size(12.)
                             .color(palette.danger),
                     );
                     if total > 1 {
@@ -126,7 +126,7 @@ impl SqlEditor {
                         };
                         if ui
                             .add(
-                                Label::new(RichText::new(location).small().color(palette.muted))
+                                Label::new(RichText::new(location).size(12.).color(palette.muted))
                                     .sense(egui::Sense::click()),
                             )
                             .on_hover_text("Ir para o erro")

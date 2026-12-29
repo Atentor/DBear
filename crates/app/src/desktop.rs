@@ -2067,6 +2067,46 @@ mod tests {
     }
 
     #[test]
+    fn invalid_objects_toolbar_follows_the_profile_clicked_in_the_explorer() {
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(settings::Settings {
+                profiles: vec![
+                    database::Profile {
+                        name: "Vendas".into(),
+                        ..Default::default()
+                    },
+                    database::Profile {
+                        name: "Contabilidade".into(),
+                        engine: database::Engine::Oracle,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }),
+        );
+        let icon = char::from(Icon::FileWarning).to_string();
+        app.new_tab(None, String::new(), Some(1));
+        click_tab_focus_label(&mut app, "Vendas");
+        assert_eq!(app.selected, Some(0));
+        assert_eq!(app.tab().unwrap().connection, Some(1));
+        let output = tab_focus_frame(&mut app, vec![]);
+        assert!(!output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(text) if text.galley.text() == icon)
+        }));
+        output.drop_without_applying_deltas();
+
+        app.new_tab(None, String::new(), Some(0));
+        click_tab_focus_label(&mut app, "Contabilidade");
+        assert_eq!(app.selected, Some(1));
+        assert_eq!(app.tab().unwrap().connection, Some(0));
+        click_tab_focus_label(&mut app, &icon);
+        let tab = app.tab().unwrap();
+        assert!(tab.invalid_objects.is_some());
+        assert_eq!(tab.connection, Some(1));
+    }
+
+    #[test]
     fn main_actions_fit_the_small_window_and_use_existing_confirmations() {
         let ctx = egui::Context::default();
         let mut app = App::new(
