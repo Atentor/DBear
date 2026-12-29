@@ -121,13 +121,14 @@ impl ConnectionForm {
         if self.profile.engine == engine {
             return;
         }
-        // Keep the display name only. A password typed for one server must
+        // Keep the profile's visual identity. A password typed for one server must
         // never be silently submitted to a different provider.
         self.clear_destination();
         self.native_oracle_tls = TlsMode::VerifyFull;
         self.profile = Profile {
             engine,
             name: std::mem::take(&mut self.profile.name),
+            accent: self.profile.accent,
             port: engine.default_port(),
             ..Default::default()
         };
@@ -290,6 +291,7 @@ impl ConnectionForm {
                     .width(width)
                     .selected_text(if legacy { "Legado (OCI)" } else { "Nativo" })
                     .show_ui(ui, |ui| {
+                        theme::color_profile(ui, self.profile.accent);
                         ui.selectable_value(&mut legacy, false, "Nativo");
                         ui.selectable_value(&mut legacy, true, "Legado (OCI)");
                     });
@@ -301,6 +303,7 @@ impl ConnectionForm {
                     .width(width)
                     .selected_text(if sid { "SID" } else { "Service Name" })
                     .show_ui(ui, |ui| {
+                        theme::color_profile(ui, self.profile.accent);
                         ui.selectable_value(&mut sid, false, "Service Name");
                         ui.selectable_value(&mut sid, true, "SID");
                     });
@@ -426,6 +429,7 @@ impl ConnectionForm {
         let short_window = ctx.content_rect().height() < 600.;
         let id = egui::Id::unique("connect");
         let modal = dialog(ctx, id, 560., |ui| {
+            theme::color_profile(ui, self.profile.accent);
             let p = palette(ui);
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(32., 32.), egui::Sense::hover());
@@ -438,6 +442,7 @@ impl ConnectionForm {
                         .selected_text(engine.label())
                         .width(150.)
                         .show_ui(ui, |ui| {
+                            theme::color_profile(ui, self.profile.accent);
                             for option in Engine::ALL {
                                 ui.selectable_value(&mut engine, option, option.label());
                             }
@@ -562,6 +567,7 @@ impl ConnectionForm {
                                         .selected_text("Selecionar banco de dados…")
                                         .width(ui.available_width())
                                         .show_ui(ui, |ui| {
+                                            theme::color_profile(ui, self.profile.accent);
                                             for name in names {
                                                 if ui.selectable_value(&mut self.profile.database, name.clone(), name).clicked() {
                                                     self.status = None;

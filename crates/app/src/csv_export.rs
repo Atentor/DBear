@@ -306,15 +306,17 @@ impl App {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == export.tab) else {
             return;
         };
-        let live = self
+        let connection = self
             .connections
             .iter_mut()
-            .find(|c| Some(c.id) == tab.connection)
-            .and_then(|c| c.live.as_mut());
+            .find(|c| Some(c.id) == tab.connection);
+        let accent = connection.as_ref().and_then(|c| c.profile.accent);
+        let live = connection.and_then(|c| c.live.as_mut());
         let id = egui::Id::unique("csv-export");
         if let Some(job) = &export.job {
             let mut cancel = false;
             let modal = ui::dialog(ctx, id, 410., |ui| {
+                theme::color_profile(ui, accent);
                 ui.horizontal(|ui| {
                     ui::busy(ui);
                     ui.label(format!(
@@ -349,6 +351,7 @@ impl App {
                 && !tab.grid.dirty();
             let mut save = false;
             let modal = ui::dialog(ctx, id, 460., |ui| {
+                theme::color_profile(ui, accent);
                 ui.label(egui::RichText::new("Exportar CSV").font(bold(19.)));
                 if export.scope == CsvScope::Selection {
                     ui.label(format!(

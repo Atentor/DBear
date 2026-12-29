@@ -179,7 +179,7 @@ impl DataGrid {
         new_set: bool,
         action: &mut dyn FnMut(usize, Key) -> bool,
     ) {
-        let p = Palette::new(ui.visuals().dark_mode);
+        let p = Palette::for_ui(ui);
         let mut scroll = ScrollArea::both()
             .id_salt("data-grid")
             .content_margin(0)
@@ -480,7 +480,7 @@ impl DataGrid {
         clip: Rect,
         target: Option<&GridTarget>,
     ) {
-        let p = Palette::new(ui.visuals().dark_mode);
+        let p = Palette::for_ui(ui);
         let field = target.map(|t| &t.columns[col]);
         let keys = set.column_keys.get(col);
         let primary = keys.is_some_and(|k| k.primary);
@@ -753,8 +753,8 @@ impl DataGrid {
             .unwrap_or("NULL");
         let pages = value.len().div_ceil(PAGE_BYTES).max(1);
         let bounds = ui.ctx().content_rect().size();
-        let modal = ui::dialog(
-            ui.ctx(),
+        let modal = ui::dialog_for_ui(
+            ui,
             ui.make_persistent_id(("cell-detail", row, col)),
             660.,
             |ui| {

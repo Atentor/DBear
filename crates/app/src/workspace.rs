@@ -25,7 +25,7 @@ pub(crate) fn show_all_button(ui: &mut Ui) -> bool {
         return false;
     }
     let mut read = false;
-    let modal = ui::dialog(ui.ctx(), id, 430., |ui| {
+    let modal = ui::dialog_for_ui(ui, id, 430., |ui| {
         ui.label(RichText::new("Carregar todas as linhas?").font(bold(19.)));
         ui.label(format!(
             "Resultados grandes podem demorar. A leitura para ao atingir {} MiB nesta consulta ou {} MiB no conjunto das grades.",
@@ -59,12 +59,13 @@ fn tab_width(available: f32, count: usize) -> (f32, bool) {
 fn tab_button(
     ui: &mut Ui,
     tab: &Tab,
+    accent: Option<u32>,
     active: bool,
     height: f32,
     limit: f32,
     fixed: bool,
 ) -> (egui::Response, egui::Response) {
-    let p = palette(ui);
+    let p = theme::Palette::for_profile(ui.visuals().dark_mode, accent);
     let color = if active { p.text } else { p.muted };
     let mut job = egui::text::LayoutJob::simple_singleline(tab.name.clone(), bold(13.), color);
     let padding = 62.;
@@ -105,7 +106,11 @@ fn tab_button(
             .or_else(|| tab.debugger.as_ref().map(|_| Icon::Bug))
             .unwrap_or(Icon::FileCode),
         14.,
-        if active { p.accent } else { p.muted },
+        if active || accent.is_some() {
+            p.accent
+        } else {
+            p.muted
+        },
     );
     ui.painter()
         .galley(at + vec2(27., -title.size().y * 0.5), title, color);
@@ -201,8 +206,9 @@ impl App {
                         }
                         for tab in &self.tabs[visible.clone()] {
                             let active = Some(tab.id) == self.active;
+                            let accent = self.profile_accent(tab.connection);
                             let (resp, close_button) =
-                                tab_button(ui, tab, active, height, limit, overflow);
+                                tab_button(ui, tab, accent, active, height, limit, overflow);
                             if active && reveal && !overflow {
                                 resp.scroll_to_me(None);
                             }
@@ -255,12 +261,17 @@ impl App {
                 .max_height(310.)
                 .show_rows(ui, row_height, self.tabs.len(), |ui, rows| {
                     for tab in &self.tabs[rows] {
-                        let name = self
-                            .connection(tab.connection)
-                            .map_or("Sem conexão", |c| &c.profile.name);
+                        let connection = self.connection(tab.connection);
+                        let name = connection.map_or("Sem conexão", |c| &c.profile.name);
                         let entry = format!("{}  ·  {}", short(&tab.name, 24), short(name, 20));
+                        let accent = connection.and_then(|c| c.profile.accent);
+                        let p = theme::Palette::for_profile(ui.visuals().dark_mode, accent);
+                        let color = if accent.is_some() { p.accent } else { p.text };
                         if ui
-                            .selectable_label(self.active == Some(tab.id), entry)
+                            .selectable_label(
+                                self.active == Some(tab.id),
+                                RichText::new(entry).color(color),
+                            )
                             .clicked()
                         {
                             activate = Some(tab.id);
@@ -760,7 +771,7 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ui| rect = tab_button(ui, tab, active, 32., 180., true).0.rect,
+                    |ui| rect = tab_button(ui, tab, None, active, 32., 180., true).0.rect,
                 );
                 (rect, out)
             };

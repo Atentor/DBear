@@ -425,61 +425,56 @@ impl DataGrid {
         };
         let p = ui::palette(ui);
         let field = target.map(|t| &t.columns[editor.col]);
-        let modal = ui::dialog(
-            ui.ctx(),
-            ui.make_persistent_id("value-editor"),
-            640.,
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if editor.batch > 1 {
-                        ui.label(
-                            RichText::new(format!(
-                                "Preencher {} células com o mesmo valor",
-                                editor.batch
-                            ))
-                            .font(theme::bold(20.)),
-                        );
-                        return;
-                    }
-                    ui.add(
-                        Label::new(RichText::new(&set.columns[editor.col]).font(theme::bold(20.)))
-                            .truncate(),
-                    )
-                    .on_hover_text(&set.columns[editor.col]);
-                    if let Some(field) = field {
-                        ui.colored_label(p.muted, &field.data_type);
-                    }
-                });
-                ScrollArea::vertical()
-                    .max_height(ui.ctx().content_rect().height() * 0.45)
-                    .show(ui, |ui| {
-                        let response = ui.add(
-                            TextEdit::multiline(&mut editor.text)
-                                .margin(10)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(9)
-                                .font(egui::TextStyle::Monospace),
-                        );
-                        editor.modified |= response.changed();
-                        if editor.first {
-                            response.request_focus();
-                            editor.first = false;
-                        }
-                    });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        p.muted,
-                        format!("{} caracteres", editor.text.chars().count()),
+        let modal = ui::dialog_for_ui(ui, ui.make_persistent_id("value-editor"), 640., |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if editor.batch > 1 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Preencher {} células com o mesmo valor",
+                            editor.batch
+                        ))
+                        .font(theme::bold(20.)),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        editor.apply |= action(ui, Icon::Check, "Aplicar", Kind::Primary).clicked()
-                            || ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
-                        editor.cancel |= action(ui, Icon::X, "Cancelar", Kind::Plain).clicked();
-                    });
+                    return;
+                }
+                ui.add(
+                    Label::new(RichText::new(&set.columns[editor.col]).font(theme::bold(20.)))
+                        .truncate(),
+                )
+                .on_hover_text(&set.columns[editor.col]);
+                if let Some(field) = field {
+                    ui.colored_label(p.muted, &field.data_type);
+                }
+            });
+            ScrollArea::vertical()
+                .max_height(ui.ctx().content_rect().height() * 0.45)
+                .show(ui, |ui| {
+                    let response = ui.add(
+                        TextEdit::multiline(&mut editor.text)
+                            .margin(10)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(9)
+                            .font(egui::TextStyle::Monospace),
+                    );
+                    editor.modified |= response.changed();
+                    if editor.first {
+                        response.request_focus();
+                        editor.first = false;
+                    }
                 });
-            },
-        );
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.colored_label(
+                    p.muted,
+                    format!("{} caracteres", editor.text.chars().count()),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    editor.apply |= action(ui, Icon::Check, "Aplicar", Kind::Primary).clicked()
+                        || ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter));
+                    editor.cancel |= action(ui, Icon::X, "Cancelar", Kind::Plain).clicked();
+                });
+            });
+        });
         editor.cancel |= modal.should_close();
     }
 
@@ -519,7 +514,7 @@ impl DataGrid {
         let p = ui::palette(ui);
         let [added, modified, deleted] = self.changes.counts();
         let mut accept = false;
-        let modal = ui::dialog(ui.ctx(), egui::Id::unique("grid-review"), 480., |ui| {
+        let modal = ui::dialog_for_ui(ui, egui::Id::unique("grid-review"), 480., |ui| {
             ui.label(RichText::new("Salvar alterações?").font(theme::bold(20.)));
             ui.add(Label::new(RichText::new(destination).color(p.muted)).truncate())
                 .on_hover_text(destination);

@@ -1,4 +1,4 @@
-use egui::{Color32, FontFamily, FontId, RichText};
+use egui::{Color32, FontFamily, FontId, Rgba, RichText, Ui, Visuals};
 pub use lucide_icons::Icon;
 
 #[derive(Clone, Copy)]
@@ -15,6 +15,51 @@ pub struct Palette {
     pub danger: Color32,
     pub warning: Color32,
     pub primary: Color32,
+    pub primary_hover: Color32,
+}
+
+// Allocate contrasting hues first, pairing each with a shade for either background.
+const PROFILE_COLORS: [[u32; 2]; 10] = [
+    [0x255f9e, 0x83b7ff], // blue
+    [0xa24923, 0xf8a783], // copper
+    [0x6740a6, 0xc0a0fb], // violet
+    [0x007664, 0x59d4bd], // teal
+    [0x9a2f70, 0xf295ca], // raspberry
+    [0x88621c, 0xe8c371], // ochre
+    [0x106981, 0x6ecde4], // cyan
+    [0x4a6d26, 0xb1cf7a], // moss
+    [0xa23e51, 0xff9da4], // rose
+    [0x4251a2, 0xa5adff], // indigo
+];
+
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
+}
+
+fn luminance(color: Rgba) -> f32 {
+    0.2126 * color.r() + 0.7152 * color.g() + 0.0722 * color.b()
+}
+
+fn darken_for_white(color: Color32) -> Color32 {
+    let linear = Rgba::from(color);
+    let scale = (0.15 / luminance(linear)).min(1.);
+    Rgba::from_rgb(linear.r() * scale, linear.g() * scale, linear.b() * scale).into()
+}
+
+fn profile_color(index: u32, dark: bool) -> Color32 {
+    if let Some(shades) = PROFILE_COLORS.get(index as usize) {
+        return rgb(shades[usize::from(dark)]);
+    }
+    // Advance by the golden-angle fraction so later profiles still get distributed hues.
+    let hue = (f64::from(index) * 0.381_966_011_25).fract() as f32;
+    let saturation = [0.43, 0.52, 0.61][index as usize % 3];
+    let color = Color32::from(egui::ecolor::HsvaGamma {
+        h: hue,
+        s: saturation,
+        v: 0.90,
+        a: 1.,
+    });
+    if dark { color } else { darken_for_white(color) }
 }
 
 impl Palette {
@@ -43,7 +88,7 @@ impl Palette {
                 0xeaf0f5, 0xb83242, 0x996013, 0x007c69,
             ]
         }
-        .map(|n: u32| Color32::from_rgb((n >> 16) as u8, (n >> 8) as u8, n as u8));
+        .map(rgb);
         Self {
             bg,
             surface,
@@ -57,7 +102,67 @@ impl Palette {
             danger,
             warning,
             primary,
+            primary_hover: rgb(0x006759),
         }
+    }
+
+    pub fn for_profile(dark: bool, index: Option<u32>) -> Self {
+        let palette = Self::new(dark);
+        index.map_or(palette, |index| {
+            palette.with_accent(profile_color(index, dark), dark)
+        })
+    }
+
+    pub fn for_ui(ui: &Ui) -> Self {
+        Self::from_visuals(ui.visuals())
+    }
+
+    fn from_visuals(visuals: &Visuals) -> Self {
+        let palette = Self::new(visuals.dark_mode);
+        // DBear keeps these in sync when applying its accent to egui widgets.
+        if visuals.hyperlink_color == visuals.selection.stroke.color {
+            palette.with_accent(visuals.hyperlink_color, visuals.dark_mode)
+        } else {
+            palette
+        }
+    }
+
+    fn with_accent(mut self, color: Color32, dark: bool) -> Self {
+        if self.accent != color {
+            self.accent = color;
+            let tint = if dark { 0.16 } else { 0.10 };
+            self.tint = self.surface.lerp_to_gamma(color, tint);
+            self.primary = darken_for_white(color);
+            self.primary_hover = self.primary.lerp_to_gamma(Color32::BLACK, 0.13);
+        }
+        self
+    }
+
+    fn apply_accent(self, visuals: &mut Visuals) {
+        visuals.hyperlink_color = self.accent;
+        visuals.selection.bg_fill = self.accent.gamma_multiply(0.25);
+        visuals.selection.stroke.color = self.accent;
+        for widget in [&mut visuals.widgets.active, &mut visuals.widgets.open] {
+            widget.bg_fill = self.tint;
+            widget.weak_bg_fill = self.tint;
+            widget.bg_stroke.color = self.accent;
+        }
+    }
+}
+
+pub fn color_profile(ui: &mut Ui, index: Option<u32>) {
+    let p = Palette::for_profile(ui.visuals().dark_mode, index);
+    if ui.visuals().hyperlink_color != p.accent {
+        p.apply_accent(ui.visuals_mut());
+    }
+}
+
+// Egui areas and modal windows can be built directly from the context.
+pub fn set_profile_accent(ctx: &egui::Context, index: Option<u32>) {
+    let style = ctx.global_style();
+    let p = Palette::for_profile(style.visuals.dark_mode, index);
+    if style.visuals.hyperlink_color != p.accent {
+        ctx.global_style_mut(|style| p.apply_accent(&mut style.visuals));
     }
 }
 
@@ -188,12 +293,10 @@ pub fn install(ctx: &egui::Context) {
             v.panel_fill = p.surface;
             v.extreme_bg_color = p.surface;
             v.faint_bg_color = p.subtle;
-            v.hyperlink_color = p.accent;
             v.error_fg_color = p.danger;
             v.warn_fg_color = p.warning;
             v.interact_cursor = Some(egui::CursorIcon::PointingHand);
-            v.selection.bg_fill = p.accent.gamma_multiply(0.25);
-            v.selection.stroke = Stroke::new(1., p.accent);
+            v.selection.stroke.width = 1.;
             let w = &mut v.widgets;
             for (widget, fill, border) in [
                 (&mut w.noninteractive, p.subtle, p.line),
@@ -209,6 +312,7 @@ pub fn install(ctx: &egui::Context) {
                 widget.corner_radius = 6.into();
                 widget.expansion = 0.;
             }
+            p.apply_accent(v);
         });
     }
 }
@@ -219,4 +323,36 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     } else {
         egui::Theme::Light
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contrast(a: Color32, b: Color32) -> f32 {
+        let a = luminance(a.into());
+        let b = luminance(b.into());
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn profile_colors_are_distinct_and_legible_in_both_themes() {
+        for dark in [false, true] {
+            let mut colors = std::collections::HashSet::new();
+            for index in 0..64 {
+                let p = Palette::for_profile(dark, Some(index));
+                assert!(
+                    colors.insert(p.accent),
+                    "repeated color for profile {index}"
+                );
+                assert!(
+                    contrast(p.accent, p.tint) >= 4.5,
+                    "accent contrast for profile {index} (dark: {dark}): {}",
+                    contrast(p.accent, p.tint)
+                );
+                assert!(contrast(p.primary, Color32::WHITE) >= 4.5);
+                assert!(contrast(p.primary_hover, Color32::WHITE) >= 4.5);
+            }
+        }
+    }
 }

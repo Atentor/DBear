@@ -148,9 +148,11 @@ mod tests {
         let file = dir.path().join("settings.json");
         let mut settings = Settings::read(&file).unwrap();
         use database::TlsMode;
-        for tls in [TlsMode::VerifyFull, TlsMode::Require, TlsMode::Disable] {
+        let modes = [TlsMode::VerifyFull, TlsMode::Require, TlsMode::Disable];
+        for (accent, tls) in (0_u32..).zip(modes) {
             settings.profiles.push(Profile {
                 name: "produção".into(),
+                accent: Some(accent),
                 show_all_databases: true,
                 tls,
                 ..Default::default()
@@ -165,6 +167,7 @@ mod tests {
         let mut legacy = serde_json::to_value(&loaded.profiles[0]).unwrap();
         legacy.as_object_mut().unwrap().remove("show_all_databases");
         legacy.as_object_mut().unwrap().remove("engine");
+        legacy.as_object_mut().unwrap().remove("accent");
         assert_eq!(
             serde_json::from_value::<Profile>(legacy.clone())
                 .unwrap()
@@ -174,11 +177,9 @@ mod tests {
         let mut unknown = legacy.clone();
         unknown["engine"] = "not-installed".into();
         assert!(serde_json::from_value::<Profile>(unknown).is_err());
-        assert!(
-            !serde_json::from_value::<Profile>(legacy)
-                .unwrap()
-                .show_all_databases
-        );
+        let legacy = serde_json::from_value::<Profile>(legacy).unwrap();
+        assert!(!legacy.show_all_databases);
+        assert_eq!(legacy.accent, None);
         assert!(loaded.dark);
         assert_eq!(loaded.postgres_bin, settings.postgres_bin);
         assert!(!fs::read_to_string(file).unwrap().contains("password"));

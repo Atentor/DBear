@@ -201,6 +201,7 @@ impl BackupDialog {
         let mut close = false;
         let id = egui::Id::unique("database-backup");
         let modal = ui::dialog(ctx, id, 580., |ui| {
+            theme::color_profile(ui, profile.accent);
             let p = palette(ui);
             ui.horizontal(|ui| {
                 ui.label(theme::icon(icon, 18., p.accent));
@@ -503,4 +504,59 @@ fn choose_path(ui: &mut Ui, label: &str, path: Option<&Path>, hint: &str) -> boo
         ui.add(label).on_hover_text(text).clicked() || pick
     })
     .inner
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_dialog_uses_the_target_profile_color() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![Profile::default(), Profile::default()],
+                ..Default::default()
+            }),
+        );
+        app.new_tab(None, String::new(), Some(0));
+        app.dialog = Some(Dialog::Backup(Box::new(BackupDialog {
+            id: 1,
+            operation: Operation::Dump(Scope::All),
+            file: None,
+            bin: None,
+            chosen_bin: false,
+            installer: None,
+            major: 18,
+            stage: Stage::Finished(Ok(String::new())),
+            error: None,
+        })));
+        let active = app.connections[0].profile.accent;
+        let target = app.connections[1].profile.accent;
+        let expected = theme::Palette::for_profile(app.dark, target).primary;
+        assert_ne!(
+            expected,
+            theme::Palette::for_profile(app.dark, active).primary
+        );
+        theme::set_profile_accent(&ctx, active);
+        let frame = |app: &mut App| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900., 650.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            )
+        };
+        frame(&mut app).drop_without_applying_deltas();
+        let output = frame(&mut app);
+        assert!(output.shapes.iter().any(|painted| matches!(
+            &painted.shape, egui::Shape::Rect(button) if button.fill == expected
+        )));
+        output.drop_without_applying_deltas();
+    }
 }

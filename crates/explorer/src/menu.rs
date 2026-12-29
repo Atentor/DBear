@@ -1226,6 +1226,7 @@ impl Tree {
 
     pub(super) fn context(
         &mut self,
+        source: &Ui,
         resp: &Response,
         key: Id,
         target: Target<'_>,
@@ -1286,6 +1287,8 @@ impl Tree {
         // Generators, in particular the Oracle legacy projection, must see
         // real columns even if the object has never been expanded.
         popup.show(|ui| {
+            ui.set_style(source.style().clone());
+            egui::menu::menu_style(ui.style_mut());
             if self.waiting_details(target, catalog) {
                 ui.label("Detalhes pendentes");
             } else {

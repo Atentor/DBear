@@ -120,6 +120,7 @@ impl DataPumpDialog {
             Icon::Database
         };
         let modal = ui::dialog(ctx, egui::Id::unique("oracle-pump"), 535., |ui| {
+            theme::color_profile(ui, conn.profile.accent);
             let p = palette(ui);
             ui.label(RichText::new(format!("{verb} esquema · Oracle Data Pump")).font(bold(19.)));
             ui.separator();

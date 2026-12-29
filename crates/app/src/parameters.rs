@@ -160,8 +160,14 @@ impl App {
         let Some(Dialog::Parameters(params)) = self.dialog.as_mut() else {
             return;
         };
+        let accent = self
+            .connections
+            .iter()
+            .find(|c| c.id == params.connection)
+            .and_then(|c| c.profile.accent);
         let mut run = false;
         let modal = ui::dialog(ctx, egui::Id::unique("sql-parameters"), 480., |ui| {
+            theme::color_profile(ui, accent);
             ui.heading("Parâmetros da consulta");
             ui.label("Informe um número, texto ou NULL. Use aspas simples para manter um número como texto.");
             egui::ScrollArea::vertical()

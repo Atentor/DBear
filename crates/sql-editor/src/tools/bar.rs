@@ -34,7 +34,7 @@ fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, width: f32, focus: 
 }
 
 fn tool(ui: &mut Ui, icon: Icon, hint: &str, selected: bool) -> bool {
-    let p = Palette::new(ui.visuals().dark_mode);
+    let p = Palette::for_ui(ui);
     let icon = theme::icon(icon, 15., if selected { p.accent } else { p.muted });
     let mut button = Button::new(icon).frame_when_inactive(selected);
     if selected {
@@ -72,7 +72,7 @@ impl Tools {
         changed: &mut bool,
         text: &str,
     ) -> Option<Command> {
-        let p = Palette::new(ui.visuals().dark_mode);
+        let p = Palette::for_ui(ui);
         let expanded = panel == Panel::Replace;
         let height = if expanded { 66. } else { 36. };
         let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));

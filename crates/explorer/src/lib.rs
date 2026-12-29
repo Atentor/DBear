@@ -497,7 +497,7 @@ impl Tree {
                     db,
                     if multiple { "Conectado" } else { "" },
                 );
-                self.context(&resp, key, Target::Database(db), catalog);
+                self.context(ui, &resp, key, Target::Database(db), catalog);
                 if arrow_clicked(&resp, 2) && !resp.double_clicked() && !searching {
                     self.toggle(key, Id::unique("server").with("dbs"));
                 }
@@ -516,7 +516,7 @@ impl Tree {
                 let name = &catalog.schemas[i].name;
                 let key = projection::schema_key(name);
                 let resp = self.row(ui, 4, Some(open), Icon::Layers, name, "");
-                self.context(&resp, key, Target::Schema(name), catalog);
+                self.context(ui, &resp, key, Target::Schema(name), catalog);
                 if arrow_clicked(&resp, 4) && !resp.double_clicked() && !searching {
                     self.toggle(
                         key,
@@ -538,7 +538,7 @@ impl Tree {
                     Icon::Folder
                 };
                 let resp = self.row(ui, folder.depth, Some(folder.open), icon, group.label, "");
-                self.context(&resp, folder.key, Target::Folder(group), catalog);
+                self.context(ui, &resp, folder.key, Target::Folder(group), catalog);
                 if resp.clicked() && !resp.double_clicked() {
                     if arrow_clicked(&resp, folder.depth) {
                         if !folder.forced {
@@ -563,6 +563,7 @@ impl Tree {
                 };
                 let resp = self.row(ui, folder.depth + 1, None, icon, item, "");
                 self.context(
+                    ui,
                     &resp,
                     folder.key.with(item),
                     Target::Item(group, item),
@@ -591,7 +592,7 @@ impl Tree {
                     &obj.name,
                     obj.size.as_deref().unwrap_or(""),
                 );
-                self.context(&resp, key, Target::Object(schema, obj), catalog);
+                self.context(ui, &resp, key, Target::Object(schema, obj), catalog);
                 if expandable
                     && (!searching || !open || self.expanded(key))
                     && arrow_clicked(&resp, 6)
@@ -614,7 +615,7 @@ impl Tree {
                     Icon::Columns2
                 };
                 let resp = self.row(ui, 8, None, icon, &col.name, &col.data_type);
-                self.context(&resp, key, Target::Column(schema, obj, col), catalog);
+                self.context(ui, &resp, key, Target::Column(schema, obj, col), catalog);
                 if self.tooltip_ready(ui, &resp) {
                     resp.on_hover_ui(|ui| {
                         ui.label(format!(

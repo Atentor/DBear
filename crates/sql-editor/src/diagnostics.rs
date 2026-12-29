@@ -75,7 +75,7 @@ impl SqlEditor {
             return;
         };
         let total = self.diagnostics.len();
-        let palette = Palette::new(ui.visuals().dark_mode);
+        let palette = Palette::for_ui(ui);
         let mut target = None;
         egui::Frame::new()
             .fill(palette.subtle)

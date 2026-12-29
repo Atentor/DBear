@@ -6,6 +6,7 @@ use explorer::Tree;
 use settings::{Settings, credentials};
 use sql_editor::SqlEditor;
 use std::{
+    collections::HashSet,
     path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
@@ -39,6 +40,10 @@ mod script_file;
 pub(crate) mod update;
 
 pub type Id = u64;
+
+fn unused_accents(used: &HashSet<u32>) -> impl Iterator<Item = u32> + '_ {
+    (0..=u32::MAX).filter(|accent| !used.contains(accent))
+}
 
 pub(crate) fn profile_driver(profile: &Profile) -> &'static str {
     if profile.engine == database::Engine::Oracle && profile.oracle_legacy {
@@ -604,7 +609,21 @@ impl App {
             .as_ref()
             .err()
             .map(|e| format!("Configurações indisponíveis. Gravação suspensa. {e}"));
-        let settings = settings.unwrap_or_default();
+        let mut settings = settings.unwrap_or_default();
+        let mut used_accents = HashSet::new();
+        for profile in &mut settings.profiles {
+            if let Some(accent) = profile.accent
+                && !used_accents.insert(accent)
+            {
+                profile.accent = None;
+            }
+        }
+        let mut available = unused_accents(&used_accents);
+        for profile in &mut settings.profiles {
+            if profile.accent.is_none() {
+                profile.accent = available.next();
+            }
+        }
         theme::install(ctx);
         theme::apply(ctx, settings.dark);
         let connections: Vec<_> = settings
@@ -1013,6 +1032,7 @@ impl App {
         // Vault references are scoped to the original database as well as the server.
         profile.oracle_allow_10g = false;
         profile.credential_id = None;
+        profile.accent = None;
         profile.name = base.clone();
         for n in 2.. {
             if !self
@@ -2099,6 +2119,25 @@ mod tests {
     // Match the desktop's serialized access to Windows Credential Manager.
     #[cfg(windows)]
     static VAULT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn legacy_and_duplicate_accents_use_free_colors() {
+        let profiles = [None, Some(0), Some(4), Some(0), None]
+            .map(|accent| Profile {
+                accent,
+                ..Profile::default()
+            })
+            .into();
+        let app = App::new(
+            &egui::Context::default(),
+            Ok(Settings {
+                profiles,
+                ..Settings::default()
+            }),
+        );
+        let accents: Vec<_> = app.connections.iter().map(|c| c.profile.accent).collect();
+        assert_eq!(accents, [Some(1), Some(0), Some(4), Some(2), Some(3)]);
+    }
 
     #[test]
     fn displays_connection_times_in_milliseconds() {

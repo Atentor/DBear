@@ -416,8 +416,19 @@ impl App {
         self.exit
     }
 
+    pub(crate) fn profile_accent(&self, connection: Option<Id>) -> Option<u32> {
+        self.connection(connection).and_then(|c| c.profile.accent)
+    }
+
+    fn workspace_accent(&self) -> Option<u32> {
+        self.profile_accent(self.tab().map_or(self.selected, |tab| tab.connection))
+    }
+
     pub fn shell(&mut self, ui: &mut Ui) {
         self.pointer.area.set(None);
+        let initial_accent = self.workspace_accent();
+        theme::set_profile_accent(ui.ctx(), initial_accent);
+        theme::color_profile(ui, initial_accent);
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
         Panel::bottom("status")
@@ -432,7 +443,10 @@ impl App {
                 .size_range(196.0..=(ui.available_width() * 0.42).max(196.))
                 .frame(Frame::NONE.fill(p.subtle))
                 .show_separator_line(true)
-                .show(ui, |ui| self.navigator(ui))
+                .show(ui, |ui| {
+                    theme::color_profile(ui, self.profile_accent(self.selected));
+                    self.navigator(ui);
+                })
                 .response
                 .rect
                 .width();
@@ -486,6 +500,13 @@ impl App {
                 self.notice = None;
                 self.confirmation = None;
             }
+        }
+        // The explorer and tab strip can change the workspace during this pass.
+        let accent = self.workspace_accent();
+        if accent != initial_accent {
+            theme::set_profile_accent(ui.ctx(), accent);
+            theme::color_profile(ui, accent);
+            ui.ctx().request_repaint();
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(p.surface))
@@ -868,6 +889,8 @@ impl App {
                 }
                 for conn in &mut self.connections {
                     let id = conn.id;
+                    let accent = conn.profile.accent;
+                    let p = theme::Palette::for_profile(ui.visuals().dark_mode, accent);
                     let selected = self.selected == Some(id);
                     let live = conn.live.is_some();
                     let connecting = conn.connecting.is_some();
@@ -896,7 +919,11 @@ impl App {
                         pt + vec2(26., 0.),
                         Icon::Database,
                         15.,
-                        if live { p.accent } else { p.muted },
+                        if accent.is_some() || live {
+                            p.accent
+                        } else {
+                            p.muted
+                        },
                     );
                     let tx = conn.live.as_ref().map(|l| l.activity.transaction);
                     let prefix = if conn.profile.production {
@@ -989,6 +1016,7 @@ impl App {
                         }
                     }
                     resp.context_menu(|ui| {
+                        theme::color_profile(ui, accent);
                         ui.spacing_mut().item_spacing.y = 4.;
                         if !live && !connecting && ui.button("Conectar").clicked() {
                             nav = Some(Nav::Connect(id));
@@ -1058,26 +1086,28 @@ impl App {
                     if conn.open
                         && let Some(live) = &mut conn.live
                     {
-                        if conn.profile.engine == database::Engine::Oracle {
-                            if let Some(progress) = live.catalog_progress() {
-                                ui.ctx()
-                                    .request_repaint_after(std::time::Duration::from_millis(500));
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&progress).size(12.).color(p.muted),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(progress);
-                            } else if live.catalog_failed()
-                                && ui
-                                    .link("Tentar atualizar o catálogo novamente · F5")
-                                    .clicked()
-                            {
-                                nav = Some(Nav::Refresh(id));
-                            }
-                        }
                         ui.push_id(id, |ui| {
+                            theme::color_profile(ui, accent);
+                            if conn.profile.engine == database::Engine::Oracle {
+                                if let Some(progress) = live.catalog_progress() {
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(500),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(&progress).size(12.).color(p.muted),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(progress);
+                                } else if live.catalog_failed()
+                                    && ui
+                                        .link("Tentar atualizar o catálogo novamente · F5")
+                                        .clicked()
+                                {
+                                    nav = Some(Nav::Refresh(id));
+                                }
+                            }
                             if !live.catalog.loaded(&database::CatalogScope::Roots) {
                                 return;
                             }
@@ -1222,6 +1252,7 @@ impl App {
                     egui::Id::unique(("transaction-confirm", id)),
                     510.,
                     |ui| {
+                        theme::color_profile(ui, profile.accent);
                         let title = match requested {
                             Some(TxRequest::Commit) => "Confirmar a transação?",
                             Some(TxRequest::Rollback) => "Reverter a transação?",
@@ -1343,6 +1374,7 @@ impl App {
                 let p = &c.profile;
                 let mut run = false;
                 let modal = ui::dialog(ctx, egui::Id::unique("confirm-write"), 560., |ui| {
+                    theme::color_profile(ui, p.accent);
                     let scope = if *script {
                         "Executar a aba inteira?"
                     } else {
@@ -1405,6 +1437,8 @@ impl App {
                         .show(ui, |ui| {
                             for c in &self.connections {
                                 let p = &c.profile;
+                                let colors =
+                                    theme::Palette::for_profile(ui.visuals().dark_mode, p.accent);
                                 let address = format!(
                                     "{} · {}@{}:{} / {} {}",
                                     profile_driver(p),
@@ -1417,7 +1451,10 @@ impl App {
                                 if ui
                                     .add(
                                         egui::Button::new("")
-                                            .left_text(format!("{}\n{address}", p.name))
+                                            .left_text(
+                                                RichText::new(format!("{}\n{address}", p.name))
+                                                    .color(colors.accent),
+                                            )
                                             .min_size(vec2(ui.available_width(), 46.))
                                             .wrap(),
                                     )
@@ -1503,8 +1540,19 @@ impl App {
             ),
             Dialog::Shortcuts => ("Atalhos de teclado", "", "Fechar"),
         };
+        let connection = match dialog {
+            Dialog::Disconnect(id) | Dialog::Forget(id) | Dialog::ForgetPassword(id) => Some(*id),
+            Dialog::Discard(id) | Dialog::StopDebug(id) => self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == *id)
+                .and_then(|tab| tab.connection),
+            _ => None,
+        };
+        let accent = self.profile_accent(connection);
         let mut accept = false;
         let modal = ui::dialog(ctx, egui::Id::unique("confirm"), 460., |ui| {
+            theme::color_profile(ui, accent);
             ui.label(RichText::new(title).font(bold(20.)));
             if message.is_empty() {
                 ScrollArea::vertical()
@@ -1995,6 +2043,62 @@ mod tests {
                 }));
             }
             frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn tab_and_toolbar_use_the_owner_color_when_another_profile_is_selected() {
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(
+                &ctx,
+                Ok(settings::Settings {
+                    profiles: ["Desenvolvimento", "Homologação"]
+                        .map(|name| database::Profile {
+                            name: name.into(),
+                            ..Default::default()
+                        })
+                        .into(),
+                    dark,
+                    ..Default::default()
+                }),
+            );
+            app.add_tab("Consulta".into(), String::new(), Some(0), None);
+            let first = app.active;
+            app.add_tab("Consulta".into(), String::new(), Some(1), None);
+            let second = app.active;
+
+            for (tab, owner, selected) in [(first, 0, 1), (second, 1, 0)] {
+                app.activate(tab);
+                app.selected = Some(selected);
+                let owner = theme::Palette::for_profile(dark, app.profile_accent(Some(owner)));
+                let sidebar = theme::Palette::for_profile(dark, app.profile_accent(app.selected));
+                let frame = ctx.run_ui(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(
+                            Default::default(),
+                            vec2(1100., 600.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| app.shell(ui),
+                );
+                let painted = |color, height, bottom| {
+                    frame.shapes.iter().any(|s| {
+                        matches!(&s.shape, Shape::Rect(r) if r.fill == color
+                            && r.rect.height() == height && r.rect.bottom() <= bottom)
+                    })
+                };
+                assert!(painted(owner.accent, 2., 2. * WORKSPACE_BAR_HEIGHT));
+                assert!(painted(
+                    owner.primary,
+                    ui::ACTION_HEIGHT,
+                    WORKSPACE_BAR_HEIGHT
+                ));
+                assert!(painted(sidebar.tint, 56., 600.));
+                assert!(!painted(sidebar.accent, 2., 2. * WORKSPACE_BAR_HEIGHT));
+                frame.drop_without_applying_deltas();
+            }
         }
     }
 

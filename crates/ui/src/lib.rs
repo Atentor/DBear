@@ -19,14 +19,35 @@ pub fn dialog<R>(
     preferred_width: f32,
     content: impl FnOnce(&mut Ui) -> R,
 ) -> egui::containers::modal::ModalResponse<R> {
+    show_dialog(ctx, ctx.global_style(), id, preferred_width, content)
+}
+
+/// Open a modal using the style of the UI that owns the action.
+pub fn dialog_for_ui<R>(
+    ui: &Ui,
+    id: egui::Id,
+    preferred_width: f32,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> egui::containers::modal::ModalResponse<R> {
+    show_dialog(ui.ctx(), ui.style().clone(), id, preferred_width, content)
+}
+
+fn show_dialog<R>(
+    ctx: &egui::Context,
+    style: std::sync::Arc<egui::Style>,
+    id: egui::Id,
+    preferred_width: f32,
+    content: impl FnOnce(&mut Ui) -> R,
+) -> egui::containers::modal::ModalResponse<R> {
     egui::Modal::new(id)
         .area(egui::Modal::default_area(id).fade_in(false))
         .frame(
-            egui::Frame::popup(&ctx.global_style())
+            egui::Frame::popup(&style)
                 .inner_margin(egui::Margin::symmetric(24, 20))
                 .corner_radius(9),
         )
         .show(ctx, |ui| {
+            ui.set_style(style);
             ui.set_width(preferred_width.min((ctx.content_rect().width() - 80.).max(1.)));
             let style = ui.style_mut();
             style.spacing.item_spacing = vec2(14., 10.);
@@ -44,7 +65,7 @@ pub fn dialog_body_height(ctx: &egui::Context) -> f32 {
 }
 
 pub fn palette(ui: &Ui) -> Palette {
-    Palette::new(ui.visuals().dark_mode)
+    Palette::for_ui(ui)
 }
 pub fn glyph(ui: &Ui, at: Pos2, icon: Icon, size: f32, color: Color32) {
     ui.painter().text(
@@ -109,11 +130,7 @@ pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
     let hovered = response.hovered() || response.has_focus();
     let (bg, fg) = match kind {
         Kind::Primary => (
-            if hovered {
-                Color32::from_rgb(0, 103, 89)
-            } else {
-                p.primary
-            },
+            if hovered { p.primary_hover } else { p.primary },
             Color32::WHITE,
         ),
         Kind::Danger => (

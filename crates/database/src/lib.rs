@@ -53,6 +53,9 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub oracle_client_dir: String,
     pub name: String,
+    /// Identifier for the profile's accent in the desktop workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent: Option<u32>,
     pub host: String,
     pub port: u16,
     pub database: String,
@@ -90,6 +93,7 @@ impl Default for Profile {
             oracle_sid: false,
             oracle_client_dir: String::new(),
             name: String::new(),
+            accent: None,
             host: String::new(),
             port: 5432,
             database: String::new(),

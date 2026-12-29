@@ -161,8 +161,13 @@ impl SqlEditor {
         });
         list.selected =
             (list.selected as isize + keys.movement).rem_euclid(list.items.len() as isize) as usize;
-        let clicked =
-            !keys.accept && list.popup(&out, caret, refresh || keys.scroll || keys.movement != 0);
+        let clicked = !keys.accept
+            && list.popup(
+                ui,
+                &out,
+                caret,
+                refresh || keys.scroll || keys.movement != 0,
+            );
         if keys.accept || clicked {
             self.accept(ui, out, catalog);
         }
@@ -222,10 +227,10 @@ impl SqlEditor {
 }
 
 impl Completion {
-    fn popup(&mut self, out: &TextEditOutput, caret: Rect, reveal: bool) -> bool {
+    fn popup(&mut self, ui: &Ui, out: &TextEditOutput, caret: Rect, reveal: bool) -> bool {
         let ctx = &out.response.ctx;
         let width = (ctx.content_rect().width() - 24.).clamp(100., 370.);
-        let p = Palette::new(ctx.global_style().visuals.dark_mode);
+        let p = Palette::for_ui(ui);
         let frame = Frame::NONE
             .fill(p.surface)
             .inner_margin(4)
@@ -237,6 +242,7 @@ impl Completion {
             .anchor(caret)
             .gap(3.)
             .frame(frame)
+            .style(ui.style().as_ref().clone())
             .width(width)
             .show(|ui| {
                 ui.set_width(width);

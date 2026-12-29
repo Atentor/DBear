@@ -165,6 +165,7 @@ impl Snapshot {
         for c in app.connections.iter().filter(|c| c.saved) {
             let mut target = c.profile.clone();
             target.credential_id = None;
+            target.accent = None;
             ids.push(c.id);
             profiles.push(SavedProfile {
                 target,

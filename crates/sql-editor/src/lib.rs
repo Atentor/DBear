@@ -206,7 +206,7 @@ impl SqlEditor {
         if let Some(catalog) = catalog {
             self.set_dialect(catalog.engine, catalog.oracle_legacy);
         }
-        let palette = Palette::new(ui.visuals().dark_mode);
+        let palette = Palette::for_ui(ui);
         if Document::sync(
             &mut self.highlighted,
             &mut self.brackets,

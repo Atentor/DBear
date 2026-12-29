@@ -62,11 +62,7 @@ impl App {
                     let (hero, _) = ui.allocate_exact_size(vec2(width, 166.), Sense::hover());
                     let base = hero.left_top();
                     let dark = ui.visuals().dark_mode;
-                    let tone = if dark {
-                        Color32::from_rgb(20, 43, 46)
-                    } else {
-                        Color32::from_rgb(237, 249, 246)
-                    };
+                    let tone = p.surface.lerp_to_gamma(p.tint, 0.60);
                     ui.painter().rect_filled(hero, 12, tone);
                     let inset = if width < 500. { 16. } else { 24. };
                     let left = base + vec2(inset, 0.);

@@ -96,7 +96,7 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     app.flush_workspace().unwrap();
     let encoded = String::from_utf8(file.read().unwrap().unwrap()).unwrap();
     assert!(!encoded.contains("vault-reference") && !encoded.contains("credential_id"));
-    let mut reordered = profiles();
+    let mut reordered: Vec<_> = app.connections.iter().map(|c| c.profile.clone()).collect();
     reordered[0].credential_id = Some("new-reference".into());
     reordered.reverse();
     drop(app);
@@ -114,6 +114,14 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     assert_eq!(again.tabs.len(), 4);
     assert_eq!(again.active, Some(again.tabs[0].id));
     assert_eq!(again.tabs[1].connection, Some(0));
+    assert_eq!(
+        again
+            .connection(again.tabs[1].connection)
+            .unwrap()
+            .profile
+            .accent,
+        Some(1)
+    );
     assert!(!again.tabs[1].dirty());
     assert!(again.tabs[2].sessions.is_some());
     assert_eq!(again.tabs[2].connection, Some(0));
@@ -123,6 +131,10 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     let tab = again.tab().unwrap();
     assert_eq!(tab.name, "produção.sql");
     assert_eq!(tab.connection, Some(1));
+    assert_eq!(
+        again.connection(tab.connection).unwrap().profile.accent,
+        Some(0)
+    );
     assert_eq!(tab.path.as_ref(), Some(&script));
     assert_eq!(tab.editor.text, "SELECT 'edição';");
     assert_eq!(tab.editor.selection_indices(), [14, 8]);

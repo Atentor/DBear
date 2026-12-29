@@ -205,6 +205,17 @@ impl App {
             .connection(existing)
             .filter(|c| c.saved)
             .map(|c| c.profile.clone());
+        profile.accent = self
+            .connection(existing)
+            .and_then(|c| c.profile.accent)
+            .or_else(|| {
+                let used = self
+                    .connections
+                    .iter()
+                    .filter_map(|c| c.profile.accent)
+                    .collect();
+                unused_accents(&used).next()
+            });
         let saved = login.form.remember;
         let mut form = ConnectionForm::new(profile.clone(), saved);
         form.remember_password = login.form.remember_password;
@@ -326,6 +337,50 @@ mod tests {
             app.poll_preferences();
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn login_assigns_a_free_accent_and_keeps_it_when_the_profile_is_edited() {
+        let ctx = egui::Context::default();
+        let original = Profile {
+            name: "Vendas".into(),
+            accent: Some(3),
+            ..Profile::default()
+        };
+        let mut app = App::new(
+            &ctx,
+            Ok(Settings {
+                profiles: vec![original.clone()],
+                ..Settings::default()
+            }),
+        );
+        app.settings_writer = Some(|settings| {
+            let accents: Vec<_> = settings.profiles.iter().map(|p| p.accent).collect();
+            assert_eq!(accents, [Some(3), Some(0)]);
+            Ok(())
+        });
+        for (existing, name, accent) in [(None, "Compras", 0), (Some(0), "Pedidos", 3)] {
+            app.login(existing);
+            let session = Session::with_catalog(database::Catalog::default());
+            let Some(Event::Connected(info)) = session.try_recv() else {
+                panic!("expected a successful login");
+            };
+            let profile = Profile {
+                name: name.into(),
+                accent: existing.is_none().then_some(3),
+                ..original.clone()
+            };
+            app.save_login(profile, session, info);
+            let start = Instant::now();
+            while app.writing_preferences() {
+                ctx.run_ui(egui::RawInput::default(), |_| app.complete_login(&ctx))
+                    .drop_without_applying_deltas();
+                assert!(start.elapsed() < Duration::from_secs(5));
+            }
+            let connection = app.connection(app.selected).unwrap();
+            assert_eq!(connection.profile.name, name);
+            assert_eq!(connection.profile.accent, Some(accent));
         }
     }
 
