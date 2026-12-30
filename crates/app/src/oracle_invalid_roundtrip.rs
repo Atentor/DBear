@@ -254,7 +254,7 @@ fn oracle_invalid_objects_desktop_roundtrip() {
         ..Default::default()
     };
     ctx.run_ui(input, |ui| {
-        eframe::App::logic(&mut app, ui.ctx(), &mut eframe::Frame::_new_kittest());
+        app.run_logic(ui.ctx());
         app.shell(ui);
     })
     .drop_without_applying_deltas();

@@ -10,9 +10,7 @@ name = "DBear"
 path = "src/main.rs"
 
 [dependencies]
-eframe.workspace = true
 egui.workspace = true
-winit = { version = "0.30.13", default-features = false }
 theme.workspace = true
 database.workspace = true
 serde.workspace = true
@@ -30,14 +28,17 @@ rfd = "0.17"
 zeroize = "1"
 tempfile = "3"
 
-[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+[target.'cfg(windows)'.dependencies]
+winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
 ring = "0.17.14"
 semver = "1"
 sha2 = "0.11"
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 windows-sys = { version = "0.61", features = [
-    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Performance",
     "Win32_System_ProcessStatus",

@@ -613,7 +613,7 @@ fn autosave_does_not_rewrite_unchanged_state_and_exit_waits_for_older_writes() {
     app.tab_mut().unwrap().editor.text = "parcial".into();
     tick(&mut app);
     app.tab_mut().unwrap().editor.text = "última tecla".into();
-    eframe::App::on_exit(&mut app, None);
+    app.on_exit();
     drop(app);
     assert_eq!(
         launch(&file, vec![]).tab().unwrap().editor.text,

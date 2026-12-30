@@ -1,11 +1,11 @@
-//! Default single-window renderer on Windows x64, including TS/RDP sessions.
-//! Create the winit window directly so no graphics device or GL context is opened.
+//! Single-window GDI renderer for Windows, including TS/RDP sessions.
+#[path = "software/gdi.rs"]
 mod gdi;
+#[path = "software/raster.rs"]
 mod raster;
 
-use super::{Desktop, PassivePointer, Pointer};
-use crate::{model::App, ui_diagnostics};
-use eframe::{App as _, UserEvent};
+use super::{Application, Desktop, PassivePointer, Pointer, UserEvent};
+use crate::ui_diagnostics;
 use egui::{Context, ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId};
 use std::{
     cell::Cell,
@@ -20,31 +20,27 @@ use winit::{
     window::{Window, WindowId},
 };
 
-pub(crate) fn run(
+pub(crate) fn run<A: Application>(
     events: &mut EventLoop<UserEvent>,
     viewport: ViewportBuilder,
-    create: impl FnOnce(&Context) -> App,
-) -> eframe::Result {
+    create: impl FnOnce(&Context) -> A,
+) -> super::Result {
     let ctx = Context::default();
     let proxy = events.create_proxy();
     ctx.set_request_repaint_callback(move |info| {
         if let Some(when) = Instant::now().checked_add(info.delay) {
-            let _ = proxy.send_event(UserEvent::RequestRepaint {
-                viewport_id: info.viewport_id,
+            let _ = proxy.send_event(UserEvent {
                 when,
                 cumulative_pass_nr: info.current_cumulative_pass_nr,
             });
         }
     });
     let window = Cell::new(None);
-    let hover = Rc::new(PassivePointer {
-        immediate_tabs: true,
-        ..Default::default()
-    });
+    let hover = Rc::new(PassivePointer::default());
     let mut desktop = Desktop {
         inner: Driver {
             ctx,
-            viewport: viewport.with_title("DBear").with_decorations(true),
+            viewport: viewport.with_decorations(true),
             create: Some(create),
             window: &window,
             hover: hover.clone(),
@@ -61,27 +57,27 @@ pub(crate) fn run(
     desktop.inner.result
 }
 
-struct Driver<'a, F> {
+struct Driver<'a, F, A: Application> {
     ctx: Context,
     viewport: ViewportBuilder,
     create: Option<F>,
     window: &'a Cell<Option<WindowId>>,
     hover: Rc<PassivePointer>,
-    surface: Option<Surface>,
+    surface: Option<Surface<A>>,
     repaint: Option<Instant>,
-    result: eframe::Result,
+    result: super::Result,
 }
 
-struct Surface {
+struct Surface<A: Application> {
     window: Window,
     input: egui_winit::State,
-    app: App,
+    app: A,
     raster: raster::Raster,
     first_frame: bool,
     refresh_all: bool,
 }
 
-impl<F> Driver<'_, F> {
+impl<F, A: Application> Driver<'_, F, A> {
     fn paint(&mut self, events: &ActiveEventLoop) {
         self.repaint = None;
         let Some(surface) = &mut self.surface else {
@@ -89,7 +85,7 @@ impl<F> Driver<'_, F> {
         };
         if let Err(error) = surface.draw(events, &self.ctx) {
             if surface.first_frame {
-                self.result = Err(eframe::Error::AppCreation(error.into()));
+                self.result = Err(error.into());
                 events.exit();
             } else {
                 // Retry the entire image after a transient RDP disconnect.
@@ -100,7 +96,7 @@ impl<F> Driver<'_, F> {
     }
 }
 
-impl<F: FnOnce(&Context) -> App> ApplicationHandler<UserEvent> for Driver<'_, F> {
+impl<A: Application, F: FnOnce(&Context) -> A> ApplicationHandler<UserEvent> for Driver<'_, F, A> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         let Some(create) = self.create.take() else {
             return;
@@ -133,9 +129,8 @@ impl<F: FnOnce(&Context) -> App> ApplicationHandler<UserEvent> for Driver<'_, F>
             None,
         );
         let mut app = create(&self.ctx);
-        app.native_frame = window.is_decorated();
-        app.pointer = self.hover.clone();
-        app.renderer_info = ui_diagnostics::renderer_ready(&window, None);
+        app.app().pointer = self.hover.clone();
+        app.app().renderer_info = Some(ui_diagnostics::renderer_ready(&window));
         window.request_redraw();
         self.surface = Some(Surface {
             window,
@@ -202,12 +197,11 @@ impl<F: FnOnce(&Context) -> App> ApplicationHandler<UserEvent> for Driver<'_, F>
     }
 
     fn user_event(&mut self, _: &ActiveEventLoop, event: UserEvent) {
-        let UserEvent::RequestRepaint {
+        let UserEvent {
             when,
             cumulative_pass_nr,
-            ..
         } = event;
-        // Ignore timers superseded by a more recent pass, as eframe does.
+        // Ignore timers superseded by a more recent pass.
         if let Some(surface) = &self.surface
             && self
                 .ctx
@@ -250,14 +244,14 @@ fn viewport_info(input: &mut egui_winit::State) -> &mut egui::ViewportInfo {
         .or_default()
 }
 
-impl Surface {
+impl<A: Application> Surface<A> {
     // Keep polling database workers and autosave without painting or draining
     // keyboard and pointer input while Windows suppresses WM_PAINT.
     fn background(&mut self, events: &ActiveEventLoop, ctx: &Context) {
         let info = viewport_info(&mut self.input);
         egui_winit::update_viewport_info(info, ctx, &self.window, false);
-        let output = ctx.run_logic(self.input.egui_input(), |ctx| self.app.run_logic(ctx));
-        if self.app.exit {
+        let output = ctx.run_logic(self.input.egui_input(), |ctx| self.app.logic(ctx));
+        if self.app.app().exit {
             events.exit();
         } else if let Some(commands) = output.viewport_commands.get(&ViewportId::ROOT)
             && commands.contains(&ViewportCommand::Close)
@@ -274,15 +268,17 @@ impl Surface {
         let info = viewport_info(&mut self.input);
         egui_winit::update_viewport_info(info, ctx, &self.window, self.first_frame);
         let mut input = self.input.take_egui_input(&self.window);
+        ui_diagnostics::begin_frame();
         self.app.raw_input_hook(ctx, &mut input);
         let closing = input.viewport().close_requested();
         let mut output = ctx.run_ui(input, |ui| {
-            self.app.run_logic(ui.ctx());
-            self.app.draw_ui(ui);
+            self.app.logic(ui.ctx());
+            self.app.ui(ui);
         });
-        self.app.output_hook(ctx, &mut output);
+        ui_diagnostics::end_frame(&output);
         let root = output.viewport_output.remove(&ViewportId::ROOT).unwrap();
         if closing && !root.commands.contains(&ViewportCommand::CancelClose) {
+            output.textures_delta.clear();
             events.exit();
             return Ok(());
         }
@@ -292,13 +288,8 @@ impl Surface {
             output.platform_output,
         );
         let info = viewport_info(&mut self.input);
-        egui_winit::process_viewport_commands(
-            ctx,
-            info,
-            root.commands,
-            &self.window,
-            &mut Vec::new(),
-        );
+        let mut actions = Vec::new();
+        egui_winit::process_viewport_commands(ctx, info, root.commands, &self.window, &mut actions);
         if info.close_requested() {
             self.window.request_redraw();
         }
@@ -310,18 +301,38 @@ impl Surface {
         let clear = ctx.global_style().visuals.panel_fill;
         let (pixels, rows) =
             self.raster
-                .render_damage(size, scale, clear, &meshes, &output.textures_delta);
+                .render_damage(size, scale, clear, meshes, &output.textures_delta);
+        output.textures_delta.clear();
         let rows = if self.refresh_all { 0..size[1] } else { rows };
         if !rows.is_empty() {
             self.refresh_all = !gdi::present(&self.window, size, pixels, rows)?;
         }
         self.first_frame = false;
+        self.app.frame_finished();
+        for action in actions {
+            if let egui_winit::ActionRequested::Screenshot(callback) = action {
+                callback.complete(std::sync::Arc::new(screenshot(size, pixels)));
+            }
+        }
         Ok(())
     }
 }
 
-impl Drop for Surface {
+// The smoke tests request screenshots explicitly. Normal frames keep the
+// native bitmap format all the way to SetDIBitsToDevice.
+fn screenshot(size: [usize; 2], pixels: &[u32]) -> egui::ColorImage {
+    let colors = pixels
+        .iter()
+        .map(|pixel| {
+            let [_, r, g, b] = pixel.to_be_bytes();
+            egui::Color32::from_rgb(r, g, b)
+        })
+        .collect();
+    egui::ColorImage::new(size, colors)
+}
+
+impl<A: Application> Drop for Surface<A> {
     fn drop(&mut self) {
-        self.app.on_exit(None);
+        self.app.app().on_exit();
     }
 }

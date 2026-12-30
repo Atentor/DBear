@@ -1,12 +1,10 @@
-//! Coalesce redundant input before eframe schedules a whole-window redraw.
+//! Filter redundant input before scheduling a GDI redraw.
 //! Window cursor events carry the absolute positions used for hit testing.
 //! DBear doesn't need a second stream of relative device motion events.
 use crate::model::{App, PassiveArea, PassivePointer};
 use crate::ui_diagnostics;
-use eframe::UserEvent;
 use std::{
     cell::Cell,
-    rc::Rc,
     time::{Duration, Instant},
 };
 use winit::{
@@ -14,104 +12,53 @@ use winit::{
     event::{ElementState, StartCause, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop},
     keyboard::Key,
-    platform::run_on_demand::EventLoopExtRunOnDemand,
     window::WindowId,
 };
 
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "native/software.rs"]
 pub(crate) mod software;
 
 const TREE_REST: Duration = Duration::from_millis(100);
 const HOVER_REST: Duration = Duration::from_millis(48);
 
-pub fn run(
-    events: &mut EventLoop<UserEvent>,
-    mut options: eframe::NativeOptions,
-    create: impl FnOnce(&eframe::CreationContext<'_>) -> App,
-) -> eframe::Result {
-    if let Some(renderer) = ui_diagnostics::requested_renderer() {
-        options.renderer = renderer;
-        // Compare the same native frame across both backends. Early Windows
-        // GL drivers can clip the client area with custom decorations.
-        if cfg!(windows) {
-            options.viewport = options.viewport.with_decorations(true);
-        }
-        return try_run(events, options, |cc| Some(create(cc)));
-    }
-    // WGPU can succeed with a CPU rasterizer even when the display driver
-    // provides accelerated OpenGL. Try it before accepting software rendering.
-    // Never start a second workspace after the first has been created.
-    let mut create = Some(create);
-    let mut software = false;
-    let mut result = try_run(events, options.clone(), |cc| {
-        if cc.wgpu_render_state.as_ref().is_some_and(|state| {
-            state.adapter.get_info().device_type == eframe::wgpu::DeviceType::Cpu
-        }) {
-            software = true;
-            return None;
-        }
-        Some(create.take().unwrap()(cc))
-    });
-    if result.is_err() && create.is_some() {
-        let mut glow_options = options.clone();
-        glow_options.renderer = eframe::Renderer::Glow;
-        // Older Windows OpenGL drivers reserve caption space in the drawable
-        // even when winit extends the client area over the caption.
-        if cfg!(windows) {
-            glow_options.viewport = glow_options.viewport.with_decorations(true);
-        }
-        result = try_run(events, glow_options, |cc| Some(create.take().unwrap()(cc)));
-    }
-    if result.is_err()
-        && software
-        && let Some(create) = create
-    {
-        options.renderer = eframe::Renderer::Wgpu;
-        return try_run(events, options, |cc| Some(create(cc)));
-    }
-    result
+pub(crate) type Result = std::result::Result<(), Box<dyn std::error::Error>>;
+
+pub(crate) struct UserEvent {
+    when: Instant,
+    cumulative_pass_nr: u64,
 }
 
-fn try_run(
-    events: &mut EventLoop<UserEvent>,
-    options: eframe::NativeOptions,
-    create: impl FnOnce(&eframe::CreationContext<'_>) -> Option<App>,
-) -> eframe::Result {
-    let window = Cell::new(None);
-    let hover = Rc::new(PassivePointer::default());
-    let inner = eframe::create_native(
-        "DBear",
-        options,
-        Box::new(|cc| {
-            let Some(mut app) = create(cc) else {
-                return Err("Adaptador gráfico por software.".into());
-            };
-            window.set(cc.winit_window().map(|w| w.id()));
-            app.native_frame = cc.winit_window().is_some_and(|w| w.is_decorated());
-            app.pointer = hover.clone();
-            app.renderer_info = cc
-                .winit_window()
-                .and_then(|w| ui_diagnostics::renderer_ready(w, Some(cc)));
-            Ok(Box::new(app))
-        }),
-        events,
-    );
-    let mut desktop = Desktop {
-        inner,
-        window: &window,
-        hover: &hover,
-        pointer: Pointer::default(),
-        release: None,
-    };
-    events.run_app_on_demand(&mut desktop)?;
-    // create_native keeps backend errors internal. Detect startup failure
-    // before deciding whether to try the next renderer.
-    if window.get().is_none() {
-        return Err(eframe::Error::AppCreation(
-            "Falha ao iniciar a janela do DBear.".into(),
-        ));
+/// Production and the scripted UI checks share the same event loop and GDI surface.
+pub(crate) trait Application {
+    fn app(&mut self) -> &mut App;
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+        self.app().raw_input_hook(ctx, input);
     }
-    Ok(())
+
+    fn logic(&mut self, ctx: &egui::Context) {
+        self.app().run_logic(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        self.app().draw_ui(ui);
+    }
+
+    fn frame_finished(&mut self) {}
+}
+
+impl Application for App {
+    fn app(&mut self) -> &mut App {
+        self
+    }
+}
+
+pub(crate) fn run<A: Application>(
+    viewport: egui::ViewportBuilder,
+    create: impl FnOnce(&egui::Context) -> A,
+) -> Result {
+    let mut events = EventLoop::with_user_event().build()?;
+    software::run(&mut events, viewport, create)
 }
 
 #[derive(Default)]

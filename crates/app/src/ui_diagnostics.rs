@@ -14,6 +14,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use winit::{
     event::{ElementState, Ime, MouseButton, WindowEvent},
     keyboard::{Key, NamedKey},
@@ -128,7 +129,6 @@ enum Record {
         debug_assertions: bool,
         qpc_hz: Option<i64>,
         session: &'static str,
-        requested_renderer: Option<&'static str>,
     },
     Renderer {
         renderer: &'static str,
@@ -188,7 +188,6 @@ struct Sink {
     tx: SyncSender<Message>,
     start: Instant,
     dropped: AtomicUsize,
-    renderer: Option<eframe::Renderer>,
 }
 
 static SINK: OnceLock<Sink> = OnceLock::new();
@@ -203,17 +202,6 @@ impl Capture {
         let Some(path) = std::env::var_os("DBEAR_UI_TRACE").filter(|path| !path.is_empty()) else {
             return Ok(None);
         };
-        let (renderer, requested) = match std::env::var("DBEAR_UI_RENDERER").as_deref() {
-            Ok("wgpu") => (Some(eframe::Renderer::Wgpu), Some("wgpu")),
-            Ok("glow") => (Some(eframe::Renderer::Glow), Some("glow")),
-            Ok("auto") | Err(std::env::VarError::NotPresent) => (None, None),
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "DBEAR_UI_RENDERER aceita auto, wgpu ou glow.",
-                ));
-            }
-        };
         let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         let start = Instant::now();
         let (tx, rx) = mpsc::sync_channel(512);
@@ -225,7 +213,6 @@ impl Capture {
                 tx,
                 start,
                 dropped: AtomicUsize::new(0),
-                renderer,
             })
             .is_ok()
         );
@@ -236,7 +223,6 @@ impl Capture {
             debug_assertions: cfg!(debug_assertions),
             qpc_hz: platform::qpc_hz(),
             session: platform::session(),
-            requested_renderer: requested,
         });
         Ok(Some(Self {
             worker: Some(worker),
@@ -289,10 +275,6 @@ fn send(record: Record) {
 
 pub(crate) fn enabled() -> bool {
     SINK.get().is_some()
-}
-
-pub(crate) fn requested_renderer() -> Option<eframe::Renderer> {
-    SINK.get().and_then(|sink| sink.renderer)
 }
 
 fn micros(duration: Duration) -> u64 {
@@ -426,6 +408,7 @@ pub(crate) fn editor_changed() {
     }
 }
 
+#[cfg(windows)]
 pub(crate) fn window_event(event: &WindowEvent) {
     if !enabled() {
         return;
@@ -630,132 +613,45 @@ impl Drop for NativeCallback {
     }
 }
 
-pub(crate) struct RendererInfo {
-    pub summary: String,
-    pub defer_hover: bool,
-}
+const ADAPTER: &str = "DBear 2D";
 
-/// Query the chosen adapter once, while the GL context is current. Keep the
-/// same identification available in Help even when trace recording is off.
-pub(crate) fn renderer_ready(
-    window: &winit::window::Window,
-    context: Option<&eframe::CreationContext<'_>>,
-) -> Option<RendererInfo> {
-    use eframe::glow::{self, HasContext as _};
-    let (renderer, backend, adapter, device_type, vendor, driver, version) =
-        if let Some(state) = context.and_then(|cc| cc.wgpu_render_state.as_ref()) {
-            let info = state.adapter.get_info();
-            (
-                "wgpu",
-                format!("{:?}", info.backend),
-                info.name,
-                Some(info.device_type),
-                format!("{:#06x}", info.vendor),
-                info.driver,
-                info.driver_info,
-            )
-        } else if let Some(gl) = context.and_then(|cc| cc.gl.as_ref()) {
-            // SAFETY: eframe invokes the app creator with its GL context current.
-            let (vendor, renderer, version) = unsafe {
-                (
-                    gl.get_parameter_string(glow::VENDOR),
-                    gl.get_parameter_string(glow::RENDERER),
-                    gl.get_parameter_string(glow::VERSION),
-                )
-            };
-            (
-                "glow",
-                "OpenGL".to_owned(),
-                renderer,
-                None,
-                vendor,
-                String::new(),
-                version,
-            )
-        } else if context.is_none() {
-            (
-                "software",
-                "GDI".to_owned(),
-                "DBear 2D (sem DirectX/OpenGL)".to_owned(),
-                Some(eframe::wgpu::DeviceType::Cpu),
-                String::new(),
-                String::new(),
-                String::new(),
-            )
-        } else {
-            return None;
-        };
-    let info = RendererInfo::new(platform::session(), &backend, &adapter, device_type);
+#[cfg(windows)]
+pub(crate) fn renderer_ready(window: &winit::window::Window) -> String {
     if enabled() {
         let size = window.inner_size();
-        let startup_us = SINK.get().map_or(0, |sink| micros(sink.start.elapsed()));
         send(Record::Renderer {
-            renderer,
-            backend,
-            adapter,
-            device_type: device_type.map(|kind| format!("{kind:?}")),
-            vendor,
-            driver,
-            version,
+            renderer: "software",
+            backend: "GDI".into(),
+            adapter: ADAPTER.into(),
+            device_type: Some("Cpu".into()),
+            vendor: String::new(),
+            driver: String::new(),
+            version: String::new(),
             native_decoration: window.is_decorated(),
             width_px: size.width,
             height_px: size.height,
             scale: window.scale_factor(),
-            startup_us,
+            startup_us: SINK.get().map_or(0, |sink| micros(sink.start.elapsed())),
         });
     }
-    Some(info)
+    renderer_summary(platform::session())
 }
 
-impl RendererInfo {
-    fn new(
-        session: &str,
-        backend: &str,
-        adapter: &str,
-        device: Option<eframe::wgpu::DeviceType>,
-    ) -> Self {
-        use eframe::wgpu::DeviceType;
-        let defer_hover = session == "rdp" || device == Some(DeviceType::Cpu);
-        let session = match session {
-            "rdp" => "Sessão remota (RDP) · ",
-            "console" => "Sessão local · ",
-            _ => "",
-        };
-        // OpenGL reports a name but no reliable hardware/software classification.
-        let kind = match device {
-            Some(DeviceType::Cpu) => " · CPU (software)",
-            Some(DeviceType::IntegratedGpu) => " · GPU integrada",
-            Some(DeviceType::DiscreteGpu) => " · GPU dedicada",
-            Some(DeviceType::VirtualGpu) => " · GPU virtual",
-            _ => "",
-        };
-        Self {
-            summary: format!("{session}{backend}{kind}\n{adapter}"),
-            defer_hover,
-        }
-    }
+fn renderer_summary(session: &str) -> String {
+    let session = match session {
+        "rdp" => "Sessão remota (RDP) · ",
+        "console" => "Sessão local · ",
+        _ => "",
+    };
+    format!("{session}GDI · CPU (software)\n{ADAPTER}")
 }
 
-#[cfg(test)]
 #[test]
-fn defer_only_remote_or_software_hover_and_report_the_actual_adapter() {
-    use eframe::wgpu::DeviceType;
-    let cpu = RendererInfo::new(
-        "console",
-        "Dx12",
-        "Microsoft Basic Render Driver",
-        Some(DeviceType::Cpu),
-    );
-    assert!(cpu.defer_hover);
-    assert!(cpu.summary.contains("CPU (software)"));
-    assert!(cpu.summary.contains("Microsoft Basic Render Driver"));
-    let gl = RendererInfo::new("console", "OpenGL", "Intel", None);
-    assert!(!gl.defer_hover);
-    assert!(!gl.summary.contains("GPU"));
-    for kind in [None, Some(DeviceType::DiscreteGpu)] {
-        let remote = RendererInfo::new("rdp", "OpenGL", "Adaptador", kind);
-        assert!(remote.defer_hover);
-        assert!(remote.summary.contains("RDP"));
+fn gdi_reports_software_rendering_in_every_session() {
+    for session in ["console", "rdp", "unknown"] {
+        let summary = renderer_summary(session);
+        assert!(summary.contains("GDI · CPU (software)"));
+        assert_eq!(summary.contains("RDP"), session == "rdp");
     }
 }
 

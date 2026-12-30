@@ -16,6 +16,8 @@ mod home;
 mod invalid_objects;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/native.rs"]
+mod native;
 #[path = "../src/object.rs"]
 mod object;
 #[path = "../src/oracle_object_editor.rs"]
@@ -36,6 +38,7 @@ use std::time::{Duration, Instant};
 struct Bench {
     app: App,
     start: Instant,
+    frame_start: Instant,
     phase: usize,
     samples: Vec<f32>,
     since: Instant,
@@ -43,11 +46,26 @@ struct Bench {
     first: bool,
 }
 
-impl eframe::App for Bench {
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+impl native::Application for Bench {
+    fn app(&mut self) -> &mut App {
+        &mut self.app
+    }
+
+    fn raw_input_hook(&mut self, _: &egui::Context, _: &mut egui::RawInput) {
+        self.frame_start = Instant::now();
+    }
+
+    fn frame_finished(&mut self) {
+        if self.repeat > 0 {
+            self.samples
+                .push(self.frame_start.elapsed().as_secs_f32() * 1000.);
+        }
+    }
+
+    fn logic(&mut self, ctx: &egui::Context) {
         const PHASES: [&str; 4] = ["idle", "tabs", "dialogs", "query_wait"];
-        let elapsed = self.since.elapsed();
-        if self.repeat == 0 {
+        // Advance the synthetic workload only once if egui repeats layout.
+        if self.repeat == 0 || ctx.current_pass_index() > 0 {
             return;
         }
         if std::mem::take(&mut self.first) {
@@ -56,7 +74,9 @@ impl eframe::App for Bench {
                 self.start.elapsed().as_secs_f64() * 1000.
             );
         }
-        if elapsed >= Duration::from_secs(if self.phase == 0 { 7 } else { 4 }) {
+        if !self.samples.is_empty()
+            && self.since.elapsed() >= Duration::from_secs(if self.phase == 0 { 7 } else { 4 })
+        {
             let samples = &mut self.samples;
             samples.sort_by(f32::total_cmp);
             println!(
@@ -72,7 +92,7 @@ impl eframe::App for Bench {
             if self.phase == PHASES.len() {
                 self.repeat -= 1;
                 if self.repeat == 0 {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     self.phase = 0;
                     return;
                 }
@@ -84,64 +104,59 @@ impl eframe::App for Bench {
                 self.app.tab_mut().unwrap().output = Output::Running(Instant::now());
             }
         }
-        self.samples
-            .push(frame.info().cpu_usage.unwrap_or_default() * 1000.);
         match self.phase {
             1 => {
                 self.app.cycle_tabs(false);
-                ui.ctx().request_repaint();
+                ctx.request_repaint();
             }
             2 => {
                 if self.app.active.is_none() {
                     self.app.cycle_tabs(false);
                 }
                 self.app.dialog = (self.samples.len() % 12 < 6).then_some(Dialog::Shortcuts);
-                ui.ctx().request_repaint();
+                ctx.request_repaint();
             }
-            _ => ui.ctx().request_repaint_after(Duration::from_secs(1)),
+            _ => ctx.request_repaint_after(Duration::from_secs(1)),
         }
         self.app.poll();
-        self.app.shell(ui);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
+        if self.repeat > 0 {
+            self.app.shell(ui);
+        }
     }
 }
 
-fn main() -> eframe::Result {
+fn main() -> native::Result {
     let start = Instant::now();
-    let options = eframe::NativeOptions {
-        renderer: std::env::args()
-            .nth(1)
-            .unwrap_or_else(|| "wgpu".into())
-            .parse()
-            .expect("wgpu / glow"),
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(brand::window_icon())
-            .with_active(false)
-            .with_inner_size([1280., 790.]),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "DBear Performance",
-        options,
-        Box::new(move |cc| {
-            let mut app = App::new(&cc.egui_ctx, Ok(settings::Settings::default()));
-            app.settings_writer = None;
-            for i in 0..200 {
-                app.new_tab(None, format!("select {i} as id;"), None);
-            }
-            app.activate(None);
-            Ok(Box::new(Bench {
-                app,
-                start,
-                phase: 0,
-                samples: Vec::new(),
-                since: Instant::now(),
-                first: true,
-                repeat: std::env::args()
-                    .nth(2)
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(1)
-                    .max(1),
-            }))
-        }),
-    )
+    let repeat = std::env::args()
+        .nth(1)
+        .map(|arg| arg.parse::<usize>())
+        .transpose()?
+        .unwrap_or(1)
+        .max(1);
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("DBear Performance")
+        .with_icon(brand::window_icon())
+        .with_active(false)
+        .with_inner_size([1280., 790.]);
+    native::run(viewport, move |ctx| {
+        let mut app = App::new(ctx, Ok(settings::Settings::default()));
+        app.settings_writer = None;
+        for i in 0..200 {
+            app.new_tab(None, format!("select {i} as id;"), None);
+        }
+        app.activate(None);
+        Bench {
+            app,
+            start,
+            frame_start: start,
+            phase: 0,
+            samples: Vec::new(),
+            since: Instant::now(),
+            first: true,
+            repeat,
+        }
+    })
 }

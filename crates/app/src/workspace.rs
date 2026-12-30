@@ -232,8 +232,7 @@ impl App {
     }
 
     fn preview_tab(&mut self, ctx: &egui::Context) -> Option<Id> {
-        if !self.pointer.immediate_tabs
-            || self.dialog.is_some()
+        if self.dialog.is_some()
             || !ctx.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down())
         {
             return None;
@@ -377,9 +376,7 @@ impl App {
                             let accent = self.profile_accent(tab.connection);
                             let (rect, resp, close_button) =
                                 tab_button(ui, tab, accent, active, height, limit, overflow);
-                            if self.pointer.immediate_tabs
-                                && (resp.hovered() || close_button.hovered())
-                            {
+                            if resp.hovered() || close_button.hovered() {
                                 let hit = if close_button.hovered() {
                                     &close_button
                                 } else {
@@ -473,13 +470,11 @@ impl App {
                         }
                     });
                 });
-            if self.pointer.immediate_tabs {
-                let rect = scroll.inner_rect.intersect(ui.clip_rect());
-                let scale = ui.pixels_per_point();
-                self.pointer
-                    .tab_strip
-                    .set(Some(Rect::from_min_max(rect.min * scale, rect.max * scale)));
-            }
+            let rect = scroll.inner_rect.intersect(ui.clip_rect());
+            let scale = ui.pixels_per_point();
+            self.pointer
+                .tab_strip
+                .set(Some(Rect::from_min_max(rect.min * scale, rect.max * scale)));
             if let (Some(dragged), Some(pos), Some((slot, x))) = (&dragged, pointer, insertion)
                 && scroll.inner_rect.contains(pos)
                 && let Some(from) = self.tabs.iter().position(|tab| tab.id == dragged.0)

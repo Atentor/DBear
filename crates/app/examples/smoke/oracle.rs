@@ -34,7 +34,11 @@ impl Drop for OracleSmoke {
     }
 }
 
-impl eframe::App for OracleSmoke {
+impl native::Application for OracleSmoke {
+    fn app(&mut self) -> &mut App {
+        &mut self.app
+    }
+
     fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
         raw.focused = true;
         // A prefilled profile puts keyboard focus on the password near the bottom.
@@ -63,11 +67,7 @@ impl eframe::App for OracleSmoke {
         }
     }
 
-    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        self.app.logic(ctx, frame);
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let app = &mut self.app;
         let legacy = self.client_dir.is_some();
@@ -273,7 +273,7 @@ impl eframe::App for OracleSmoke {
             }
             48 if PENDING_SCREENSHOTS.load(Ordering::Relaxed) > 0 => return,
             48 if self.check_vault => {
-                *app = test_app(&ctx);
+                reset_app(app, &ctx);
                 let profile = &app.connections[0].profile;
                 check_profile(profile);
                 assert!(profile.credential_id.is_some());
@@ -315,7 +315,7 @@ impl eframe::App for OracleSmoke {
     }
 }
 
-pub(super) fn run() -> eframe::Result {
+pub(super) fn run() -> native::Result {
     assert_eq!(
         env::var("ORACLE_HOST").as_deref(),
         Ok("127.0.0.1"),
@@ -329,24 +329,17 @@ pub(super) fn run() -> eframe::Result {
         );
         dir.into_string().expect("Caminho UTF-8 do Instant Client")
     });
-    eframe::run_native(
-        "DBear · Oracle",
-        eframe::NativeOptions {
-            viewport: egui::ViewportBuilder::default()
-                .with_active(false)
-                .with_inner_size(if small { [800., 550.] } else { [1260., 790.] }),
-            ..Default::default()
-        },
-        Box::new(|cc| {
-            Ok(Box::new(OracleSmoke {
-                app: test_app(&cc.egui_ctx),
-                tick: 0,
-                start: Instant::now(),
-                check_vault: cfg!(windows) && env::var("DBADMIN_TEST_VAULT").as_deref() == Ok("1"),
-                client_dir,
-                sid: env::var("ORACLE_SID").as_deref() == Ok("1"),
-                name: format!("PRODUTOS_{}", std::process::id()),
-            }))
-        }),
-    )
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("DBear · Oracle")
+        .with_active(false)
+        .with_inner_size(if small { [800., 550.] } else { [1260., 790.] });
+    native::run(viewport, move |ctx| OracleSmoke {
+        app: test_app(ctx),
+        tick: 0,
+        start: Instant::now(),
+        check_vault: cfg!(windows) && env::var("DBADMIN_TEST_VAULT").as_deref() == Ok("1"),
+        client_dir,
+        sid: env::var("ORACLE_SID").as_deref() == Ok("1"),
+        name: format!("PRODUTOS_{}", std::process::id()),
+    })
 }

@@ -1,90 +1,21 @@
 use crate::model::{App, Dialog, Tab};
 use egui::menu::{MenuBar, MenuButton};
-use egui::{
-    Align, Button, Color32, CursorIcon, Frame, Layout, Margin, Panel, PointerButton, Rect,
-    ResizeDirection, RichText, Role, Sense, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
-};
-use theme::{Icon, bold};
-use ui::{bar, glyph, palette};
+use egui::{Button, Frame, Panel, RichText, Ui, ViewportCommand, vec2};
+use ui::palette;
 
 const HEIGHT: f32 = 32.;
-const FRAME_INSET: i8 = 4;
 
 impl App {
     pub(super) fn window_ui(&mut self, ui: &mut Ui) {
-        if self.native_frame {
-            Panel::top("title-bar")
-                .exact_size(HEIGHT)
-                .frame(Frame::NONE.fill(palette(ui).bg))
-                .show_separator_line(true)
-                .show(ui, |ui| self.title_menus(ui, false));
-            self.workspace_ui(ui);
-            return;
-        }
-        let (maximized, fullscreen) = ui.input(|i| {
-            (
-                i.viewport().maximized == Some(true),
-                i.viewport().fullscreen == Some(true),
-            )
-        });
-        let inset = if maximized || fullscreen {
-            0
-        } else {
-            FRAME_INSET
-        };
-        let border = palette(ui).bg;
-        if inset > 0 {
-            resize_handles(ui, ui.available_rect_before_wrap());
-        }
-        Frame::new()
-            .fill(border)
-            .inner_margin(Margin::same(inset))
-            .show(ui, |ui| {
-                self.title_bar(ui, maximized);
-                self.workspace_ui(ui);
-            });
-    }
-
-    fn title_bar(&mut self, ui: &mut Ui, maximized: bool) {
-        let p = palette(ui);
         Panel::top("title-bar")
             .exact_size(HEIGHT)
-            .frame(Frame::NONE.fill(p.bg))
+            .frame(Frame::NONE.fill(palette(ui).bg))
             .show_separator_line(true)
-            .show(ui, |ui| {
-                bar(ui, HEIGHT, 0., p.bg, |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.;
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        caption_button(ui, Icon::X, "Fechar", ViewportCommand::Close);
-                        let (icon, label) = if maximized {
-                            (Icon::Copy, "Restaurar")
-                        } else {
-                            (Icon::Square, "Maximizar")
-                        };
-                        caption_button(ui, icon, label, ViewportCommand::Maximized(!maximized));
-                        caption_button(
-                            ui,
-                            Icon::Minus,
-                            "Minimizar",
-                            ViewportCommand::Minimized(true),
-                        );
-
-                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                            ui.add_space(8.);
-                            let (logo, _) =
-                                ui.allocate_exact_size(vec2(20., HEIGHT), Sense::hover());
-                            self.logo.paint(ui, logo.center(), 20.);
-                            ui.add_space(6.);
-                            ui.label(RichText::new("DBear").font(bold(13.)));
-                            ui.add_space(15.);
-                            self.title_menus(ui, maximized);
-                        });
-                    });
-                });
-            });
+            .show(ui, |ui| self.title_menus(ui));
+        self.workspace_ui(ui);
     }
 
-    fn title_menus(&mut self, ui: &mut Ui, maximized: bool) {
+    fn title_menus(&mut self, ui: &mut Ui) {
         ui.spacing_mut().interact_size.y = HEIGHT;
         MenuBar::new()
             .style(|style: &mut egui::Style| {
@@ -110,23 +41,9 @@ impl App {
                     if let Some(info) = &self.renderer_info {
                         ui.separator();
                         ui.label(RichText::new("Renderização").strong());
-                        ui.label(info.summary.as_str());
+                        ui.label(info.as_str());
                     }
                 });
-                if self.native_frame {
-                    return;
-                }
-                let drag = ui.interact(
-                    ui.available_rect_before_wrap(),
-                    ui.scope_id().with("drag-window"),
-                    Sense::click_and_drag() - Sense::FOCUSABLE,
-                );
-                if drag.double_clicked() {
-                    ui.ctx()
-                        .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
-                } else if drag.drag_started_by(PointerButton::Primary) {
-                    ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
-                }
             });
     }
 
@@ -248,63 +165,5 @@ fn item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
         true
     } else {
         false
-    }
-}
-
-fn caption_button(ui: &mut Ui, icon: Icon, label: &str, command: ViewportCommand) {
-    let p = palette(ui);
-    let response = ui.add(Button::new("").frame(false).min_size(vec2(44., HEIGHT)));
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-    let hovered = response.hovered() || response.has_focus();
-    let close = matches!(command, ViewportCommand::Close);
-    let fill = if close {
-        Color32::from_rgb(191, 43, 45)
-    } else {
-        p.hover
-    };
-    if hovered {
-        ui.painter().rect_filled(response.rect, 0., fill);
-    }
-    let ink = if close && hovered {
-        Color32::WHITE
-    } else {
-        p.text
-    };
-    glyph(ui, response.rect.center(), icon, 14., ink);
-    if response.on_hover_text(label).clicked() {
-        ui.ctx().send_viewport_cmd(command);
-    }
-}
-
-fn resize_handles(ui: &Ui, rect: Rect) {
-    use CursorIcon::{ResizeHorizontal, ResizeNeSw, ResizeNwSe, ResizeVertical};
-    use ResizeDirection::{East, North, NorthEast, NorthWest, South, SouthEast, SouthWest, West};
-
-    let inner = rect.shrink(f32::from(FRAME_INSET));
-    let x = [rect.left(), inner.left(), inner.right(), rect.right()];
-    let y = [rect.top(), inner.top(), inner.bottom(), rect.bottom()];
-    for (col, row, direction, cursor) in [
-        (0, 0, NorthWest, ResizeNwSe),
-        (1, 0, North, ResizeVertical),
-        (2, 0, NorthEast, ResizeNeSw),
-        (0, 1, West, ResizeHorizontal),
-        (2, 1, East, ResizeHorizontal),
-        (0, 2, SouthWest, ResizeNeSw),
-        (1, 2, South, ResizeVertical),
-        (2, 2, SouthEast, ResizeNwSe),
-    ] {
-        let handle = Rect::from_min_max(pos2(x[col], y[row]), pos2(x[col + 1], y[row + 1]));
-        let response = ui.interact(
-            handle,
-            ui.scope_id().with(("resize-window", col, row)),
-            Sense::drag() - Sense::FOCUSABLE,
-        );
-        if response
-            .on_hover_and_drag_cursor(cursor)
-            .drag_started_by(PointerButton::Primary)
-        {
-            ui.ctx()
-                .send_viewport_cmd(ViewportCommand::BeginResize(direction));
-        }
     }
 }

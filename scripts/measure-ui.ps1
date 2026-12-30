@@ -1,7 +1,6 @@
 ﻿[CmdletBinding()]
 param(
     [string]$Executable = "$PSScriptRoot\..\target\release\examples\performance.exe",
-    [ValidateSet("wgpu","glow")][string]$Renderer = "wgpu",
     [ValidateRange(1, 500)][int]$Repeat = 1
 )
 $ErrorActionPreference = 'Stop'
@@ -9,8 +8,7 @@ $log = [IO.Path]::GetTempFileName()
 $errors = [IO.Path]::GetTempFileName()
 try {
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    $arguments = @($Renderer,$Repeat)
-    $process = Start-Process -FilePath $Executable -ArgumentList $arguments -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errors
+    $process = Start-Process -FilePath $Executable -ArgumentList $Repeat -WindowStyle Hidden -PassThru -RedirectStandardOutput $log -RedirectStandardError $errors
     $handle = $process.Handle
     $previous = 0
     $cpu = 0

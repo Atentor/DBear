@@ -1,18 +1,22 @@
 # Medição de fluidez do DBear
 
-Use uma compilação release x64. Abra o DBear em primeiro plano e faça uma captura por cenário e por rodada. O arquivo usa JSON Lines e inclui tempos, contagens, dados do adaptador, escala e memória privada amostrada. O diagnóstico precisa ser habilitado a cada execução.
+No Windows x64, o DBear desenha a interface na CPU e usa o GDI para exibir os quadros. Esse é o único modo de renderização, tanto no console local quanto em TS/RDP. Confira a sessão e a indicação **GDI · CPU (software)** em **Ajuda → Renderização**.
+
+Use uma compilação release e faça uma captura por cenário e por rodada. Execute os comandos na raiz do projeto. Quando a janela abrir, faça as ações em primeiro plano e feche o DBear normalmente. O PowerShell aguarda o encerramento antes de gerar o resumo.
 
 ```powershell
 cargo build --locked --release -p dbear
-$env:DBEAR_UI_TRACE = Join-Path $PWD 'target\fluidez-console-gdi-1.jsonl'
-$env:DBEAR_UI_RENDERER = 'auto'
-$dbear = Start-Process .\target\release\DBear.exe -PassThru
-# Faça as ações na janela e feche o DBear normalmente.
-& .\scripts\measure-ui-trace.ps1 -Trace $env:DBEAR_UI_TRACE
-Remove-Item Env:DBEAR_UI_TRACE, Env:DBEAR_UI_RENDERER
+$trace = Join-Path $PWD "target\fluidez-$(Get-Date -Format 'yyyyMMdd-HHmmss-fff').jsonl"
+$env:DBEAR_UI_TRACE = $trace
+try {
+    Start-Process -FilePath .\target\release\DBear.exe -Wait
+} finally {
+    Remove-Item Env:DBEAR_UI_TRACE
+}
+& .\scripts\measure-ui-trace.ps1 -Trace $trace
 ```
 
-Escolha um caminho novo a cada rodada. No Windows x64, `auto` mede o GDI, identificado na captura por `renderer=software` e `backend=GDI`. Durante a captura, use `wgpu` ou `glow` para testar WGPU ou OpenGL. Ambos exigem a inicialização do renderizador solicitado. A captura identifica o adaptador efetivo, inclusive o dispositivo de CPU que pode surgir como WGPU válido. No Glow, a identificação vem do fornecedor, renderizador e versão informados pelo contexto OpenGL.
+O diagnóstico só grava quando `DBEAR_UI_TRACE` aponta para um arquivo novo. O arquivo JSON Lines registra tempos, contagens, sessão, tamanho da janela, escala e amostras de memória privada. Os campos `renderer=software`, `backend=GDI` e `device_type=Cpu` identificam o desenho pela CPU. Os campos de fornecedor e versão do driver gráfico ficam vazios.
 
 O resumo distingue o tempo até o início do passe, aplicação da seleção, saída da interface e retorno do backend. A troca antecipada na barra registra `pointer_press`. Cliques completos no mesmo lote e seleções no menu registram `pointer_release`. Os passes internos descartados pelo egui contam na duração da ação. A troca de aba só completa a amostra quando o quadro levado ao renderizador contém a nova seleção e o conteúdo correspondente. O grupo de digitação inclui quadros em que o editor modificou a revisão do texto. Os campos de duração do quadro são tempos decorridos, que incluem espera da thread por CPU.
 
@@ -22,29 +26,20 @@ O perfil mede preparação do editor, aplicação de catálogo e de páginas da 
 
 Em GDI, o tempo do backend inclui a preparação das malhas, a atualização da imagem e a cópia das linhas alteradas para a janela. Um quadro sem mudanças pode terminar sem efetuar a cópia. Esse tempo não mede a chegada ao monitor do cliente remoto.
 
-Para investigar a apresentação na comparação com WGPU, capture ETW em paralelo com o PresentMon Console 2.3.1. Inicie a coleta no mesmo PowerShell que abriu a janela do DBear, antes de executar as ações. [Opções do PresentMon Console](https://github.com/GameTechDev/PresentMon/blob/v2.3.1/README-ConsoleApplication.md)
-
-```powershell
-$present = Start-Process .\PresentMon-2.3.1-x64.exe -ArgumentList @(
-    '--process_id', $dbear.Id, '--qpc_time', '--v2_metrics',
-    '--output_file', '.\target\present-console-wgpu-1.csv', '--terminate_on_proc_exit'
-) -WindowStyle Hidden -PassThru
-# Faça as ações, feche o DBear e analise quando o PresentMon encerrar.
-& .\scripts\measure-ui-trace.ps1 -Trace $env:DBEAR_UI_TRACE -PresentMonCsv .\target\present-console-wgpu-1.csv
-```
-
-O script cruza o relógio QPC da captura ETW com o timestamp do DBear. O resumo de apresentação aceita um único evento do PID capturado dentro do intervalo entre a saída do egui e o retorno do backend. O número de amostras mostra a cobertura do cruzamento. Em TS, a exibição no cliente deve ser medida com captura de vídeo em alta frequência no cliente, com o gesto e a tela no mesmo relógio. No host, colete a espera de entrada por processo e os contadores de quadros, perdas e codificação. [Espera de entrada por processo](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/rds-rdsh-performance-counters/) e [contadores de quadros do RDP](https://learn.microsoft.com/en-us/azure/virtual-desktop/remotefx-graphics-performance-counters)
+O Windows controla a composição da área de trabalho e a transmissão pelo RDP. Para medir o atraso percebido no cliente, filme o gesto e a tela juntos em alta frequência. No host, colete a [espera de entrada por processo](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/rds-rdsh-performance-counters/) e os [contadores de quadros, perdas e codificação do RDP](https://learn.microsoft.com/en-us/azure/virtual-desktop/remotefx-graphics-performance-counters).
 
 ## Rodadas de comparação
 
 1. Use os mesmos scripts de 10, 1.000, 2.048, 10.000, 50.000 linhas e uma linha acima de 128 KiB. Reserve séries para poucas abas e para 50 a 200 abas, mantendo tamanho da janela e DPI.
 2. Faça três rodadas de 30 ações ou mais. Separe clique na barra, clique no menu, `Ctrl+Tab`, digitação, arraste e `Ctrl+A`. Meça abertura a frio, retorno com cache e retorno após carga suficiente para expulsar uma aba do cache. Use `-FromSeconds` e `-ToSeconds` para extrair intervalos de uma captura.
 3. Repita com atualização do catálogo, páginas ordenadas ou filtradas na grade, rascunhos modificados, abertura de arquivo e geração de DDL. Use a mesma massa no disco local e na unidade redirecionada. Em um workspace grande, compare a primeira janela e o primeiro quadro do editor.
-4. Repita em console e no TS com um monitor, depois na configuração habitual. Anote resolução, sessões ativas e RTT, e compare GDI, WGPU e Glow sob a mesma carga nos ambientes em que estiverem disponíveis. Use os percentis, os máximos e a contagem de amostras acima de 50 e 100 ms para as metas de [homologação](../DIAGNOSTICO-FLUIDEZ-IDE.md#metas-propostas-para-homologação).
+4. Repita no console e no TS com um monitor, depois na configuração habitual. Anote resolução, sessões ativas e tempo de ida e volta da rede (RTT). Compare as sessões sob a mesma carga. Registre os percentis, os máximos e a contagem de amostras acima de 50 e 100 ms no [roteiro de homologação](homologacao.md).
 
-## Alternância de abas na janela nativa
+## Histórico de alternância de abas em WGPU e OpenGL
 
-Ensaio release x64 em console, Windows 11 build 26300, Ryzen 7 8700F e GeForce RTX 3060 com driver 621.24. A janela tinha 1280 × 790 px, escala de 100% e bordas nativas. O ensaio alternou dois scripts sintéticos sem banco conectado. Cada cenário tem três rodadas de 30 cliques por versão, com a revisão `cecbb42` como linha de base. Um worker do processo de bancada enviou as mensagens de ponteiro ao loop Win32 da janela; os tempos começam na chegada da liberação do botão ao winit e incluem a primeira troca para uma aba fria.
+Os resultados abaixo são de versões anteriores à adoção exclusiva do GDI. Para os ensaios com desenho pela CPU, consulte [Resposta das abas em GDI](desempenho.md#resposta-das-abas-em-gdi).
+
+O ensaio usou release x64 em console, Windows 11 build 26300, Ryzen 7 8700F e GeForce RTX 3060 com driver 621.24. A janela tinha 1280 × 790 px, escala de 100% e bordas nativas. O ensaio alternou dois scripts sintéticos sem banco conectado. Cada cenário teve três rodadas de 30 cliques por versão, com a revisão `cecbb42` como linha de base. O processo de bancada enviou as mensagens de ponteiro ao loop Win32 da janela. Os tempos começam na chegada da liberação do botão ao winit e incluem a primeira troca para uma aba fria.
 
 Cada célula de tempo apresenta a linha de base seguida da versão com as otimizações.
 
@@ -55,13 +50,11 @@ Cada célula de tempo apresenta a linha de base seguida da versão com as otimiz
 | Glow/OpenGL | 10 | 1,307 → 0,338 ms | 1,586 → 0,430 ms | 1,726 → 0,492 ms | 3,725 → 1,216 ms | 84,8 → 83,7 MiB |
 | Glow/OpenGL | 10.000 | 4,713 → 0,569 ms | 5,183 → 0,704 ms | 5,870 → 1,512 ms | 7,165 → 1,551 ms | 145,0 → 144,7 MiB |
 
-Na versão inicial, as 360 trocas chegaram a um quadro consistente após um redesenho. Na versão atual, as 360 trocas ficaram consistentes no primeiro quadro enviado ao renderizador. Nas duas versões, houve zero amostras acima de 50 ou 100 ms e zero perdas na gravação do diagnóstico.
+Na versão inicial, as 360 trocas chegaram a um quadro consistente após um redesenho. Na versão otimizada daquele ensaio, as 360 trocas ficaram consistentes no primeiro quadro enviado ao renderizador. Nas duas versões, houve zero amostras acima de 50 ou 100 ms e zero perdas na gravação do diagnóstico.
 
 Uma série adicional com 100 abas no WGPU alternou duas abas de 10.000 linhas entre 98 abas de 100 linhas. As 90 trocas ficaram consistentes no primeiro quadro. O p50 foi de 0,457 ms, o p95 de 0,552 ms e o máximo de 1,534 ms. O p95 até o retorno do backend foi de 1,609 ms.
 
-O próximo recorte para homologação é a medição de apresentação no console e no TS com clique físico, além do Core i3-2100 do levantamento original.
-
-## Medições locais por subsistema
+## Histórico de medições locais por subsistema
 
 Ensaios release x64 em Windows 11 com Ryzen 7 8700F. O teste do editor inclui interface e tesselação em CPU. A apresentação na tela e a transmissão via TS exigem a coleta descrita acima.
 

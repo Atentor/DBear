@@ -15,6 +15,8 @@ mod home;
 mod invalid_objects;
 #[path = "../src/model.rs"]
 mod model;
+#[path = "../src/native.rs"]
+mod native;
 #[path = "../src/object.rs"]
 mod object;
 #[path = "smoke/oracle.rs"]
@@ -76,6 +78,14 @@ fn test_app(ctx: &Context) -> App {
         Ok(())
     });
     app
+}
+
+// Simulate reopening the workspace while retaining the actual native window.
+fn reset_app(app: &mut App, ctx: &Context) {
+    let mut next = test_app(ctx);
+    next.pointer = app.pointer.clone();
+    next.renderer_info = app.renderer_info.take();
+    *app = next;
 }
 
 struct Smoke {
@@ -155,7 +165,11 @@ fn visible_label(
     })
 }
 
-impl eframe::App for Smoke {
+impl native::Application for Smoke {
+    fn app(&mut self) -> &mut App {
+        &mut self.app
+    }
+
     fn raw_input_hook(&mut self, ctx: &Context, raw: &mut egui::RawInput) {
         // Keep independent click pairs separated even on a fast renderer.
         raw.time = Some(ctx.input(|i| i.time) + 0.06);
@@ -308,10 +322,8 @@ impl eframe::App for Smoke {
             }
         }
     }
-    fn logic(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
-        self.app.logic(ctx, frame);
-    }
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+
+    fn ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         assert!(
             self.start.elapsed().as_secs()
@@ -528,7 +540,7 @@ impl eframe::App for Smoke {
                     INSERT INTO produtos (nome, estoque, categoria) VALUES ('Teclado', 10, 'Acessórios'), ('Mouse', 4, 'Acessórios'), ('Monitor', 0, NULL), ('Cabo HDMI', 12, 'Cabos');".into(),self.app.selected);
                     self.app.execute(true);
                 } else if self.check_vault {
-                    self.app = test_app(&ctx);
+                    reset_app(&mut self.app, &ctx);
                     assert!(self.app.connections[0].profile.credential_id.is_some());
                     self.app.login(Some(0));
                 } else {
@@ -1023,7 +1035,7 @@ impl eframe::App for Smoke {
                 self.app.tab_mut().unwrap().editor.text = "SELECT 136;".into();
                 self.app.flush_workspace().unwrap();
                 let size = self.app.layout.size;
-                self.app = test_app(&ctx);
+                reset_app(&mut self.app, &ctx);
                 let saved = model::recovery::Workspace::open(file).unwrap();
                 assert_eq!(saved.layout().size, size);
                 self.app.resume_workspace(Ok(saved));
@@ -1031,7 +1043,7 @@ impl eframe::App for Smoke {
                 assert_eq!(draft.editor.text, "SELECT 136;");
                 assert!(draft.dirty() && draft.connection == Some(0));
                 assert!(self.app.connections[0].connecting.is_none() && self.app.dialog.is_none());
-                self.app = test_app(&ctx);
+                reset_app(&mut self.app, &ctx);
                 assert_eq!(self.app.selected, Some(0));
                 assert!(self.app.connections[0].connecting.is_none());
             }
@@ -1041,10 +1053,10 @@ impl eframe::App for Smoke {
                 assert!(self.app.dialog.is_none() && self.app.tabs.is_empty());
                 screenshot(&ctx, "auto-connect");
             }
-            148 if self.check_vault => self.app = test_app(&ctx),
+            148 if self.check_vault => reset_app(&mut self.app, &ctx),
             151 if self.check_vault => {
                 assert!(self.app.connections[0].live.is_some());
-                self.app = test_app(&ctx);
+                reset_app(&mut self.app, &ctx);
             }
             154 if self.check_vault => {
                 assert!(self.app.dialog.is_none());
@@ -1108,7 +1120,7 @@ impl eframe::App for Smoke {
                 profile.credential_id =
                     Some(settings::credentials::save(profile, "invalid-smoke-password").unwrap());
                 self.app.persist();
-                self.app = test_app(&ctx);
+                reset_app(&mut self.app, &ctx);
                 self.app.new_tab(None, "SELECT 77;".into(), Some(0));
                 self.app.execute(true);
             }
@@ -1239,7 +1251,7 @@ impl eframe::App for Smoke {
         ctx.request_repaint_after_secs(0.035);
     }
 }
-fn main() -> eframe::Result {
+fn main() -> native::Result {
     if env::var("DBEAR_TEST_ORACLE").as_deref() == Ok("1")
         || env::var_os("DBEAR_TEST_OCI").is_some()
     {
@@ -1258,29 +1270,20 @@ fn main() -> eframe::Result {
         _ => panic!("Use require or verify-full for the vault test, disable otherwise"),
     };
     let small = env::var_os("DBADMIN_SMALL").is_some();
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(brand::window_icon())
-            .with_active(false)
-            .with_maximized(!small && env::var_os("DBADMIN_MAXIMIZED").is_some())
-            .with_inner_size(if small { [800., 550.] } else { [1260., 790.] }),
-        ..Default::default()
-    };
-    eframe::run_native(
-        "Teste DBear",
-        options,
-        Box::new(move |cc| {
-            let app = test_app(&cc.egui_ctx);
-            Ok(Box::new(Smoke {
-                app,
-                tick: 0,
-                start: Instant::now(),
-                small,
-                menus: env::var("DBADMIN_TEST_MENUS").as_deref() == Ok("1"),
-                check_vault,
-                tls,
-                click_next: None,
-            }))
-        }),
-    )
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Teste DBear")
+        .with_icon(brand::window_icon())
+        .with_active(false)
+        .with_maximized(!small && env::var_os("DBADMIN_MAXIMIZED").is_some())
+        .with_inner_size(if small { [800., 550.] } else { [1260., 790.] });
+    native::run(viewport, move |ctx| Smoke {
+        app: test_app(ctx),
+        tick: 0,
+        start: Instant::now(),
+        small,
+        menus: env::var("DBADMIN_TEST_MENUS").as_deref() == Ok("1"),
+        check_vault,
+        tls,
+        click_next: None,
+    })
 }

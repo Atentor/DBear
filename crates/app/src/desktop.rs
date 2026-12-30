@@ -188,34 +188,19 @@ pub(crate) fn direct_wheel_steps(input: &mut egui::RawInput) {
     input.events.insert(first, start);
 }
 
-impl eframe::App for App {
-    fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
-        crate::ui_diagnostics::begin_frame();
+impl App {
+    pub(crate) fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
         direct_wheel_steps(input);
     }
 
-    fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
-        crate::ui_diagnostics::end_frame(output);
-    }
-
-    fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.run_logic(ctx);
-    }
-
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
-        self.draw_ui(ui);
-    }
-
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+    pub(crate) fn on_exit(&mut self) {
         #[cfg(all(windows, target_arch = "x86_64"))]
         self.updater.take();
         if !self.exit {
             let _ = self.flush_workspace();
         }
     }
-}
 
-impl App {
     pub(crate) fn run_logic(&mut self, ctx: &egui::Context) {
         if self.exit || ctx.current_pass_index() > 0 {
             return;
@@ -768,17 +753,11 @@ impl App {
                 .area
                 .set(hover_area(ui.ctx()).map(|area| area.in_pixels(ui.pixels_per_point())));
         }
-        if self
-            .renderer_info
-            .as_ref()
-            .is_some_and(|info| info.defer_hover)
-        {
-            // Leaving a visible tooltip must dismiss it immediately.
-            self.pointer.defer_hover.set(
-                ui.ctx()
-                    .viewport(|v| v.this_pass.tooltips.widget_tooltips.is_empty()),
-            );
-        }
+        // Leaving a visible tooltip must dismiss it immediately.
+        self.pointer.defer_hover.set(
+            ui.ctx()
+                .viewport(|v| v.this_pass.tooltips.widget_tooltips.is_empty()),
+        );
     }
 
     fn status(&mut self, ui: &mut Ui) {
@@ -1912,17 +1891,13 @@ mod tests {
     #[test]
     fn help_shows_the_selected_renderer_and_menus_still_receive_pointer_updates() {
         let mut app = App::new(&egui::Context::default(), Ok(Default::default()));
-        app.renderer_info = Some(crate::ui_diagnostics::RendererInfo {
-            summary: "Sessão remota (RDP) · Dx12 · CPU (software)\nMicrosoft Basic Render Driver"
-                .into(),
-            defer_hover: true,
-        });
+        app.renderer_info = Some("Sessão remota (RDP) · GDI · CPU (software)\nDBear 2D".into());
         tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
         assert!(app.pointer.defer_hover.get());
         click_tab_focus_label(&mut app, "Ajuda");
         let output = tab_focus_frame(&mut app, vec![]);
         assert!(output.shapes.iter().any(|s| {
-            matches!(&s.shape, Shape::Text(text) if text.galley.text().contains("Microsoft Basic Render Driver"))
+            matches!(&s.shape, Shape::Text(text) if text.galley.text().contains("GDI · CPU (software)"))
         }));
         assert!(app.pointer.area.get().is_none());
         output.drop_without_applying_deltas();

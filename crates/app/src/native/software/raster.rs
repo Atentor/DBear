@@ -24,18 +24,16 @@ struct Frame {
 impl Frame {
     /// Compare geometry directly: no hash collisions, and no second framebuffer.
     /// Cover both the old and new footprints so removed or moved items are erased.
-    fn damage(&mut self, next: &[ClippedPrimitive]) -> Rect {
+    fn damage(&self, next: &[ClippedPrimitive]) -> Rect {
         let mut dirty = Rect::NOTHING;
-        for (old, new) in self.primitives.iter_mut().zip(next) {
+        for (old, new) in self.primitives.iter().zip(next) {
             if old.clip_rect == new.clip_rect {
-                match (&mut old.primitive, &new.primitive) {
+                match (&old.primitive, &new.primitive) {
                     (Primitive::Mesh(a), Primitive::Mesh(b)) if a.texture_id == b.texture_id => {
                         if a == b {
                             continue;
                         }
                         dirty = dirty.union(mesh_damage(a, b).intersect(new.clip_rect));
-                        a.indices.clone_from(&b.indices);
-                        a.vertices.clone_from(&b.vertices);
                         continue;
                     }
                     (Primitive::Clear(a), Primitive::Clear(b)) if a == b => continue,
@@ -43,14 +41,11 @@ impl Frame {
                 }
             }
             dirty = dirty.union(bounds(old)).union(bounds(new));
-            old.clone_from(new);
         }
         let paired = self.primitives.len().min(next.len());
         for item in self.primitives[paired..].iter().chain(&next[paired..]) {
             dirty = dirty.union(bounds(item));
         }
-        self.primitives.truncate(paired);
-        self.primitives.extend_from_slice(&next[paired..]);
         dirty
     }
 }
@@ -120,7 +115,7 @@ impl Raster {
         primitives: &[ClippedPrimitive],
         textures: &TexturesDelta,
     ) -> &[u32] {
-        self.render_damage(size, pixels_per_point, clear, primitives, textures)
+        self.render_damage(size, pixels_per_point, clear, primitives.to_vec(), textures)
             .0
     }
 
@@ -130,7 +125,7 @@ impl Raster {
         size: [usize; 2],
         pixels_per_point: f32,
         clear: Color32,
-        primitives: &[ClippedPrimitive],
+        primitives: Vec<ClippedPrimitive>,
         textures: &TexturesDelta,
     ) -> (&[u32], Range<usize>) {
         for (&id, changes) in &textures.set {
@@ -154,28 +149,27 @@ impl Raster {
         }
 
         let [width, height] = size;
-        let dirty = if let Some(frame) = &mut self.previous
+        // Release the previous mesh buffers after comparison, before painting.
+        let dirty = if let Some(frame) = self.previous.take()
             && frame.size == size
             && frame.scale == pixels_per_point
             && frame.clear == clear
             && textures.set.is_empty()
         {
-            frame.damage(primitives)
+            frame.damage(&primitives)
         } else {
-            self.previous = Some(Frame {
-                size,
-                scale: pixels_per_point,
-                clear,
-                primitives: primitives.to_vec(),
-            });
             self.pixels.resize(width * height, rgb(clear));
             Rect::EVERYTHING
         };
+        let rows = self.paint(size, pixels_per_point, clear, &primitives, dirty);
+        // Keep egui's original allocations, including nested vertex and index buffers.
         // A texture released after this paint can no longer reproduce it on the next one.
-        if !textures.free.is_empty() {
-            self.previous = None;
-        }
-        let rows = self.paint(size, pixels_per_point, clear, primitives, dirty);
+        self.previous = textures.free.is_empty().then_some(Frame {
+            size,
+            scale: pixels_per_point,
+            clear,
+            primitives,
+        });
         for id in &textures.free {
             self.textures.remove(id);
         }
@@ -577,6 +571,39 @@ mod tests {
     }
 
     #[test]
+    fn caches_the_submitted_buffers_and_reuses_bitmap_storage() {
+        let mut raster = Raster::default();
+        let delta = TexturesDelta::default();
+        let mut bitmap = None;
+        for (size, clip, color, rows) in [
+            ([12, 10], Rect::EVERYTHING, Color32::RED, 0..10),
+            ([12, 10], Rect::EVERYTHING, Color32::RED, 0..0),
+            ([12, 10], Rect::EVERYTHING, Color32::BLUE, 0..4),
+            ([12, 10], rect(4., 2.), Color32::BLUE, 0..4),
+            ([6, 5], rect(4., 2.), Color32::BLUE, 0..5),
+        ] {
+            let mut mesh = Mesh::default();
+            mesh.add_colored_rect(rect(5., 4.), color);
+            let vertices = mesh.vertices.as_ptr();
+            let indices = mesh.indices.as_ptr();
+            let mut items = vec![clipped(mesh)];
+            items[0].clip_rect = clip;
+            let outer = items.as_ptr();
+            let (pixels, changed) = raster.render_damage(size, 1., Color32::BLACK, items, &delta);
+            assert_eq!(changed, rows);
+            assert_eq!(pixels[0], rgb(color));
+            assert_eq!(pixels.as_ptr(), *bitmap.get_or_insert(pixels.as_ptr()));
+            let cached = &raster.previous.as_ref().unwrap().primitives;
+            assert_eq!(cached.as_ptr(), outer);
+            let Primitive::Mesh(mesh) = &cached[0].primitive else {
+                panic!("missing mesh")
+            };
+            assert_eq!(mesh.vertices.as_ptr(), vertices);
+            assert_eq!(mesh.indices.as_ptr(), indices);
+        }
+    }
+
+    #[test]
     fn local_updates_match_a_full_repaint_under_translucent_layers() {
         let mut raster = Raster::default();
         let delta = TexturesDelta::default();
@@ -599,7 +626,7 @@ mod tests {
             }
             mesh.add_colored_rect(rect(9.0, 22.0), Color32::from_white_alpha(104));
             let items = [clipped(mesh)];
-            let (actual, changed) = raster.render_damage(size, 1.25, clear, &items, &delta);
+            let (actual, changed) = raster.render_damage(size, 1.25, clear, items.to_vec(), &delta);
             assert_eq!(changed, rows);
             assert_eq!(
                 actual,
@@ -655,7 +682,8 @@ mod tests {
                 TextureOptions::NEAREST,
             ),
         );
-        let (pixels, rows) = raster.render_damage([3, 2], 1., Color32::BLACK, &items, &patch);
+        let (pixels, rows) =
+            raster.render_damage([3, 2], 1., Color32::BLACK, items.to_vec(), &patch);
         assert_eq!(rows, 0..2);
         assert_eq!(pixels, &[0xff, 0, 0, 0, 0, 0]);
         for (size, scale, clear) in [
@@ -663,10 +691,17 @@ mod tests {
             ([3, 2], 2., Color32::RED),
             ([2, 3], 2., Color32::RED),
         ] {
-            let (_, rows) =
-                raster.render_damage(size, scale, clear, &items, &TexturesDelta::default());
+            let (_, rows) = raster.render_damage(
+                size,
+                scale,
+                clear,
+                items.to_vec(),
+                &TexturesDelta::default(),
+            );
             assert_eq!(rows, 0..size[1]);
         }
+        delta.clear();
+        patch.clear();
     }
 
     #[test]
@@ -757,6 +792,8 @@ mod tests {
         item.clip_rect = Rect::from_min_max(pos2(1.0, 0.0), pos2(3.0, 2.0));
         let pixels = raster.render([3, 2], 1.0, Color32::BLUE, &[item], &updates);
         assert_eq!(pixels, &[0xff, 0xff00, 0xff, 0xff, 0x807f, 0xff]);
+        delta.clear();
+        updates.clear();
     }
 
     #[test]
@@ -789,5 +826,6 @@ mod tests {
             &TexturesDelta::default(),
         );
         assert_eq!(pixels, &[0; 4]);
+        delta.clear();
     }
 }

@@ -67,7 +67,7 @@ fn frame(app: &mut App, events: Vec<Event>) {
         events,
         ..Default::default()
     };
-    eframe::App::raw_input_hook(app, &ctx, &mut input);
+    app.raw_input_hook(&ctx, &mut input);
     ctx.run_ui(input, |ui| app.shell(ui))
         .drop_without_applying_deltas();
 }
@@ -84,10 +84,6 @@ fn gdi_tab_press_draws_the_new_editor_and_drag_restores_the_previous_selection()
         }),
     );
     app.settings_writer = None;
-    app.pointer = std::rc::Rc::new(PassivePointer {
-        immediate_tabs: true,
-        ..Default::default()
-    });
     app.new_tab(None, "SELECT 1;".into(), Some(0));
     app.new_tab(None, "SELECT 2;".into(), Some(1));
     let first = app.tabs[0].id;
@@ -333,10 +329,22 @@ fn moving_updates_the_hover_and_completion_disables_passive_regions() {
 fn remote_motion_prevents_a_stale_tooltip_until_the_final_position_arrives() {
     let ctx = Context::default();
     let mut app = App::new(&ctx, Ok(Default::default()));
-    app.renderer_info = Some(crate::ui_diagnostics::RendererInfo {
-        summary: "Teste".into(),
-        defer_hover: true,
-    });
+    app.new_tab(None, "SELECT 1;".into(), None);
+    ctx.run_ui(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
+            time: Some(0.),
+            ..Default::default()
+        },
+        |ui| app.draw_ui(ui),
+    )
+    .drop_without_applying_deltas();
+    let close_pos = ctx
+        .read_response(app.tab_targets[0].0)
+        .unwrap()
+        .rect
+        .right_center()
+        + vec2(10., 0.);
     let delay = ctx.global_style().interaction.tooltip_delay;
     let mut frame = |time, events, crossing| {
         app.pointer.crossing_controls.set(crossing);
@@ -347,18 +355,16 @@ fn remote_motion_prevents_a_stale_tooltip_until_the_final_position_arrives() {
                 events,
                 ..Default::default()
             },
-            |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest()),
+            |ui| app.draw_ui(ui),
         );
         assert_eq!(ctx.global_style().interaction.tooltip_delay, delay);
-        let shown = out
-            .shapes
-            .iter()
-            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Fechar"));
+        let shown = out.shapes.iter().any(
+            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("Fechar aba")),
+        );
         out.drop_without_applying_deltas();
         shown
     };
-    let close = Event::PointerMoved(pos2(775., 18.));
-    frame(0., vec![], false);
+    let close = Event::PointerMoved(close_pos);
     frame(0.1, vec![close.clone()], false);
     assert!(!frame(0.7, vec![], true));
     assert!(!frame(0.8, vec![], true));
@@ -517,51 +523,51 @@ fn a_wheel_notch_moves_the_full_line_distance_without_a_tail() {
 
 #[cfg(windows)]
 #[test]
-#[ignore = "requires a Windows desktop and a working OpenGL driver"]
-fn native_graphics_fallback_creates_one_workspace() {
-    use eframe::{Renderer, egui_wgpu::WgpuSetup, wgpu::DeviceType};
-    use std::sync::Arc;
+#[ignore = "requires a Windows desktop, runs in its own process"]
+fn gdi_window_captures_one_workspace() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
     use winit::platform::windows::EventLoopBuilderExtWindows;
 
     let mut events = winit::event_loop::EventLoop::with_user_event()
         .with_any_thread(true)
         .build()
         .unwrap();
-    let mut options = eframe::NativeOptions {
-        renderer: Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_decorations(false)
-            .with_active(false),
-        persist_window: false,
-        ..Default::default()
-    };
-    // Reproduce a Windows machine where WGPU only has a software adapter.
-    // If none is installed, exercise failed adapter selection instead.
-    let WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup else {
-        unreachable!();
-    };
-    setup.native_adapter_selector = Some(Arc::new(|adapters, surface| {
-        let cpu = adapters.iter().find(|a| {
-            a.get_info().device_type == DeviceType::Cpu
-                && surface.is_none_or(|s| a.is_surface_supported(s))
-        });
-        println!("CPU adapter: {:?}", cpu.map(|a| a.get_info().name));
-        cpu.cloned().ok_or_else(|| "No CPU adapter".into())
-    }));
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([960., 640.])
+        .with_active(false);
     let mut starts = 0;
-    crate::native::run(&mut events, options, |cc| {
+    let captured = Arc::new(AtomicBool::new(false));
+    crate::native::software::run(&mut events, viewport, |ctx| {
         starts += 1;
-        assert!(cc.gl.is_some());
-        let mut app = App::new(&cc.egui_ctx, Ok(Default::default()));
+        let mut app = App::new(ctx, Ok(Default::default()));
         app.settings_writer = None;
-        cc.egui_ctx.on_end_pass(
-            "close smoke window",
-            Arc::new(|ctx| ctx.send_viewport_cmd(egui::ViewportCommand::Close)),
+        app.new_tab(None, "SELECT 42;".into(), None);
+        let captured = captured.clone();
+        ctx.on_end_pass(
+            "capture workspace",
+            Arc::new(move |ctx| {
+                if captured.load(Ordering::Relaxed) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                } else {
+                    let captured = captured.clone();
+                    let repaint = ctx.clone();
+                    ctx.request_screenshot(move |image| {
+                        assert!(image.width() > 0 && image.height() > 0);
+                        assert!(image.pixels().iter().any(|p| p != &image.pixels()[0]));
+                        captured.store(true, Ordering::Relaxed);
+                        repaint.request_repaint();
+                    });
+                }
+            }),
         );
         app
     })
     .unwrap();
     assert_eq!(starts, 1);
+    assert!(captured.load(Ordering::Relaxed));
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

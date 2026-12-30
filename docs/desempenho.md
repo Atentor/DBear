@@ -6,10 +6,10 @@ O alvo é um PC com processador de segunda geração, como o Core i3-2100, 4 GB 
 
 ## Resposta da interface
 
-O DBear identifica a sessão e o adaptador gráfico ao abrir a janela. Consulte **Ajuda → Renderização** para ver esses dados. A preferência de desempenho de versões anteriores é ignorada e deixa de ser gravada ao salvar as configurações. A escolha do driver Oracle continua independente.
+O DBear usa o GDI do Windows para exibir a interface em sessões locais e remotas. Consulte **Ajuda → Renderização** para conferir a sessão e o modo de desenho. A IDE ignora a preferência de desempenho de versões anteriores e deixa de gravá-la ao salvar as configurações. A escolha do driver Oracle continua independente.
 
-- Na tela inicial, nas barras, nas abas e na grade, a janela guarda a posição mais recente enquanto o ponteiro continua sobre o mesmo controle. Em sessão local com GPU, a janela entrega a posição ao sair do controle.
-- Em GDI o realce da barra de abas acompanha a entrada, a saída e a passagem entre o título e o botão de fechar. Dentro do mesmo alvo, a janela guarda a posição sem redesenhar a cada pixel. Nos demais controles, em TS/RDP, com GDI ou quando o WGPU identifica um adaptador de CPU, o realce aguarda uma pausa de 48 ms. Sair de uma dica aberta continua fechando a dica imediatamente.
+- Na tela inicial, nas barras, nas abas e na grade, a janela guarda a posição mais recente enquanto o ponteiro continua sobre o mesmo controle.
+- O realce da barra de abas acompanha a entrada, a saída e a passagem entre o título e o botão de fechar. Ao cruzar outros controles, o realce pode aguardar uma pausa de 48 ms. Sair de uma dica aberta fecha a dica imediatamente.
 - Cliques, teclas e rolagem recebem a última posição antes da ação. Arrastes com botão pressionado, modificadores, menus, sugestões SQL e janelas de diálogo continuam com tratamento direto. As dicas mantêm a espera de meio segundo e agendam o próximo desenho para esse prazo.
 - No Explorador, passar o mouse pelas conexões, pelos intervalos entre elas e pela área vazia abaixo mantém a última posição sem agendar redesenhos. A seleção continua destacada. Clique com o botão direito na conexão para ver os detalhes do perfil.
 - Na árvore de objetos de uma conexão expandida, a janela encaminha o início do movimento para fechar uma dica e a posição mais recente após uma pausa de 100 ms. Enquanto o ponteiro se move, a árvore dispensa o destaque por linha e as dicas. Uma ação como clique, tecla ou rolagem recebe a posição atual imediatamente.
@@ -19,13 +19,27 @@ O DBear identifica a sessão e o adaptador gráfico ao abrir a janela. Consulte 
 
 ### GDI no Windows x64
 
-O `DBear.exe` usa GDI por padrão no Windows x64, inclusive em sessões locais. A opção antiga `--software` continua aceita. A IDE desenha texto, ícones e formas na memória do processo, sem criar um dispositivo WGPU ou um contexto OpenGL. O GDI copia os pixels para a janela. A composição da área de trabalho e o envio pelo RDP continuam sob controle do Windows. Confira **GDI · CPU (software)** em **Ajuda → Renderização**.
+A interface do DBear requer Windows e usa exclusivamente GDI. A CPU desenha texto, ícones e formas na memória do processo. O GDI copia os pixels para a janela. O Windows controla a composição da área de trabalho e o envio pelo RDP. Abra o `DBear.exe` diretamente e confira **GDI · CPU (software)** em **Ajuda → Renderização**.
 
 Em atualizações da IDE, o desenho compara as malhas do quadro atual com as do anterior. Só recompõe a região afetada e apresenta a faixa de linhas correspondente. Um quadro idêntico dispensa a cópia. A IDE mantém uma imagem completa para atender às repinturas solicitadas pelo Windows. Mudanças de tamanho, escala, cor de fundo ou textura podem exigir reconstrução completa. Enquanto a janela está minimizada, as notificações dos bancos e o salvamento continuam sendo processados.
 
 Ao pressionar o título, a barra e o editor já exibem a nova aba. A tentativa de conexão automática por credencial salva aguarda a confirmação do clique. Se o gesto virar um arraste, a IDE restaura a seleção anterior. O botão de fechar e o menu de contexto continuam independentes. Vários atalhos **Ctrl+Tab** e **Ctrl+Shift+Tab** recebidos no mesmo lote levam ao destino final sem preparar os editores intermediários.
 
-Os modos WGPU e OpenGL continuam disponíveis para [medições comparativas](fluidez.md). Nas demais plataformas a seleção automática tenta WGPU e considera OpenGL quando a inicialização falha ou só existe um adaptador de CPU.
+O rasterizador reaproveita a imagem da janela e guarda as malhas entregues pelo egui para a comparação seguinte. Assim evita duplicar os vetores de vértices e índices. Em 320 quadros sintéticos, os pixels e as faixas de linhas a atualizar coincidiram com os da versão anterior. Em um ensaio com 51 malhas, a alteração do recorte de 50 delas passou de 100 alocações por quadro para zero após o primeiro quadro. Essa contagem cobre apenas `render_damage` e exclui a construção das malhas pelo egui.
+
+Para avaliar a resposta no seu ambiente, siga o [roteiro de medição de fluidez](fluidez.md). As comparações com outros renderizadores servem como referência histórica.
+
+### Tamanho da versão exclusiva para GDI
+
+A compilação para Windows x64 deixou de incluir o eframe, WGPU e OpenGL. A tabela compara o commit `64f4a1d`, que já usava GDI por padrão, com a versão exclusiva para GDI em 30/12/2026. As duas versões usaram o perfil release do MSVC e o mesmo empacotador local.
+
+| Medida | Antes | Somente GDI | Redução |
+| --- | ---: | ---: | ---: |
+| `DBear.exe` em bytes | 43.186.688 | 35.265.024 | 18,3% |
+| `DBear-portable.zip` em bytes | 16.662.489 | 13.715.253 | 17,7% |
+| Pacotes, incluindo o DBear | 296 | 246 | 16,9% |
+
+A contagem usa os pacotes distintos de `cargo tree --locked -p dbear --target x86_64-pc-windows-msvc --edges normal`. Exclui dependências exclusivas de testes e de compilação. O tamanho em disco e a contagem de pacotes não medem a latência no cliente remoto.
 
 ### Resposta das abas em GDI
 
@@ -43,7 +57,7 @@ O teste enviou movimentos a cada 155 ms. Na série de cliques, manteve o botão 
 
 Em uma varredura contínua de 240 movimentos com intervalo de 8 ms pela barra, a versão inicial produziu 4 quadros do egui e a nova produziu 87. A CPU medida ficou em 0,35% e 0,52%, respectivamente. A maior frequência mantém o realce em dia. O GDI pode dispensar a cópia de quadros idênticos. A CPU usa os quatro processadores lógicos como 100% e os valores abaixo de 1% têm baixa precisão. Os tempos locais não incluem a apresentação no monitor nem o transporte pelo RDP.
 
-### Comparação local entre GDI e DirectX por software
+### Comparação histórica entre GDI e DirectX por software
 
 Em 30/12/2026, uma bancada temporária no Core i3-2100 comparou os dois modos com o mesmo filtro de mouse. A janela de teste em release x64 tinha 1280 × 790 pixels, escala de 100%, moldura do Windows, três perfis fictícios e sete abas com `select 42;`. A janela ficou parcialmente fora da tela. Nenhum banco estava conectado. Foram duas rodadas em ordem invertida, sem compilação simultânea.
 
@@ -67,7 +81,7 @@ O histórico de desfazer tem uma meta de 8 MiB por aba para as cópias do SQL. A
 
 A recuperação de sessão e a gravação de scripts recebem uma referência imutável ao texto de cada revisão. Uma edição posterior preserva a revisão que o worker está gravando. Se houver entrada do usuário perto da verificação periódica de cinco segundos, a captura aguarda uma pausa de 80 ms, com adiamento de até 250 ms em relação ao prazo. Fechar a IDE continua solicitando a gravação final.
 
-O diagnóstico opcional registra as etapas entre a entrada nativa e o retorno do renderizador, além do adaptador e da memória privada do processo. O procedimento inclui a correlação com a apresentação no host e com a tela do cliente TS. [Coleta de fluidez](fluidez.md)
+O [diagnóstico opcional](fluidez.md) registra as etapas entre a entrada nativa e o fim do desenho, além do tipo de sessão e da memória privada do processo. Para medir o atraso percebido pelo usuário em TS, registre também a ação e a imagem no cliente remoto.
 
 ### Catálogos e resultados
 
@@ -75,7 +89,7 @@ O Explorador agrupa sequências de objetos fechados em intervalos e desenha as l
 
 ### Verificação funcional
 
-Os testes exercitam mil movimentos consecutivos dentro de cada área passiva. No texto e dentro da região estável de um controle, nenhuma posição precisa ser encaminhada até a ação seguinte. Na árvore de objetos, o teste encaminha o início do movimento e a posição final. Também se verificam a travessia imediata entre controles em sessão local e a entrega da posição final antes do clique em sessão remota. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros.
+Os testes exercitam mil movimentos consecutivos dentro de cada área passiva. No texto e dentro da região estável de um controle, nenhuma posição precisa ser encaminhada até a ação seguinte. Na árvore de objetos, o teste encaminha o início do movimento e a posição final. Outros testes verificam a travessia imediata entre abas, a entrega da posição final antes do clique e a restauração da seleção ao arrastar. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros.
 
 O teste `sweeping_profiles_and_empty_space` monta três perfis Oracle fictícios recolhidos e uma aba SQL. Depois de posicionar o mouse no primeiro perfil, simula 1.000 movimentos verticais sobre os perfis, os intervalos e a área vazia. Por fim, verifica se a posição mais recente chega antes do clique e se o terceiro perfil é selecionado.
 
@@ -89,9 +103,9 @@ Para repetir os testes de movimento, clique, arraste, dicas e atalhos sem abrir 
 cargo test --locked -p dbear --bin DBear -- native::tests interaction_tests desktop::tests::hover_region
 ```
 
-### Custo do movimento quando a CPU desenha a janela
+### Histórico do movimento do mouse com DirectX por software
 
-Em 30/12/2026, uma bancada temporária em console local comparou a versão com a otimização dos perfis recolhidos e a versão com o agrupamento adicional ao cruzar controles. A janela nativa em release x64 tinha 1280 × 790 pixels, escala de 100%, três perfis fictícios, sete abas SQL e nenhum banco conectado. No Core i3-2100, o modo automático escolheu OpenGL na Intel HD Graphics 2000. Ao solicitar WGPU pelo [diagnóstico](fluidez.md), a máquina usou DX12 com Microsoft Basic Render Driver e registrou o dispositivo como CPU.
+Em 30/12/2026, uma bancada temporária em console local comparou a versão com a otimização dos perfis recolhidos e a versão com o agrupamento adicional ao cruzar controles. A janela nativa em release x64 tinha 1280 × 790 pixels, escala de 100%, três perfis fictícios, sete abas SQL e nenhum banco conectado. No Core i3-2100, o modo automático da época escolheu OpenGL na Intel HD Graphics 2000. Na rodada de diagnóstico com WGPU, a máquina usou DX12 com Microsoft Basic Render Driver e registrou o dispositivo como CPU.
 
 Cada trecho recebeu 240 movimentos sintéticos no manipulador nativo do DBear, com intervalo programado de 8 ms, seguido de 320 ms de espera. A tabela mostra uma rodada por versão **com renderização por CPU**. A porcentagem usa o tempo de CPU do processo dividido pelo tempo decorrido e pelos quatro processadores lógicos. Os quadros são contados pelo egui. O trabalho de um quadro lento pode terminar no trecho seguinte.
 
@@ -101,7 +115,7 @@ Cada trecho recebeu 240 movimentos sintéticos no manipulador nativo do DBear, c
 | Abas | 81,4% | 10,8% | 20 | 4 |
 | Travessia entre painéis | 84,1% | 32,9% | 20 | 6 |
 
-As medições são locais e ilustram o custo da renderização por software. Para conferir o adaptador no servidor, abra o DBear dentro da sessão TS e consulte **Ajuda → Renderização**. A indicação **CPU (software)** identifica esse caminho. O nome e o tipo do dispositivo podem ser diferentes no console local e na sessão remota.
+Essas medições locais registram o custo do Microsoft Basic Render Driver naquela versão. O GDI atual recebe a imagem já desenhada pelo DBear.
 
 ### Movimento do mouse na janela do Windows em versões anteriores
 
@@ -252,31 +266,49 @@ Para provocar uma falha de leitura no XE, um processo de teste usou o limite de 
 
 O [roteiro de integração](oracle-legado.md#reproduzir-os-testes) inclui uma tabela adicional com chave composta, concedida por outro esquema. Essa variante também exercita as views `ALL_*` para obter os detalhes da tabela compartilhada. Na última execução, a leitura completa levou 6,90 s no XE e 5,55 s no Free. Durante a leitura das colunas, o cancelamento levou 12 ms e 89 ms, respectivamente. O ambiente usado não incluiu o patch 11.2.0.4 nem uma máquina física de baixo desempenho.
 
-## Janela nativa, CPU, GPU e memória
+## Janela nativa, CPU e memória
 
-O exemplo `performance` abre uma janela eframe de 1280 × 790 com 200 abas sintéticas, sem ler perfis reais. A cada ciclo, exibe a tela inicial durante sete segundos, alterna abas por quatro, abre e fecha o diálogo de atalhos por quatro e simula uma consulta em execução por quatro. O teste solicita uma atualização por segundo mesmo na fase ociosa. A navegação força redesenhos para medir o custo de cada quadro. Na aplicação normal, a entrada, as respostas de tarefas e os prazos de atualização determinam os redesenhos.
+O exemplo `performance` abre uma janela GDI de 1280 × 790 com 200 abas sintéticas, sem ler perfis reais. A cada ciclo, exibe a tela inicial durante sete segundos, alterna abas por quatro, abre e fecha o diálogo de atalhos por quatro e simula uma consulta em execução por quatro. O teste solicita uma atualização por segundo mesmo na fase ociosa. A navegação força redesenhos para medir o custo de cada quadro. Na aplicação normal, a entrada, as respostas de tarefas e os prazos de atualização determinam os redesenhos.
 
-A tabela mostra as últimas execuções de cada configuração. Os tempos de quadro vêm de `frame.info().cpu_usage` e excluem a espera de sincronização vertical. A primeira UI mede do início do exemplo até a primeira chamada da interface. Exclui a recuperação de uma área de trabalho real. A comparação de ThinLTO usou uma revisão intermediária da mesma otimização, antes dos últimos ajustes no fluxo de arquivos e credenciais.
+O campo `first_ui_ms` mede o tempo desde o início do exemplo até a primeira chamada da lógica da interface. Os campos `p50_cpu_ms` e `p95_cpu_ms` mostram o tempo decorrido por quadro desde a entrada no egui até o fim da atualização da janela. Incluem a rasterização e a cópia pelo GDI quando necessárias. Cada quadro gera uma amostra mesmo quando o egui repete o layout. O exemplo exclui a recuperação de uma área de trabalho real e a latência até a exibição no cliente RDP.
+
+O script `measure-ui.ps1` mede separadamente a CPU do processo, a memória residente e os bytes privados. O campo `cpu_1core` usa um processador lógico como 100%. O campo `gpu3d` registra o contador 3D atribuído ao processo pelo Windows, ou `NA` quando indisponível. A coleta desse contador independe da renderização do DBear.
+
+### Troca contínua de abas com GDI
+
+Em 30/12/2026, três ciclos do exemplo em release no Windows x64, com um Core i3-2100, alternaram 200 abas de uma linha de SQL. O primeiro ciclo rodou sozinho e os dois seguintes compartilharam o mesmo processo.
+
+| Ciclo | Quadros na fase de abas | Mediana por quadro | Percentil 95 |
+| --- | ---: | ---: | ---: |
+| 1 | 2.485 | 1,183 ms | 2,322 ms |
+| 2 | 2.721 | 1,108 ms | 1,980 ms |
+| 3 | 3.026 | 1,048 ms | 1,753 ms |
+
+Essa fase pede uma troca por quadro durante quatro segundos e pode ocupar um núcleo inteiro. Os tempos descrevem o trabalho local de desenhar as abas. O teste dispensa o clique do usuário e a transmissão via RDP.
+
+### Histórico de desempenho com WGPU e Glow
+
+As tabelas preservam as últimas execuções das configurações anteriores à adoção exclusiva do GDI. Os tempos de quadro vinham de `frame.info().cpu_usage` do eframe e excluíam a espera de sincronização vertical. A comparação de ThinLTO usou uma revisão intermediária da mesma otimização, antes dos últimos ajustes no fluxo de arquivos e credenciais. A mudança na instrumentação limita a comparação direta com os tempos atuais.
 
 | Configuração | Primeira UI em ms | Abas p50 / p95 em ms | Diálogos p50 / p95 em ms | Quadros em espera |
 | --- | ---: | ---: | ---: | ---: |
 | Referência WGPU | 358,47 | 0,750 / 1,052 | 0,799 / 1,229 | 41 |
-| Atual WGPU | 440,44 | 0,451 / 0,612 | 0,473 / 0,975 | 41 |
-| Atual Glow, efeitos normais | 151,67 | 0,744 / 1,131 | 0,567 / 1,193 | 41 |
+| WGPU otimizado | 440,44 | 0,451 / 0,612 | 0,473 / 0,975 | 41 |
+| Glow, efeitos normais | 151,67 | 0,744 / 1,131 | 0,567 / 1,193 | 41 |
 | Glow da época, sem efeitos | 261,95 | 0,525 / 0,729 | 0,508 / 1,121 | 9 |
 | ThinLTO com WGPU | 565,04 | 0,530 / 0,694 | 0,464 / 0,884 | 41 |
 
 | Configuração | CPU ociosa | CPU em navegação | Maior amostra de GPU 3D | Memória residente ociosa | Pico residente |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Referência WGPU | 0% | 19,7–27,3% | 10% | 158,0–158,4 MiB | 183,8 MiB |
-| Atual WGPU | 0–1,51% | 13,6–24,2% | 9% | 197,4–197,5 MiB | 223,5 MiB |
+| WGPU otimizado | 0–1,51% | 13,6–24,2% | 9% | 197,4–197,5 MiB | 223,5 MiB |
 | Glow, efeitos normais | 0% | 19,6–34,3% | 52% | 71,6–72,1 MiB | 79,1 MiB |
 | Glow, sem efeitos | 0–1,51% | 12,0–24,0% | 25% | 130,7–131,1 MiB | 137,8 MiB |
 | ThinLTO com WGPU | 0–1,49% | 19,6–22,6% | 3% | 198,5–198,8 MiB | 225,0 MiB |
 
 A CPU é o tempo do processo dividido pelo tempo transcorrido e expresso em percentual de um processador lógico. O script amostra o processo a cada 750 ms mais o tempo de consulta ao Windows. A tabela considera a faixa de 2 a 7 segundos para ociosidade e de 9 a 15 segundos para navegação. A GPU é a maior leitura inteira de um mecanismo 3D atribuído ao processo pelo Windows. O pico de memória vem de `PeakWorkingSet64`. As amostras não medem VRAM, energia, atraso físico do clique ou apresentação pelo monitor.
 
-Houve variação entre execuções, inclusive com outros testes e compilações em paralelo. Em outro par WGPU, os picos residentes foram 183,9 e 184,5 MiB. Em um par anterior, ambos chegaram a 224,1 MiB. A referência já tinha baixo consumo ocioso. Não há evidência consistente de economia de RAM nem de inicialização mais rápida com WGPU. Glow abriu com menos memória nas execuções observadas, mas chegou a exigir mais GPU na navegação. Os dois renderizadores continuam disponíveis internamente.
+Houve variação entre execuções, inclusive com outros testes e compilações em paralelo. Em outro par WGPU, os picos residentes foram 183,9 e 184,5 MiB. Em um par anterior, ambos chegaram a 224,1 MiB. A referência já tinha baixo consumo ocioso. Os ensaios não mostraram economia consistente de RAM nem inicialização mais rápida com WGPU. Glow abriu com menos memória nas execuções observadas, mas chegou a exigir mais GPU na navegação.
 
 Em cinco ciclos WGPU, cerca de 95 s, as últimas amostras de memória residente em cada ciclo foram 162,8, 162,7, 162,6, 162,1 e 162,9 MiB. O pico foi 184,1 MiB. É um ensaio curto. Falta acompanhar uma jornada completa com conexões, edições, cancelamentos e reaberturas.
 
@@ -284,13 +316,17 @@ Uma repetição final dos testes isolados registrou p50 / p95 de 0,066 / 0,106 m
 
 ## Compilação e compatibilidade
 
+O aplicativo usa `winit` para a janela do Windows e `egui-winit` para integrar entrada, área de transferência e interface. O desenho 2D do DBear e a apresentação pelo GDI dispensam o eframe e seus renderizadores. O aplicativo carrega fontes e a textura da marca uma vez por contexto.
+
+Os tamanhos a seguir pertencem ao ensaio histórico com dois renderizadores.
+
 | Binário Windows x64 | Bytes |
 | --- | ---: |
 | Referência em release | 38.277.632 |
-| Release atual com dois renderizadores | 39.532.544 |
+| Release com dois renderizadores | 39.532.544 |
 | Experimento ThinLTO | 40.734.720 |
 
-O executável local cresceu 1.254.912 bytes em relação à referência. Mantive o perfil release padrão. ThinLTO produziu um binário maior e não mostrou vantagem uniforme em CPU ou memória. O eframe 0.38.1 continua com recursos padrão desativados e recebeu a opção Glow junto de WGPU. Fontes, integração de área de transferência e suporte a janelas existentes continuam disponíveis. O aplicativo conserva o carregamento de fontes e da textura da marca uma vez por contexto.
+Naquele ensaio, o executável com WGPU e Glow pelo eframe 0.38.1 cresceu 1.254.912 bytes em relação à referência. O projeto manteve o perfil release padrão. ThinLTO produziu um binário maior e não mostrou vantagem uniforme em CPU ou memória.
 
 O alvo inspecionado foi `x86_64-pc-windows-msvc` com CRT estático e CPU x86-64 genérica. A inspeção de `rustc`, da configuração Cargo e das opções dos compiladores nativos não encontrou AVX2 obrigatório. O script de build da aplicação rejeita `target-cpu=native` e extensões obrigatórias como AVX, AVX2 e AVX-512 no release desse alvo. As bibliotecas ring e AWS-LC incluem rotinas especializadas escolhidas em execução. O ODPI-C é compilado como C. A inspeção não cobre todo código gerado nem substitui o teste físico com CPU sem AVX2. O cliente OCI x64 e os utilitários externos PostgreSQL também precisam ser compatíveis com a máquina em uso.
 
@@ -307,21 +343,23 @@ Use a compilação release em uma máquina física com 4 GB e vídeo integrado. 
 
 ### Reprodução dos ensaios
 
-Use uma cópia da mesma base e a mesma resolução, escala, taxa de atualização e política de energia. Separe medições com cache frio e aquecido. Para comparar versões, mantenha duas árvores Git com diretórios de build separados. Use o mesmo roteiro nas duas versões e alterne a ordem das execuções. Para repetir a referência anterior à existência dos benchmarks, copie somente os cenários de medição, adaptando as chamadas de teste ao contrato anterior. A grade antiga termina a ordenação de forma síncrona. O exemplo anterior não tem Glow.
+Use uma cópia da mesma base e a mesma resolução, escala, taxa de atualização e política de energia. Separe medições com cache frio e aquecido. Para comparar versões, mantenha duas árvores Git com diretórios de build separados. Use o mesmo roteiro nas duas versões e alterne a ordem das execuções. Ao comparar com uma revisão anterior à existência dos benchmarks, adapte apenas os cenários de medição ao contrato daquela revisão.
+
+Execute os testes de janela em uma sessão interativa do Windows x64. Cada teste abre seu próprio processo. O primeiro confirma a captura da área de trabalho e o segundo verifica o encerramento após uma notificação com a janela minimizada.
 
 ```powershell
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
-cargo test --locked --release -p dbear --bin DBear native_graphics_fallback_creates_one_workspace -- --ignored --nocapture
+cargo test --locked --release -p dbear --bin DBear gdi_window_captures_one_workspace -- --ignored --nocapture
+cargo test --locked --release -p dbear --bin DBear software_window_handles_worker_wakeup_and_close_while_minimized -- --ignored --nocapture
 cargo test --locked -p explorer --release --test navigation -- --ignored --nocapture
 cargo test --locked -p sql-editor --release --test performance -- --ignored --nocapture
 cargo test --locked -p sql-editor --release --lib large_catalog -- --ignored --nocapture
 cargo test --locked -p data-grid --release grid_workload -- --ignored --nocapture
 cargo build --locked --release --bin DBear --example performance
-.\scripts\measure-ui.ps1 -Renderer wgpu
-.\scripts\measure-ui.ps1 -Renderer glow
-.\scripts\measure-ui.ps1 -Renderer wgpu -Repeat 5
+.\scripts\measure-ui.ps1
+.\scripts\measure-ui.ps1 -Repeat 5
 ```
 
 Para o ensaio mais longo, use `-Repeat 190` para cerca de uma hora ou `-Repeat 500` para cerca de 2 h 38 min. Para comparar ThinLTO, em uma sessão PowerShell separada, execute os comandos abaixo.
@@ -329,7 +367,7 @@ Para o ensaio mais longo, use `-Repeat 190` para cerca de uma hora ou `-Repeat 5
 ```powershell
 $env:CARGO_PROFILE_RELEASE_LTO = 'thin'
 cargo build --locked --release --target-dir target/lto --bin DBear --example performance
-.\scripts\measure-ui.ps1 -Renderer wgpu -Executable .\target\lto\release\examples\performance.exe
+.\scripts\measure-ui.ps1 -Executable .\target\lto\release\examples\performance.exe
 ```
 
 Com Docker e bancos descartáveis em loopback, execute os testes de integração. Ajuste o caminho do [Oracle Instant Client para Windows x64](https://www.oracle.com/database/technologies/instant-client/winx64-64-downloads.html) quando usar o driver legado. O cliente 19.33 foi usado apenas nesta validação local.
@@ -364,15 +402,15 @@ A suíte padrão passou com 292 testes. Os 64 casos opcionais foram executados p
 
 ### Critério para as próximas versões
 
-Registre p50, p95, picos, CPU, GPU, memória e tempo até o primeiro quadro para cada backend. Investigue regressões repetíveis no mesmo equipamento. Mantenha o teste funcional que executa SQL com a leitura de metadados bloqueada e as verificações de paginação, seleção, transações e integridade. Ao homologar no i3-2100 ou equivalente, meça apresentação de quadros e latência de entrada com o driver da máquina. Verifique a meta de 60 FPS quando houver interação e de baixo uso de CPU em repouso. Não use somente a duração do passe em CPU para aprovar essas metas.
+Registre p50, p95, picos, CPU, memória e tempo até o primeiro quadro no console e no TS. Investigue regressões repetíveis no mesmo equipamento. Mantenha o teste funcional que executa SQL com a leitura de metadados bloqueada e as verificações de paginação, seleção, transações e integridade. Ao homologar no i3-2100 ou equivalente, meça apresentação de quadros e latência de entrada. Verifique a meta de 60 FPS quando houver interação e de baixo uso de CPU em repouso. Não use somente a duração do passe em CPU para aprovar essas metas.
 
 ### Limitações e próximos passos
 
 1. O editor mantém o texto integral para o contrato de edição do egui. Linhas individuais extremas, seleção total, histórico e acessibilidade podem aumentar o custo. Avaliar um buffer por trechos se perfis reais confirmarem o gargalo.
 2. Uma célula excepcionalmente grande pode ultrapassar a duração prevista de uma etapa de filtro. A intercalação e a construção inicial de índices ainda merecem medição em máquinas com pouca memória. Uma ordenação já iniciada pode terminar após o fechamento da aba e sua resposta será descartada.
 3. A abertura inicial das configurações e da área de trabalho antecede a janela. O carregamento de fontes do sistema ocorre na criação da interface. Os seletores nativos de arquivos continuam modais. O encerramento forçado pode precisar aguardar o gravador de recuperação. Ainda há trabalho síncrono nesses pontos.
-4. Medir separadamente disco rígido, rede com latência, catálogos reais de dezenas de milhares de objetos, sessões com limites baixos e várias horas de trabalho. Avaliar dividir consultas de catálogo completo e refinar invalidação após DDL. A medição local não quantificou contenção de cada mutex, tempo de GPU por quadro ou bytes transferidos para a GPU.
-5. Os dois backends foram exercitados em hardware moderno. A troca automática por falha real do driver e o desempenho em i3 com vídeo integrado permanecem sem homologação. Nenhuma versão foi assinada, publicada ou implantada.
+4. Medir separadamente disco rígido, rede com latência, catálogos reais de dezenas de milhares de objetos, sessões com limites baixos e várias horas de trabalho. Avaliar dividir consultas de catálogo completo e refinar invalidação após DDL. A medição local não quantificou a contenção de cada mutex.
+5. Os ensaios sintéticos no i3-2100 cobrem parte da navegação. A homologação completa ainda exige medir a resposta ao gesto físico e a exibição no monitor, tanto em sessão local quanto no cliente TS.
 
 ## Arquivos modificados
 

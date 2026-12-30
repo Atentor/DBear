@@ -599,8 +599,7 @@ pub enum Dialog {
 }
 
 pub struct App {
-    pub(crate) native_frame: bool,
-    pub(crate) renderer_info: Option<crate::ui_diagnostics::RendererInfo>,
+    pub(crate) renderer_info: Option<String>,
     pub(crate) ctx: egui::Context,
     pub(crate) pointer: std::rc::Rc<PassivePointer>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -641,7 +640,6 @@ pub struct App {
 pub(crate) struct PassivePointer {
     /// The single passive region under the pointer, in window pixels.
     pub area: std::cell::Cell<Option<PassiveArea>>,
-    pub immediate_tabs: bool,
     pub tab_strip: std::cell::Cell<Option<egui::Rect>>,
     pub moving_in_tree: std::cell::Cell<bool>,
     pub defer_hover: std::cell::Cell<bool>,
@@ -717,7 +715,6 @@ impl App {
             })
             .collect();
         Self {
-            native_frame: false,
             renderer_info: None,
             ctx: ctx.clone(),
             pointer: Default::default(),

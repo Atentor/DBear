@@ -10,7 +10,8 @@ consulte o modo legado abaixo.
 
 Desempenho
 
-No Windows x64, o DBear usa GDI por padrão, inclusive em TS/RDP.
+No Windows x64, o DBear desenha pela CPU e usa somente GDI para
+exibir a interface, inclusive em TS/RDP.
 Abra DBear.exe e confira GDI e CPU (software) em Ajuda > Renderização.
 O atalho de teste das versões anteriores é dispensável.
 

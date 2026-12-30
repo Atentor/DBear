@@ -24,7 +24,7 @@ Para voltar à versão anterior, feche o DBear e execute `.\DBear.exe --rollback
 
 ### Desempenho
 
-No Windows x64, abra `DBear.exe` para usar o [desenho 2D pela CPU com GDI](docs/desempenho.md#gdi-no-windows-x64), inclusive em TS/RDP. Confira o modo em **Ajuda → Renderização**. As abas respondem ao entrar com o mouse e mostram o editor ao pressionar o botão esquerdo. No Explorador, clique com o botão direito na conexão para ver os detalhes do perfil.
+O DBear para Windows x64 usa exclusivamente [desenho 2D pela CPU com GDI](docs/desempenho.md#gdi-no-windows-x64), inclusive em TS/RDP. Abra `DBear.exe` e confira **Ajuda → Renderização**. As abas respondem ao entrar com o mouse e mostram o editor ao pressionar o botão esquerdo. No Explorador, clique com o botão direito na conexão para ver os detalhes do perfil.
 
 O editor oferece até 128 sugestões automáticas. Use **Ctrl+Espaço** para ver a lista completa. Scripts maiores podem ter menos etapas de desfazer para poupar memória. Veja o [roteiro de validação em computadores de segunda geração](docs/desempenho.md#como-repetir).
 
