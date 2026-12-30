@@ -72,6 +72,7 @@ impl App {
             Settings {
                 parameter_values: self.parameter_values.clone(),
                 dark: self.dark,
+                fonts: self.fonts,
                 profiles,
                 postgres_bin: self.postgres_bin.clone(),
             },
@@ -336,6 +337,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event as Input, PointerButton, RawInput, Rect, Shape, vec2};
+    use settings::{FontChoice, FontStyle, FontWeight};
 
     fn finish(app: &mut App) {
         let start = Instant::now();
@@ -344,6 +347,136 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn fonts_menu_saves_independent_choices_and_discards_cancelled_edits() {
+        static SAVED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(Settings::default()));
+        app.settings_writer = Some(|settings| {
+            *SAVED.lock().unwrap() = serde_json::to_vec(settings)?;
+            Ok(())
+        });
+        let render = |app: &mut App, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.draw_ui(ui),
+            )
+        };
+        let click = |app: &mut App, label: &str, occurrence| {
+            render(app, vec![]).drop_without_applying_deltas();
+            let frame = render(app, vec![]);
+            let pos = frame
+                .shapes
+                .iter()
+                .filter_map(|painted| match &painted.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        let center = text.pos + text.galley.size() / 2.;
+                        painted.clip_rect.contains(center).then_some(center)
+                    }
+                    _ => None,
+                })
+                .nth(occurrence)
+                .unwrap_or_else(|| panic!("missing visible control: {label} #{occurrence}"));
+            frame.drop_without_applying_deltas();
+            let mut events = vec![Input::PointerMoved(pos)];
+            events.extend([true, false].map(|pressed| Input::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            }));
+            render(app, events).drop_without_applying_deltas();
+        };
+
+        for confirm in [false, true] {
+            click(&mut app, "Preferências", 0);
+            click(&mut app, "Fontes da IDE…", 0);
+            assert!(
+                matches!(app.dialog, Some(Dialog::Fonts(..))),
+                "font dialog did not open"
+            );
+            click(&mut app, "Padrão", 0);
+            click(&mut app, theme::font_label(&ctx, FontChoice::Monospace), 0);
+            click(&mut app, "14 px", 0);
+            click(&mut app, "13 px", 0);
+            click(&mut app, "Grade", 0);
+            click(&mut app, "Padrão", 0);
+            click(&mut app, "JetBrains Mono NL", 0);
+            click(&mut app, "14 px", 0);
+            click(&mut app, "15 px", 0);
+            click(&mut app, "Automático", 0);
+            click(&mut app, "Seminegrito", 0);
+            click(&mut app, "Editor de scripts", 0);
+            click(&mut app, "Padrão", 0);
+            click(&mut app, "JetBrains Mono", 0);
+            click(&mut app, "14 px", 0);
+            click(&mut app, "16 px", 0);
+            click(&mut app, "Automático", 0);
+            click(&mut app, "Negrito", 0);
+            let output = render(&mut app, vec![]);
+            let sample = output
+                .shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    Shape::Text(text) if text.galley.text().starts_with("SELECT id, nome") => {
+                        Some(&text.galley.job.sections[0].format.font_id)
+                    }
+                    _ => None,
+                })
+                .expect("SQL preview");
+            assert_eq!(sample.size, 16.);
+            assert!(sample.family.to_string().contains("Bold"));
+            output.drop_without_applying_deltas();
+            assert_eq!(app.fonts, FontPreferences::default());
+            assert!(SAVED.lock().unwrap().is_empty());
+
+            if confirm {
+                click(&mut app, "Salvar", 1);
+            } else {
+                click(&mut app, "Restaurar padrão", 0);
+                let Some(Dialog::Fonts(draft, _)) = app.dialog else {
+                    panic!("closed on reset")
+                };
+                assert_eq!(draft.editor_style, FontStyle::default());
+                assert_eq!(draft.editor, FontChoice::Default);
+                assert_eq!(draft.grid_style.size, Some(15));
+                click(&mut app, "Cancelar", 0);
+            }
+            assert!(app.dialog.is_none());
+            if !confirm {
+                assert_eq!(app.fonts, FontPreferences::default());
+            }
+        }
+        finish(&mut app);
+        assert_eq!(
+            app.fonts,
+            FontPreferences {
+                general: FontChoice::Monospace,
+                grid: FontChoice::JetBrainsMonoNl,
+                editor: FontChoice::JetBrainsMono,
+                general_style: FontStyle {
+                    size: Some(13),
+                    ..Default::default()
+                },
+                grid_style: FontStyle {
+                    size: Some(15),
+                    weight: FontWeight::Semibold
+                },
+                editor_style: FontStyle {
+                    size: Some(16),
+                    weight: FontWeight::Bold
+                },
+            }
+        );
+        let settings = serde_json::from_slice(&SAVED.lock().unwrap()).unwrap();
+        let reopened = App::new(&egui::Context::default(), Ok(settings));
+        assert_eq!(reopened.fonts, app.fonts);
     }
 
     #[test]

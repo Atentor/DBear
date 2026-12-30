@@ -131,7 +131,9 @@ impl DataGrid {
                     bar(ui, TOOLBAR_HEIGHT, 8., p.subtle, |ui| {
                         ui::busy(ui);
                         ui.label("Salvando alterações…");
+                        self.footer_status(ui);
                         if let Some(footer) = footer {
+                            (footer.leading)(ui);
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -153,21 +155,6 @@ impl DataGrid {
             });
         if saving {
             ui.disable();
-        }
-        if let Some(message) = &self.status {
-            let (text, color) = match message {
-                Ok(m) => (m, p.accent),
-                Err(m) => (m, p.danger),
-            };
-            let dismiss = bar(ui, 27., 6., p.surface, |ui| {
-                let close = ui::tool(ui, Icon::X, "Fechar aviso");
-                ui.add(Label::new(RichText::new(text).color(color)).truncate())
-                    .on_hover_text(text);
-                close
-            });
-            if dismiss {
-                self.status = None;
-            }
         }
         let target = target.filter(|_| !self.uncertain && !saving);
         self.draw(ui, set, target, fresh, false, &mut |_, _| false);
@@ -432,7 +419,7 @@ impl DataGrid {
             .id(id)
             .desired_width(rect.width())
             .frame(Frame::NONE.inner_margin(egui::Margin::symmetric(CELL_PADDING, 0)))
-            .font(FontId::proportional(13.0))
+            .font(grid_font(ui, FontId::proportional(13.0)))
             .text_color(color)
             .min_size(rect.size())
             .align(Align2::LEFT_CENTER)
@@ -472,8 +459,11 @@ impl DataGrid {
                     return;
                 }
                 ui.add(
-                    Label::new(RichText::new(&set.columns[editor.col]).font(theme::bold(20.)))
-                        .truncate(),
+                    Label::new(
+                        RichText::new(&set.columns[editor.col])
+                            .font(grid_font(ui, theme::bold(20.))),
+                    )
+                    .truncate(),
                 )
                 .on_hover_text(&set.columns[editor.col]);
                 if let Some(field) = field {
@@ -488,7 +478,7 @@ impl DataGrid {
                             .margin(10)
                             .desired_width(f32::INFINITY)
                             .desired_rows(9)
-                            .font(egui::TextStyle::Monospace),
+                            .font(grid_font(ui, FontId::monospace(15.))),
                     );
                     editor.modified |= response.changed();
                     if editor.first {
@@ -662,6 +652,44 @@ mod tests {
         };
         grid.applied(&mut set, saved);
         assert!(!grid.has_unsaved_changes(Some(&set)));
+    }
+
+    #[test]
+    fn inline_edit_keeps_the_large_grid_font_inside_the_cell() {
+        let (mut grid, mut set, target) = sample();
+        grid.select((0, 1), false);
+        grid.handle(&mut set, Some(&target), Intent::Edit(false))
+            .unwrap();
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::set_font_preferences(
+            &ctx,
+            theme::FontPreferences {
+                grid: theme::FontChoice::JetBrainsMono,
+                grid_style: theme::FontStyle {
+                    size: Some(theme::FontStyle::MAX_SIZE),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        let source = Ok(target);
+        let out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 300.))),
+                ..Default::default()
+            },
+            |ui| grid.interactive(ui, &mut set, Some(&source), false, "Banco de teste", None),
+        );
+        let edited = out.shapes.iter().find(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Ana"
+                && text.galley.job.sections[0].format.font_id.size == f32::from(theme::FontStyle::MAX_SIZE)
+                && shape.clip_rect.contains_rect(text.galley.mesh_bounds.translate(text.pos.to_vec2())))
+        });
+        assert!(edited.is_some());
+        assert!(grid.editor.is_some());
+        out.drop_without_applying_deltas();
     }
 
     #[test]

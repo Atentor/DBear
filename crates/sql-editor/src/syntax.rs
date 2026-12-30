@@ -1,9 +1,9 @@
 //! Syntax colors from the local scanner. No catalog access or complete SQL required.
-use crate::dialect;
 use crate::relations::{RelationList, alias, at, identifier, name};
 use crate::sql::{self, Kind};
+use crate::{FONT_SIZE, dialect};
 use database::Engine;
-use egui::{Color32, TextFormat, text::LayoutJob};
+use egui::{Color32, FontId, TextFormat, text::LayoutJob};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use theme::Palette;
@@ -301,20 +301,28 @@ pub fn highlight(text: &str, dark: bool) -> LayoutJob {
 }
 
 pub fn highlight_for(engine: Engine, text: &str, dark: bool) -> LayoutJob {
-    Colors::parse(engine, text).layout(text, 0..text.len(), dark)
+    let font = FontId::new(
+        f32::from(theme::FontStyle::DEFAULT_SIZE),
+        theme::editor_font().family,
+    );
+    highlight_with_font(engine, text, dark, font)
 }
 
-fn format(palette: &Palette) -> TextFormat {
+pub fn highlight_with_font(engine: Engine, text: &str, dark: bool, font: FontId) -> LayoutJob {
+    Colors::parse(engine, text).layout(text, 0..text.len(), dark, &font)
+}
+
+fn format(palette: &Palette, font: &FontId) -> TextFormat {
     TextFormat {
-        font_id: theme::editor_font(),
-        line_height: Some(20.0),
+        font_id: font.clone(),
+        line_height: Some(20.0 * (font.size / FONT_SIZE)),
         color: palette.text,
         ..Default::default()
     }
 }
 
-pub(super) fn plain(text: String, dark: bool) -> LayoutJob {
-    let mut job = LayoutJob::simple_format(text, format(&Palette::new(dark)));
+pub(super) fn plain(text: String, dark: bool, font: &FontId) -> LayoutJob {
+    let mut job = LayoutJob::simple_format(text, format(&Palette::new(dark), font));
     job.keep_trailing_whitespace = true;
     job
 }
@@ -344,12 +352,18 @@ impl Colors {
         )
     }
 
-    pub(super) fn layout(&self, text: &str, range: Range<usize>, dark: bool) -> LayoutJob {
+    pub(super) fn layout(
+        &self,
+        text: &str,
+        range: Range<usize>,
+        dark: bool,
+        font: &FontId,
+    ) -> LayoutJob {
         if range.is_empty() {
-            return plain(String::new(), dark);
+            return plain(String::new(), dark, font);
         }
         let palette = Palette::new(dark);
-        let mut format = format(&palette);
+        let mut format = format(&palette, font);
         let mut job = LayoutJob {
             text: String::with_capacity(range.len()),
             keep_trailing_whitespace: true,

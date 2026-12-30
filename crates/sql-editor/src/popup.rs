@@ -1,5 +1,5 @@
 use crate::{
-    SqlEditor,
+    FONT_SIZE, SqlEditor,
     completion::{Completion, Kind},
 };
 use database::Catalog;
@@ -231,6 +231,8 @@ impl Completion {
         let ctx = &out.response.ctx;
         let width = (ctx.content_rect().width() - 24.).clamp(100., 370.);
         let p = Palette::for_ui(ui);
+        let font = theme::editor_text_font(ui, FONT_SIZE);
+        let row_height = ROW + (font.size - FONT_SIZE).max(0.0);
         let frame = Frame::NONE
             .fill(p.surface)
             .inner_margin(4)
@@ -247,7 +249,7 @@ impl Completion {
             .show(|ui| {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing.y = 0.;
-                let height = self.items.len().min(VISIBLE) as f32 * ROW;
+                let height = self.items.len().min(VISIBLE) as f32 * row_height;
                 ui.set_height(height + if self.limited { 20. } else { 0. });
                 let mut scroll = ScrollArea::vertical()
                     .animated(false)
@@ -255,15 +257,17 @@ impl Completion {
                     .min_scrolled_height(0.);
                 if reveal {
                     scroll = scroll.vertical_scroll_offset(
-                        self.selected.saturating_sub(VISIBLE - 1) as f32 * ROW,
+                        self.selected.saturating_sub(VISIBLE - 1) as f32 * row_height,
                     );
                 }
                 let icons = ui.fonts(|f| f.families().contains(&theme::icon_font(14.).family));
-                scroll.show_rows(ui, ROW, self.items.len(), |ui, rows| {
+                scroll.show_rows(ui, row_height, self.items.len(), |ui, rows| {
                     for i in rows {
                         let item = &self.items[i];
-                        let (rect, response) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                        let (rect, response) = ui.allocate_exact_size(
+                            vec2(ui.available_width(), row_height),
+                            Sense::click(),
+                        );
                         if response.hovered() && ui.input(|input| input.pointer.is_moving()) {
                             self.selected = i;
                         }
@@ -310,7 +314,7 @@ impl Completion {
                             main.left_center(),
                             Align2::LEFT_CENTER,
                             &item.insert,
-                            theme::editor_font(),
+                            font.clone(),
                             p.text,
                         );
                         if title.width() > main.width() || label.width() > detail.width() {

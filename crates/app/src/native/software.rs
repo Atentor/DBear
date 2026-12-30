@@ -6,7 +6,10 @@ mod raster;
 
 use super::{Application, Desktop, PassivePointer, Pointer, UserEvent};
 use crate::ui_diagnostics;
-use egui::{Context, ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId};
+use egui::{
+    Context, Mesh, Shape, TextureId, ViewportBuilder, ViewportCommand, ViewportEvent, ViewportId,
+    epaint::{ClippedShape, Tessellator, TextShape},
+};
 use std::{
     cell::Cell,
     rc::Rc,
@@ -40,7 +43,7 @@ pub(crate) fn run<A: Application>(
     let mut desktop = Desktop {
         inner: Driver {
             ctx,
-            viewport: viewport.with_decorations(true),
+            viewport,
             create: Some(create),
             window: &window,
             hover: hover.clone(),
@@ -295,7 +298,7 @@ impl<A: Application> Surface<A> {
         }
 
         let scale = output.pixels_per_point;
-        let meshes = ctx.tessellate(output.shapes, scale);
+        let meshes = tessellate(ctx, output.shapes, scale);
         let size: [u32; 2] = self.window.inner_size().into();
         let size = size.map(|n| n as usize);
         let clear = ctx.global_style().visuals.panel_fill;
@@ -318,6 +321,53 @@ impl<A: Application> Surface<A> {
     }
 }
 
+pub(crate) fn tessellate(
+    ctx: &Context,
+    mut shapes: Vec<ClippedShape>,
+    scale: f32,
+) -> Vec<egui::ClippedPrimitive> {
+    let mut text = None;
+    for clipped in &mut shapes {
+        prepare_editor_text(&mut clipped.shape, &mut |label, texture| {
+            let painter = text.get_or_insert_with(|| {
+                Tessellator::new(
+                    scale,
+                    ctx.tessellation_options(|options| *options),
+                    ctx.fonts(|fonts| fonts.font_image_resolution()),
+                    Vec::new(),
+                )
+            });
+            let clip = clipped.transform_after_tessellation.inverse() * clipped.clip_rect;
+            painter.set_clip_rect(clip);
+            let mut mesh = Mesh::with_texture(texture);
+            painter.tessellate_text(label, &mut mesh);
+            mesh
+        });
+    }
+    ctx.tessellate(shapes, scale)
+}
+
+// Egui batches text with surrounding shapes. Select the editor's atlas sampling
+// curve before batching, while the layout still identifies the chosen family.
+fn prepare_editor_text(shape: &mut Shape, paint: &mut impl FnMut(&TextShape, TextureId) -> Mesh) {
+    match shape {
+        Shape::Vec(children) => {
+            for child in children {
+                prepare_editor_text(child, paint);
+            }
+        }
+        Shape::Text(text) if let Some((first, rest)) = text.galley.job.sections.split_first() => {
+            let family = &first.format.font_id.family;
+            if let Some(texture) = theme::editor_ink_weight(family).and_then(raster::editor_texture)
+                && rest.iter().all(|s| s.format.font_id.family == *family)
+            {
+                *shape = Shape::mesh(paint(text, texture));
+            }
+        }
+        _ => {}
+    }
+}
+
 // The smoke tests request screenshots explicitly. Normal frames keep the
 // native bitmap format all the way to SetDIBitsToDevice.
 fn screenshot(size: [usize; 2], pixels: &[u32]) -> egui::ColorImage {
@@ -336,3 +386,7 @@ impl<A: Application> Drop for Surface<A> {
         self.app.app().on_exit();
     }
 }
+
+#[cfg(test)]
+#[path = "software/font_weight_tests.rs"]
+mod font_weight_tests;

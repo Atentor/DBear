@@ -115,11 +115,20 @@ fn cell(ui: &Ui, rect: Rect, clip: Rect, label: &str, font: FontId, color: Color
 impl SessionsView {
     pub(super) fn grid(&mut self, ui: &mut Ui, ready: bool) -> Option<Intent> {
         let p = palette(ui);
+        let header_font = theme::grid_font(ui, bold(12.));
+        let body_font = theme::grid_font(ui, FontId::proportional(13.));
+        let (header_height, row_height) = ui.fonts_mut(|fonts| {
+            (
+                (HEADER + header_font.size - 12.).max(fonts.row_height(&header_font) + 5.),
+                (ROW + body_font.size - 13.).max(fonts.row_height(&body_font) + 3.),
+            )
+        });
         let mut intent = None;
         let width = ui.available_width() - ui.spacing().scroll.bar_width;
-        let factor = (width / 990.).clamp(0.83, 1.2);
+        let column_scale = (body_font.size / 13.).max(1.);
+        let factor = (width / 990.).clamp(0.83, 1.2) * column_scale;
         let mut widths = [65., 100., 114., 145., 115., 176., 245.].map(|v| v * factor);
-        widths[6] = (width - widths[..6].iter().sum::<f32>()).max(205.);
+        widths[6] = (width - widths[..6].iter().sum::<f32>()).max(205. * column_scale);
         let table_width = widths.iter().sum::<f32>();
         ScrollArea::both()
             .id_salt("session-rows")
@@ -128,11 +137,11 @@ impl SessionsView {
             .auto_shrink([false; 2])
             .content_margin(0)
             .show_viewport(ui, |ui, viewport| {
-                let table_height = HEADER + ROW * self.order.len() as f32;
+                let table_height = header_height + row_height * self.order.len() as f32;
                 ui.set_min_size(vec2(table_width, table_height));
                 let clip = ui.clip_rect();
                 let origin = ui.max_rect().min;
-                let header = clip.with_max_y((clip.top() + HEADER).min(clip.bottom()));
+                let header = clip.with_max_y((clip.top() + header_height).min(clip.bottom()));
                 let body = clip.with_min_y(header.bottom());
                 let focus = ui.interact(
                     clip,
@@ -144,7 +153,8 @@ impl SessionsView {
                 for (index, (&label, width)) in
                     columns(self.rows.first()).iter().zip(widths).enumerate()
                 {
-                    let rect = Rect::from_min_size(pos2(x, header.top()), vec2(width, HEADER));
+                    let rect =
+                        Rect::from_min_size(pos2(x, header.top()), vec2(width, header_height));
                     x += width;
                     let clipped = rect.intersect(header);
                     if !clipped.is_positive() {
@@ -176,7 +186,7 @@ impl SessionsView {
                             );
                         }
                     }
-                    cell(ui, title, header, label, bold(12.), color);
+                    cell(ui, title, header, label, header_font.clone(), color);
                     ui.painter_at(header)
                         .vline(rect.right(), rect.y_range(), (1., p.line));
                 }
@@ -209,19 +219,19 @@ impl SessionsView {
                     && let Some(position) =
                         self.order.iter().position(|i| Some(*i) == self.selected)
                 {
-                    let y = origin.y + ROW * position as f32;
+                    let y = origin.y + row_height * position as f32;
                     ui.scroll_to_rect(
-                        Rect::from_x_y_ranges(clip.x_range(), y..=y + HEADER + ROW),
+                        Rect::from_x_y_ranges(clip.x_range(), y..=y + header_height + row_height),
                         None,
                     );
                 }
-                let first = (viewport.top() / ROW).floor() as usize;
-                let end = ((viewport.bottom() - HEADER) / ROW).ceil() as usize;
+                let first = (viewport.top() / row_height).floor() as usize;
+                let end = ((viewport.bottom() - header_height) / row_height).ceil() as usize;
                 for pos in first..end.min(self.order.len()) {
                     let index = self.order[pos];
                     let row = &self.rows[index];
-                    let y = origin.y + HEADER + ROW * pos as f32;
-                    let rect = Rect::from_x_y_ranges(body.x_range(), y..=y + ROW);
+                    let y = origin.y + header_height + row_height * pos as f32;
+                    let rect = Rect::from_x_y_ranges(body.x_range(), y..=y + row_height);
                     let clipped = rect.intersect(body);
                     if !clipped.is_positive() {
                         continue;
@@ -250,7 +260,7 @@ impl SessionsView {
                     }
                     let mut x = origin.x;
                     for (i, width) in widths.into_iter().enumerate() {
-                        let r = Rect::from_min_size(pos2(x, y), vec2(width, ROW));
+                        let r = Rect::from_min_size(pos2(x, y), vec2(width, row_height));
                         x += width;
                         if !r.intersects(clipped) {
                             continue;
@@ -267,7 +277,7 @@ impl SessionsView {
                             r,
                             body,
                             if value.is_empty() { "—" } else { &value },
-                            FontId::proportional(13.),
+                            body_font.clone(),
                             color,
                         );
                     }
@@ -283,7 +293,7 @@ impl SessionsView {
                         body.center(),
                         Align2::CENTER_CENTER,
                         empty,
-                        FontId::proportional(13.),
+                        body_font.clone(),
                         p.muted,
                     );
                 }

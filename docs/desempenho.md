@@ -8,11 +8,8 @@ O alvo é um PC com processador de segunda geração, como o Core i3-2100, 4 GB 
 
 O DBear usa o GDI do Windows para exibir a interface em sessões locais e remotas. Consulte **Ajuda → Renderização** para conferir a sessão e o modo de desenho. A IDE ignora a preferência de desempenho de versões anteriores e deixa de gravá-la ao salvar as configurações. A escolha do driver Oracle continua independente.
 
-- Na tela inicial, nas barras, nas abas e na grade, a janela guarda a posição mais recente enquanto o ponteiro continua sobre o mesmo controle.
-- O realce da barra de abas acompanha a entrada, a saída e a passagem entre o título e o botão de fechar. Ao cruzar outros controles, o realce pode aguardar uma pausa de 48 ms. Sair de uma dica aberta fecha a dica imediatamente.
-- Cliques, teclas e rolagem recebem a última posição antes da ação. Arrastes com botão pressionado, modificadores, menus, sugestões SQL e janelas de diálogo continuam com tratamento direto. As dicas mantêm a espera de meio segundo e agendam o próximo desenho para esse prazo.
-- No Explorador, passar o mouse pelas conexões, pelos intervalos entre elas e pela área vazia abaixo mantém a última posição sem agendar redesenhos. A seleção continua destacada. Clique com o botão direito na conexão para ver os detalhes do perfil.
-- Na árvore de objetos de uma conexão expandida, a janela encaminha o início do movimento para fechar uma dica e a posição mais recente após uma pausa de 100 ms. Enquanto o ponteiro se move, a árvore dispensa o destaque por linha e as dicas. Uma ação como clique, tecla ou rolagem recebe a posição atual imediatamente.
+- A entrada, a saída e a troca de alvo atualizam o realce sem aguardar o repouso do mouse. Isso vale para controles, perfis, linhas do Explorador e células da grade. O filtro guarda a posição mais recente enquanto o movimento mantém o mesmo alvo.
+- Cliques, teclas e rolagem recebem a última posição antes da ação. Arrastes, modificadores, menus, sugestões SQL e diálogos recebem os movimentos diretamente. As dicas aparecem após um segundo sobre o alvo.
 - Na área de texto SQL, o sistema desenha o cursor do mouse. Com o ponteiro em forma de I, sem ações ou sobreposições, a janela guarda a posição mais recente sem agendar um desenho. Seleção, menus e atalhos com modificadores continuam recebendo os movimentos necessários.
 - Cada passo discreto da roda move a área de uma vez. Os gestos em pixels do touchpad e o zoom continuam com o tratamento próprio. As barras de rolagem têm largura fixa. O cursor de texto e o indicador de atividade ficam estáticos. A duração da consulta é atualizada em segundos e a chegada da resposta desperta a interface.
 - A janela processa cada letra ao pressionar a tecla. Quando a soltura de uma tecla de caractere não altera o texto, a janela a entrega junto com o próximo evento ou desenho, antes de processá-lo.
@@ -89,11 +86,7 @@ O Explorador agrupa sequências de objetos fechados em intervalos e desenha as l
 
 ### Verificação funcional
 
-Os testes exercitam mil movimentos consecutivos dentro de cada área passiva. No texto e dentro da região estável de um controle, nenhuma posição precisa ser encaminhada até a ação seguinte. Na árvore de objetos, o teste encaminha o início do movimento e a posição final. Outros testes verificam a travessia imediata entre abas, a entrega da posição final antes do clique e a restauração da seleção ao arrastar. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros.
-
-O teste `sweeping_profiles_and_empty_space` monta três perfis Oracle fictícios recolhidos e uma aba SQL. Depois de posicionar o mouse no primeiro perfil, simula 1.000 movimentos verticais sobre os perfis, os intervalos e a área vazia. Por fim, verifica se a posição mais recente chega antes do clique e se o terceiro perfil é selecionado.
-
-Na compilação release para Windows x64, o filtro encaminhou 128 movimentos ao egui na revisão `f53ba16` e nenhum após o ajuste. O ensaio usa o filtro de eventos nativos e o layout da interface sem abrir uma sessão de banco ou uma janela gráfica. A contagem mede os eventos encaminhados durante o percurso. A medição de CPU e latência no TS requer uma sessão remota.
+Os testes exercitam mil movimentos dentro de um mesmo alvo e verificam que a posição final chega antes do clique ou da rolagem. Outros testes verificam a troca imediata entre botões, o alcance do realce por linha e por célula, a espera de um segundo para as dicas e a restauração da seleção ao arrastar abas. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros.
 
 Com o editor, a árvore e a grade visíveis, um teste avança o relógio simulado da interface após o último movimento. Ele verifica nos temas claro e escuro que os elementos visuais em repouso param de solicitar novos desenhos. A recuperação periódica e os eventos dos servidores são independentes desse teste.
 
@@ -192,7 +185,7 @@ Os valores de WGPU são de uma comparação por percurso. As passagens são cont
 - No Oracle, o F5 e a atualização após DDL usam a auxiliar mesmo com uma transação aberta. A árvore mantém o catálogo anterior até receber as raízes, os grupos expandidos e os detalhes solicitados pelas abas e pelo Explorador. Durante essa troca, as duas versões ocupam memória. O [diagnóstico do catálogo Oracle](oracle-legado.md#catálogo-do-explorador) explica como medir cada consulta.
 - A busca global também encontra colunas e itens internos. No Oracle, ela consulta nomes e identifica os objetos com filhos correspondentes. Só pede os detalhes necessários à área visível. O designer carrega os tipos e as tabelas escolhidas e o diagrama legado usa as tabelas envolvidas nas relações. No PostgreSQL, a busca e o designer podem solicitar o catálogo completo.
 - A consulta de detalhes de uma relação reúne colunas, chaves, restrições, índices e outros itens relacionados. Os demais objetos permanecem sem detalhes. Os tamanhos PostgreSQL também podem vir na consulta de um objeto individual.
-- A grade conserva a paginação, a exportação CSV e os limites existentes de 32 MiB por consulta e 256 MiB somados, ajustáveis por `DBEAR_QUERY_LIMIT_MIB` e `DBEAR_RESULTS_LIMIT_MIB`. Esses valores contabilizam linhas e células. A memória do processo inclui ainda driver, catálogos, scripts, histórico, fontes, texturas e estruturas auxiliares de ordenação. A grade reutiliza os valores textuais das páginas. Não há uma segunda cópia integral permanente de células formatadas.
+- A grade usa paginação, oferece exportação CSV e retém por padrão até 64 MiB por consulta e 512 MiB somados, ajustáveis por `DBEAR_QUERY_LIMIT_MIB` e `DBEAR_RESULTS_LIMIT_MIB`. Esses valores contabilizam linhas e células. A memória do processo inclui ainda driver, catálogos, scripts, histórico, fontes, texturas e estruturas auxiliares de ordenação. A grade reutiliza os valores textuais das páginas. Não há uma segunda cópia integral permanente de células formatadas.
 
 ## Comparação dos componentes em release
 

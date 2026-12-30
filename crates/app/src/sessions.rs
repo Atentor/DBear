@@ -1,5 +1,5 @@
 use database::{SessionAction, SessionActivity, SessionTarget};
-use egui::{Align, Frame, Layout, Panel, RichText, ScrollArea, Ui, vec2};
+use egui::{Align, FontId, Frame, Layout, Panel, RichText, ScrollArea, Ui, vec2};
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, palette};
 
@@ -406,14 +406,14 @@ fn command_button(ui: &mut Ui, icon: Icon, label: &str, compact: bool, enabled: 
 #[derive(Default)]
 struct SqlHighlighter;
 
-impl egui::cache::ComputerMut<(database::Engine, &str, bool), egui::text::LayoutJob>
+impl egui::cache::ComputerMut<(database::Engine, &str, bool, &FontId), egui::text::LayoutJob>
     for SqlHighlighter
 {
     fn compute(
         &mut self,
-        (engine, sql, dark): (database::Engine, &str, bool),
+        (engine, sql, dark, font): (database::Engine, &str, bool, &FontId),
     ) -> egui::text::LayoutJob {
-        sql_editor::highlight_for(engine, sql, dark)
+        sql_editor::highlight_with_font(engine, sql, dark, font.clone())
     }
 }
 
@@ -475,10 +475,11 @@ fn inspector_view(
                         .show(ui, |ui| match row.and_then(query) {
                             Some(sql) => {
                                 let dark = ui.visuals().dark_mode;
+                                let font = theme::editor_text_font(ui, 13.);
                                 let job = ui.memory_mut(|m| {
                                     m.caches
                                         .cache::<egui::cache::FrameCache<_, SqlHighlighter>>()
-                                        .get((engine, sql, dark))
+                                        .get((engine, sql, dark, &font))
                                         .clone()
                                 });
                                 ui.add(egui::Label::new(job).wrap().selectable(true));

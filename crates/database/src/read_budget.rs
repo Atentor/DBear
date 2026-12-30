@@ -17,8 +17,8 @@ fn limit(name: &str, default: usize) -> usize {
         .unwrap_or(default * MIB)
 }
 
-static QUERY: LazyLock<usize> = LazyLock::new(|| limit("DBEAR_QUERY_LIMIT_MIB", 32));
-static ALL: LazyLock<usize> = LazyLock::new(|| limit("DBEAR_RESULTS_LIMIT_MIB", 256));
+static QUERY: LazyLock<usize> = LazyLock::new(|| limit("DBEAR_QUERY_LIMIT_MIB", 64));
+static ALL: LazyLock<usize> = LazyLock::new(|| limit("DBEAR_RESULTS_LIMIT_MIB", 512));
 static USED: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default, Debug)]

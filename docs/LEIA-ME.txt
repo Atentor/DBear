@@ -150,7 +150,7 @@ Se o resultado for incerto, confira os dados no servidor antes de repetir.
 
 Grades e CSV
 
-O limite padrão é de 32 MiB por consulta e 256 MiB para as grades abertas.
+O limite padrão é de 64 MiB por consulta e 512 MiB para as grades abertas.
 Para exportar mais linhas, escolha a leitura integral no diálogo de CSV
 quando disponível. O DBear lê em lotes e mostra o progresso. Cancelar mantém
 o arquivo de destino anterior. Ctrl + . solicita a interrupção da consulta

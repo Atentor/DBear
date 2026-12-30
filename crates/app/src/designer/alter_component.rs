@@ -307,7 +307,7 @@ impl ComponentForm {
             field(ui, label, |ui| {
                 ui.add(
                     TextEdit::singleline(&mut self.draft.predicates[i])
-                        .font(theme::script_font())
+                        .font(theme::script_text_font(ui))
                         .min_size(egui::vec2(0., ui.spacing().interact_size.y))
                         .desired_width(f32::INFINITY)
                         .hint_text("Manter expressão atual"),

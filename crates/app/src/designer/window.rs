@@ -725,7 +725,8 @@ fn render_sql(ui: &mut Ui, sql: &str, engine: Engine) {
         .inner_margin(14)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            let job = sql_editor::highlight_for(engine, sql, ui.visuals().dark_mode);
+            let font = theme::editor_text_font(ui, 13.);
+            let job = sql_editor::highlight_with_font(engine, sql, ui.visuals().dark_mode, font);
             ui.add(Label::new(job).wrap().selectable(true));
         });
 }

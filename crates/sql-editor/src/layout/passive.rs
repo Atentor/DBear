@@ -193,11 +193,14 @@ impl Document {
             // egui paints a selected newline when the range continues into
             // another row. A trailing empty row supplies its endpoint.
             let newline = selected && b.index.0 > last_char && cache.rows.end < self.lines.len();
+            let font = &self.job.sections[0].format.font_id;
             if newline {
                 text.push('\n');
-                rows.push(ui.fonts_mut(|f| f.layout_job(syntax::plain(String::new(), cache.dark))));
+                rows.push(
+                    ui.fonts_mut(|f| f.layout_job(syntax::plain(String::new(), cache.dark, font))),
+                );
             }
-            let job = syntax::plain(text, cache.dark);
+            let job = syntax::plain(text, cache.dark, font);
             let mut galley = Arc::new(Galley::concat(Arc::new(job), &rows, ui.pixels_per_point()));
             if selected {
                 let [a, b] = [a, b].map(|c| {

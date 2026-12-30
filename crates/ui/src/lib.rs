@@ -127,6 +127,11 @@ pub fn text(ui: &Ui, at: Pos2, label: &str, font: FontId, color: Color32) -> Rec
     ui.painter()
         .text(at, Align2::LEFT_CENTER, label, font, color)
 }
+
+pub fn text_line_height(ui: &Ui, font: FontId) -> f32 {
+    ui.fonts_mut(|fonts| fonts.row_height(&font))
+}
+
 pub fn rule(ui: &Ui, a: Pos2, b: Pos2) {
     ui.painter()
         .line_segment([a, b], Stroke::new(1., palette(ui).line));
@@ -153,16 +158,17 @@ pub enum Kind {
 pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
     let p = palette(ui);
     let font = bold(13.);
+    let mut height = ACTION_HEIGHT.max(ui.spacing().interact_size.y);
     let width = if label.is_empty() {
         ACTION_HEIGHT
     } else {
-        ui.painter()
+        let size = ui
+            .painter()
             .layout_no_wrap(label.to_owned(), font.clone(), p.text)
-            .size()
-            .x
-            + if kind == Kind::Plain { 33. } else { 38. }
+            .size();
+        height = height.max(size.y + 6.);
+        size.x + if kind == Kind::Plain { 33. } else { 38. }
     };
-    let height = ACTION_HEIGHT.max(ui.spacing().interact_size.y);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let focused = response.has_focus();
     let hovered = response.hovered() || focused;
@@ -341,12 +347,14 @@ pub fn bar<R>(
 }
 
 pub fn section(ui: &mut Ui, label: &str) {
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.), Sense::hover());
+    let font = bold(12.);
+    let height = 24_f32.max(text_line_height(ui, font.clone()) + 6.);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
     text(
         ui,
         pos2(r.left(), r.center().y),
         label,
-        bold(12.),
+        font,
         palette(ui).muted,
     );
 }

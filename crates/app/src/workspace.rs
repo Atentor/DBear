@@ -6,7 +6,7 @@ use egui::{
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
-const RESULTS_HEADER_HEIGHT: f32 = 32.;
+const RESULTS_FOOTER_HEIGHT: f32 = 32.;
 
 struct DraggedTab(Id);
 
@@ -382,10 +382,10 @@ impl App {
                                 } else {
                                     &resp
                                 };
-                                self.pointer.area.set(Some(
-                                    PassiveArea::Tab(hit.interact_rect.shrink(0.5))
-                                        .in_pixels(ui.pixels_per_point()),
-                                ));
+                                self.pointer.set_region(
+                                    hit.interact_rect.shrink(0.5),
+                                    ui.pixels_per_point(),
+                                );
                             }
                             if resp.drag_started_by(PointerButton::Primary) {
                                 resp.dnd_set_drag_payload(DraggedTab(tab.id));
@@ -470,11 +470,6 @@ impl App {
                         }
                     });
                 });
-            let rect = scroll.inner_rect.intersect(ui.clip_rect());
-            let scale = ui.pixels_per_point();
-            self.pointer
-                .tab_strip
-                .set(Some(Rect::from_min_max(rect.min * scale, rect.max * scale)));
             if let (Some(dragged), Some(pos), Some((slot, x))) = (&dragged, pointer, insertion)
                 && scroll.inner_rect.contains(pos)
                 && let Some(from) = self.tabs.iter().position(|tab| tab.id == dragged.0)
@@ -713,6 +708,7 @@ impl App {
             tab.find_in_editor(ui);
         }
         let h = ui.available_height();
+        let mut gutter_width = 0.0;
         if tab.oracle_editor.is_none() {
             let destination = profile.map_or_else(String::new, |c| {
                 format!("{}  /  {}", c.profile.name, c.context_label())
@@ -726,7 +722,7 @@ impl App {
             .frame(Frame::NONE.fill(p.surface))
             .show_separator_line(true);
             let panel = if collapsed {
-                panel.exact_size(RESULTS_HEADER_HEIGHT).resizable(false)
+                panel.exact_size(RESULTS_FOOTER_HEIGHT).resizable(false)
             } else {
                 panel
                     .resizable(true)
@@ -738,23 +734,41 @@ impl App {
                     .size_range(105.0..=(h - 86.).max(110.))
             };
             let results = panel.show(ui, |ui| {
+                let content = ui.max_rect();
                 ui.set_min_height(ui.available_height());
-                ui.push_id(tab.id, |ui| {
-                    tab.results(
-                        ui,
-                        &destination,
-                        engine == database::Engine::Oracle && !legacy,
-                    )
-                });
+                let grid_gutter = ui
+                    .push_id(tab.id, |ui| {
+                        tab.results(
+                            ui,
+                            &destination,
+                            engine == database::Engine::Oracle && !legacy,
+                        )
+                    })
+                    .inner;
+                (content, grid_gutter)
             });
             if !collapsed {
                 self.layout.results_height = Some(results.response.rect.height());
+                if let (content, Some(width)) = results.inner {
+                    // Continue the divider through the space reserved for the resize handle.
+                    gutter_width = width;
+                    let x = content.left() + width.min(content.width());
+                    ui.painter().vline(
+                        x,
+                        results.response.rect.top()..=content.top(),
+                        (1., p.line),
+                    );
+                }
             }
         }
-        self.script_workspace(ui);
+        self.script_workspace_with_gutter(ui, gutter_width);
     }
 
     pub(crate) fn script_workspace(&mut self, ui: &mut Ui) {
+        self.script_workspace_with_gutter(ui, 0.0);
+    }
+
+    fn script_workspace_with_gutter(&mut self, ui: &mut Ui, gutter_width: f32) {
         use crate::ui_diagnostics::{self, Stage};
 
         let tab = self
@@ -788,7 +802,7 @@ impl App {
             .add_enabled_ui(editor_enabled, |ui| {
                 let mut timing = ui_diagnostics::measure(Stage::Editor);
                 timing.work(1, tab.editor.text.len());
-                tab.editor.show_with_catalog(ui, catalog)
+                tab.editor.show_with_gutter(ui, catalog, gutter_width)
             })
             .inner;
         if revision.is_some_and(|old| !old.ptr_eq(&tab.editor.text.revision())) {
@@ -825,10 +839,11 @@ impl Tab {
         }
     }
 
-    fn results(&mut self, ui: &mut Ui, destination: &str, native_oracle: bool) {
+    fn results(&mut self, ui: &mut Ui, destination: &str, native_oracle: bool) -> Option<f32> {
         let p = palette(ui);
-        let mut show_all = false;
         let progress = self.query_progress.as_deref();
+        let verifying_columns = matches!(self.output, Output::Running(_))
+            && progress.is_some_and(|p| p.preview().is_some());
         let summary = |ui: &mut Ui, rows: Option<usize>, more: bool, elapsed| {
             let time = progress.and_then(|p| p.elapsed()).unwrap_or(elapsed);
             let label = ui.label(
@@ -860,83 +875,101 @@ impl Tab {
         let grid_footer_visible = !self.collapsed
             && matches!(&self.output, Output::Finished(result)
                 if result.pending_lobs.is_none() && result.sets.get(self.set).is_some());
-        let show_header = !grid_footer_visible
-            || native_oracle
-            || matches!(&self.output, Output::Finished(result)
-                if result.sets.len() > 1 || result.cursor.is_some() || self.fetch.is_some());
-        if show_header {
-            bar(ui, RESULTS_HEADER_HEIGHT, 6., p.subtle, |ui| {
-                if native_oracle {
-                    let label = if ui.available_width() >= 540. {
-                        "LOBs sob demanda"
-                    } else {
-                        "LOBs"
-                    };
-                    ui.checkbox(&mut self.defer_lobs, label)
-                    .on_hover_text("Na próxima consulta desta aba, adiar a leitura de CLOB, NCLOB e BLOB. Carregue os valores para editar ou exportar.");
-                }
-                if let Output::Finished(result) = &self.output
-                    && result.sets.len() > 1
-                {
-                    let before = self.set;
-                    egui::ComboBox::from_id_salt("result-set")
-                        .width(72.)
-                        .selected_text(format!("# {}", self.set + 1))
-                        .show_ui(ui, |ui| {
-                            for n in 0..result.sets.len() {
-                                ui.selectable_value(
-                                    &mut self.set,
-                                    n,
-                                    format!("Resultado {}", n + 1),
-                                );
-                            }
-                        });
-                    if before != self.set {
-                        self.grid = Default::default();
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if !grid_footer_visible
-                        && tool(
+        let was_collapsed = self.collapsed;
+        if !grid_footer_visible {
+            Panel::bottom(ui.scope_id().with("results-footer"))
+                .exact_size(RESULTS_FOOTER_HEIGHT)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::NONE)
+                .show(ui, |ui| {
+                    bar(ui, RESULTS_FOOTER_HEIGHT, 6., p.bg, |ui| {
+                        let result = match &self.output {
+                            Output::Finished(result) => Some(result),
+                            _ => None,
+                        };
+                        let before = self.set;
+                        result_options(
                             ui,
-                            if self.collapsed {
-                                Icon::ChevronUp
-                            } else {
-                                Icon::ChevronDown
-                            },
-                            "Recolher ou expandir",
-                        )
-                    {
-                        self.collapsed = !self.collapsed;
-                    }
-                    if let Output::Finished(result) = &self.output {
-                        let more = result.cursor.is_some() || self.fetch.is_some();
-                        if self.collapsed || result.pending_lobs.is_some() || result.sets.is_empty()
-                        {
-                            summary(
-                                ui,
-                                result.sets.get(self.set).map(|set| set.rows.len()),
-                                more,
-                                result.elapsed,
-                            );
+                            native_oracle,
+                            &mut self.defer_lobs,
+                            result.map_or(0, |result| result.sets.len()),
+                            &mut self.set,
+                        );
+                        if before != self.set {
+                            self.grid = Default::default();
                         }
-                        if more {
-                            if self.fetch.is_some() {
-                                ui::busy(ui);
-                            } else if result.pending_lobs.is_none() {
-                                show_all = show_all_button(ui);
-                                if show_all {
-                                    self.collapsed = false;
+                        if let Some(result) = result {
+                            let notices = if was_collapsed || !result.sets.is_empty() {
+                                &result.notices
+                            } else {
+                                ""
+                            };
+                            result_messages(ui, self.id, result.truncated, notices);
+                            if !was_collapsed && let Some(handle) = &result.pending_lobs {
+                                if matches!(self.fetch, Some(Fetch::Lobs | Fetch::LoadingLobs)) {
+                                    ui::busy(ui);
+                                    ui.label("Carregando LOBs…");
+                                } else if handle.lease.is_closed() {
+                                    ui.add(egui::Label::new("Prévia incompleta").truncate())
+                                        .on_hover_text(
+                                            "Execute a consulta novamente para carregar os LOBs.",
+                                        );
+                                } else if ui
+                                    .add_enabled_ui(self.fetch.is_none(), |ui| {
+                                        action(ui, Icon::ChevronsDown, "Carregar LOBs", Kind::Plain)
+                                            .on_hover_text(
+                                                "Carregue os valores para editar ou exportar.",
+                                            )
+                                            .clicked()
+                                    })
+                                    .inner
+                                {
+                                    self.fetch = Some(Fetch::Lobs);
+                                    ui.ctx().request_repaint();
                                 }
                             }
+                        } else if !was_collapsed && verifying_columns {
+                            ui.label(RichText::new("Verificando colunas…").color(p.muted));
                         }
-                    }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if tool(
+                                ui,
+                                if was_collapsed {
+                                    Icon::ChevronUp
+                                } else {
+                                    Icon::ChevronDown
+                                },
+                                "Recolher ou expandir",
+                            ) {
+                                self.collapsed = !was_collapsed;
+                                ui.ctx().request_repaint();
+                            }
+                            if let Some(result) = result {
+                                summary(
+                                    ui,
+                                    result.sets.get(self.set).map(|set| set.rows.len()),
+                                    result.cursor.is_some() || self.fetch.is_some(),
+                                    result.elapsed,
+                                );
+                                if was_collapsed && self.fetch.is_some() {
+                                    ui::busy(ui);
+                                }
+                            } else if !was_collapsed && verifying_columns {
+                                summary(ui, None, false, std::time::Duration::ZERO);
+                            }
+                        });
+                    });
                 });
-            });
         }
-        if self.collapsed {
-            return;
+        if was_collapsed || self.collapsed {
+            return None;
         }
+        let shared_gutter = |ui: &Ui, rows: usize| {
+            self.editor
+                .line_number_width(ui)
+                .max(data_grid::required_row_number_width(ui, rows))
+        };
         match &mut self.output {
             Output::Idle => placeholder(
                 ui,
@@ -956,23 +989,12 @@ impl Tab {
                 if let Some(progress) = &mut self.query_progress
                     && let Some(set) = progress.preview()
                 {
-                    bar(ui, 28., 10., p.subtle, |ui| {
-                        ui.label(RichText::new("Verificando colunas…").color(p.muted));
-                        if let Some(elapsed) = progress.elapsed() {
-                            ui.label(
-                                RichText::new(format!("IDE {}", milliseconds(elapsed)))
-                                    .size(12.5)
-                                    .color(p.muted),
-                            )
-                            .on_hover_ui(|ui| {
-                                ui.label(progress.details(std::time::Duration::ZERO));
-                            });
-                        }
-                    });
                     // No editing or cursor controls before the final result.
+                    let width = shared_gutter(ui, set.rows.len());
+                    self.grid.set_row_number_width(width);
                     ui.push_id(self.set, |ui| self.grid.show(ui, set));
                     progress.grid_drawn(ui);
-                    return;
+                    return Some(width);
                 }
                 // A provider response wakes the window immediately. The
                 // timer is only needed when the visible second changes.
@@ -1003,21 +1025,11 @@ impl Tab {
                     });
             }
             Output::Finished(result) => {
-                if result.truncated {
-                    bar(ui, 28., 10., p.subtle, |ui| {
-                        ui.label(
-                            RichText::new(
-                                "Resultado parcial. Confira as mensagens ou restrinja a consulta.",
-                            )
-                            .size(13.)
-                            .color(p.warning),
-                        );
-                    });
-                }
-                if result.sets.is_empty() {
+                let sets = result.sets.len();
+                if sets == 0 {
                     if !result.notices.is_empty() {
                         show_notices(ui, self.id, &result.notices, f32::INFINITY);
-                        return;
+                        return None;
                     }
                     let s = format!(
                         "{} linhas reportadas pelo servidor  ·  {} resultado(s)",
@@ -1026,30 +1038,14 @@ impl Tab {
                     );
                     placeholder(ui, Icon::CircleCheck, "Execução concluída", &s, p.accent);
                 } else if let Some(set) = result.sets.get_mut(self.set) {
-                    if !result.notices.is_empty() {
-                        let height = (ui.available_height() * 0.35).min(112.);
-                        show_notices(ui, self.id, &result.notices, height);
-                    }
                     let _grid = crate::ui_diagnostics::measure(crate::ui_diagnostics::Stage::Grid);
+                    let width = shared_gutter(ui, set.rows.len());
+                    self.grid.set_row_number_width(width);
                     let collapse = std::cell::Cell::new(false);
+                    let show_all = std::cell::Cell::new(false);
+                    let mut selected_set = self.set;
                     ui.push_id(self.set, |ui| {
-                        if let Some(handle) = &result.pending_lobs {
-                            bar(ui, 32., 8., p.subtle, |ui| {
-                                if matches!(self.fetch, Some(Fetch::Lobs | Fetch::LoadingLobs)) {
-                                    ui::busy(ui);
-                                    ui.label("Carregando LOBs…");
-                                } else if handle.lease.is_closed() {
-                                    ui.label("Prévia incompleta. Execute a consulta novamente para carregar os LOBs.");
-                                } else {
-                                    ui.add_enabled_ui(self.fetch.is_none(), |ui| {
-                                        if action(ui, Icon::ChevronsDown, "Carregar LOBs", Kind::Plain).clicked() {
-                                            self.fetch = Some(Fetch::Lobs);
-                                            ui.ctx().request_repaint();
-                                        }
-                                    });
-                                    ui.add(egui::Label::new("Prévia · Carregue os valores para editar ou exportar.").truncate());
-                                }
-                            });
+                        if result.pending_lobs.is_some() {
                             self.grid.show(ui, set);
                         } else {
                             let rows = set.rows.len();
@@ -1061,10 +1057,30 @@ impl Tab {
                                 self.saving.is_some(),
                                 destination,
                                 Some(data_grid::GridFooter {
+                                    leading: &mut |ui| {
+                                        result_messages(
+                                            ui,
+                                            self.id,
+                                            result.truncated,
+                                            &result.notices,
+                                        );
+                                        result_options(
+                                            ui,
+                                            native_oracle,
+                                            &mut self.defer_lobs,
+                                            sets,
+                                            &mut selected_set,
+                                        );
+                                    },
                                     summary: &|ui| summary(ui, Some(rows), more, result.elapsed),
                                     trailing: &|ui| {
                                         if tool(ui, Icon::ChevronDown, "Recolher resultados") {
                                             collapse.set(true);
+                                        }
+                                        if self.fetch.is_some() {
+                                            ui::busy(ui);
+                                        } else if result.cursor.is_some() {
+                                            show_all.set(show_all_button(ui));
                                         }
                                     },
                                 }),
@@ -1077,6 +1093,13 @@ impl Tab {
                     if let Some(progress) = &mut self.query_progress {
                         progress.grid_drawn(ui);
                     }
+                    if selected_set != self.set {
+                        self.set = selected_set;
+                        self.grid = Default::default();
+                        ui.ctx().request_repaint();
+                        return Some(width);
+                    }
+                    let show_all = show_all.get();
                     if !self.collapsed
                         && (show_all || self.grid.near_end())
                         && (show_all || ui.ctx().memory(|m| m.top_modal_layer().is_none()))
@@ -1087,10 +1110,80 @@ impl Tab {
                         self.fetch = Some(if show_all { Fetch::All } else { Fetch::Next });
                         ui.ctx().request_repaint();
                     }
+                    return Some(width);
                 }
             }
         }
+        None
     }
+}
+
+fn result_options(
+    ui: &mut Ui,
+    native_oracle: bool,
+    defer_lobs: &mut bool,
+    sets: usize,
+    selected: &mut usize,
+) {
+    if native_oracle {
+        let label = if ui.available_width() >= 680. {
+            "LOBs sob demanda"
+        } else {
+            "LOBs"
+        };
+        ui.checkbox(defer_lobs, label)
+            .on_hover_text("Na próxima consulta desta aba, adiar a leitura de CLOB, NCLOB e BLOB.");
+    }
+    if sets > 1 {
+        egui::ComboBox::from_id_salt("result-set")
+            .width(60.)
+            .selected_text(format!("# {}", *selected + 1))
+            .show_ui(ui, |ui| {
+                for n in 0..sets {
+                    ui.selectable_value(selected, n, format!("Resultado {}", n + 1));
+                }
+            });
+    }
+}
+
+fn result_messages(ui: &mut Ui, id: Id, truncated: bool, notices: &str) {
+    if !truncated && notices.is_empty() {
+        return;
+    }
+    const PARTIAL: &str = "Resultado parcial. Confira as mensagens ou restrinja a consulta.";
+    let p = palette(ui);
+    ui::spacer(ui);
+    let (icon, label, color) = if truncated {
+        (Icon::TriangleAlert, "Resultado parcial", p.warning)
+    } else {
+        (Icon::MessageSquare, "Mensagens", p.muted)
+    };
+    let content = if ui.available_width() >= 310. {
+        label
+    } else {
+        ""
+    };
+    ui.menu_button(
+        (
+            theme::icon(icon, 15., color),
+            RichText::new(content).color(color),
+        ),
+        |ui| {
+            ui.set_width(360.);
+            if truncated {
+                ui.colored_label(p.warning, PARTIAL);
+            }
+            if !notices.is_empty() {
+                show_notices(ui, id, notices, 240.);
+            }
+        },
+    )
+    .response
+    .on_hover_text(if truncated {
+        PARTIAL
+    } else {
+        "Mensagens do servidor"
+    });
 }
 
 fn show_notices(ui: &mut Ui, id: Id, log: &str, max_height: f32) {
@@ -1354,28 +1447,36 @@ mod tests {
     }
 
     #[test]
-    fn result_filter_stays_at_the_bottom_of_the_grid_when_resized() {
+    fn result_controls_and_partial_warning_stay_in_the_footer() {
         let ctx = Context::default();
         let mut app = App::new(&ctx, Ok(settings::Settings::default()));
         app.new_tab(None, String::new(), None);
         let tab = app.tab_mut().unwrap();
         tab.output = Output::Finished(database::QueryResult {
-            sets: vec![database::ResultSet {
-                columns: vec!["status".into()],
-                rows: vec![vec![Some("ready".into())], vec![Some("deleting".into())]],
-                ..Default::default()
-            }],
+            sets: vec![
+                database::ResultSet {
+                    columns: vec!["status".into()],
+                    rows: vec![vec![Some("ready".into())], vec![Some("deleting".into())]],
+                    ..Default::default()
+                },
+                database::ResultSet::default(),
+            ],
             notices: "Aviso do servidor".into(),
+            truncated: true,
             elapsed: std::time::Duration::from_micros(68_500),
             ..Default::default()
         });
-        for height in [260., 420.] {
+        let width = 1_100.;
+        for (height, fetching) in [(260., false), (420., false), (420., true)] {
+            tab.fetch = fetching.then_some(Fetch::All);
             let frame = ctx.run_ui(
                 RawInput {
-                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(620., height))),
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, height))),
                     ..Default::default()
                 },
-                |ui| tab.results(ui, "", false),
+                |ui| {
+                    tab.results(ui, "", true);
+                },
             );
             let filters: Vec<_> = frame
                 .shapes
@@ -1390,8 +1491,8 @@ mod tests {
             assert!(!frame.shapes.iter().any(|painted| matches!(
                 &painted.shape,
                 Shape::Rect(rect) if rect.rect.top() == 0.
-                    && rect.rect.height() == RESULTS_HEADER_HEIGHT
-                    && rect.rect.width() == 620.
+                    && [28., RESULTS_FOOTER_HEIGHT].contains(&rect.rect.height())
+                    && rect.rect.width() == width
             )));
             assert_eq!(filters.len(), 1);
             assert!((filters[0] - (height - 16.)).abs() < 3.);
@@ -1411,7 +1512,12 @@ mod tests {
             let collapse = glyph_pos(Icon::ChevronDown);
             assert!((collapse.y - filters[0]).abs() < 3.);
             assert!(collapse.x > glyph_pos(Icon::Download).x);
-            for label in ["2 linhas", "IDE 68.5 ms"] {
+            let count = if fetching {
+                "2 linhas carregadas"
+            } else {
+                "2 linhas"
+            };
+            for label in [count, "IDE 68.5 ms", "# 1", "LOBs sob demanda"] {
                 let matching: Vec<_> = frame
                     .shapes
                     .iter()
@@ -1430,11 +1536,51 @@ mod tests {
                     matches!(&painted.shape, Shape::Text(text) if text.galley.text() == label)
                 })
             };
-            assert!(has_label("Aviso do servidor"));
+            let warning = frame
+                .shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    Shape::Text(text) if text.galley.text() == "Resultado parcial" => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            assert!((warning.y - filters[0]).abs() < 3.);
+            assert!(warning.x < 300.);
+            assert!(!has_label("Aviso do servidor"));
             assert!(has_label("ready"));
             assert!(!has_label("Resultados"));
             assert!(!has_label("Mensagens"));
             frame.drop_without_applying_deltas();
+            if fetching {
+                for events in [
+                    vec![Event::PointerMoved(warning), tab_pointer(warning, true)],
+                    vec![tab_pointer(warning, false)],
+                ] {
+                    ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                pos2(0., 0.),
+                                vec2(width, height),
+                            )),
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            tab.results(ui, "", true);
+                        },
+                    )
+                    .drop_without_applying_deltas();
+                }
+                let popup = ctx.run_ui(RawInput::default(), |ui| {
+                    tab.results(ui, "", true);
+                });
+                assert!(popup.shapes.iter().any(|painted| {
+                    matches!(&painted.shape, Shape::Text(text) if text.galley.text() == "Aviso do servidor")
+                }));
+                popup.drop_without_applying_deltas();
+            }
         }
     }
 

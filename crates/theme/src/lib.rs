@@ -1,5 +1,15 @@
 use egui::{Color32, FontFamily, FontId, Rgba, RichText, Ui, Visuals};
 pub use lucide_icons::Icon;
+mod fonts;
+mod weights;
+pub use fonts::{
+    FontArea, editor_font, editor_font_family, editor_text_font, font_label, grid_font,
+    script_font, script_font_for, script_text_font, set_font_preferences,
+};
+pub use settings::{FontChoice, FontPreferences, FontStyle, FontWeight};
+pub use weights::editor_ink_weight;
+
+pub const NUMBER_GUTTER_MIN_WIDTH: f32 = 40.0;
 
 /// The first profile uses the built-in DBear palette instead of a generated color.
 pub const DBEAR_PROFILE_ACCENT: u32 = u32::MAX;
@@ -183,17 +193,6 @@ pub fn bold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("Semibold".into()))
 }
 
-const SCRIPT_FONT: &str = "JetBrains Mono NL";
-const EDITOR_FONT: &str = "JetBrains Mono";
-
-pub fn editor_font() -> FontId {
-    FontId::new(13.0, FontFamily::Name(EDITOR_FONT.into()))
-}
-
-pub fn script_font() -> FontId {
-    FontId::new(13.0, FontFamily::Name(SCRIPT_FONT.into()))
-}
-
 struct BorderlessButtons;
 
 impl egui::theme::StyleProvider<egui::widget_style::ButtonStyle> for BorderlessButtons {
@@ -211,71 +210,8 @@ impl egui::theme::StyleProvider<egui::widget_style::ButtonStyle> for BorderlessB
 }
 
 pub fn install(ctx: &egui::Context) {
-    use egui::{FontData, FontDefinitions};
     ctx.replace_widget_theme(BorderlessButtons);
-    let mut fonts = FontDefinitions::default();
-    fonts.font_data.insert(
-        "Lucide".into(),
-        FontData::from_static(lucide_icons::LUCIDE_FONT_BYTES).into(),
-    );
-    fonts
-        .families
-        .insert(icon_font(16.).family, vec!["Lucide".into()]);
-    fonts.families.insert(
-        bold(16.).family,
-        fonts.families[&FontFamily::Proportional].clone(),
-    );
-    #[cfg(windows)]
-    if let Some(path) = std::env::var_os("WINDIR") {
-        let dir = std::path::PathBuf::from(path).join("Fonts");
-        for (file, family) in [
-            ("segoeui.ttf", FontFamily::Proportional),
-            ("seguisb.ttf", bold(16.).family),
-            ("consola.ttf", FontFamily::Monospace),
-        ] {
-            if let Ok(bytes) = std::fs::read(dir.join(file)) {
-                fonts
-                    .font_data
-                    .insert(file.into(), FontData::from_owned(bytes).into());
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .insert(0, file.into());
-            }
-        }
-    }
-    fonts.font_data.insert(
-        SCRIPT_FONT.into(),
-        FontData::from_static(include_bytes!(
-            "../../../assets/fonts/JetBrainsMonoNL-Light.ttf"
-        ))
-        // Pixel snapping thickens the Light strokes at editor sizes.
-        .tweak(egui::epaint::text::FontTweak {
-            hinting: Some(false),
-            ..Default::default()
-        })
-        .into(),
-    );
-    let mut scripts = fonts.families[&FontFamily::Monospace].clone();
-    scripts.insert(0, SCRIPT_FONT.into());
-    fonts.families.insert(script_font().family, scripts.clone());
-    // WebRad Monaco: @fontsource/jetbrains-mono 5.3.1, Latin 300 normal.
-    // The TTF omits GSUB to match fontLigatures: false. Keep NL for other scripts.
-    fonts.font_data.insert(
-        EDITOR_FONT.into(),
-        FontData::from_static(include_bytes!(
-            "../../../assets/fonts/JetBrainsMono-Light-Latin.ttf"
-        ))
-        .tweak(egui::epaint::text::FontTweak {
-            hinting: Some(false),
-            ..Default::default()
-        })
-        .into(),
-    );
-    scripts.insert(0, EDITOR_FONT.into());
-    fonts.families.insert(editor_font().family, scripts);
-    ctx.set_fonts(fonts);
+    fonts::install(ctx);
     for theme in [egui::Theme::Dark, egui::Theme::Light] {
         let p = Palette::new(theme == egui::Theme::Dark);
         ctx.style_mut_of(theme, |s| {
@@ -283,9 +219,8 @@ pub fn install(ctx: &egui::Context) {
             s.animation_time = 0.;
             s.scroll_animation = egui::style::ScrollAnimation::none();
             s.interaction.interact_radius = 0.;
+            s.interaction.tooltip_delay = 1.;
             s.interaction.tooltip_grace_time = 0.;
-            // Keep the tooltip delay, but let egui sleep until its deadline
-            // instead of painting continuously to sample pointer velocity.
             s.interaction.show_tooltips_only_when_still = false;
             s.visuals.text_cursor.blink = false;
             s.visuals.text_cursor.preview = false;

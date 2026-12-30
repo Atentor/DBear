@@ -164,7 +164,7 @@ fn hover_and_tessellate() {
 }
 
 #[test]
-fn hover_batches_rows_and_keeps_clipped_names_readable() {
+fn hover_highlights_rows_immediately_and_shows_clipped_names_after_one_second() {
     let ctx = Context::default();
     theme::install(&ctx);
     let mut catalog = catalog(100);
@@ -174,9 +174,8 @@ fn hover_batches_rows_and_keeps_clipped_names_readable() {
     let long = "pedidos_com_um_nome_extremamente_longo_que_nao_cabe";
     catalog.schemas[0].objects[0].name = long.into();
     let mut tree = tables_open();
-    let mut render = |time, events, moving| {
-        tree.set_pointer_moving(moving);
-        ctx.run_ui(
+    let mut render = |time, events| {
+        let mut output = ctx.run_ui(
             RawInput {
                 time: Some(time),
                 events,
@@ -187,9 +186,11 @@ fn hover_batches_rows_and_keeps_clipped_names_readable() {
                 ui.spacing_mut().item_spacing.y = 0.;
                 assert!(tree.show(ui, "db", &catalog, "").is_none());
             },
-        )
+        );
+        output.textures_delta.clear();
+        output
     };
-    let mut initial = render(0., vec![], false);
+    let mut initial = render(0., vec![]);
     let find = |name: &str| {
         initial
             .shapes
@@ -206,57 +207,53 @@ fn hover_batches_rows_and_keeps_clipped_names_readable() {
     };
     let (clip, pos) = find(long);
     let (suffix_clip, suffix) = find("16 MB");
+    let (next_clip, next_pos) = find("pedidos_00002");
     assert!(clip.right() < suffix.x);
-    assert_eq!(find("pedidos_00002").0, suffix_clip);
+    assert_eq!(next_clip, suffix_clip);
     // Only the long name needs its own clip, even with 20+ sizes on screen.
     let meshes = ctx.tessellate(
         std::mem::take(&mut initial.shapes),
         initial.pixels_per_point,
     );
     assert!(meshes.len() <= 4);
-    initial.drop_without_applying_deltas();
 
-    for i in 0..5 {
-        let pointer = pos + vec2(20. + i as f32 * 3., 6.);
-        render(
-            0.01 * (i + 1) as f64,
-            vec![Event::PointerMoved(pointer)],
-            false,
-        )
-        .drop_without_applying_deltas();
-    }
-    // After egui's input passes, the tooltip timer should let the UI sleep.
-    render(0.06, vec![], false).drop_without_applying_deltas();
-    let waiting = render(0.07, vec![], false);
-    let delay = waiting.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-    assert!(!delay.is_zero() && delay.as_secs_f64() <= 0.5, "{delay:?}");
-    waiting.drop_without_applying_deltas();
-    // Native motion may continue without a new position reaching egui.
-    render(0.65, vec![], true).drop_without_applying_deltas();
-    let moving = render(0.66, vec![], true);
+    let pointer = pos + vec2(20., 6.);
+    let next_pointer = next_pos + vec2(20., 6.);
     let hover = theme::Palette::new(ctx.global_style().visuals.dark_mode).hover;
-    assert!(!moving.shapes.iter().any(|shape| match &shape.shape {
-        egui::Shape::Text(t) =>
-            t.galley.text().contains("F4 para propriedades")
-                || t.galley.text().contains(&format!("{long}  16 MB")),
-        egui::Shape::Rect(r) => r.fill == hover,
-        _ => false,
-    }));
-    moving.drop_without_applying_deltas();
-    render(0.7, vec![], false).drop_without_applying_deltas();
-    let hovered = render(0.71, vec![], false);
-    for expected in [
-        &format!("{long}  16 MB")[..],
-        "Duplo clique para abrir o objeto  ·  F4 para propriedades",
-    ] {
-        assert!(
-            hovered.shapes.iter().any(|shape| matches!(
-                &shape.shape, egui::Shape::Text(t) if t.galley.text() == expected
-            )),
-            "{expected}"
-        );
+    let row_highlighted = |output: &egui::FullOutput, pos| {
+        output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Rect(r) if r.fill == hover && r.rect.contains(pos))
+        })
+    };
+    let has_text = |output: &egui::FullOutput, expected| {
+        output.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == expected),
+        )
+    };
+    let clipped_name = format!("{long}  16 MB");
+    let object_hint = "Duplo clique para abrir o objeto  ·  F4 para propriedades";
+    let hovered = render(0.125, vec![Event::PointerMoved(pointer)]);
+    assert!(row_highlighted(&hovered, pointer));
+    for frame in [hovered, render(1.124, vec![])] {
+        assert!(!has_text(&frame, clipped_name.as_str()));
+        assert!(!has_text(&frame, object_hint));
     }
-    hovered.drop_without_applying_deltas();
+    // The tooltip area may need a layout pass at the same timestamp.
+    render(1.125, vec![]);
+    let tooltip = render(1.125, vec![]);
+    assert!(has_text(&tooltip, clipped_name.as_str()));
+    assert!(has_text(&tooltip, object_hint));
+
+    let next = render(1.25, vec![Event::PointerMoved(next_pointer)]);
+    assert!(row_highlighted(&next, next_pointer));
+    assert!(!row_highlighted(&next, pointer));
+    let before_next_tooltip = render(2.249, vec![]);
+    assert!(!has_text(&before_next_tooltip, clipped_name.as_str()));
+    assert!(!has_text(&before_next_tooltip, object_hint));
+    render(2.25, vec![]);
+    assert!(has_text(&render(2.25, vec![]), object_hint));
+    let left = render(2.375, vec![Event::PointerGone]);
+    assert!(!row_highlighted(&left, next_pointer));
     assert_eq!(tree.expansion(), tables_open().expansion());
     assert!(tree.request().is_none());
 }

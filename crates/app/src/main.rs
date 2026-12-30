@@ -36,6 +36,7 @@ fn main() -> native::Result {
     let layout = workspace.as_ref().map(|w| w.layout()).unwrap_or_default();
     let viewport = egui::ViewportBuilder::default()
         .with_title("DBear")
+        .with_decorations(false)
         .with_inner_size(layout.size)
         .with_min_inner_size([800., 550.])
         .with_maximized(layout.maximized)

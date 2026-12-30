@@ -1,10 +1,10 @@
 //! Keep one TextEdit over the real buffer, including selections, IME and undo.
 //! Only rows in the viewport get glyph meshes. For all other rows, egui needs
-//! character counts and positions to map cursors, so share blank monospace
+//! character counts and positions to map cursors, so share blank
 //! metrics between lines of the same length. The Galley job always contains
 //! the complete original text, including all UTF-8 and line endings.
 use crate::{
-    EditorText, PADDING,
+    EditorText, FONT_SIZE, PADDING,
     brackets::{Brackets, Unchanged},
     syntax::{self, Colors},
 };
@@ -228,7 +228,8 @@ impl Document {
                 Unchanged::unindexed(&doc.job.text, text)
             };
             doc.update_lines(text, unchanged);
-            doc.job = Arc::new(syntax::plain(text.to_owned(), false));
+            let font = &doc.job.sections[0].format.font_id;
+            doc.job = Arc::new(syntax::plain(text.to_owned(), false, font));
             doc.analysis = None;
             doc.pending_index = None;
         } else {
@@ -238,7 +239,7 @@ impl Document {
                 index.update(engine, "", text);
             }
             *cache = Some(Self {
-                job: Arc::new(syntax::plain(text.to_owned(), false)),
+                job: Arc::new(syntax::plain(text.to_owned(), false, &theme::editor_font())),
                 lines: scan_lines(text, 0, 0).collect(),
                 probe: None,
                 cache: None,
@@ -442,7 +443,8 @@ impl Document {
         viewport: Rect,
     ) -> Arc<Galley> {
         let dark = ui.visuals().dark_mode;
-        let probe = ui.fonts_mut(|f| f.layout_job(syntax::plain(" ".into(), dark)));
+        let font = theme::editor_text_font(ui, FONT_SIZE);
+        let probe = ui.fonts_mut(|f| f.layout_job(syntax::plain(" ".into(), dark, &font)));
         if self
             .probe
             .as_ref()
@@ -455,6 +457,11 @@ impl Document {
             }
             self.probe = Some(Arc::clone(&probe));
             self.cache = None;
+            if self.job.sections[0].format.font_id != font {
+                let source = &mut Arc::make_mut(&mut self.job).sections[0].format;
+                source.font_id = font.clone();
+                source.line_height = probe.job.sections[0].format.line_height;
+            }
         }
         let pixels = ui.pixels_per_point();
         let height = (probe.size().y * pixels).round() / pixels;
@@ -499,7 +506,7 @@ impl Document {
             ui.fonts_mut(|fonts| {
                 for line in &mut self.lines[changed] {
                     let offsets = line.bytes.start - range.start..line.bytes.end - range.start;
-                    let job = colors.layout(text, offsets, dark);
+                    let job = colors.layout(text, offsets, dark, &font);
                     if line.layout.as_ref().is_none_or(|g| *g.job != job) {
                         line.layout = Some(fonts.layout_job(job));
                     }
@@ -563,10 +570,10 @@ impl Document {
                             .chars()
                             .map(|c| if c == '\t' { c } else { ' ' })
                             .collect();
-                        fonts.layout_job(syntax::plain(spaces, dark))
+                        fonts.layout_job(syntax::plain(spaces, dark, &font))
                     } else {
                         Arc::clone(blank.entry(line.chars).or_insert_with(|| {
-                            fonts.layout_job(syntax::plain(" ".repeat(line.chars), dark))
+                            fonts.layout_job(syntax::plain(" ".repeat(line.chars), dark, &font))
                         }))
                     };
                     set_layout(line, metrics);
@@ -576,9 +583,9 @@ impl Document {
             for line in &mut self.lines[entering.clone()] {
                 let job = if let Some(colors) = colors {
                     let offsets = line.bytes.start - scope.start..line.bytes.end - scope.start;
-                    colors.layout(text, offsets, dark)
+                    colors.layout(text, offsets, dark, &font)
                 } else {
-                    syntax::plain(self.job.text[line.bytes.clone()].into(), dark)
+                    syntax::plain(self.job.text[line.bytes.clone()].into(), dark, &font)
                 };
                 if line.layout.as_ref().is_none_or(|g| *g.job != job) {
                     set_layout(line, fonts.layout_job(job));

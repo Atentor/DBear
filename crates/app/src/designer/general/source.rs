@@ -101,7 +101,7 @@ impl View {
         if self.custom {
             ui.add(
                 TextEdit::multiline(&mut self.query)
-                    .font(theme::script_font())
+                    .font(theme::script_text_font(ui))
                     .desired_rows(6)
                     .desired_width(f32::INFINITY)
                     .hint_text("SELECT …"),

@@ -251,9 +251,12 @@ impl OracleForm {
                         "Inclua o trecho após o nome do objeto e omita a barra de execução (/).",
                     );
                 }
+                let font =
+                    theme::script_font_for(ui, egui::TextStyle::Monospace.resolve(ui.style()));
                 ui.add(
                     TextEdit::multiline(&mut self.source)
                         .code_editor()
+                        .font(font)
                         .desired_rows(10)
                         .desired_width(f32::INFINITY)
                         .hint_text(hint),

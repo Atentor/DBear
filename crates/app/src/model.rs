@@ -3,7 +3,7 @@ use crate::provider::Session;
 use data_grid::{DataGrid, GridRequest};
 use database::{Catalog, Command, Event, Profile, QueryResult, ServerInfo};
 use explorer::Tree;
-use settings::{Settings, credentials};
+use settings::{FontPreferences, Settings, credentials};
 use sql_editor::{EditorText, SqlEditor};
 use std::{
     cell::RefCell,
@@ -21,6 +21,8 @@ mod activity;
 mod catalog_reader;
 #[path = "debugger/mod.rs"]
 mod debugger;
+#[path = "font_dialog.rs"]
+mod font_dialog;
 #[path = "parameters.rs"]
 mod parameters;
 #[path = "preferences.rs"]
@@ -570,6 +572,7 @@ pub enum Dialog {
     Choose(ChooseAction),
     Login(Box<Login>),
     Shortcuts,
+    Fonts(FontPreferences, theme::FontArea),
     Discard(Id),
     StopDebug(Id),
     CloseAllTabs(&'static str),
@@ -621,6 +624,7 @@ pub struct App {
     pub confirmation: Option<(String, Instant)>,
     parameter_values: settings::ParameterValues,
     pub dark: bool,
+    pub(crate) fonts: FontPreferences,
     pub(crate) postgres_bin: Option<PathBuf>,
     unbound_filter: String,
     pub sidebar: bool,
@@ -638,31 +642,16 @@ pub struct App {
 
 #[derive(Default)]
 pub(crate) struct PassivePointer {
-    /// The single passive region under the pointer, in window pixels.
-    pub area: std::cell::Cell<Option<PassiveArea>>,
-    pub tab_strip: std::cell::Cell<Option<egui::Rect>>,
-    pub moving_in_tree: std::cell::Cell<bool>,
-    pub defer_hover: std::cell::Cell<bool>,
-    pub crossing_controls: std::cell::Cell<bool>,
+    /// Where motion leaves the current hit unchanged, in window pixels.
+    pub area: std::cell::Cell<Option<egui::Rect>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum PassiveArea {
-    Tree(egui::Rect),
-    Text(egui::Rect),
-    Hover(egui::Rect),
-    Tab(egui::Rect),
-}
-
-impl PassiveArea {
-    pub fn in_pixels(self, scale: f32) -> Self {
-        let pixels = |r: egui::Rect| egui::Rect::from_min_max(r.min * scale, r.max * scale);
-        match self {
-            Self::Tree(r) => Self::Tree(pixels(r)),
-            Self::Text(r) => Self::Text(pixels(r)),
-            Self::Hover(r) => Self::Hover(pixels(r)),
-            Self::Tab(r) => Self::Tab(pixels(r)),
-        }
+impl PassivePointer {
+    pub fn set_region(&self, region: egui::Rect, scale: f32) {
+        self.area.set(Some(egui::Rect::from_min_max(
+            region.min * scale,
+            region.max * scale,
+        )));
     }
 }
 
@@ -697,6 +686,7 @@ impl App {
         }
         theme::install(ctx);
         theme::apply(ctx, settings.dark);
+        theme::set_font_preferences(ctx, settings.fonts);
         let connections: Vec<_> = settings
             .profiles
             .into_iter()
@@ -742,6 +732,7 @@ impl App {
             confirmation: None,
             parameter_values: settings.parameter_values,
             dark: settings.dark,
+            fonts: settings.fonts,
             postgres_bin: settings.postgres_bin,
             unbound_filter: String::new(),
             sidebar: true,
@@ -1281,7 +1272,10 @@ impl App {
                         info.version,
                         milliseconds(info.connect_elapsed)
                     );
-                    if login.form.remember_password && !login.form.password.is_empty() {
+                    if login.form.remember
+                        && login.form.remember_password
+                        && !login.form.password.is_empty()
+                    {
                         message.push_str("\nClique em Conectar para salvar a senha.");
                     }
                     login.form.status = Some(Ok(message));

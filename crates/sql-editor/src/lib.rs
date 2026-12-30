@@ -25,7 +25,7 @@ pub use layout::ReadOnlyLayout;
 pub use metadata::CatalogRequest;
 pub use navigation::ObjectLink;
 pub use sql::{execution_warning, has_unfiltered_write, tokens};
-pub use syntax::{highlight, highlight_for};
+pub use syntax::{highlight, highlight_for, highlight_with_font};
 pub use tools::shortcuts;
 
 use database::{Catalog, Engine};
@@ -47,6 +47,7 @@ use theme::Palette;
 use undo::UndoOwner;
 
 const PADDING: i8 = 9;
+const FONT_SIZE: f32 = 13.0;
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct EditorText(Arc<String>);
@@ -311,6 +312,27 @@ impl SqlEditor {
         self.show_with_catalog(ui, None);
     }
 
+    /// Width shared with the result grid beneath this editor.
+    pub fn line_number_width(&self, ui: &Ui) -> f32 {
+        let lines = self
+            .highlighted
+            .as_ref()
+            .filter(|_| self.view_revision.as_ptr() == Arc::as_ptr(&self.text.0))
+            .map_or_else(
+                || self.text.bytes().filter(|&byte| byte == b'\n').count() + 1,
+                Document::count,
+            );
+        let digits = lines.ilog10() as f32 + 1.0;
+        let font = theme::editor_text_font(ui, FONT_SIZE);
+        let digit_width = ui.fonts_mut(|fonts| {
+            ('0'..='9')
+                .map(|digit| fonts.glyph_width(&font, digit))
+                .fold(0.0, f32::max)
+        });
+        let digit_width = digit_width.ceil().max(8.0 * (font.size / FONT_SIZE));
+        (18.0 + digits * digit_width).max(theme::NUMBER_GUTTER_MIN_WIDTH)
+    }
+
     /// Synchronize the source and pick up lexical analysis for this revision.
     pub fn prepare_view(&mut self, ctx: &egui::Context, catalog: Option<&Catalog>) {
         if let Some(catalog) = catalog {
@@ -344,10 +366,21 @@ impl SqlEditor {
         ui: &mut Ui,
         catalog: Option<&'a Catalog>,
     ) -> Option<ObjectLink<'a>> {
+        self.show_with_gutter(ui, catalog, 0.0)
+    }
+
+    /// Use the result grid's gutter width as a minimum when both views share a divider.
+    pub fn show_with_gutter<'a>(
+        &mut self,
+        ui: &mut Ui,
+        catalog: Option<&'a Catalog>,
+        min_gutter_width: f32,
+    ) -> Option<ObjectLink<'a>> {
         self.passive_text_rect = None;
         self.undo.prepare(ui.ctx(), self.id, &self.text);
         self.prepare_view(ui.ctx(), catalog);
         let palette = Palette::for_ui(ui);
+        let font = theme::editor_text_font(ui, FONT_SIZE);
         self.show_diagnostic(ui);
         let can_focus = ui.is_enabled() && ui.memory(|m| m.allows_interaction(ui.layer_id()));
         let focus_requested = can_focus && std::mem::take(&mut self.focus);
@@ -361,8 +394,10 @@ impl SqlEditor {
         }
         self.show_tools(ui);
         let (_, area) = ui.allocate_space(ui.available_size());
-        let digits = self.highlighted.as_ref().unwrap().count().ilog10() as f32 + 1.0;
-        let gutter = (18.0 + digits * 8.0).max(38.0).min(area.width());
+        let gutter = self
+            .line_number_width(ui)
+            .max(min_gutter_width)
+            .min(area.width());
         let mut body = area;
         body.min.x += gutter;
         let painter = ui.painter_at(area);
@@ -421,7 +456,7 @@ impl SqlEditor {
                 let out = TextEdit::multiline(&mut buffer)
                     .id(self.id)
                     .code_editor()
-                    .font(theme::editor_font())
+                    .font(font.clone())
                     .frame(Frame::NONE.inner_margin(PADDING))
                     .cursor_at_end(false)
                     .align(Align2::LEFT_TOP)
@@ -592,7 +627,7 @@ impl SqlEditor {
                 pos2(body.left() - 9.0, bounds.center().y),
                 Align2::RIGHT_CENTER,
                 (index + 1).to_string(),
-                theme::editor_font(),
+                font.clone(),
                 if error_line {
                     palette.danger
                 } else if active {
@@ -812,6 +847,82 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_editor_font_rebuilds_visible_rows_and_preserves_the_selection() {
+        let ctx = test_context();
+        let sql = "select WWWWWWWWWW;\n".repeat(200);
+        let mut editor = SqlEditor::new(sql.clone());
+        editor.restore_selection([17, 7]);
+        editor.request_focus();
+        let frame = |editor: &mut SqlEditor| {
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(600., 200.))),
+                    ..Default::default()
+                },
+                |ui| editor.show(ui),
+            );
+            let text = |prefix: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        Shape::Text(text) if text.galley.text().starts_with(prefix) => Some(text),
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let body = &text("select WWWW").galley;
+            let gutter = &text("1").galley;
+            let font = body.job.sections[0].format.font_id.clone();
+            assert_eq!(font, gutter.job.sections[0].format.font_id);
+            let width = body.rows[0].size.x;
+            let row_height = body.rows[1].pos.y - body.rows[0].pos.y;
+            output.drop_without_applying_deltas();
+            (font, width, row_height)
+        };
+
+        let (original_font, original_width, original_height) = frame(&mut editor);
+        assert_eq!(original_font.family, theme::editor_font().family);
+        assert_eq!(original_font.size, 14.);
+        assert!((original_height - 20. * 14. / FONT_SIZE).abs() <= 1.);
+        assert!(editor.view_cache_ready());
+        let mut prefs = theme::FontPreferences {
+            editor: theme::FontChoice::Proportional,
+            ..Default::default()
+        };
+        theme::set_font_preferences(&ctx, prefs);
+        let (chosen_font, chosen_width, _) = frame(&mut editor);
+        assert_ne!(chosen_font, original_font);
+        assert_ne!(chosen_width, original_width);
+
+        for size in [10, 24] {
+            prefs.editor_style.size = Some(size);
+            theme::set_font_preferences(&ctx, prefs);
+            let (font, _, row_height) = frame(&mut editor);
+            assert_eq!(font.size, f32::from(size));
+            assert!((row_height - 20.0 * (font.size / FONT_SIZE)).abs() <= 1.0);
+        }
+
+        prefs.editor = theme::FontChoice::JetBrainsMono;
+        theme::set_font_preferences(&ctx, prefs);
+        let light = frame(&mut editor).0;
+        prefs.editor_style.weight = theme::FontWeight::Bold;
+        theme::set_font_preferences(&ctx, prefs);
+        let bold = frame(&mut editor).0;
+        assert_eq!(bold.size, light.size);
+        assert_ne!(bold.family, light.family);
+
+        assert_eq!(editor.selection_indices(), [17, 7]);
+        assert_eq!(editor.text, sql);
+
+        theme::set_font_preferences(&ctx, theme::FontPreferences::default());
+        assert_eq!(
+            frame(&mut editor),
+            (original_font, original_width, original_height)
+        );
+    }
+
+    #[test]
     fn highlights_preserve_utf8_and_change_with_theme() {
         let sql = "SELECT 'água', f(1), $tag$;\n$tag$ -- ç\nFROM t;";
         let light = highlight(sql, false);
@@ -823,9 +934,9 @@ mod tests {
             assert!(
                 job.sections
                     .iter()
-                    .all(|s| s.format.font_id == theme::editor_font()
-                        && s.format.font_id.size == 13.0
-                        && s.format.line_height == Some(20.0))
+                    .all(|s| s.format.font_id.family == theme::editor_font().family
+                        && s.format.font_id.size == 14.0
+                        && s.format.line_height == Some(20.0 * (14.0 / FONT_SIZE)))
             );
         }
         assert_ne!(
@@ -836,6 +947,78 @@ mod tests {
             light.sections[0].format.color,
             light.sections[2].format.color
         );
+    }
+
+    #[test]
+    fn changing_only_weight_updates_the_visible_glyphs_in_cached_tabs() {
+        let ctx = test_context();
+        let sql = "SELECT 'WWWWMMMM';\n".repeat(200);
+        let mut active = SqlEditor::new(sql.clone());
+        let mut inactive = SqlEditor::new(sql);
+        let mut prefs = theme::FontPreferences::default();
+
+        let render = |editor: &mut SqlEditor| {
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(600., 200.))),
+                    ..Default::default()
+                },
+                |ui| editor.show(ui),
+            );
+            let body = output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    Shape::Text(text) if text.galley.text().starts_with("SELECT 'WWWWMMMM'") => {
+                        Some(&text.galley)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let atlas = ctx.fonts(|fonts| fonts.image());
+            let mut coverage = 0_u32;
+            for glyph in &body.rows[0].glyphs {
+                let [left, top] = glyph.uv_rect.min.map(usize::from);
+                let [right, bottom] = glyph.uv_rect.max.map(usize::from);
+                for y in top..bottom {
+                    for x in left..right {
+                        coverage += u32::from(atlas[(x, y)].a());
+                    }
+                }
+            }
+            output.drop_without_applying_deltas();
+            coverage
+        };
+
+        let default_coverage = render(&mut active);
+        prefs.editor_style.weight = theme::FontWeight::Light;
+        theme::set_font_preferences(&ctx, prefs);
+        let light = render(&mut active);
+        assert!(light > 0);
+        assert_eq!(light, default_coverage);
+        assert_eq!(render(&mut inactive), light);
+        assert!(inactive.view_cache_ready());
+        inactive.deactivate_view();
+
+        let mut previous = light;
+        for weight in [
+            theme::FontWeight::Regular,
+            theme::FontWeight::Semibold,
+            theme::FontWeight::Bold,
+        ] {
+            prefs.editor_style.weight = weight;
+            theme::set_font_preferences(&ctx, prefs);
+            let coverage = render(&mut active);
+            assert!(coverage > previous, "{weight:?}: {coverage} <= {previous}");
+            assert_eq!(render(&mut active), coverage);
+            previous = coverage;
+        }
+        assert_eq!(render(&mut inactive), previous);
+
+        prefs.editor_style.weight = theme::FontWeight::Light;
+        theme::set_font_preferences(&ctx, prefs);
+        assert_eq!(render(&mut active), light);
+        assert_eq!(render(&mut inactive), light);
     }
 
     #[test]

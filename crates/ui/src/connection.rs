@@ -1,8 +1,9 @@
 use crate::{ACTION_HEIGHT, Kind, action, dialog, dialog_body_height, glyph, palette, tool};
 use database::{Engine, Profile, TlsMode};
 use egui::{RichText, TextEdit, Ui, vec2};
+use std::collections::HashMap;
 use theme::{Icon, bold};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 pub enum ConnectAction {
     Cancel,
@@ -25,8 +26,17 @@ pub struct ConnectionForm {
     saved_profile: Option<Profile>,
     // Switching to OCI must never weaken the native driver's TLS policy.
     native_oracle_tls: TlsMode,
+    drafts: HashMap<Engine, ProviderDraft>,
     focus: bool,
     show_password: bool,
+}
+
+struct ProviderDraft {
+    profile: Profile,
+    port: String,
+    password: Zeroizing<String>,
+    remember_password: bool,
+    native_oracle_tls: TlsMode,
 }
 
 impl Drop for ConnectionForm {
@@ -73,6 +83,7 @@ impl ConnectionForm {
             remember,
             status: None,
             available_databases: None,
+            drafts: HashMap::new(),
             focus: true,
             show_password: false,
         }
@@ -121,18 +132,33 @@ impl ConnectionForm {
         if self.profile.engine == engine {
             return;
         }
-        // Keep the profile's visual identity. A password typed for one server must
-        // never be silently submitted to a different provider.
-        self.clear_destination();
-        self.native_oracle_tls = TlsMode::VerifyFull;
-        self.profile = Profile {
-            engine,
-            name: std::mem::take(&mut self.profile.name),
-            accent: self.profile.accent,
-            port: engine.default_port(),
-            ..Default::default()
-        };
-        self.port = self.profile.port.to_string();
+        let mut next = self
+            .drafts
+            .remove(&engine)
+            .unwrap_or_else(|| ProviderDraft {
+                profile: Profile {
+                    engine,
+                    port: engine.default_port(),
+                    ..Default::default()
+                },
+                port: engine.default_port().to_string(),
+                password: Zeroizing::new(String::new()),
+                remember_password: false,
+                native_oracle_tls: TlsMode::VerifyFull,
+            });
+        next.profile.name = std::mem::take(&mut self.profile.name);
+        next.profile.accent = self.profile.accent;
+        next.profile.production = self.profile.production;
+        next.profile.autocommit = self.profile.autocommit;
+        std::mem::swap(&mut next.profile, &mut self.profile);
+        std::mem::swap(&mut next.port, &mut self.port);
+        std::mem::swap(&mut *next.password, &mut self.password);
+        std::mem::swap(&mut next.remember_password, &mut self.remember_password);
+        std::mem::swap(&mut next.native_oracle_tls, &mut self.native_oracle_tls);
+        self.drafts.insert(next.profile.engine, next);
+        self.show_password = false;
+        self.status = None;
+        self.available_databases = None;
         self.focus = true;
     }
 
@@ -627,9 +653,6 @@ impl ConnectionForm {
                             ui.separator();
                             ui.horizontal(|ui| {
                                 ui.checkbox(&mut self.remember, "Salvar perfil");
-                                if !self.remember {
-                                    self.remember_password = false;
-                                }
                                 #[cfg(windows)]
                                 ui.add_enabled(
                                     self.remember,
@@ -802,6 +825,49 @@ mod tests {
         assert_eq!(oracle.engine, Engine::Oracle);
         assert!(!oracle.show_all_databases && oracle.credential_id.is_none());
         assert_eq!(oracle.tls, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn returning_to_a_provider_restores_its_in_progress_fields() {
+        let mut form = saved_form();
+        form.profile.name = "Minha conexão".into();
+        form.profile.host = "postgres.example.org".into();
+        form.profile.schema = "interno".into();
+        form.profile.production = true;
+        form.profile.autocommit = false;
+        form.profile.show_all_databases = true;
+        form.set_tls(TlsMode::Require);
+        form.port = "54321".into();
+        form.password = "postgres-password".into();
+        form.remember_password = true;
+        form.show_password = true;
+        form.available_databases = Some(vec!["loja".into()]);
+        form.status = Some(Ok("Testado".into()));
+        let postgres = form.profile.clone();
+
+        form.change_engine(Engine::Oracle);
+        assert!(form.password.is_empty() && !form.remember_password);
+        assert!(form.profile.production && !form.profile.autocommit);
+        form.profile.host = "oracle.example.org".into();
+        form.profile.database = "ORCL".into();
+        form.oracle_options(true, true);
+        form.set_tls(TlsMode::Disable);
+        form.port.clear();
+        form.password = "oracle-password".into();
+        let oracle = form.profile.clone();
+
+        form.change_engine(Engine::PostgreSql);
+        assert_eq!(form.profile, postgres);
+        assert_eq!(form.port, "54321");
+        assert_eq!(form.password, "postgres-password");
+        assert!(form.remember_password && !form.show_password);
+        assert!(form.available_databases.is_none() && form.status.is_none());
+
+        form.change_engine(Engine::Oracle);
+        assert_eq!(form.profile, oracle);
+        assert!(form.port.is_empty());
+        assert_eq!(form.password, "oracle-password");
+        assert!(form.validated().unwrap_err().contains("porta"));
     }
 
     fn oracle_login() -> ConnectionForm {

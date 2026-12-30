@@ -9,7 +9,7 @@ impl DataGrid {
         set: &ResultSet,
         target: Option<&GridTarget>,
         reason: Option<&str>,
-        footer: Option<GridFooter<'_>>,
+        mut footer: Option<GridFooter<'_>>,
     ) {
         let p = palette(ui);
         let current = self.cell();
@@ -125,7 +125,11 @@ impl DataGrid {
                 {
                     self.intent = Some(Intent::Null);
                 }
-                if width > 800. {
+                self.footer_status(ui);
+                if let Some(footer) = &mut footer {
+                    (footer.leading)(ui);
+                }
+                if width > 800. && ui.available_width() > 370. {
                     spacer(ui);
                     let name = if multi {
                         format!(
@@ -150,7 +154,11 @@ impl DataGrid {
                     .on_hover_text(hint);
                 ui.label(RichText::new("Somente leitura").size(12.).color(p.muted))
                     .on_hover_text(hint);
-                if width > 930. && hint.chars().count() < 76 {
+                self.footer_status(ui);
+                if let Some(footer) = &mut footer {
+                    (footer.leading)(ui);
+                }
+                if width > 930. && ui.available_width() > 760. && hint.chars().count() < 76 {
                     spacer(ui);
                     ui.label(RichText::new(hint).size(12.).color(p.muted));
                 }
@@ -230,6 +238,23 @@ impl DataGrid {
                 }
             });
         });
+    }
+
+    pub(super) fn footer_status(&mut self, ui: &mut Ui) {
+        if let Some(message) = &self.status {
+            let (text, icon, color) = match message {
+                Ok(text) => (text, Icon::CircleCheck, palette(ui).accent),
+                Err(text) => (text, Icon::TriangleAlert, palette(ui).danger),
+            };
+            spacer(ui);
+            if ui
+                .add(egui::Button::new(theme::icon(icon, 16., color)).frame(false))
+                .on_hover_text(text)
+                .clicked()
+            {
+                self.status = None;
+            }
+        }
     }
 
     pub(super) fn cell_menu(

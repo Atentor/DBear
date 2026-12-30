@@ -183,23 +183,34 @@ impl Debugger {
         } else {
             variables.len()
         };
+        let header_font = theme::grid_font(ui, bold(13.));
+        let body_font = theme::grid_font(ui, egui::FontId::proportional(13.));
+        let value_font = theme::grid_font(ui, theme::script_font());
+        let row_height = ui.fonts_mut(|fonts| {
+            let text_height = fonts
+                .row_height(&header_font)
+                .max(fonts.row_height(&body_font))
+                .max(fonts.row_height(&value_font));
+            ui::ACTION_HEIGHT.max(text_height + 4.)
+        });
+        let column_scale = (body_font.size / 13.).max(1.);
         ScrollArea::both()
             .id_salt(("debug-vars", watch))
             .auto_shrink([false; 2])
-            .show_rows(ui, ui::ACTION_HEIGHT, count + 1, |ui, rows| {
+            .show_rows(ui, row_height, count + 1, |ui, rows| {
                 Frame::NONE
                     .inner_margin(egui::Margin::symmetric(7, 0))
                     .show(ui, |ui| {
                         Grid::new(("variables", watch))
                             .start_row(rows.start)
-                            .min_row_height(ui::ACTION_HEIGHT)
+                            .min_row_height(row_height)
                             .striped(true)
-                            .max_col_width(400.)
+                            .max_col_width(400. * column_scale)
                             .spacing(vec2(14., ui.spacing().item_spacing.y))
                             .show(ui, |ui| {
                                 for row in rows {
                                     if row == 0 {
-                                        heading(ui, ["", "Nome", "Tipo", "Valor"]);
+                                        heading(ui, ["", "Nome", "Tipo", "Valor"], &header_font);
                                         continue;
                                     }
                                     let i = row - 1;
@@ -223,13 +234,16 @@ impl Debugger {
                                     {
                                         change = Some((name.clone(), !pinned));
                                     }
-                                    ui.add(Label::new(name).truncate());
+                                    ui.add(Label::new(RichText::new(name).font(body_font.clone())).truncate());
                                     ui.add(
-                                        Label::new(variable.map_or("—", |v| &v.data_type))
-                                            .truncate(),
+                                        Label::new(
+                                            RichText::new(variable.map_or("—", |v| &v.data_type))
+                                                .font(body_font.clone()),
+                                        )
+                                        .truncate(),
                                     );
                                     if let Some(var) = variable {
-                                        cell(ui, var.value.as_deref());
+                                        cell(ui, var.value.as_deref(), value_font.clone());
                                     } else {
                                         let text = if self.paused.is_some() && self.engine == Engine::Oracle && name.contains('(') {
                                             "Índice indisponível. O monitor aceita nomes e expressões aritméticas."
@@ -238,7 +252,7 @@ impl Debugger {
                                         } else {
                                             "Aguardando pausa"
                                         };
-                                        ui.colored_label(palette(ui).muted, text);
+                                        ui.label(RichText::new(text).font(body_font.clone()).color(palette(ui).muted));
                                     }
                                     ui.end_row();
                                 }
@@ -310,14 +324,21 @@ impl Debugger {
     }
 }
 
-fn heading<'a>(ui: &mut Ui, names: impl IntoIterator<Item = &'a str>) {
+fn heading<'a>(ui: &mut Ui, names: impl IntoIterator<Item = &'a str>, font: &egui::FontId) {
     for name in names {
-        ui.add(Label::new(RichText::new(name).font(bold(13.)).color(palette(ui).muted)).truncate());
+        ui.add(
+            Label::new(
+                RichText::new(name)
+                    .font(font.clone())
+                    .color(palette(ui).muted),
+            )
+            .truncate(),
+        );
     }
     ui.end_row();
 }
 
-fn cell(ui: &mut Ui, value: Option<&str>) {
+fn cell(ui: &mut Ui, value: Option<&str>, font: egui::FontId) {
     let p = palette(ui);
     let (label, ink) = match value {
         None => ("NULL", p.muted),
@@ -325,7 +346,7 @@ fn cell(ui: &mut Ui, value: Option<&str>) {
         Some(text) => (text, p.text),
     };
     let response = ui.add(
-        Label::new(RichText::new(label).font(theme::script_font()).color(ink))
+        Label::new(RichText::new(label).font(font).color(ink))
             .selectable(true)
             .truncate(),
     );

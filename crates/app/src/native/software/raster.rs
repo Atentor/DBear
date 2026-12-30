@@ -5,7 +5,47 @@ use egui::{
     epaint::{Primitive, Vertex, WHITE_UV},
     pos2, vec2,
 };
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::{Arc, LazyLock},
+};
+
+// Virtual textures sample the normal glyph atlas using an editor-only coverage curve.
+const EDITOR_LIGHT: TextureId = TextureId::User(0x4442_4541_5200_0001);
+const EDITOR_SEMIBOLD: TextureId = TextureId::User(0x4442_4541_5200_0002);
+const EDITOR_BOLD: TextureId = TextureId::User(0x4442_4541_5200_0003);
+
+fn color_glyph_tint(color: Color32) -> bool {
+    // epaint retains an intrinsic-color glyph by tinting it only for opacity.
+    color == Color32::from_white_alpha(color.a())
+}
+
+pub(super) fn editor_texture(weight: theme::FontWeight) -> Option<TextureId> {
+    use theme::FontWeight;
+    match weight {
+        FontWeight::Default | FontWeight::Regular => None,
+        FontWeight::Light => Some(EDITOR_LIGHT),
+        FontWeight::Semibold => Some(EDITOR_SEMIBOLD),
+        FontWeight::Bold => Some(EDITOR_BOLD),
+    }
+}
+
+fn editor_coverage(id: TextureId) -> Option<&'static [u8; 256]> {
+    fn curve(gamma: f32) -> [u8; 256] {
+        std::array::from_fn(|alpha| ((alpha as f32 / 255.).powf(gamma) * 255.).round() as u8)
+    }
+
+    static LIGHT: LazyLock<[u8; 256]> = LazyLock::new(|| curve(1.65));
+    static SEMIBOLD: LazyLock<[u8; 256]> = LazyLock::new(|| curve(0.7));
+    static BOLD: LazyLock<[u8; 256]> = LazyLock::new(|| curve(0.45));
+    match id {
+        EDITOR_LIGHT => Some(&LIGHT),
+        EDITOR_SEMIBOLD => Some(&SEMIBOLD),
+        EDITOR_BOLD => Some(&BOLD),
+        _ => None,
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Raster {
@@ -218,12 +258,18 @@ impl Raster {
                 }
                 continue;
             };
-            let texture = self.textures.get(&mesh.texture_id);
-            let atlas = mesh.texture_id == TextureId::default();
+            let coverage = editor_coverage(mesh.texture_id);
+            let source_id = if coverage.is_some() {
+                TextureId::default()
+            } else {
+                mesh.texture_id
+            };
+            let texture = self.textures.get(&source_id);
+            let atlas = source_id == TextureId::default();
             if texture.is_none() && !atlas {
                 continue;
             }
-            Target {
+            let mut target = Target {
                 pixels: &mut self.pixels,
                 width,
                 x0,
@@ -232,8 +278,29 @@ impl Raster {
                 y1,
                 texture,
                 atlas,
+            };
+            if let Some(coverage) = coverage {
+                target.mesh(
+                    mesh,
+                    pixels_per_point,
+                    |alpha| coverage[usize::from(alpha)],
+                    |texel: Color32| {
+                        let alpha = texel.a();
+                        if texel == Color32::from_white_alpha(alpha) {
+                            Color32::from_white_alpha(coverage[usize::from(alpha)])
+                        } else {
+                            texel
+                        }
+                    },
+                );
+            } else {
+                target.mesh(
+                    mesh,
+                    pixels_per_point,
+                    std::convert::identity,
+                    std::convert::identity,
+                );
             }
-            .mesh(mesh, pixels_per_point);
         }
         top..bottom
     }
@@ -314,7 +381,13 @@ struct Target<'a> {
 }
 
 impl Target<'_> {
-    fn mesh(&mut self, mesh: &Mesh, scale: f32) {
+    fn mesh(
+        &mut self,
+        mesh: &Mesh,
+        scale: f32,
+        map_alpha: impl Fn(u8) -> u8,
+        map_texel: impl Fn(Color32) -> Color32,
+    ) {
         let vertex = |index: u32| {
             let mut v = mesh.vertices[index as usize];
             v.pos *= scale;
@@ -327,18 +400,25 @@ impl Target<'_> {
             if let Some(&[u, v, w]) = triangles.peek()
                 && u == k
                 && v == j
-                && self.quad(a, b, c, vertex(w))
+                && self.quad(a, b, c, vertex(w), &map_alpha)
             {
                 triangles.next();
             } else {
-                self.triangle(a, b, c);
+                self.triangle(a, b, c, &map_texel);
             }
         }
     }
 
     /// Fast path for flat rectangles and pixel-aligned 1:1 atlas copies.
     /// All other shapes, including rotated or scaled images, use triangle interpolation.
-    fn quad(&mut self, a: Vertex, b: Vertex, c: Vertex, d: Vertex) -> bool {
+    fn quad(
+        &mut self,
+        a: Vertex,
+        b: Vertex,
+        c: Vertex,
+        d: Vertex,
+        map_alpha: impl Fn(u8) -> u8,
+    ) -> bool {
         if a.color != b.color
             || a.color != c.color
             || a.color != d.color
@@ -389,6 +469,7 @@ impl Target<'_> {
         {
             return false;
         }
+        let adjust_coverage = !color_glyph_tint(a.color);
         for y in y0..y1 {
             let start = y * self.width;
             let dst = &mut self.pixels[start + x0..start + x1];
@@ -402,7 +483,12 @@ impl Target<'_> {
                 let color = if texel == Color32::WHITE {
                     a.color
                 } else if texel == Color32::from_white_alpha(texel.a()) {
-                    a.color.gamma_multiply_u8(texel.a())
+                    let alpha = if adjust_coverage {
+                        map_alpha(texel.a())
+                    } else {
+                        texel.a()
+                    };
+                    a.color.gamma_multiply_u8(alpha)
                 } else {
                     a.color * texel
                 };
@@ -422,7 +508,13 @@ impl Target<'_> {
         }
     }
 
-    fn triangle(&mut self, mut a: Vertex, mut b: Vertex, mut c: Vertex) {
+    fn triangle(
+        &mut self,
+        mut a: Vertex,
+        mut b: Vertex,
+        mut c: Vertex,
+        map_texel: impl Fn(Color32) -> Color32,
+    ) {
         // Always traverse shared edges top to bottom, even for opposite winding.
         if a.pos.y > b.pos.y {
             std::mem::swap(&mut a, &mut b);
@@ -447,6 +539,9 @@ impl Target<'_> {
 
         let same_uv = a.uv == b.uv && a.uv == c.uv;
         let same_color = a.color == b.color && a.color == c.color;
+        let adjust_coverage = ![a.color, b.color, c.color]
+            .into_iter()
+            .all(color_glyph_tint);
         let tint = if same_uv {
             self.tint(a.uv)
         } else {
@@ -517,7 +612,13 @@ impl Target<'_> {
                     }
                 }
                 if let Some(t) = texture {
-                    color = color * t.sample(uv + du * u + dv * v, filter);
+                    let texel = t.sample(uv + du * u + dv * v, filter);
+                    color = color
+                        * if adjust_coverage {
+                            map_texel(texel)
+                        } else {
+                            texel
+                        };
                 }
                 blend(pixel, color);
             }

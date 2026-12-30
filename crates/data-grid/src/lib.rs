@@ -21,18 +21,40 @@ use egui::{
 };
 use order::RowOrder;
 use selection::{Axis, Selection};
-use theme::{Icon, Palette, icon_font};
+use theme::{Icon, Palette, grid_font, icon_font};
 
 const ROW: f32 = 23.0;
 const CELL_PADDING: i8 = 7;
 const HEADER: f32 = 26.0;
 const TOOLBAR_HEIGHT: f32 = 32.0;
-const GUTTER: f32 = 40.0;
+const GUTTER: f32 = theme::NUMBER_GUTTER_MIN_WIDTH;
 const PAGE_BYTES: usize = 16 * 1024;
+const CELL_TEXT_SIZE: f32 = 13.0;
+
+/// Minimum width of the row numbers shared with the script editor when stacked.
+pub fn required_row_number_width(ui: &Ui, rows: usize) -> f32 {
+    let font = grid_font(ui, FontId::monospace(12.0));
+    row_number_width(ui, rows, &font)
+}
+
+fn row_number_width(ui: &Ui, rows: usize, font: &FontId) -> f32 {
+    let digits = rows.max(1).ilog10() + 1;
+    let digit_width = ui.fonts_mut(|fonts| fonts.glyph_width(font, '0'));
+    (digit_width * digits as f32 + 2.0 * f32::from(CELL_PADDING))
+        .ceil()
+        .max(GUTTER)
+}
 
 pub struct GridFooter<'a> {
+    pub leading: &'a mut dyn FnMut(&mut Ui),
     pub summary: &'a dyn Fn(&mut Ui),
     pub trailing: &'a dyn Fn(&mut Ui),
+}
+
+struct HeaderStyle {
+    column_scale: f32,
+    font: FontId,
+    badge_font: FontId,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -49,6 +71,7 @@ enum DeferredOrder {
 /// Keep one grid per result. Sorting changes only the display order, never the SQL.
 #[derive(Default)]
 pub struct DataGrid {
+    row_number_width: Option<f32>,
     widths: Vec<f32>,
     edges: Vec<f32>,
     order: RowOrder,
@@ -75,6 +98,10 @@ pub struct DataGrid {
 }
 
 impl DataGrid {
+    pub fn set_row_number_width(&mut self, width: f32) {
+        self.row_number_width = Some(width);
+    }
+
     pub fn near_end(&self) -> bool {
         self.near_end
     }
@@ -150,6 +177,7 @@ impl DataGrid {
         let new_set = self.widths.len() != set.columns.len() || self.row_count != set.rows.len();
         if new_set {
             *self = Self {
+                row_number_width: self.row_number_width,
                 widths: (0..set.columns.len())
                     .map(|col| suggested_width(set, col))
                     .collect(),
@@ -207,6 +235,34 @@ impl DataGrid {
         action: &mut dyn FnMut(usize, Key) -> bool,
     ) {
         let p = Palette::for_ui(ui);
+        let cell_font = grid_font(ui, FontId::proportional(CELL_TEXT_SIZE));
+        let row_font = grid_font(ui, FontId::monospace(12.0));
+        let placeholder_font = grid_font(ui, FontId::monospace(11.0));
+        let header_font = grid_font(ui, theme::bold(CELL_TEXT_SIZE));
+        let badge_font = grid_font(ui, theme::bold(11.0));
+        let (row_height, header_height) = ui.fonts_mut(|fonts| {
+            let row_text = fonts
+                .row_height(&cell_font)
+                .max(fonts.row_height(&row_font))
+                .max(fonts.row_height(&placeholder_font));
+            let header_text = fonts
+                .row_height(&header_font)
+                .max(fonts.row_height(&badge_font))
+                .max(fonts.row_height(&cell_font));
+            (
+                (ROW + cell_font.size - CELL_TEXT_SIZE).max(row_text + 3.0),
+                (HEADER + header_font.size - CELL_TEXT_SIZE).max(header_text + 5.0),
+            )
+        });
+        // Store widths in the original units so live preference changes retain manual resizing.
+        let column_scale = (cell_font.size / CELL_TEXT_SIZE).max(1.0);
+        let header_style = HeaderStyle {
+            column_scale,
+            font: header_font,
+            badge_font,
+        };
+        let gutter_width = row_number_width(ui, set.rows.len(), &row_font)
+            .max(self.row_number_width.unwrap_or(GUTTER));
         let mut scroll = ScrollArea::both()
             .id_salt("data-grid")
             .content_margin(0)
@@ -220,18 +276,19 @@ impl DataGrid {
             if self.ordering.is_some() {
                 ui.disable();
             }
-            let width = GUTTER + self.edges.last().copied().unwrap_or_default();
-            let height = HEADER + ROW * self.order.len() as f32;
+            let width =
+                gutter_width + self.edges.last().copied().unwrap_or_default() * column_scale;
+            let height = header_height + row_height * self.order.len() as f32;
             ui.set_min_size(vec2(width, height));
             let area = ui.clip_rect();
-            let header = area.with_max_y(area.top() + HEADER);
+            let header = area.with_max_y((area.top() + header_height).min(area.bottom()));
             ui.painter().rect_filled(area, 0, p.surface);
             ui.painter().rect_filled(header, 0, p.bg);
             ui.painter().text(
-                header.left_center() + vec2(GUTTER / 2.0, 0.0),
+                header.left_center() + vec2(gutter_width / 2.0, 0.0),
                 Align2::CENTER_CENTER,
                 "#",
-                FontId::proportional(13.0),
+                cell_font.clone(),
                 p.muted,
             );
 
@@ -242,7 +299,7 @@ impl DataGrid {
             );
             let corner = ui
                 .interact(
-                    header.with_max_x(area.left() + GUTTER),
+                    header.with_max_x(area.left() + gutter_width),
                     focus.id.with("all"),
                     Sense::click(),
                 )
@@ -278,40 +335,52 @@ impl DataGrid {
             if std::mem::take(&mut self.reveal)
                 && let Some((r, c)) = self.selected
             {
-                let start = ui.max_rect().min + vec2(self.edges[c], r as f32 * ROW);
+                let start =
+                    ui.max_rect().min + vec2(self.edges[c] * column_scale, r as f32 * row_height);
                 ui.scroll_to_rect(
-                    Rect::from_min_size(start, vec2(GUTTER + self.widths[c], HEADER + ROW)),
+                    Rect::from_min_size(
+                        start,
+                        vec2(
+                            gutter_width + self.widths[c] * column_scale,
+                            header_height + row_height,
+                        ),
+                    ),
                     None,
                 );
                 focus.request_focus();
             }
             // Only create widgets for cells inside the viewport. The header and
             // row numbers stay fixed while both axes share a single scroll area.
-            let first = (viewport.top() / ROW).floor() as usize;
-            let end = ((viewport.bottom() - HEADER) / ROW).ceil() as usize;
+            let first = (viewport.top() / row_height).floor() as usize;
+            let end = ((viewport.bottom() - header_height) / row_height).ceil() as usize;
             self.near_end = self.ordering.is_none()
                 && self.deferred_order.is_none()
                 && end.saturating_add(3) >= self.order.len()
                 && (viewport.top() > 0. || (self.search.is_empty() && self.exact.is_none()));
             let body = area.with_min_y(header.bottom());
-            let content = area.with_min_x(area.left() + GUTTER);
-            let origin = ui.max_rect().left() + GUTTER;
-            let visible = self.visible_columns(content.left() - origin, area.right() - origin);
+            let content = area.with_min_x(area.left() + gutter_width);
+            let origin = ui.max_rect().left() + gutter_width;
+            let visible = self.visible_columns(
+                (content.left() - origin) / column_scale,
+                (area.right() - origin) / column_scale,
+            );
+            ui.set_clip_rect(content.intersect(header));
             for col in visible.clone() {
                 let rect = Rect::from_min_size(
-                    pos2(origin + self.edges[col], area.top()),
-                    vec2(self.widths[col], HEADER),
+                    pos2(origin + self.edges[col] * column_scale, area.top()),
+                    vec2(self.widths[col] * column_scale, header_height),
                 );
-                self.header(ui, set, col, rect, content, target);
+                self.header(ui, set, col, rect, target, &header_style);
             }
+            ui.set_clip_rect(area);
             let painter = ui.painter_at(body);
             // A closed context menu has no per-cell state. Keep calling egui
             // for an open popup and for secondary clicks (also long presses).
             let popup_open = egui::Popup::is_any_open(ui.ctx());
             let has_edits = self.changes.len() != 0;
             for row in first..end.min(self.order.len()) {
-                let y = ui.max_rect().top() + HEADER + row as f32 * ROW;
-                let row_rect = Rect::from_x_y_ranges(body.x_range(), y..=y + ROW);
+                let y = ui.max_rect().top() + header_height + row as f32 * row_height;
+                let row_rect = Rect::from_x_y_ranges(body.x_range(), y..=y + row_height);
                 let source = self.order.row(row);
                 let added = has_edits && self.changes.added(source);
                 let deleted = has_edits && self.changes.deleted(source);
@@ -347,7 +416,7 @@ impl DataGrid {
                     } else {
                         (row + 1).to_string()
                     },
-                    FontId::monospace(12.0),
+                    row_font.clone(),
                     if deleted {
                         p.danger
                     } else if selected_row || added {
@@ -357,7 +426,8 @@ impl DataGrid {
                     },
                 );
                 for col in visible.clone() {
-                    let range = origin + self.edges[col]..=origin + self.edges[col + 1];
+                    let range = origin + self.edges[col] * column_scale
+                        ..=origin + self.edges[col + 1] * column_scale;
                     let rect = Rect::from_x_y_ranges(range, row_rect.y_range());
                     let clipped = rect.intersect(body).intersect(content);
                     if !clipped.is_positive() {
@@ -437,7 +507,7 @@ impl DataGrid {
                         continue;
                     }
                     if added && !changed {
-                        draw_text(painter, rect, "DEFAULT", FontId::monospace(11.), p.muted);
+                        draw_text(painter, rect, "DEFAULT", placeholder_font.clone(), p.muted);
                     } else if boolean && matches!(value, Some("t" | "f" | "true" | "false")) {
                         let checked = matches!(value, Some("t" | "true"));
                         let at = rect.left_center() + vec2(15., 0.);
@@ -456,27 +526,27 @@ impl DataGrid {
                             painter,
                             rect.with_min_x(rect.left() + 19.),
                             if checked { "true" } else { "false" },
-                            FontId::proportional(13.),
+                            cell_font.clone(),
                             p.text,
                         );
                     } else if let Some(text) = value {
-                        draw_text(painter, rect, text, FontId::proportional(13.0), p.text);
+                        draw_text(painter, rect, text, cell_font.clone(), p.text);
                     } else {
-                        draw_text(painter, rect, "NULL", FontId::monospace(11.0), p.muted);
+                        draw_text(painter, rect, "NULL", placeholder_font.clone(), p.muted);
                     }
                     if deleted {
                         painter.hline(rect.x_range(), rect.center().y, (1., p.danger));
                     }
                 }
                 let right = (ui.max_rect().left() + width).min(area.right());
-                painter.hline(area.left()..=right, y + ROW, (1.0, p.line));
+                painter.hline(area.left()..=right, y + row_height, (1.0, p.line));
             }
             let bottom = (ui.max_rect().top() + height)
                 .min(area.bottom())
                 .max(header.bottom());
             for col in visible {
                 painter.vline(
-                    origin + self.edges[col + 1],
+                    origin + self.edges[col + 1] * column_scale,
                     header.bottom()..=bottom,
                     (1.0, p.line),
                 );
@@ -490,7 +560,7 @@ impl DataGrid {
                     body.center(),
                     Align2::CENTER_CENTER,
                     "Nenhuma linha retornada",
-                    FontId::proportional(14.0),
+                    grid_font(ui, FontId::proportional(14.0)),
                     p.muted,
                 );
             }
@@ -504,10 +574,11 @@ impl DataGrid {
         set: &ResultSet,
         col: usize,
         rect: Rect,
-        clip: Rect,
         target: Option<&GridTarget>,
+        style: &HeaderStyle,
     ) {
         let p = Palette::for_ui(ui);
+        let clip = ui.clip_rect();
         let field = target.map(|t| &t.columns[col]);
         let keys = set.column_keys.get(col);
         let primary = keys.is_some_and(|k| k.primary);
@@ -686,14 +757,20 @@ impl DataGrid {
                     label.left_center() + vec2(6., 0.),
                     Align2::LEFT_CENTER,
                     text,
-                    theme::bold(11.),
+                    style.badge_font.clone(),
                     ink,
                 );
-                label.min.x += 20.;
+                label.min.x += 20. * style.column_scale;
             }
         }
-        draw_text(&painter, label, &set.columns[col], theme::bold(13.0), color);
-        let grip = Rect::from_center_size(rect.right_center(), vec2(8.0, HEADER));
+        draw_text(
+            &painter,
+            label,
+            &set.columns[col],
+            style.font.clone(),
+            color,
+        );
+        let grip = Rect::from_center_size(rect.right_center(), vec2(8.0, rect.height()));
         let resize = ui
             .interact(
                 grip.intersect(clip),
@@ -704,7 +781,7 @@ impl DataGrid {
         if resize.double_clicked() {
             self.resize_column(col, suggested_width(set, col));
         } else if resize.dragged() {
-            let width = (self.widths[col] + resize.drag_delta().x)
+            let width = (self.widths[col] + resize.drag_delta().x / style.column_scale)
                 .clamp(76.0 + key_width(set, col), 1200.0);
             self.resize_column(col, width);
         }
@@ -763,11 +840,7 @@ impl DataGrid {
                 extend,
                 false,
             );
-            let start = ui.max_rect().min + vec2(self.edges[c], r as f32 * ROW);
-            ui.scroll_to_rect(
-                Rect::from_min_size(start, vec2(GUTTER + self.widths[c], HEADER + ROW)),
-                None,
-            );
+            self.reveal = true;
         }
         self.shortcuts(ui, set, target);
     }
@@ -787,7 +860,10 @@ impl DataGrid {
             660.,
             |ui| {
                 ui.add(
-                    Label::new(RichText::new(&set.columns[col]).font(theme::bold(20.))).truncate(),
+                    Label::new(
+                        RichText::new(&set.columns[col]).font(grid_font(ui, theme::bold(20.))),
+                    )
+                    .truncate(),
                 )
                 .on_hover_text(&set.columns[col]);
                 Frame::new()
@@ -802,9 +878,12 @@ impl DataGrid {
                             .show(ui, |ui| {
                                 ui.set_min_size(vec2(ui.available_width(), 64.0));
                                 ui.add(
-                                    Label::new(RichText::new(page_text(value, page)).monospace())
-                                        .wrap()
-                                        .selectable(true),
+                                    Label::new(
+                                        RichText::new(page_text(value, page))
+                                            .font(grid_font(ui, FontId::monospace(15.))),
+                                    )
+                                    .wrap()
+                                    .selectable(true),
                                 );
                             });
                     });
@@ -1259,6 +1338,125 @@ mod tests {
         assert_eq!(grid.selected, Some((1, 0)));
         let commands = frame(&ctx, &mut grid, &set, vec![Event::Copy]);
         assert!(commands.contains(&OutputCommand::CopyText("NULL".into())));
+    }
+
+    #[test]
+    fn changing_grid_font_updates_visible_text_without_replacing_the_result() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut grid = DataGrid::default();
+        let set = ResultSet {
+            columns: vec!["Cabeçalho".into()],
+            rows: vec![vec![Some("Valor".into())], vec![None]],
+            ..Default::default()
+        };
+        let render_fonts = |grid: &mut DataGrid| {
+            let out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(400., 240.))),
+                    ..Default::default()
+                },
+                |ui| grid.show(ui, &set),
+            );
+            let fonts = ctx.fonts(|fonts| {
+                ["Cabeçalho", "Valor", "NULL", "1"].map(|label| {
+                    let font = out
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => {
+                                Some(&text.galley.job.sections[0].format.font_id)
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing grid label {label}"));
+                    (
+                        fonts.definitions().families[&font.family][0].clone(),
+                        font.size,
+                    )
+                })
+            });
+            out.drop_without_applying_deltas();
+            fonts
+        };
+
+        let original = render_fonts(&mut grid);
+        grid.pick((1, 0), Axis::Cell, false, false);
+        let mut prefs = theme::FontPreferences {
+            general: theme::FontChoice::JetBrainsMonoNl,
+            ..Default::default()
+        };
+        theme::set_font_preferences(&ctx, prefs);
+        assert_eq!(render_fonts(&mut grid), original);
+
+        prefs.grid = theme::FontChoice::JetBrainsMono;
+        theme::set_font_preferences(&ctx, prefs);
+        let changed = render_fonts(&mut grid);
+        for ((font, size), (previous_font, previous_size)) in changed.iter().zip(original) {
+            assert_eq!(font, "JetBrains Mono");
+            assert_ne!(*font, previous_font);
+            assert_eq!(*size, previous_size);
+        }
+        assert_eq!(grid.selected_row(), Some(1));
+    }
+
+    #[test]
+    fn large_grid_font_expands_rows_columns_and_the_number_gutter() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut grid = DataGrid::default();
+        let mut set = ResultSet {
+            columns: vec!["Nome".into(), "Tipo".into()],
+            rows: vec![vec![None, None]; 10_000],
+            ..Default::default()
+        };
+        set.rows[0] = vec![Some("João".into()), Some("Pessoa".into())];
+        set.rows[1] = vec![Some("Átila".into()), None];
+        let render = |grid: &mut DataGrid| {
+            let mut gutter = 0.0;
+            let out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(600., 240.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    gutter = required_row_number_width(ui, set.rows.len());
+                    grid.show(ui, &set);
+                },
+            );
+            let glyphs = ["Nome", "João", "Átila", "Pessoa"].map(|label| {
+                out.shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            let rect = text.galley.mesh_bounds.translate(text.pos.to_vec2());
+                            assert!(shape.clip_rect.contains_rect(rect), "{label}: {rect:?}");
+                            Some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing grid label {label}"))
+            });
+            out.drop_without_applying_deltas();
+            (gutter, glyphs)
+        };
+
+        let (old_gutter, old_glyphs) = render(&mut grid);
+        let prefs = theme::FontPreferences {
+            grid: theme::FontChoice::JetBrainsMono,
+            grid_style: theme::FontStyle {
+                size: Some(theme::FontStyle::MAX_SIZE),
+                weight: theme::FontWeight::Light,
+            },
+            ..Default::default()
+        };
+        theme::set_font_preferences(&ctx, prefs);
+        let (gutter, [header, first, second, other_col]) = render(&mut grid);
+        assert!(gutter > old_gutter);
+        assert!(header.bottom() < first.top());
+        assert!(first.bottom() < second.top());
+        assert!(second.top() - first.top() > old_glyphs[2].top() - old_glyphs[1].top());
+        assert!(other_col.left() - first.left() > old_glyphs[3].left() - old_glyphs[1].left());
     }
 
     #[test]

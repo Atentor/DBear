@@ -13,19 +13,31 @@ mod main_actions;
 mod title_bar;
 
 const WORKSPACE_BAR_HEIGHT: f32 = 32.;
+const MAIN_ACTIONS_BOTTOM_PADDING: i8 = 1;
+#[cfg(test)]
+const MAIN_ACTIONS_HEIGHT: f32 = WORKSPACE_BAR_HEIGHT + MAIN_ACTIONS_BOTTOM_PADDING as f32;
 const STATUS_HEIGHT: f32 = 32.;
 
 /// Only visible profiles need text layout. Keep the row and its actions alive
 /// when scrolled out of view, as its expanded tree can still be visible.
-fn paint_profile(ui: &Ui, conn: &Connection, resp: &egui::Response, selected: bool) -> egui::Pos2 {
+fn paint_profile(
+    ui: &Ui,
+    conn: &Connection,
+    resp: &egui::Response,
+    selected: bool,
+    line_extra: f32,
+) -> egui::Pos2 {
     let r = resp.rect;
-    let pt = r.left_top() + vec2(0., 12.);
+    let pt = r.left_top() + vec2(0., 12. + line_extra * 0.5);
     let arrow_center = pt + vec2(9., 0.);
     if !ui.is_rect_visible(r) {
         return arrow_center;
     }
     let p = theme::Palette::for_profile(ui.visuals().dark_mode, conn.profile.accent);
-    if selected || resp.has_focus() || resp.is_pointer_button_down_on() {
+    let hovered = resp
+        .hover_pos()
+        .is_some_and(|pos| resp.interact_rect.contains(pos));
+    if selected || hovered || resp.has_focus() || resp.is_pointer_button_down_on() {
         ui.painter()
             .rect_filled(r, 6, if selected { p.tint } else { p.hover });
     }
@@ -74,7 +86,7 @@ fn paint_profile(ui: &Ui, conn: &Connection, resp: &egui::Response, selected: bo
             conn.context_label(),
             egui::FontId::proportional(12.),
             p.muted,
-            18.,
+            18. + line_extra,
             8.,
             6.,
         ),
@@ -87,7 +99,7 @@ fn paint_profile(ui: &Ui, conn: &Connection, resp: &egui::Response, selected: bo
             ),
             egui::FontId::proportional(12.),
             p.muted,
-            34.,
+            35. + 2. * line_extra,
             8.,
             6.,
         ),
@@ -119,7 +131,7 @@ fn paint_profile(ui: &Ui, conn: &Connection, resp: &egui::Response, selected: bo
 /// A conservative region around the pointer with the same set of widgets.
 /// Compute it once during layout so each native move needs just one bounds
 /// check. Include hover-only and disabled controls, which can have tooltips.
-fn hover_area(ctx: &egui::Context) -> Option<PassiveArea> {
+fn hover_area(ctx: &egui::Context) -> Option<egui::Rect> {
     let radius = ctx.global_style().interaction.interact_radius;
     ctx.viewport(|view| {
         let pos = view.input.pointer.hover_pos()?;
@@ -156,12 +168,12 @@ fn hover_area(ctx: &egui::Context) -> Option<PassiveArea> {
                 } else if r.left() > pos.x {
                     area.max.x = r.left();
                 } else {
-                    return Some(PassiveArea::Hover(egui::Rect::NOTHING));
+                    return Some(egui::Rect::NOTHING);
                 }
             }
         }
         // A point on a shared edge can belong to either control.
-        Some(PassiveArea::Hover(area.shrink(0.5)))
+        Some(area.shrink(0.5))
     })
 }
 
@@ -308,19 +320,7 @@ impl App {
     pub(crate) fn draw_ui(&mut self, ui: &mut Ui) {
         crate::ui_diagnostics::ui_pass();
         if !self.exit {
-            // A tooltip timer can wake egui while its last pointer position
-            // is stale. Do not open a tip for the control we already left.
-            let delay = self.pointer.crossing_controls.get().then(|| {
-                let delay = ui.ctx().global_style().interaction.tooltip_delay;
-                ui.ctx()
-                    .global_style_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
-                delay
-            });
             self.window_ui(ui);
-            if let Some(delay) = delay {
-                ui.ctx()
-                    .global_style_mut(|s| s.interaction.tooltip_delay = delay);
-            }
         }
     }
 }
@@ -378,6 +378,7 @@ impl App {
 
     pub(crate) fn workspace_ui(&mut self, ui: &mut Ui) {
         if matches!(self.dialog, Some(Dialog::SavingWorkspace(_))) {
+            self.pointer.area.set(None);
             self.dialogs(ui.ctx());
         } else if !self.exit {
             self.shell(ui);
@@ -591,7 +592,6 @@ impl App {
 
     pub fn shell(&mut self, ui: &mut Ui) {
         self.pointer.area.set(None);
-        self.pointer.tab_strip.set(None);
         let early_tab = self
             .early_tab_click
             .take()
@@ -604,11 +604,18 @@ impl App {
         theme::color_profile(ui, initial_accent);
         let p = palette(ui);
         ui.spacing_mut().item_spacing = vec2(0., 0.);
+        let workspace_bar_height = WORKSPACE_BAR_HEIGHT.max(
+            ui.text_style_height(&egui::TextStyle::Button)
+                .max(ui::text_line_height(ui, bold(13.)))
+                + 10.,
+        );
+        let status_height =
+            STATUS_HEIGHT.max(ui::text_line_height(ui, egui::FontId::proportional(12.)) + 10.);
         Panel::bottom("status")
-            .exact_size(STATUS_HEIGHT)
+            .exact_size(status_height)
             .frame(Frame::NONE.fill(p.subtle))
             .show_separator_line(true)
-            .show(ui, |ui| self.status(ui));
+            .show(ui, |ui| self.status(ui, status_height));
         if self.sidebar {
             self.layout.explorer_width = Panel::left("explorer")
                 .default_size(self.layout.explorer_width)
@@ -625,17 +632,20 @@ impl App {
                 .width();
         }
         Panel::top("main-actions")
-            .exact_size(WORKSPACE_BAR_HEIGHT)
-            .frame(Frame::NONE.fill(p.subtle))
+            .exact_size(workspace_bar_height + f32::from(MAIN_ACTIONS_BOTTOM_PADDING))
+            .frame(Frame::NONE.fill(p.subtle).inner_margin(Margin {
+                bottom: MAIN_ACTIONS_BOTTOM_PADDING,
+                ..Margin::ZERO
+            }))
             .show_separator_line(true)
-            .show(ui, |ui| self.main_actions(ui));
+            .show(ui, |ui| self.main_actions(ui, workspace_bar_height));
         Panel::top("header")
             .frame(Frame::NONE.fill(p.bg))
-            .exact_size(WORKSPACE_BAR_HEIGHT)
+            .exact_size(workspace_bar_height)
             .show_separator_line(chrome_tab.is_none())
             .show(ui, |ui| {
-                bar(ui, WORKSPACE_BAR_HEIGHT, 0., p.bg, |ui| {
-                    ui.spacing_mut().interact_size.y = WORKSPACE_BAR_HEIGHT;
+                bar(ui, workspace_bar_height, 0., p.bg, |ui| {
+                    ui.spacing_mut().interact_size.y = workspace_bar_height;
                     let widgets = &mut ui.visuals_mut().widgets;
                     for widget in [
                         &mut widgets.inactive,
@@ -737,9 +747,7 @@ impl App {
             && let Some(tab) = self.tab().filter(|tab| tab.script_editor())
             && let Some(rect) = tab.editor.passive_text_rect()
         {
-            self.pointer.area.set(Some(
-                PassiveArea::Text(rect).in_pixels(ui.pixels_per_point()),
-            ));
+            self.pointer.set_region(rect, ui.pixels_per_point());
         }
         if self.dialog.is_some()
             || egui::Popup::is_any_open(ui.ctx())
@@ -748,23 +756,18 @@ impl App {
             || ui.input(|i| i.pointer.any_down() || !i.modifiers.is_none() || i.is_scrolling())
         {
             self.pointer.area.set(None);
-        } else if self.pointer.area.get().is_none() {
-            self.pointer
-                .area
-                .set(hover_area(ui.ctx()).map(|area| area.in_pixels(ui.pixels_per_point())));
+        } else if self.pointer.area.get().is_none()
+            && let Some(region) = hover_area(ui.ctx())
+        {
+            self.pointer.set_region(region, ui.pixels_per_point());
         }
-        // Leaving a visible tooltip must dismiss it immediately.
-        self.pointer.defer_hover.set(
-            ui.ctx()
-                .viewport(|v| v.this_pass.tooltips.widget_tooltips.is_empty()),
-        );
     }
 
-    fn status(&mut self, ui: &mut Ui) {
+    fn status(&mut self, ui: &mut Ui, height: f32) {
         let p = palette(ui);
         let mut change = None;
         let mut inspect = None;
-        bar(ui, STATUS_HEIGHT, 10., p.subtle, |ui| {
+        bar(ui, height, 10., p.subtle, |ui| {
             let label = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).color(p.muted).size(12.));
             let conn = self.connection(self.tab().map_or(self.selected, |t| t.connection));
             let production = conn.is_some_and(|c| c.profile.production);
@@ -1029,7 +1032,9 @@ impl App {
     fn navigator(&mut self, ui: &mut Ui) {
         let p = palette(ui);
         let mut nav = None;
-        bar(ui, 34., 10., p.subtle, |ui| {
+        let header_height = 34_f32.max(ui::text_line_height(ui, bold(14.)) + 10.);
+        let profile_line_extra = (ui::text_line_height(ui, bold(13.)) - 18.).max(0.);
+        bar(ui, header_height, 10., p.subtle, |ui| {
             ui.label(RichText::new("Explorador").font(bold(14.)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if !self.connections.is_empty() && tool(ui, Icon::Plus, "Nova conexão") {
@@ -1115,21 +1120,30 @@ impl App {
                         }
                     });
                 }
-                // All profile rows and gaps around the pointer share one passive
-                // region. The content margins leave the splitter and scrollbar
-                // outside it. An expanded tree breaks the region on either side.
-                let pointer = ui.input(|i| i.pointer.hover_pos());
-                let mut profiles =
-                    egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), ui.clip_rect().y_range());
                 for conn in &mut self.connections {
                     let id = conn.id;
                     let accent = conn.profile.accent;
                     let live = conn.live.is_some();
                     let connecting = conn.connecting.is_some();
                     let loading = conn.live.as_ref().is_some_and(|live| live.loading);
-                    let (_, resp) =
-                        ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::click());
-                    let arrow_center = paint_profile(ui, conn, &resp, self.selected == Some(id));
+                    let (_, resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 56. + 3. * profile_line_extra),
+                        Sense::click(),
+                    );
+                    if resp
+                        .hover_pos()
+                        .is_some_and(|pos| resp.interact_rect.contains(pos))
+                    {
+                        self.pointer
+                            .set_region(resp.interact_rect.shrink(0.5), ui.pixels_per_point());
+                    }
+                    let arrow_center = paint_profile(
+                        ui,
+                        conn,
+                        &resp,
+                        self.selected == Some(id),
+                        profile_line_extra,
+                    );
                     if resp.clicked() {
                         let arrow_clicked = ui::tree_arrow_clicked(&resp, arrow_center);
                         self.selected = Some(id);
@@ -1231,7 +1245,6 @@ impl App {
                     if conn.open
                         && let Some(live) = &mut conn.live
                     {
-                        let branch_top = ui.next_widget_position().y;
                         ui.push_id(id, |ui| {
                             theme::color_profile(ui, accent);
                             if conn.profile.engine == database::Engine::Oracle {
@@ -1257,43 +1270,18 @@ impl App {
                             if !live.catalog.loaded(&database::CatalogScope::Roots) {
                                 return;
                             }
-                            let top = ui.next_widget_position().y;
-                            conn.tree
-                                .set_pointer_moving(self.pointer.moving_in_tree.get());
                             if let Some(action) =
                                 conn.tree
                                     .show(ui, &live.info.database, &live.catalog, &conn.filter)
                             {
                                 nav = Some(Nav::Object(id, action));
                             } else if let Some(row) = conn.tree.hovered_row() {
-                                let area = egui::Rect::from_x_y_ranges(
-                                    row.x_range(),
-                                    top..=ui.next_widget_position().y,
-                                )
-                                .intersect(ui.clip_rect());
-                                self.pointer.area.set(Some(
-                                    PassiveArea::Tree(area).in_pixels(ui.pixels_per_point()),
-                                ));
+                                self.pointer
+                                    .set_region(row.shrink(0.5), ui.pixels_per_point());
                             }
                         });
-                        if let Some(pos) = pointer {
-                            let branch_bottom = ui.next_widget_position().y;
-                            if pos.y < branch_top {
-                                profiles.max.y = profiles.max.y.min(branch_top);
-                            } else if pos.y > branch_bottom {
-                                profiles.min.y = profiles.min.y.max(branch_bottom);
-                            } else {
-                                profiles = egui::Rect::NOTHING;
-                            }
-                        }
                     }
                     ui.add_space(4.);
-                }
-                let profiles = profiles.intersect(ui.clip_rect()).shrink(0.5);
-                if !self.connections.is_empty() && ui.rect_contains_pointer(profiles) {
-                    self.pointer.area.set(Some(
-                        PassiveArea::Hover(profiles).in_pixels(ui.pixels_per_point()),
-                    ));
                 }
             });
         if let Some(nav) = nav {
@@ -1388,6 +1376,10 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::Fonts(..) => {
+                self.font_dialog(ctx);
+                return;
+            }
             Dialog::Parameters(_) => {
                 self.parameter_dialog(ctx);
                 return;
@@ -1838,7 +1830,7 @@ mod tests {
                 },
             )
             .drop_without_applying_deltas();
-            let Some(PassiveArea::Hover(r)) = area else {
+            let Some(r) = area else {
                 panic!("missing hover region");
             };
             r
@@ -1889,11 +1881,64 @@ mod tests {
     }
 
     #[test]
+    fn window_title_and_menus_share_one_row() {
+        for fonts in [
+            settings::FontPreferences::default(),
+            settings::FontPreferences {
+                general: settings::FontChoice::JetBrainsMono,
+                general_style: settings::FontStyle {
+                    size: Some(settings::FontStyle::MAX_SIZE),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ] {
+            let mut app = App::new(
+                &egui::Context::default(),
+                Ok(settings::Settings {
+                    fonts,
+                    ..Default::default()
+                }),
+            );
+            let output = tab_focus_frame(&mut app, vec![]);
+            let label_rect = |label| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        let rect = Rect::from_min_size(text.pos, text.galley.size());
+                        shape.clip_rect.contains_rect(rect).then_some(rect)
+                    }
+                    _ => None,
+                })
+            };
+            let title = label_rect("DBear");
+            let menus = ["Arquivo", "Exibir", "Consulta", "Preferências", "Ajuda"].map(label_rect);
+            output.drop_without_applying_deltas();
+            let mut previous = title.expect("Título visível");
+            if let Some(size) = fonts.general_style.size {
+                assert!(previous.height() >= f32::from(size));
+            }
+            let title_y = previous.center().y;
+            for (label, rect) in ["Arquivo", "Exibir", "Consulta", "Preferências", "Ajuda"]
+                .into_iter()
+                .zip(menus)
+            {
+                let menu = rect.unwrap_or_else(|| panic!("Menu cortado: {label}"));
+                assert!(
+                    (menu.center().y - title_y).abs() <= 1.,
+                    "Menu fora da barra: {label}"
+                );
+                assert!(menu.left() > previous.right(), "Menus sobrepostos: {label}");
+                previous = menu;
+            }
+            assert!(previous.right() <= 800. - 3. * 36. - 4.);
+        }
+    }
+
+    #[test]
     fn help_shows_the_selected_renderer_and_menus_still_receive_pointer_updates() {
         let mut app = App::new(&egui::Context::default(), Ok(Default::default()));
         app.renderer_info = Some("Sessão remota (RDP) · GDI · CPU (software)\nDBear 2D".into());
         tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
-        assert!(app.pointer.defer_hover.get());
         click_tab_focus_label(&mut app, "Ajuda");
         let output = tab_focus_frame(&mut app, vec![]);
         assert!(output.shapes.iter().any(|s| {
@@ -2210,7 +2255,7 @@ mod tests {
             }),
         );
         app.sidebar = true;
-        app.layout.explorer_width = 264.;
+        app.layout.explorer_width = 284.;
         app.connections[0].connecting =
             Some(crate::provider::Session::with_catalog(database::Catalog {
                 default_schema: "vendas".into(),
@@ -2283,8 +2328,11 @@ mod tests {
                 0.
             };
             for (top, bottom) in [
-                (0., WORKSPACE_BAR_HEIGHT),
-                (WORKSPACE_BAR_HEIGHT, 2. * WORKSPACE_BAR_HEIGHT),
+                (0., MAIN_ACTIONS_HEIGHT),
+                (
+                    MAIN_ACTIONS_HEIGHT,
+                    MAIN_ACTIONS_HEIGHT + WORKSPACE_BAR_HEIGHT,
+                ),
             ] {
                 assert!(rects.iter().any(|rect| {
                     rect.min == egui::pos2(left, top)
@@ -2330,6 +2378,7 @@ mod tests {
                 app.selected = Some(selected);
                 let owner = theme::Palette::for_profile(dark, app.profile_accent(Some(owner)));
                 let sidebar = theme::Palette::for_profile(dark, app.profile_accent(app.selected));
+                let mut profile_height = 56.;
                 let frame = ctx.run_ui(
                     RawInput {
                         screen_rect: Some(Rect::from_min_size(
@@ -2338,7 +2387,10 @@ mod tests {
                         )),
                         ..Default::default()
                     },
-                    |ui| app.shell(ui),
+                    |ui| {
+                        profile_height += 3. * (ui::text_line_height(ui, bold(13.)) - 18.).max(0.);
+                        app.shell(ui);
+                    },
                 );
                 let painted = |color, height, bottom| {
                     frame.shapes.iter().any(|s| {
@@ -2346,14 +2398,15 @@ mod tests {
                             && r.rect.height() == height && r.rect.bottom() <= bottom)
                     })
                 };
-                assert!(painted(owner.accent, 1., 2. * WORKSPACE_BAR_HEIGHT));
+                let tabs_bottom = MAIN_ACTIONS_HEIGHT + WORKSPACE_BAR_HEIGHT;
+                assert!(painted(owner.accent, 1., tabs_bottom));
                 assert!(painted(
                     owner.primary,
                     ui::ACTION_HEIGHT,
                     WORKSPACE_BAR_HEIGHT
                 ));
-                assert!(painted(sidebar.tint, 56., 600.));
-                assert!(!painted(sidebar.accent, 1., 2. * WORKSPACE_BAR_HEIGHT));
+                assert!(painted(sidebar.tint, profile_height, 600.));
+                assert!(!painted(sidebar.accent, 1., tabs_bottom));
                 frame.drop_without_applying_deltas();
             }
         }

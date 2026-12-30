@@ -1,15 +1,16 @@
-use super::{WORKSPACE_BAR_HEIGHT, short};
+use super::short;
 use crate::model::{App, ChooseAction, Tab, Transaction, TxRequest};
 use egui::{Popup, RichText, Role, ScrollArea, Ui, WidgetInfo, vec2};
 use theme::Icon;
 use ui::{Kind, action, bar, palette, spacer};
 
 impl App {
-    pub(super) fn main_actions(&mut self, ui: &mut Ui) {
+    pub(super) fn main_actions(&mut self, ui: &mut Ui, height: f32) {
         let colors = palette(ui);
-        bar(ui, WORKSPACE_BAR_HEIGHT, 4., colors.subtle, |ui| {
-            let wide = ui.available_width() >= 700.;
-            ui.spacing_mut().interact_size.y = ui::ACTION_HEIGHT;
+        bar(ui, height, 4., colors.subtle, |ui| {
+            let text_growth = (height - super::WORKSPACE_BAR_HEIGHT).max(0.);
+            let wide = ui.available_width() >= 700. + text_growth * 20.;
+            ui.spacing_mut().interact_size.y = ui::ACTION_HEIGHT + text_growth;
             ui.spacing_mut().item_spacing = vec2(1., 0.);
 
             let hint = if self.sidebar {

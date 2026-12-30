@@ -1,6 +1,6 @@
 use crate::model::{App, ChooseAction, Tab};
 use crate::provider::QuickQuery;
-use egui::{Align2, Color32, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
 use theme::{Icon, bold};
 use ui::{Kind, action, glyph, palette, text};
 
@@ -43,6 +43,14 @@ const SHORTCUT_CARDS: [(Icon, Option<QuickQuery>, &str); 3] = [
     (Icon::Activity, None, "Atividade e consultas do servidor"),
 ];
 
+fn card_line(ui: &Ui, at: Pos2, right: f32, label: &str, font: FontId, color: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(label.into(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((right - at.x).max(1.));
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(at - vec2(0., galley.size().y * 0.5), galley, color);
+}
+
 impl App {
     pub fn home(&mut self, ui: &mut Ui) {
         let p = palette(ui);
@@ -50,6 +58,10 @@ impl App {
         let width = (size.x - 48.).clamp(360., 780.);
         let offset = ((size.x - width) / 2.).max(8.);
         let wide = width >= 690.;
+        let body_height = ui::text_line_height(ui, FontId::proportional(13.));
+        let small_heading_height = ui::text_line_height(ui, bold(14.));
+        let heading_height = 28_f32.max(ui::text_line_height(ui, bold(16.)) + 6.);
+        let button_height = ui::ACTION_HEIGHT.max(ui::text_line_height(ui, bold(13.)) + 6.);
         let min_h = 404.;
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -59,12 +71,26 @@ impl App {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(bounds), |ui| {
                     ui.set_width(width);
                     ui.spacing_mut().item_spacing.y = 0.;
-                    let (hero, _) = ui.allocate_exact_size(vec2(width, 166.), Sense::hover());
+                    let inset = if width < 500. { 16. } else { 24. };
+                    let message = ui.painter().layout(
+                        "Explore tabelas e execute consultas SQL.".into(),
+                        FontId::proportional(14.),
+                        p.muted,
+                        width - 2. * inset,
+                    );
+                    let eyebrow_height = ui::text_line_height(ui, bold(13.));
+                    let title_height = ui::text_line_height(ui, bold(28.));
+                    let title_center = 58_f32.max(26. + (eyebrow_height + title_height) * 0.5 + 4.);
+                    let message_center =
+                        89_f32.max(title_center + (title_height + message.size().y) * 0.5 + 3.);
+                    let buttons_top = 115_f32.max(message_center + message.size().y * 0.5 + 9.);
+                    let hero_height = 166_f32.max(buttons_top + button_height + 20.);
+                    let (hero, _) =
+                        ui.allocate_exact_size(vec2(width, hero_height), Sense::hover());
                     let base = hero.left_top();
                     let dark = ui.visuals().dark_mode;
                     let tone = p.surface.lerp_to_gamma(p.tint, 0.60);
                     ui.painter().rect_filled(hero, 12, tone);
-                    let inset = if width < 500. { 16. } else { 24. };
                     let left = base + vec2(inset, 0.);
                     glyph(ui, left + vec2(7., 26.), Icon::Database, 14., p.accent);
                     text(
@@ -74,19 +100,24 @@ impl App {
                         bold(13.),
                         p.accent,
                     );
-                    text(ui, left + vec2(0., 58.), "DBear", bold(28.), p.text);
                     text(
                         ui,
-                        left + vec2(0., 89.),
-                        "Explore tabelas e execute consultas SQL.",
-                        FontId::proportional(14.),
+                        left + vec2(0., title_center),
+                        "DBear",
+                        bold(28.),
+                        p.text,
+                    );
+                    let message_width = message.size().x;
+                    ui.painter().galley(
+                        left + vec2(0., message_center - message.size().y * 0.5),
+                        message,
                         p.muted,
                     );
                     let mut buttons = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(Rect::from_min_size(
-                                left + vec2(0., 115.),
-                                vec2(width - 2. * inset, ui::ACTION_HEIGHT),
+                                left + vec2(0., buttons_top),
+                                vec2(width - 2. * inset, button_height),
                             ))
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
@@ -112,7 +143,9 @@ impl App {
                     if width >= 400. {
                         let size = (width - 328.).min(138.);
                         let center = hero.right_center() - vec2((width - 288.) * 0.45, 0.);
-                        self.logo.paint(ui, center, size);
+                        if left.x + message_width + 8. < center.x - size * 0.5 {
+                            self.logo.paint(ui, center, size);
+                        }
                     }
                     ui.add_space(18.);
                     ui.horizontal_wrapped(|ui| {
@@ -150,14 +183,17 @@ impl App {
                         let left = if wide { width * 0.54 } else { width };
                         ui.vertical(|ui| {
                             ui.set_width(left);
-                            let (r, _) = ui.allocate_exact_size(vec2(left, 28.), Sense::hover());
+                            let (r, _) =
+                                ui.allocate_exact_size(vec2(left, heading_height), Sense::hover());
                             text(ui, r.left_center(), "Acesso rápido", bold(16.), p.text);
                             ui.add_space(3.);
                             for (i, (icon, query, hint)) in SHORTCUT_CARDS.iter().enumerate() {
                                 let title =
                                     query.map_or("Gerenciador de sessões", crate::provider::title);
+                                let row_height =
+                                    49_f32.max(small_heading_height + body_height + 10.);
                                 let (r, response) =
-                                    ui.allocate_exact_size(vec2(left, 49.), Sense::click());
+                                    ui.allocate_exact_size(vec2(left, row_height), Sense::click());
                                 if response.hovered() {
                                     ui.painter().rect_filled(r, 8, p.subtle);
                                 }
@@ -182,10 +218,20 @@ impl App {
                                     color.gamma_multiply(0.10),
                                 );
                                 glyph(ui, center, *icon, 16., color);
-                                text(ui, center + vec2(25., -9.), title, bold(14.), p.text);
-                                text(
+                                let line_offset =
+                                    9_f32.max((small_heading_height + body_height) * 0.25 + 1.);
+                                card_line(
                                     ui,
-                                    center + vec2(25., 9.),
+                                    center + vec2(25., -line_offset),
+                                    r.right() - 26.,
+                                    title,
+                                    bold(14.),
+                                    p.text,
+                                );
+                                card_line(
+                                    ui,
+                                    center + vec2(25., line_offset),
+                                    r.right() - 26.,
                                     hint,
                                     FontId::proportional(13.),
                                     p.muted,
@@ -202,7 +248,10 @@ impl App {
                                 } else {
                                     "Abrir gerenciador de sessões"
                                 };
-                                if response.on_hover_text(tooltip).clicked() {
+                                if response
+                                    .on_hover_text(format!("{hint}\n{tooltip}"))
+                                    .clicked()
+                                {
                                     let action =
                                         query.map_or(ChooseAction::Sessions, ChooseAction::Quick);
                                     if let Some(id) = self.selected {
@@ -217,23 +266,29 @@ impl App {
                             ui.add_space(width * 0.06);
                             ui.vertical(|ui| {
                                 let w = ui.available_width();
-                                let (r, _) = ui.allocate_exact_size(vec2(w, 28.), Sense::hover());
+                                let (r, _) =
+                                    ui.allocate_exact_size(vec2(w, heading_height), Sense::hover());
                                 text(ui, r.left_center(), "Atalhos", bold(16.), p.text);
                                 ui.add_space(5.);
+                                let key_font = bold(12.);
+                                let key_height =
+                                    21_f32.max(ui::text_line_height(ui, key_font.clone()) + 4.);
                                 for (name, keys) in &SHORTCUTS[..4] {
-                                    let (r, _) =
-                                        ui.allocate_exact_size(vec2(w, 35.), Sense::hover());
-                                    text(
-                                        ui,
-                                        r.left_center(),
-                                        name,
-                                        FontId::proportional(13.),
-                                        p.muted,
-                                    );
+                                    let row_height =
+                                        35_f32.max(key_height + 6.).max(body_height + 6.);
+                                    let (r, response) =
+                                        ui.allocate_exact_size(vec2(w, row_height), Sense::hover());
                                     let mut right = r.right_center();
                                     for key in keys.rsplit(" + ") {
+                                        let galley = ui.painter().layout_no_wrap(
+                                            key.into(),
+                                            key_font.clone(),
+                                            p.muted,
+                                        );
+                                        let base_width: f32 =
+                                            if key.len() == 1 { 22. } else { 36. };
                                         let size =
-                                            vec2(if key.len() == 1 { 22. } else { 36. }, 21.);
+                                            vec2(base_width.max(galley.size().x + 8.), key_height);
                                         let keycap = Rect::from_center_size(
                                             right - vec2(size.x / 2., 0.),
                                             size,
@@ -245,15 +300,24 @@ impl App {
                                             Stroke::new(1., p.line),
                                             StrokeKind::Inside,
                                         );
-                                        ui.painter().text(
-                                            keycap.center(),
-                                            Align2::CENTER_CENTER,
-                                            key,
-                                            bold(12.),
+                                        ui.painter().galley(
+                                            Align2::CENTER_CENTER
+                                                .anchor_size(keycap.center(), galley.size())
+                                                .min,
+                                            galley,
                                             p.muted,
                                         );
                                         right.x -= size.x + 4.;
                                     }
+                                    card_line(
+                                        ui,
+                                        r.left_center(),
+                                        right.x,
+                                        name,
+                                        FontId::proportional(13.),
+                                        p.muted,
+                                    );
+                                    response.on_hover_text(format!("{name} · {keys}"));
                                 }
                             });
                         }

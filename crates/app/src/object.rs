@@ -1138,7 +1138,7 @@ fn summary(ui: &mut Ui, set: Option<&ResultSet>) {
     let cols = if ui.available_width() < 430. { 2 } else { 4 };
     let height = 10. + 41. * (8 / cols) as f32;
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    ui::hline(ui, rect);
+    ui::hline(ui, rect.translate(vec2(0., -0.5)));
     let Some(set) = set else {
         return;
     };
@@ -1362,13 +1362,16 @@ mod tests {
         });
         for dark in [false, true] {
             theme::apply(&ctx, dark);
-            for (width, sidebar_width) in [(540., 40.), (900., 172.)] {
+            for (width, sidebar_width, summary_bottom) in
+                [(400., 40., 210.), (540., 40., 128.), (900., 172., 128.)]
+            {
                 let frame = ctx.run_ui(
                     egui::RawInput {
                         screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 520.))),
                         ..Default::default()
                     },
                     |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
                         let path = "vendas / itens";
                         let (mut body, task) = tab.object_layout(ui, path, None);
                         tab.show_object(&mut body, path, None, task);
@@ -1395,6 +1398,7 @@ mod tests {
                         _ => None,
                     })
                     .collect();
+                frame.drop_without_applying_deltas();
                 assert!(lines.iter().any(|[a, b]| a.x == b.x
                     && (b.y - a.y) > 300.
                     && (a.x - sidebar_width).abs() < 2.));
@@ -1402,9 +1406,11 @@ mod tests {
                     && (a.y - 35.5).abs() < 1.
                     && (b.x - a.x - width).abs() < 1.));
                 assert!(lines.iter().any(|[a, b]| a.y == b.y
+                    && (a.y - (summary_bottom - 0.5)).abs() < 0.1
+                    && (b.x - a.x - width).abs() < 1.));
+                assert!(lines.iter().any(|[a, b]| a.y == b.y
                     && (b.x - a.x) > width - sidebar_width - 5.
                     && (a.x - sidebar_width).abs() < 2.));
-                frame.drop_without_applying_deltas();
             }
         }
     }

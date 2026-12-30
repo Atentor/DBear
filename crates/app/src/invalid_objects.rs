@@ -530,35 +530,45 @@ fn objects_grid(
     // Reserve scrollbar space in both bands so the headers and names stay aligned.
     let width = (ui.available_width() - ui.spacing().scroll.bar_width - 8.).max(1.);
     let starts = [0., width * 0.35, width * 0.60, width * 0.77, width];
+    let header_font = theme::grid_font(ui, bold(12.));
+    let body_font = theme::grid_font(ui, egui::FontId::proportional(13.));
+    let (header_height, row_height) = ui.fonts_mut(|fonts| {
+        (
+            (26. + header_font.size - 12.).max(fonts.row_height(&header_font) + 5.),
+            (25. + body_font.size - 13.).max(fonts.row_height(&body_font) + 3.),
+        )
+    });
     let draw =
         |ui: &Ui, rect: egui::Rect, cells: [&str; 4], status_color: egui::Color32, header: bool| {
-            let font = if header {
-                bold(12.)
-            } else {
-                egui::FontId::proportional(13.)
-            };
+            let font = if header { &header_font } else { &body_font };
             for (i, label) in cells.into_iter().enumerate() {
                 let x = rect.left() + starts[i];
                 let end = rect.left() + starts[i + 1];
                 let cell = egui::Rect::from_x_y_ranges(x..=end, rect.y_range());
-                ui.painter_at(cell.shrink2(vec2(3., 0.))).text(
-                    cell.left_center() + vec2(6., 0.),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    font.clone(),
-                    if header {
-                        p.muted
-                    } else if i == 3 {
-                        status_color
-                    } else {
-                        p.text
-                    },
+                let color = if header {
+                    p.muted
+                } else if i == 3 {
+                    status_color
+                } else {
+                    p.text
+                };
+                let painter = ui.painter_at(cell);
+                let mut job =
+                    egui::text::LayoutJob::simple_singleline(label.to_owned(), font.clone(), color);
+                job.wrap =
+                    egui::text::TextWrapping::truncate_at_width((cell.width() - 12.).max(1.));
+                let galley = painter.layout_job(job);
+                painter.galley(
+                    cell.left_center() + vec2(6., -galley.size().y * 0.5),
+                    galley,
+                    color,
                 );
             }
             ui::hline(ui, rect);
         };
     ui.spacing_mut().item_spacing.y = 0.;
-    let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
+    let (header, _) =
+        ui.allocate_exact_size(vec2(ui.available_width(), header_height), Sense::hover());
     ui.painter().rect_filled(header, 0, p.subtle);
     draw(
         ui,
@@ -567,7 +577,6 @@ fn objects_grid(
         p.muted,
         true,
     );
-    const ROW_HEIGHT: f32 = 25.;
     let scroll = ScrollArea::vertical()
         .auto_shrink([false; 2])
         .id_salt("objetos");
@@ -576,20 +585,20 @@ fn objects_grid(
         let id = ui.make_persistent_id(egui::IdSalt::new("objetos"));
         let offset =
             egui::scroll_area::State::load(ui.ctx(), id).map_or(0., |s| s.clamped_offset().y);
-        let top = index as f32 * ROW_HEIGHT;
-        let height = ui.available_height().max(ROW_HEIGHT);
-        let target = offset.clamp((top + ROW_HEIGHT - height).max(0.), top);
+        let top = index as f32 * row_height;
+        let height = ui.available_height().max(row_height);
+        let target = offset.clamp((top + row_height - height).max(0.), top);
         scroll.vertical_scroll_offset(target)
     } else {
         scroll
     };
-    scroll.show_rows(ui, ROW_HEIGHT, rows.len(), |ui, visible| {
+    scroll.show_rows(ui, row_height, rows.len(), |ui, visible| {
         let modifiers = ui.input(|input| input.modifiers);
         for index in visible {
             let row = &rows[index];
             let obj = &row.object;
             let (rect, response) =
-                ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+                ui.allocate_exact_size(vec2(ui.available_width(), row_height), Sense::click());
             let activated = activate_row(&response, obj.id, &mut selection.current);
             if response.clicked() {
                 selection.click(rows, index, modifiers);

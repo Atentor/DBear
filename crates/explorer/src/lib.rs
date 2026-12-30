@@ -42,7 +42,6 @@ pub struct Tree {
     open_nodes: HashMap<u64, u64>,
     selected: Option<Id>,
     hovered_row: Option<Rect>,
-    pointer_moving: bool,
     action: Option<Action>,
     scope: u64,
     projection: Option<Projection>,
@@ -175,51 +174,26 @@ fn row_text(
 }
 
 impl Tree {
-    /// The native event loop may coalesce motion while egui still sees an
-    /// earlier position. Suppress tips until the latest position is delivered.
-    pub fn set_pointer_moving(&mut self, moving: bool) {
-        self.pointer_moving = moving;
-    }
-
-    fn tooltip_ready(&self, ui: &Ui, resp: &Response) -> bool {
-        if self.pointer_moving || !resp.hovered() {
-            return false;
-        }
-        // egui normally asks for consecutive frames to check pointer velocity.
-        // Our hints contain only text, so wake once at the tooltip deadline.
-        let style = &ui.style().interaction;
-        if style.show_tooltips_only_when_still
-            && ui.input(|i| i.pointer.is_moving())
-            && !resp.is_tooltip_open()
-        {
-            ui.ctx().request_repaint_after_secs(style.tooltip_delay);
-            return false;
-        }
-        true
-    }
-
     fn row(
         &mut self,
         ui: &mut Ui,
+        height: f32,
         depth: usize,
         expanded: Option<bool>,
         icon: impl Into<Option<Icon>>,
-        label: &str,
-        suffix: &str,
+        (label, suffix): (&str, &str),
     ) -> Response {
         let p = palette(ui);
-        let (r, resp) =
-            ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click());
         if !ui.is_rect_visible(r) {
             return resp;
         }
-        if let Some(pos) = resp.hover_pos() {
-            let visible = r.intersect(ui.clip_rect());
-            if visible.contains(pos) {
-                self.hovered_row = Some(visible);
-            }
+        let visible = r.intersect(ui.clip_rect());
+        let hovered = resp.hover_pos().is_some_and(|pos| visible.contains(pos));
+        if hovered {
+            self.hovered_row = Some(visible);
         }
-        if resp.has_focus() || resp.is_pointer_button_down_on() {
+        if hovered || resp.has_focus() || resp.is_pointer_button_down_on() {
             ui.painter().rect_filled(r, 5, p.hover);
         }
         let at = arrow_center(r, depth);
@@ -273,8 +247,7 @@ impl Tree {
             },
             if icon.is_some() { p.text } else { p.muted },
         );
-        if (label_rect.right() > right || suffix_width > max_width) && self.tooltip_ready(ui, &resp)
-        {
+        if (label_rect.right() > right || suffix_width > max_width) && hovered {
             resp.on_hover_ui(|ui| {
                 ui.label(format!("{label}  {suffix}"));
             })
@@ -463,7 +436,12 @@ impl Tree {
 
         // This is one of several trees in the same ScrollArea. Reserve the
         // full height while emitting widgets only for the intersecting rows.
-        let height = ROW_HEIGHT + ui.spacing().item_spacing.y;
+        let row_height = ROW_HEIGHT.max(
+            ui::text_line_height(ui, FontId::proportional(13.))
+                .max(ui::text_line_height(ui, theme::bold(13.)))
+                + 1.,
+        );
+        let height = row_height + ui.spacing().item_spacing.y;
         let top = ui.next_widget_position().y;
         let clip = ui.clip_rect();
         let start = (((clip.top() - top) / height).floor() as usize).min(view.rows.len());
@@ -473,7 +451,7 @@ impl Tree {
         let moved = view.viewport.as_ref() != Some(&(start..end));
         view.viewport = Some(start..end);
         for node in view.rows.range(start..end) {
-            self.render(ui, catalog, &view, &node);
+            self.render(ui, row_height, catalog, &view, &node);
         }
         // Sizes may arrive without invalidating this view. Only rescan until
         // the viewport is satisfied. A pending filter cancels the size timer.
@@ -522,18 +500,25 @@ impl Tree {
         action
     }
 
-    fn render(&mut self, ui: &mut Ui, catalog: &Catalog, view: &Projection, node: &Row) {
+    fn render(
+        &mut self,
+        ui: &mut Ui,
+        height: f32,
+        catalog: &Catalog,
+        view: &Projection,
+        node: &Row,
+    ) {
         match *node {
             Row::Database { open, multiple } => {
                 let db = view.database.as_str();
                 let key = Id::unique("server").with(("db", db));
                 let resp = self.row(
                     ui,
+                    height,
                     2,
                     Some(open),
                     Icon::Database,
-                    db,
-                    if multiple { "Conectado" } else { "" },
+                    (db, if multiple { "Conectado" } else { "" }),
                 );
                 self.context(ui, &resp, key, Target::Database(db), catalog);
                 if arrow_clicked(&resp, 2) && !resp.double_clicked() {
@@ -542,18 +527,18 @@ impl Tree {
             }
             Row::Other(i) => {
                 let name = &catalog.databases[i];
-                let resp = self.row(ui, 2, None, Icon::Database, name, "Abrir");
+                let resp = self.row(ui, height, 2, None, Icon::Database, (name, "Abrir"));
                 if resp.clicked() {
                     self.action = Some(Action::OpenDatabase(name.clone()));
                 }
-                if self.tooltip_ready(ui, &resp) {
+                if resp.hovered() {
                     resp.on_hover_text("Abrir uma conexão com este banco de dados");
                 }
             }
             Row::Schema(i, open) => {
                 let name = &catalog.schemas[i].name;
                 let key = projection::schema_key(name);
-                let resp = self.row(ui, 4, Some(open), Icon::Layers, name, "");
+                let resp = self.row(ui, height, 4, Some(open), Icon::Layers, (name, ""));
                 self.context(ui, &resp, key, Target::Schema(name), catalog);
                 if arrow_clicked(&resp, 4) && !resp.double_clicked() {
                     self.set_branch_open(
@@ -570,7 +555,14 @@ impl Tree {
                 let group = folder.group(catalog);
                 let sessions = group.label == "Sessões";
                 let icon = folder.icon(group.label);
-                let resp = self.row(ui, folder.depth, Some(folder.open), icon, group.label, "");
+                let resp = self.row(
+                    ui,
+                    height,
+                    folder.depth,
+                    Some(folder.open),
+                    icon,
+                    (group.label, ""),
+                );
                 self.context(ui, &resp, folder.key, Target::Folder(group), catalog);
                 if resp.clicked() && !resp.double_clicked() {
                     if arrow_clicked(&resp, folder.depth) {
@@ -579,7 +571,7 @@ impl Tree {
                         self.action = Some(Action::Sessions(None));
                     }
                 }
-                if sessions && self.tooltip_ready(ui, &resp) {
+                if sessions && resp.hovered() {
                     resp.on_hover_text("Abrir o gerenciador de sessões.");
                 }
             }
@@ -588,7 +580,7 @@ impl Tree {
                 let group = folder.group(catalog);
                 let item = &folder.items(catalog)[item];
                 let icon = section_icon(group.label).unwrap_or(Icon::FileText);
-                let resp = self.row(ui, folder.depth + 1, None, icon, item, "");
+                let resp = self.row(ui, height, folder.depth + 1, None, icon, (item, ""));
                 self.context(
                     ui,
                     &resp,
@@ -596,7 +588,7 @@ impl Tree {
                     Target::Item(group, item),
                     catalog,
                 );
-                if self.tooltip_ready(ui, &resp) {
+                if resp.hovered() {
                     resp.on_hover_text("Duplo clique para abrir  ·  Ctrl+C para copiar");
                 }
             }
@@ -607,24 +599,24 @@ impl Tree {
                 if self.selected == Some(key) {
                     let r = egui::Rect::from_min_size(
                         ui.next_widget_position(),
-                        vec2(ui.available_width(), ROW_HEIGHT),
+                        vec2(ui.available_width(), height),
                     );
                     ui.painter().rect_filled(r, 3, palette(ui).tint);
                 }
                 let resp = self.row(
                     ui,
+                    height,
                     6,
                     expandable.then_some(open),
                     group(obj.kind).1,
-                    &obj.name,
-                    obj.size.as_deref().unwrap_or(""),
+                    (&obj.name, obj.size.as_deref().unwrap_or("")),
                 );
                 self.context(ui, &resp, key, Target::Object(schema, obj), catalog);
                 if expandable && arrow_clicked(&resp, 6) && !resp.double_clicked() {
                     self.set_branch_open(key, projection::schema_key(schema).with(obj.kind), !open);
                     self.index.set_expanded(at, !open);
                 }
-                if self.tooltip_ready(ui, &resp) {
+                if resp.hovered() {
                     resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
                 }
             }
@@ -637,9 +629,9 @@ impl Tree {
                 } else {
                     Icon::Columns2
                 };
-                let resp = self.row(ui, 8, None, icon, &col.name, &col.data_type);
+                let resp = self.row(ui, height, 8, None, icon, (&col.name, &col.data_type));
                 self.context(ui, &resp, key, Target::Column(schema, obj, col), catalog);
-                if self.tooltip_ready(ui, &resp) {
+                if resp.hovered() {
                     resp.on_hover_ui(|ui| {
                         ui.label(format!(
                             "{}  ·  {}{}\nDuplo clique para abrir a coluna",
@@ -659,10 +651,17 @@ impl Tree {
                     Row::PendingGroup(..) => 6,
                     _ => 7,
                 };
-                self.row(ui, depth, None, Icon::Clock, "Metadados pendentes", "");
+                self.row(
+                    ui,
+                    height,
+                    depth,
+                    None,
+                    Icon::Clock,
+                    ("Metadados pendentes", ""),
+                );
             }
             Row::Empty(depth) => {
-                self.row(ui, depth, None, None, "Nenhum item", "");
+                self.row(ui, height, depth, None, None, ("Nenhum item", ""));
             }
             Row::NoMatches => {
                 ui.colored_label(palette(ui).muted, "Nenhum objeto encontrado");

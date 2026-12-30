@@ -73,6 +73,82 @@ fn frame(app: &mut App, events: Vec<Event>) {
 }
 
 #[test]
+fn editor_and_result_grid_number_dividers_meet_at_the_panel_boundary() {
+    for (scale, font_size) in [(1.0, None), (1.5, None), (1.5, Some(24))] {
+        let ctx = Context::default();
+        ctx.set_pixels_per_point(scale);
+        let mut app = workspace(&ctx, 1, 5);
+        theme::set_font_preferences(
+            &ctx,
+            settings::FontPreferences {
+                editor_style: settings::FontStyle {
+                    size: font_size,
+                    ..Default::default()
+                },
+                grid_style: settings::FontStyle {
+                    size: font_size,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        );
+        for line_count in [1, 1_000] {
+            app.tab_mut().unwrap().editor.text = "select 1;\n".repeat(line_count).into();
+            frame(&mut app, vec![]);
+            let mut gutter_width = 0.0;
+            let output = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1366., 768.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.shell(ui);
+                    gutter_width = app
+                        .tab()
+                        .unwrap()
+                        .editor
+                        .line_number_width(ui)
+                        .max(data_grid::required_row_number_width(ui, 100));
+                },
+            );
+            let header = output
+                .shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    Shape::Text(text) if text.galley.text() == "#" => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let dividers: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|painted| match &painted.shape {
+                    Shape::LineSegment { points: [a, b], .. }
+                        if a.x == b.x && (a.x - (header.x + gutter_width / 2.)).abs() < 5. =>
+                    {
+                        Some((*a, *b))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let &(_, editor_end) = dividers
+                .iter()
+                .find(|(start, end)| end.y < header.y && end.y - start.y > 60.)
+                .unwrap();
+            let &(grid_start, _) = dividers
+                .iter()
+                .find(|(start, end)| start.y < header.y && end.y > header.y)
+                .unwrap();
+            output.drop_without_applying_deltas();
+            assert_eq!(editor_end.x, grid_start.x);
+            assert!(dividers.contains(&(editor_end, grid_start)));
+        }
+    }
+}
+
+#[test]
 fn gdi_tab_press_draws_the_new_editor_and_drag_restores_the_previous_selection() {
     let ctx = Context::default();
     ctx.set_pixels_per_point(1.5);
@@ -112,12 +188,11 @@ fn gdi_tab_press_draws_the_new_editor_and_drag_restores_the_previous_selection()
     let pos = rect.center();
     let close = rect.right_center() + vec2(10., 0.);
     draw(&mut app, vec![Event::PointerMoved(pos)]).drop_without_applying_deltas();
-    let Some(PassiveArea::Tab(hit)) = app.pointer.area.get() else {
+    let Some(hit) = app.pointer.area.get() else {
         panic!("expected a tab")
     };
     assert!(hit.contains(pos * 1.5));
     assert!(!hit.contains(close * 1.5));
-    assert!(app.pointer.tab_strip.get().unwrap().contains(close * 1.5));
     let shortcut = |key| Event::Key {
         key,
         physical_key: None,
@@ -214,7 +289,7 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     frame(&mut app, vec![]);
     let profile = pos2(152., 100.);
     frame(&mut app, vec![Event::PointerMoved(profile)]);
-    let Some(PassiveArea::Hover(profiles)) = app.pointer.area.get() else {
+    let Some(profiles) = app.pointer.area.get() else {
         panic!("connection above the expanded tree")
     };
     let scale = ctx.pixels_per_point();
@@ -224,17 +299,28 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     let pos = pos2(152., 401.);
     assert!(!profiles.contains(pos * scale));
     frame(&mut app, vec![Event::PointerMoved(pos)]);
-    let Some(PassiveArea::Tree(area)) = app.pointer.area.get() else {
+    let Some(area) = app.pointer.area.get() else {
         panic!("visible table under pointer")
     };
     let row = app.connections[0].tree.hovered_row().unwrap();
     assert!(row.contains(pos));
     assert!(area.contains(pos * ctx.pixels_per_point()));
     assert!(area.contains(row.center() * ctx.pixels_per_point()));
+    assert!(!area.contains((row.center() + vec2(0., row.height())) * scale));
     assert!(!area.contains(profile * scale));
+    let next_row = row.center() + vec2(0., row.height());
+    frame(&mut app, vec![Event::PointerMoved(next_row)]);
+    assert!(app.pointer.area.get().unwrap().contains(next_row * scale));
+    assert!(
+        !app.pointer
+            .area
+            .get()
+            .unwrap()
+            .contains(row.center() * scale)
+    );
     let text = pos2(605., 180.);
     frame(&mut app, vec![Event::PointerMoved(text)]);
-    let Some(PassiveArea::Text(area)) = app.pointer.area.get() else {
+    let Some(area) = app.pointer.area.get() else {
         panic!("visible SQL text under pointer")
     };
     assert!(area.contains(text * ctx.pixels_per_point()));
@@ -255,7 +341,7 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     });
     let grid = cell.center();
     frame(&mut app, vec![Event::PointerMoved(grid)]);
-    let Some(PassiveArea::Hover(area)) = app.pointer.area.get() else {
+    let Some(area) = app.pointer.area.get() else {
         panic!("visible result cell under pointer")
     };
     assert!(
@@ -298,14 +384,11 @@ fn moving_updates_the_hover_and_completion_disables_passive_regions() {
     let mut app = workspace(&ctx, 120, 50);
     frame(&mut app, vec![]);
     frame(&mut app, vec![Event::PointerMoved(pos2(560., 610.))]);
-    assert!(matches!(
-        app.pointer.area.get(),
-        Some(PassiveArea::Hover(_))
-    ));
+    assert!(app.pointer.area.get().unwrap().contains(pos2(560., 610.)));
     let text = pos2(620., 180.);
     frame(&mut app, vec![Event::PointerMoved(text)]);
     assert_eq!(ctx.pointer_hover_pos(), Some(text));
-    assert!(matches!(app.pointer.area.get(), Some(PassiveArea::Text(_))));
+    assert!(app.pointer.area.get().unwrap().contains(text));
     frame(
         &mut app,
         vec![
@@ -326,94 +409,57 @@ fn moving_updates_the_hover_and_completion_disables_passive_regions() {
 }
 
 #[test]
-fn remote_motion_prevents_a_stale_tooltip_until_the_final_position_arrives() {
-    let ctx = Context::default();
-    let mut app = App::new(&ctx, Ok(Default::default()));
-    app.new_tab(None, "SELECT 1;".into(), None);
-    ctx.run_ui(
-        RawInput {
-            screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
-            time: Some(0.),
-            ..Default::default()
-        },
-        |ui| app.draw_ui(ui),
-    )
-    .drop_without_applying_deltas();
-    let close_pos = ctx
-        .read_response(app.tab_targets[0].0)
-        .unwrap()
-        .rect
-        .right_center()
-        + vec2(10., 0.);
-    let delay = ctx.global_style().interaction.tooltip_delay;
-    let mut frame = |time, events, crossing| {
-        app.pointer.crossing_controls.set(crossing);
-        let out = ctx.run_ui(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
-                time: Some(time),
-                events,
-                ..Default::default()
-            },
-            |ui| app.draw_ui(ui),
-        );
-        assert_eq!(ctx.global_style().interaction.tooltip_delay, delay);
-        let shown = out.shapes.iter().any(
-            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("Fechar aba")),
-        );
-        out.drop_without_applying_deltas();
-        shown
-    };
-    let close = Event::PointerMoved(close_pos);
-    frame(0.1, vec![close.clone()], false);
-    assert!(!frame(0.7, vec![], true));
-    assert!(!frame(0.8, vec![], true));
-    frame(0.9, vec![close], false);
-    frame(1.6, vec![], false);
-    assert!(frame(1.7, vec![], false));
-    assert!(!app.pointer.defer_hover.get());
-}
-
-#[test]
-fn tooltips_sleep_until_the_delay_instead_of_polling_pointer_velocity() {
+fn tooltips_wait_one_second_on_each_target_in_both_themes() {
     for dark in [false, true] {
         let ctx = Context::default();
         theme::install(&ctx);
         theme::apply(&ctx, dark);
         let frame = |time, events| {
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     time: Some(time),
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(400., 200.))),
                     events,
                     ..Default::default()
                 },
                 |ui| {
-                    ui.button("Ação").on_hover_text("Dica");
+                    ui.horizontal(|ui| {
+                        ui.add_sized([100., 24.], egui::Button::new("Primeiro"))
+                            .on_hover_text("Dica A");
+                        ui.add_enabled_ui(false, |ui| {
+                            ui.add_sized([100., 24.], egui::Button::new("Segundo"))
+                                .on_disabled_hover_text("Dica B");
+                        });
+                    });
                 },
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
-        for i in 0..5 {
-            frame(
-                1. + i as f64 * 0.008,
-                vec![Event::PointerMoved(pos2(8. + 3. * i as f32, 12.))],
-            )
-            .drop_without_applying_deltas();
-        }
-        frame(1.040, vec![]).drop_without_applying_deltas();
-        let waiting = frame(1.048, vec![]);
-        assert!(ctx.input(|i| i.pointer.is_moving()));
-        let delay = waiting.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
-        assert!((0.4..=0.5).contains(&delay.as_secs_f32()), "{delay:?}");
-        waiting.drop_without_applying_deltas();
-        frame(1.6, vec![]).drop_without_applying_deltas();
-        let shown = frame(1.7, vec![]);
-        assert!(
-            shown
+        let has_hint = |output: &egui::FullOutput, label| {
+            output
                 .shapes
                 .iter()
-                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Dica"))
-        );
-        shown.drop_without_applying_deltas();
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label))
+        };
+
+        frame(0., vec![]);
+        for (time, pos, expected) in [
+            (1., pos2(50., 12.), "Dica A"),
+            (3., pos2(155., 12.), "Dica B"),
+        ] {
+            for output in [
+                frame(time, vec![Event::PointerMoved(pos)]),
+                frame(time + 0.999, vec![]),
+            ] {
+                assert!(!has_hint(&output, "Dica A"));
+                assert!(!has_hint(&output, "Dica B"));
+            }
+            // The tooltip area can need a sizing pass at the deadline.
+            frame(time + 1., vec![]);
+            let output = frame(time + 1., vec![]);
+            assert!(has_hint(&output, expected), "{expected}");
+        }
     }
 }
 
@@ -640,6 +686,9 @@ fn typing_and_hover() {
             if time < 0.1 {
                 assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("pedidos_"))));
             }
+            #[cfg(windows)]
+            let meshes = crate::native::software::tessellate(&ctx, shapes, out.pixels_per_point);
+            #[cfg(not(windows))]
             let meshes = ctx.tessellate(shapes, out.pixels_per_point);
             out.drop_without_applying_deltas();
             (start.elapsed().as_secs_f64() * 1000., meshes.len())

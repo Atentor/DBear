@@ -105,7 +105,7 @@ impl Debugger {
                                 TextEdit::multiline(&mut self.invocation)
                                     .id_salt("debug-invocation")
                                     .code_editor()
-                                    .font(theme::script_font())
+                                    .font(theme::script_text_font(ui))
                                     .desired_rows(4)
                                     .desired_width(f32::INFINITY),
                             );
@@ -198,7 +198,7 @@ impl Debugger {
                     if !self.attach && !self.invocation.is_empty() {
                         ui.add(
                             egui::Label::new(
-                                RichText::new(&self.invocation).font(theme::script_font()),
+                                RichText::new(&self.invocation).font(theme::script_text_font(ui)),
                             )
                             .wrap(),
                         );
@@ -272,7 +272,7 @@ fn input(ui: &mut Ui, engine: Engine, param: &Parameter, arg: &mut Argument) {
     ui.add_enabled(
         arg.mode != Null,
         TextEdit::singleline(&mut arg.value)
-            .font(theme::script_font())
+            .font(theme::script_text_font(ui))
             .hint_text(hint)
             .margin(Margin::symmetric(8, 5))
             .desired_width((width - 16.).clamp(24., 560.)),

@@ -4,6 +4,7 @@ use egui::{Align2, Rect, Sense, Shape, UiBuilder, vec2};
 impl Debugger {
     pub(super) fn source_view(&mut self, ui: &mut Ui) {
         let p = palette(ui);
+        let gutter_font = theme::script_text_font(ui);
         let paused = self.paused.as_ref().map(|pause| pause.line);
         if std::mem::take(&mut self.reveal) {
             self.view.cursor = paused.map(|line| self.point(line));
@@ -12,7 +13,8 @@ impl Debugger {
         let cursor = self.cursor_line();
         let editable = self.editable();
         let (_, area) = ui.allocate_space(ui.available_size());
-        let body = area.with_min_x((area.min.x + 77.).min(area.max.x));
+        let gutter_width = 38. + 39. * (gutter_font.size / theme::script_font().size).max(1.);
+        let body = area.with_min_x((area.min.x + gutter_width).min(area.max.x));
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 0, p.surface);
         painter.rect_filled(area.with_max_x(body.left()), 0, p.subtle);
@@ -109,7 +111,7 @@ impl Debugger {
                 row.right_center() - vec2(7., 0.),
                 Align2::RIGHT_CENTER,
                 line.to_string(),
-                theme::script_font(),
+                gutter_font.clone(),
                 ink,
             );
             if marked || (editable && hit.hovered()) {

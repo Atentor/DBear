@@ -22,7 +22,7 @@ Cada sessão mantém até 4.096 localizadores. Ao atingir o limite, os próximos
 
 ### Limites
 
-Os padrões contabilizam 32 MiB por resultado de uma execução e 256 MiB somando as grades de resultados e dados da instância. A conta inclui o espaço reservado pelas células e as estruturas das linhas recebidas. Ela não mede a memória total do processo. O driver, os lotes em trânsito, as edições locais e a interface ocupam espaço adicional. Fechar a aba ou substituir o resultado libera sua reserva.
+Os padrões contabilizam 64 MiB por resultado de uma execução e 512 MiB somando as grades de resultados e dados da instância. A conta inclui o espaço reservado pelas células e as estruturas das linhas recebidas. Ela não mede a memória total do processo. O driver, os lotes em trânsito, as edições locais e a interface ocupam espaço adicional. Fechar a aba ou substituir o resultado libera sua reserva.
 
 Para ajustar os limites, defina os valores em MiB inteiros positivos antes de iniciar o DBear. Este exemplo usa PowerShell e vale para os processos iniciados nessa sessão.
 

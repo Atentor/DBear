@@ -4,7 +4,7 @@ pub use workspace::WorkspaceFile;
 
 use database::Profile;
 use directories::ProjectDirs;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::{
     fs,
     io::{self, Write},
@@ -14,12 +14,103 @@ use std::{
 pub type ParameterValues =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontChoice {
+    #[serde(rename = "jetbrains_mono")]
+    JetBrainsMono,
+    #[serde(rename = "jetbrains_mono_nl")]
+    JetBrainsMonoNl,
+    Proportional,
+    Monospace,
+    #[default]
+    #[serde(other)]
+    Default,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FontWeight {
+    Light,
+    Regular,
+    Semibold,
+    Bold,
+    #[default]
+    #[serde(other)]
+    Default,
+}
+
+impl FontWeight {
+    fn is_default(&self) -> bool {
+        *self == Self::Default
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontStyle {
+    #[serde(
+        deserialize_with = "FontStyle::deserialize_size",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub size: Option<u8>,
+    #[serde(skip_serializing_if = "FontWeight::is_default")]
+    pub weight: FontWeight,
+}
+
+impl FontStyle {
+    pub const MIN_SIZE: u8 = 10;
+    pub const MAX_SIZE: u8 = 24;
+    pub const BASE_SIZE: u8 = 13;
+    pub const DEFAULT_SIZE: u8 = 14;
+
+    pub fn resolved_size(self, default: f32) -> f32 {
+        self.size
+            .filter(Self::valid_size)
+            .map_or(default, f32::from)
+    }
+
+    fn valid_size(size: &u8) -> bool {
+        (Self::MIN_SIZE..=Self::MAX_SIZE).contains(size)
+    }
+
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn deserialize_size<'de, D>(deserializer: D) -> Result<Option<u8>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let size = serde_json::Value::deserialize(deserializer)?;
+        Ok(size
+            .as_u64()
+            .and_then(|size| u8::try_from(size).ok())
+            .filter(Self::valid_size))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FontPreferences {
+    pub general: FontChoice,
+    pub grid: FontChoice,
+    pub editor: FontChoice,
+    #[serde(skip_serializing_if = "FontStyle::is_default")]
+    pub general_style: FontStyle,
+    #[serde(skip_serializing_if = "FontStyle::is_default")]
+    pub grid_style: FontStyle,
+    #[serde(skip_serializing_if = "FontStyle::is_default")]
+    pub editor_style: FontStyle,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     #[serde(skip_serializing_if = "ParameterValues::is_empty")]
     pub parameter_values: ParameterValues,
     pub dark: bool,
+    pub fonts: FontPreferences,
     pub profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgres_bin: Option<PathBuf>,
@@ -69,6 +160,70 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn font_preferences_default_independently_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, r#"{"dark":true}"#).unwrap();
+        let mut settings = Settings::read(&file).unwrap();
+        assert!(settings.dark);
+        assert_eq!(settings.fonts, FontPreferences::default());
+
+        fs::write(
+            &file,
+            r#"{"dark":true,"fonts":{"grid":"monospace","editor":"unknown"}}"#,
+        )
+        .unwrap();
+        let updated = Settings::read(&file).unwrap();
+        assert!(updated.dark);
+        assert_eq!(
+            updated.fonts,
+            FontPreferences {
+                grid: FontChoice::Monospace,
+                ..Default::default()
+            }
+        );
+
+        settings.fonts = FontPreferences {
+            general: FontChoice::JetBrainsMonoNl,
+            grid: FontChoice::Monospace,
+            editor: FontChoice::JetBrainsMono,
+            general_style: FontStyle {
+                size: Some(FontStyle::MIN_SIZE),
+                weight: FontWeight::Bold,
+            },
+            grid_style: FontStyle {
+                size: None,
+                weight: FontWeight::Semibold,
+            },
+            editor_style: FontStyle {
+                size: Some(FontStyle::MAX_SIZE),
+                weight: FontWeight::Regular,
+            },
+        };
+        settings.write(&file).unwrap();
+        assert_eq!(Settings::read(&file).unwrap().fonts, settings.fonts);
+    }
+
+    #[test]
+    fn invalid_font_sizes_keep_other_preferences_and_use_the_surface_default() {
+        for size in ["-1", "9", "25", "256", "1e30", "12.5", "null", "\"18\""] {
+            let settings: Settings = serde_json::from_str(&format!(
+                r#"{{"dark":true,"fonts":{{"grid_style":{{"size":{size},"weight":"light"}}}}}}"#,
+            ))
+            .unwrap();
+            assert!(settings.dark);
+            assert_eq!(settings.fonts.grid_style.size, None, "{size}");
+            assert_eq!(settings.fonts.grid_style.weight, FontWeight::Light);
+            assert_eq!(settings.fonts.grid_style.resolved_size(12.), 12.);
+        }
+        let invalid_style = FontStyle {
+            size: Some(u8::MAX),
+            ..Default::default()
+        };
+        assert_eq!(invalid_style.resolved_size(15.), 15.);
+    }
 
     #[test]
     fn retired_performance_setting_is_ignored_and_dropped_on_save() {

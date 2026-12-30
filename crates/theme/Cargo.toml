@@ -8,3 +8,4 @@ publish.workspace = true
 [dependencies]
 egui = { workspace = true, features = ["experimental"] }
 lucide-icons.workspace = true
+settings.workspace = true
