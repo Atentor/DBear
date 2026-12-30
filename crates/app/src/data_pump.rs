@@ -139,7 +139,7 @@ impl DataPumpDialog {
                 ui.add_space(6.);
                 match &self.stage {
                     Stage::Running {name,started,progress,stopping,..} => {
-                        ui.add(egui::ProgressBar::new(*progress as f32/100.).show_percentage().animate(true));
+                        ui.add(egui::ProgressBar::new(*progress as f32/100.).show_percentage());
                         let state=if *stopping {"Solicitando interrupção"} else if name.is_empty() {"Preparando"} else {name};
                         ui.label(format!("{state}  ·  {} s",started.elapsed().as_secs()));
                     }

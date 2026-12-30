@@ -50,6 +50,7 @@ pub(crate) enum TabSource {
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum InputKind {
+    PointerPress,
     PointerRelease,
     PointerDrag,
     Key,
@@ -365,14 +366,22 @@ pub(crate) fn operation(stage: Stage) -> Timing {
     }
 }
 
+pub(crate) fn tab_pressed() {
+    record_tab_selection(TabSource::Bar, InputKind::PointerPress);
+}
+
 pub(crate) fn tab_selected(source: TabSource) {
-    if !enabled() {
-        return;
-    }
     let kind = match source {
         TabSource::Bar | TabSource::Menu => InputKind::PointerRelease,
         TabSource::Shortcut => InputKind::Key,
     };
+    record_tab_selection(source, kind);
+}
+
+fn record_tab_selection(source: TabSource, kind: InputKind) {
+    if !enabled() {
+        return;
+    }
     TRACE.with_borrow_mut(|trace| {
         // Only the latest selection can be visible when input is batched.
         let before = trace.inputs.len();
@@ -443,9 +452,10 @@ pub(crate) fn window_event(event: &WindowEvent) {
             } => {
                 trace.dragging = *state == ElementState::Pressed;
                 if trace.dragging {
-                    return;
+                    InputKind::PointerPress
+                } else {
+                    InputKind::PointerRelease
                 }
-                InputKind::PointerRelease
             }
             WindowEvent::CursorMoved { .. } if trace.dragging => InputKind::PointerDrag,
             WindowEvent::Focused(false) => {
@@ -494,10 +504,8 @@ pub(crate) fn window_event(event: &WindowEvent) {
     });
 }
 
-pub(crate) struct InstrumentedApp(pub(crate) crate::model::App);
-
-impl eframe::App for InstrumentedApp {
-    fn raw_input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
+pub(crate) fn begin_frame() {
+    if enabled() {
         TRACE.with_borrow_mut(|trace| {
             let started = Instant::now();
             for input in &mut trace.inputs {
@@ -514,25 +522,22 @@ impl eframe::App for InstrumentedApp {
                 stages: Vec::new(),
             });
         });
-        self.0.raw_input_hook(ctx, input);
     }
+}
 
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.0.logic(ctx, frame);
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+pub(crate) fn ui_pass() {
+    if enabled() {
         TRACE.with_borrow_mut(|trace| {
             if let Some(frame) = &mut trace.building {
                 frame.passes += 1;
                 frame.tab_matches_editor = false;
             }
         });
-        self.0.ui(ui, frame);
     }
+}
 
-    fn output_hook(&mut self, ctx: &egui::Context, output: &mut egui::FullOutput) {
-        self.0.output_hook(ctx, output);
+pub(crate) fn end_frame(output: &egui::FullOutput) {
+    if enabled() {
         TRACE.with_borrow_mut(|trace| {
             let Some(frame) = trace.building.take() else {
                 return;
@@ -540,7 +545,7 @@ impl eframe::App for InstrumentedApp {
             let id = trace.next_frame;
             trace.next_frame += 1;
             let mut inputs = std::mem::take(&mut trace.inputs);
-            // eframe calls this hook after egui reruns discarded passes.
+            // Called after egui reruns discarded passes.
             if !frame.tab_matches_editor {
                 trace.inputs = inputs
                     .extract_if(.., |input| input.selection.is_some())
@@ -555,10 +560,6 @@ impl eframe::App for InstrumentedApp {
                 inputs,
             });
         });
-    }
-
-    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
-        self.0.on_exit(gl);
     }
 }
 
@@ -629,21 +630,31 @@ impl Drop for NativeCallback {
     }
 }
 
-pub(crate) fn renderer_ready(cc: &eframe::CreationContext<'_>) {
+pub(crate) struct RendererInfo {
+    pub summary: String,
+    pub defer_hover: bool,
+}
+
+/// Query the chosen adapter once, while the GL context is current. Keep the
+/// same identification available in Help even when trace recording is off.
+pub(crate) fn renderer_ready(
+    window: &winit::window::Window,
+    context: Option<&eframe::CreationContext<'_>>,
+) -> Option<RendererInfo> {
     use eframe::glow::{self, HasContext as _};
     let (renderer, backend, adapter, device_type, vendor, driver, version) =
-        if let Some(state) = &cc.wgpu_render_state {
+        if let Some(state) = context.and_then(|cc| cc.wgpu_render_state.as_ref()) {
             let info = state.adapter.get_info();
             (
                 "wgpu",
                 format!("{:?}", info.backend),
                 info.name,
-                Some(format!("{:?}", info.device_type)),
+                Some(info.device_type),
                 format!("{:#06x}", info.vendor),
                 info.driver,
                 info.driver_info,
             )
-        } else if let Some(gl) = &cc.gl {
+        } else if let Some(gl) = context.and_then(|cc| cc.gl.as_ref()) {
             // SAFETY: eframe invokes the app creator with its GL context current.
             let (vendor, renderer, version) = unsafe {
                 (
@@ -661,28 +672,91 @@ pub(crate) fn renderer_ready(cc: &eframe::CreationContext<'_>) {
                 String::new(),
                 version,
             )
+        } else if context.is_none() {
+            (
+                "software",
+                "GDI".to_owned(),
+                "DBear 2D (sem DirectX/OpenGL)".to_owned(),
+                Some(eframe::wgpu::DeviceType::Cpu),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
         } else {
-            return;
+            return None;
         };
-    let Some(window) = cc.winit_window() else {
-        return;
-    };
-    let size = window.inner_size();
-    let startup_us = SINK.get().map_or(0, |sink| micros(sink.start.elapsed()));
-    send(Record::Renderer {
-        renderer,
-        backend,
-        adapter,
-        device_type,
-        vendor,
-        driver,
-        version,
-        native_decoration: window.is_decorated(),
-        width_px: size.width,
-        height_px: size.height,
-        scale: window.scale_factor(),
-        startup_us,
-    });
+    let info = RendererInfo::new(platform::session(), &backend, &adapter, device_type);
+    if enabled() {
+        let size = window.inner_size();
+        let startup_us = SINK.get().map_or(0, |sink| micros(sink.start.elapsed()));
+        send(Record::Renderer {
+            renderer,
+            backend,
+            adapter,
+            device_type: device_type.map(|kind| format!("{kind:?}")),
+            vendor,
+            driver,
+            version,
+            native_decoration: window.is_decorated(),
+            width_px: size.width,
+            height_px: size.height,
+            scale: window.scale_factor(),
+            startup_us,
+        });
+    }
+    Some(info)
+}
+
+impl RendererInfo {
+    fn new(
+        session: &str,
+        backend: &str,
+        adapter: &str,
+        device: Option<eframe::wgpu::DeviceType>,
+    ) -> Self {
+        use eframe::wgpu::DeviceType;
+        let defer_hover = session == "rdp" || device == Some(DeviceType::Cpu);
+        let session = match session {
+            "rdp" => "Sessão remota (RDP) · ",
+            "console" => "Sessão local · ",
+            _ => "",
+        };
+        // OpenGL reports a name but no reliable hardware/software classification.
+        let kind = match device {
+            Some(DeviceType::Cpu) => " · CPU (software)",
+            Some(DeviceType::IntegratedGpu) => " · GPU integrada",
+            Some(DeviceType::DiscreteGpu) => " · GPU dedicada",
+            Some(DeviceType::VirtualGpu) => " · GPU virtual",
+            _ => "",
+        };
+        Self {
+            summary: format!("{session}{backend}{kind}\n{adapter}"),
+            defer_hover,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn defer_only_remote_or_software_hover_and_report_the_actual_adapter() {
+    use eframe::wgpu::DeviceType;
+    let cpu = RendererInfo::new(
+        "console",
+        "Dx12",
+        "Microsoft Basic Render Driver",
+        Some(DeviceType::Cpu),
+    );
+    assert!(cpu.defer_hover);
+    assert!(cpu.summary.contains("CPU (software)"));
+    assert!(cpu.summary.contains("Microsoft Basic Render Driver"));
+    let gl = RendererInfo::new("console", "OpenGL", "Intel", None);
+    assert!(!gl.defer_hover);
+    assert!(!gl.summary.contains("GPU"));
+    for kind in [None, Some(DeviceType::DiscreteGpu)] {
+        let remote = RendererInfo::new("rdp", "OpenGL", "Adaptador", kind);
+        assert!(remote.defer_hover);
+        assert!(remote.summary.contains("RDP"));
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]

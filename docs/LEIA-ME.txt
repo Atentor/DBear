@@ -10,12 +10,24 @@ consulte o modo legado abaixo.
 
 Desempenho
 
-O DBear prioriza a aceleração gráfica disponível ao iniciar.
-Não é necessário configurar o desempenho da interface.
+No Windows x64, o DBear usa GDI por padrão, inclusive em TS/RDP.
+Abra DBear.exe e confira GDI e CPU (software) em Ajuda > Renderização.
+O atalho de teste das versões anteriores é dispensável.
+
+O realce acompanha a troca de aba sob o mouse. Ao pressionar o botão
+esquerdo sobre uma aba, o editor aparece de imediato. Se você arrastar
+a aba para reordená-la, a seleção anterior é restaurada. O botão X
+continua independente da seleção. Use Ctrl+Tab para avançar e
+Ctrl+Shift+Tab para voltar.
+
 As sugestões automáticas mostram até 128 opções. Digite mais para
 restringir a busca ou use Ctrl+Espaço para ver a lista completa.
 Para poupar memória, o editor pode manter menos etapas de desfazer
 em scripts grandes.
+
+No Explorador, clique com o botão direito na conexão para ver os detalhes
+do perfil. A lista de conexões mantém o destaque da seleção enquanto você
+move o mouse.
 
 O Explorador pode usar uma sessão adicional por perfil. Se o servidor
 recusar essa sessão, use F5 após o aviso para carregar o catálogo.

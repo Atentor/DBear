@@ -15,6 +15,107 @@ mod title_bar;
 const WORKSPACE_BAR_HEIGHT: f32 = 32.;
 const STATUS_HEIGHT: f32 = 32.;
 
+/// Only visible profiles need text layout. Keep the row and its actions alive
+/// when scrolled out of view, as its expanded tree can still be visible.
+fn paint_profile(ui: &Ui, conn: &Connection, resp: &egui::Response, selected: bool) -> egui::Pos2 {
+    let r = resp.rect;
+    let pt = r.left_top() + vec2(0., 12.);
+    let arrow_center = pt + vec2(9., 0.);
+    if !ui.is_rect_visible(r) {
+        return arrow_center;
+    }
+    let p = theme::Palette::for_profile(ui.visuals().dark_mode, conn.profile.accent);
+    if selected || resp.has_focus() || resp.is_pointer_button_down_on() {
+        ui.painter()
+            .rect_filled(r, 6, if selected { p.tint } else { p.hover });
+    }
+    glyph(
+        ui,
+        arrow_center,
+        if conn.open {
+            Icon::ChevronDown
+        } else {
+            Icon::ChevronRight
+        },
+        ui::TREE_ARROW_SIZE,
+        p.accent,
+    );
+    glyph(ui, pt + vec2(26., 0.), Icon::Database, 15., p.accent);
+    let tx = conn.live.as_ref().map(|l| l.activity.transaction);
+    let prefix = if conn.profile.production {
+        "PRODUÇÃO · "
+    } else {
+        ""
+    };
+    let state = match tx {
+        Some(Transaction::Open) => "TX aberta · ",
+        Some(Transaction::Aborted) => "TX abortada · ",
+        Some(Transaction::Unknown) => "TX incerta · ",
+        _ => "",
+    };
+    let name_color = if conn.profile.production {
+        p.danger
+    } else if selected {
+        p.accent
+    } else {
+        p.text
+    };
+    let paint = ui.painter_at(r);
+    for (label, font, color, y, left_inset, right_inset) in [
+        (
+            format!("{prefix}{state}{}", conn.profile.name),
+            bold(13.),
+            name_color,
+            0.,
+            39.,
+            20.,
+        ),
+        (
+            conn.context_label(),
+            egui::FontId::proportional(12.),
+            p.muted,
+            18.,
+            8.,
+            6.,
+        ),
+        (
+            format!(
+                "{} · {}:{}",
+                profile_driver(&conn.profile),
+                conn.profile.host,
+                conn.profile.port
+            ),
+            egui::FontId::proportional(12.),
+            p.muted,
+            34.,
+            8.,
+            6.,
+        ),
+    ] {
+        let mut text = egui::text::LayoutJob::simple_singleline(label, font, color);
+        text.wrap = egui::text::TextWrapping::truncate_at_width(
+            (r.width() - left_inset - right_inset).max(1.),
+        );
+        let line = paint.layout_job(text);
+        paint.galley(pt + vec2(left_inset, y - line.size().y * 0.5), line, color);
+    }
+    let status = egui::pos2(r.right() - 10., pt.y);
+    if conn.connecting.is_some() || conn.live.as_ref().is_some_and(|live| live.loading) {
+        glyph(ui, status, Icon::Clock, 13., p.accent);
+    } else {
+        ui.painter().circle_filled(
+            status,
+            3.5,
+            if conn.live.is_some() {
+                p.accent
+            } else {
+                p.accent.gamma_multiply(0.45)
+            },
+        );
+    }
+    arrow_center
+}
+
 /// A conservative region around the pointer with the same set of widgets.
 /// Compute it once during layout so each native move needs just one bounds
 /// check. Include hover-only and disabled controls, which can have tooltips.
@@ -89,10 +190,33 @@ pub(crate) fn direct_wheel_steps(input: &mut egui::RawInput) {
 
 impl eframe::App for App {
     fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        crate::ui_diagnostics::begin_frame();
         direct_wheel_steps(input);
     }
 
+    fn output_hook(&mut self, _: &egui::Context, output: &mut egui::FullOutput) {
+        crate::ui_diagnostics::end_frame(output);
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+        self.run_logic(ctx);
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+        self.draw_ui(ui);
+    }
+
+    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        self.updater.take();
+        if !self.exit {
+            let _ = self.flush_workspace();
+        }
+    }
+}
+
+impl App {
+    pub(crate) fn run_logic(&mut self, ctx: &egui::Context) {
         if self.exit || ctx.current_pass_index() > 0 {
             return;
         }
@@ -143,6 +267,15 @@ impl eframe::App for App {
         if let Some(updater) = &mut self.updater {
             updater.poll(ctx);
         }
+        if self.tab_press.is_some() {
+            // The mouse gesture may still become a drag. Do not let the
+            // editor reinterpret the execute or close shortcut as an edit.
+            ctx.input_mut(|i| {
+                i.consume_key(Modifiers::COMMAND, Key::Enter);
+                i.consume_key(Modifiers::COMMAND, Key::W);
+            });
+            return;
+        }
         if handled || self.dialog.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
             return;
         }
@@ -186,16 +319,23 @@ impl eframe::App for App {
             self.refresh_current_view();
         }
     }
-    fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
+
+    pub(crate) fn draw_ui(&mut self, ui: &mut Ui) {
+        crate::ui_diagnostics::ui_pass();
         if !self.exit {
+            // A tooltip timer can wake egui while its last pointer position
+            // is stale. Do not open a tip for the control we already left.
+            let delay = self.pointer.crossing_controls.get().then(|| {
+                let delay = ui.ctx().global_style().interaction.tooltip_delay;
+                ui.ctx()
+                    .global_style_mut(|s| s.interaction.tooltip_delay = f32::INFINITY);
+                delay
+            });
             self.window_ui(ui);
-        }
-    }
-    fn on_exit(&mut self, _: Option<&eframe::glow::Context>) {
-        #[cfg(all(windows, target_arch = "x86_64"))]
-        self.updater.take();
-        if !self.exit {
-            let _ = self.flush_workspace();
+            if let Some(delay) = delay {
+                ui.ctx()
+                    .global_style_mut(|s| s.interaction.tooltip_delay = delay);
+            }
         }
     }
 }
@@ -216,6 +356,10 @@ impl App {
     fn prioritize_navigation(&mut self, ctx: &egui::Context) -> bool {
         // Apply navigation before a background file or DDL result decides
         // whether its originating view is still in the foreground.
+        if self.tab_press.is_some() {
+            self.early_tab_click = self.apply_tab_click(ctx);
+            return self.tab_press.is_some();
+        }
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
         let ctrl = Modifiers::COMMAND;
         let shift = ctrl | Modifiers::SHIFT;
@@ -224,14 +368,21 @@ impl App {
         } else if pressed(ctrl, Key::N) {
             self.new_tab(None, String::new(), self.selected);
         } else {
-            let backwards = pressed(shift, Key::Tab);
-            if !backwards && !pressed(ctrl, Key::Tab) {
+            // A single input batch can contain multiple Ctrl+Tab presses
+            // over RDP. Visit only the final editor, preserving every step.
+            let (forward, backward) = ctx.input_mut(|i| {
+                let backward = i.count_and_consume_key(shift, Key::Tab);
+                (i.count_and_consume_key(ctrl, Key::Tab), backward)
+            });
+            if forward == 0 && backward == 0 {
                 self.early_tab_click = self.apply_tab_click(ctx);
-                return false;
+                // An unconfirmed press can still become a drag. Never run
+                // a query or close a tab against that temporary selection.
+                return self.tab_press.is_some();
             }
             if !self.tabs.is_empty() {
                 let previous = self.active;
-                self.cycle_tabs(backwards);
+                self.step_tabs(forward, backward);
                 if self.active != previous {
                     crate::ui_diagnostics::tab_selected(crate::ui_diagnostics::TabSource::Shortcut);
                 }
@@ -455,6 +606,7 @@ impl App {
 
     pub fn shell(&mut self, ui: &mut Ui) {
         self.pointer.area.set(None);
+        self.pointer.tab_strip.set(None);
         let early_tab = self
             .early_tab_click
             .take()
@@ -615,6 +767,17 @@ impl App {
             self.pointer
                 .area
                 .set(hover_area(ui.ctx()).map(|area| area.in_pixels(ui.pixels_per_point())));
+        }
+        if self
+            .renderer_info
+            .as_ref()
+            .is_some_and(|info| info.defer_hover)
+        {
+            // Leaving a visible tooltip must dismiss it immediately.
+            self.pointer.defer_hover.set(
+                ui.ctx()
+                    .viewport(|v| v.this_pass.tooltips.widget_tooltips.is_empty()),
+            );
         }
     }
 
@@ -973,106 +1136,21 @@ impl App {
                         }
                     });
                 }
+                // All profile rows and gaps around the pointer share one passive
+                // region. The content margins leave the splitter and scrollbar
+                // outside it. An expanded tree breaks the region on either side.
+                let pointer = ui.input(|i| i.pointer.hover_pos());
+                let mut profiles =
+                    egui::Rect::from_x_y_ranges(ui.max_rect().x_range(), ui.clip_rect().y_range());
                 for conn in &mut self.connections {
                     let id = conn.id;
                     let accent = conn.profile.accent;
-                    let p = theme::Palette::for_profile(ui.visuals().dark_mode, accent);
-                    let selected = self.selected == Some(id);
                     let live = conn.live.is_some();
                     let connecting = conn.connecting.is_some();
                     let loading = conn.live.as_ref().is_some_and(|live| live.loading);
-                    let (r, resp) =
+                    let (_, resp) =
                         ui.allocate_exact_size(vec2(ui.available_width(), 56.), Sense::click());
-                    if selected || resp.hovered() {
-                        ui.painter()
-                            .rect_filled(r, 6, if selected { p.tint } else { p.hover });
-                    }
-                    let pt = r.left_top() + vec2(0., 12.);
-                    let arrow_center = pt + vec2(9., 0.);
-                    glyph(
-                        ui,
-                        arrow_center,
-                        if conn.open {
-                            Icon::ChevronDown
-                        } else {
-                            Icon::ChevronRight
-                        },
-                        ui::TREE_ARROW_SIZE,
-                        p.accent,
-                    );
-                    glyph(ui, pt + vec2(26., 0.), Icon::Database, 15., p.accent);
-                    let tx = conn.live.as_ref().map(|l| l.activity.transaction);
-                    let prefix = if conn.profile.production {
-                        "PRODUÇÃO · "
-                    } else {
-                        ""
-                    };
-                    let state = match tx {
-                        Some(Transaction::Open) => "TX aberta · ",
-                        Some(Transaction::Aborted) => "TX abortada · ",
-                        Some(Transaction::Unknown) => "TX incerta · ",
-                        _ => "",
-                    };
-                    let name_color = if conn.profile.production {
-                        p.danger
-                    } else if selected {
-                        p.accent
-                    } else {
-                        p.text
-                    };
-                    let paint = ui.painter_at(r);
-                    for (label, font, color, y, left_inset, right_inset) in [
-                        (
-                            format!("{prefix}{state}{}", conn.profile.name),
-                            bold(13.),
-                            name_color,
-                            0.,
-                            39.,
-                            20.,
-                        ),
-                        (
-                            conn.context_label(),
-                            egui::FontId::proportional(12.),
-                            p.muted,
-                            18.,
-                            8.,
-                            6.,
-                        ),
-                        (
-                            format!(
-                                "{} · {}:{}",
-                                profile_driver(&conn.profile),
-                                conn.profile.host,
-                                conn.profile.port
-                            ),
-                            egui::FontId::proportional(12.),
-                            p.muted,
-                            34.,
-                            8.,
-                            6.,
-                        ),
-                    ] {
-                        let mut text = egui::text::LayoutJob::simple_singleline(label, font, color);
-                        text.wrap = egui::text::TextWrapping::truncate_at_width(
-                            (r.width() - left_inset - right_inset).max(1.),
-                        );
-                        let line = paint.layout_job(text);
-                        paint.galley(pt + vec2(left_inset, y - line.size().y * 0.5), line, color);
-                    }
-                    let status = egui::pos2(r.right() - 10., pt.y);
-                    if connecting || loading {
-                        glyph(ui, status, Icon::Clock, 13., p.accent);
-                    } else {
-                        ui.painter().circle_filled(
-                            status,
-                            3.5,
-                            if live {
-                                p.accent
-                            } else {
-                                p.accent.gamma_multiply(0.45)
-                            },
-                        );
-                    }
+                    let arrow_center = paint_profile(ui, conn, &resp, self.selected == Some(id));
                     if resp.clicked() {
                         let arrow_clicked = ui::tree_arrow_clicked(&resp, arrow_center);
                         self.selected = Some(id);
@@ -1097,6 +1175,30 @@ impl App {
                     resp.context_menu(|ui| {
                         theme::color_profile(ui, accent);
                         ui.spacing_mut().item_spacing.y = 4.;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!(
+                                    "{} · {}\n{}@{}:{} / {} {}{}",
+                                    conn.profile.name,
+                                    profile_driver(&conn.profile),
+                                    conn.profile.user,
+                                    conn.profile.host,
+                                    conn.profile.port,
+                                    target_kind(&conn.profile),
+                                    conn.profile.database,
+                                    if loading {
+                                        "\nCarregando catálogo…"
+                                    } else {
+                                        ""
+                                    },
+                                ))
+                                .size(12.)
+                                .color(p.muted),
+                            )
+                            .wrap()
+                            .selectable(false),
+                        );
+                        ui.separator();
                         if !live && !connecting && ui.button("Conectar").clicked() {
                             nav = Some(Nav::Connect(id));
                             ui.close();
@@ -1147,24 +1249,10 @@ impl App {
                             ui.close();
                         }
                     });
-                    resp.on_hover_text(format!(
-                        "{} · {}\n{}@{}:{} / {} {}{}",
-                        conn.profile.name,
-                        profile_driver(&conn.profile),
-                        conn.profile.user,
-                        conn.profile.host,
-                        conn.profile.port,
-                        target_kind(&conn.profile),
-                        conn.profile.database,
-                        if loading {
-                            "\nCarregando catálogo…"
-                        } else {
-                            ""
-                        },
-                    ));
                     if conn.open
                         && let Some(live) = &mut conn.live
                     {
+                        let branch_top = ui.next_widget_position().y;
                         ui.push_id(id, |ui| {
                             theme::color_profile(ui, accent);
                             if conn.profile.engine == database::Engine::Oracle {
@@ -1209,8 +1297,24 @@ impl App {
                                 ));
                             }
                         });
+                        if let Some(pos) = pointer {
+                            let branch_bottom = ui.next_widget_position().y;
+                            if pos.y < branch_top {
+                                profiles.max.y = profiles.max.y.min(branch_top);
+                            } else if pos.y > branch_bottom {
+                                profiles.min.y = profiles.min.y.max(branch_bottom);
+                            } else {
+                                profiles = egui::Rect::NOTHING;
+                            }
+                        }
                     }
                     ui.add_space(4.);
+                }
+                let profiles = profiles.intersect(ui.clip_rect()).shrink(0.5);
+                if !self.connections.is_empty() && ui.rect_contains_pointer(profiles) {
+                    self.pointer.area.set(Some(
+                        PassiveArea::Hover(profiles).in_pixels(ui.pixels_per_point()),
+                    ));
                 }
             });
         if let Some(nav) = nav {
@@ -1806,6 +1910,25 @@ mod tests {
     }
 
     #[test]
+    fn help_shows_the_selected_renderer_and_menus_still_receive_pointer_updates() {
+        let mut app = App::new(&egui::Context::default(), Ok(Default::default()));
+        app.renderer_info = Some(crate::ui_diagnostics::RendererInfo {
+            summary: "Sessão remota (RDP) · Dx12 · CPU (software)\nMicrosoft Basic Render Driver"
+                .into(),
+            defer_hover: true,
+        });
+        tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
+        assert!(app.pointer.defer_hover.get());
+        click_tab_focus_label(&mut app, "Ajuda");
+        let output = tab_focus_frame(&mut app, vec![]);
+        assert!(output.shapes.iter().any(|s| {
+            matches!(&s.shape, Shape::Text(text) if text.galley.text().contains("Microsoft Basic Render Driver"))
+        }));
+        assert!(app.pointer.area.get().is_none());
+        output.drop_without_applying_deltas();
+    }
+
+    #[test]
     fn file_menu_hit_starts_at_its_edge_at_fractional_scale() {
         let ctx = egui::Context::default();
         ctx.set_pixels_per_point(1.5);
@@ -2037,6 +2160,62 @@ mod tests {
             );
             output.drop_without_applying_deltas();
         }
+    }
+
+    #[test]
+    fn profile_details_only_appear_in_the_context_menu() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![database::Profile {
+                    name: "Relatórios".into(),
+                    user: "leitor".into(),
+                    host: "host.example".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        );
+        app.settings_writer = None;
+        app.new_tab(None, String::new(), Some(0));
+        let pos = egui::pos2(110., 100.);
+        let frame = |app: &mut App, time, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1100., 600.))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            )
+        };
+        let has_details = |out: &egui::FullOutput| {
+            out.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("leitor@host.example"))
+            })
+        };
+        frame(&mut app, 0., vec![]).drop_without_applying_deltas();
+        frame(&mut app, 0.1, vec![Event::PointerMoved(pos)]).drop_without_applying_deltas();
+        for time in [0.2, 1., 1.1, 2.] {
+            let out = frame(&mut app, time, vec![]);
+            assert!(!has_details(&out));
+            out.drop_without_applying_deltas();
+        }
+        let click = [true, false]
+            .map(|pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            })
+            .to_vec();
+        frame(&mut app, 2.1, click).drop_without_applying_deltas();
+        let menu = frame(&mut app, 2.2, vec![]);
+        assert!(has_details(&menu));
+        assert!(app.pointer.area.get().is_none());
+        menu.drop_without_applying_deltas();
     }
 
     #[test]

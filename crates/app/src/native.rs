@@ -18,7 +18,11 @@ use winit::{
     window::WindowId,
 };
 
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) mod software;
+
 const TREE_REST: Duration = Duration::from_millis(100);
+const HOVER_REST: Duration = Duration::from_millis(48);
 
 pub fn run(
     events: &mut EventLoop<UserEvent>,
@@ -85,10 +89,9 @@ fn try_run(
             window.set(cc.winit_window().map(|w| w.id()));
             app.native_frame = cc.winit_window().is_some_and(|w| w.is_decorated());
             app.pointer = hover.clone();
-            if ui_diagnostics::enabled() {
-                ui_diagnostics::renderer_ready(cc);
-                return Ok(Box::new(ui_diagnostics::InstrumentedApp(app)));
-            }
+            app.renderer_info = cc
+                .winit_window()
+                .and_then(|w| ui_diagnostics::renderer_ready(w, Some(cc)));
             Ok(Box::new(app))
         }),
         events,
@@ -130,6 +133,7 @@ impl Pointer {
                 let pos = egui::pos2(position.x as f32, position.y as f32);
                 match hover.area.get() {
                     Some(PassiveArea::Tree(area)) if area.contains(pos) => {
+                        hover.crossing_controls.set(false);
                         // Close any old tooltip once, then stay idle across
                         // rows. Only the final position needs another paint.
                         if !hover.moving_in_tree.replace(true) {
@@ -139,13 +143,38 @@ impl Pointer {
                         self.settle = Some(now + TREE_REST);
                         return;
                     }
-                    Some(PassiveArea::Text(area) | PassiveArea::Hover(area))
-                        if area.contains(pos) =>
-                    {
+                    Some(
+                        PassiveArea::Text(area) | PassiveArea::Hover(area) | PassiveArea::Tab(area),
+                    ) if area.contains(pos) => {
                         // The OS draws the cursor. Until a click or modifier
                         // the same control has nothing new to paint.
                         self.pending = Some(event);
-                        self.settle = None;
+                        // A tooltip timer may have fired while we were away.
+                        // Finish the crossing at rest even if we came back.
+                        if hover.crossing_controls.get()
+                            && matches!(hover.area.get(), Some(PassiveArea::Hover(_)))
+                        {
+                            self.settle = Some(now + HOVER_REST);
+                        } else {
+                            hover.crossing_controls.set(false);
+                            self.settle = None;
+                        }
+                        return;
+                    }
+                    // GDI updates the strip on entry, exit and every change
+                    // of target. Motion inside a tab or its X stays passive.
+                    Some(PassiveArea::Tab(_)) => self.cancel(hover),
+                    Some(_) if hover.tab_strip.get().is_some_and(|r| r.contains(pos)) => {
+                        self.cancel(hover);
+                    }
+                    Some(_) if hover.defer_hover.get() => {
+                        // Over RDP or with a CPU adapter, painting each crossed
+                        // control can occupy the renderer longer than the whole
+                        // gesture. Keep the real cursor and resolve the final
+                        // hover after a short pause. Actions flush immediately.
+                        hover.crossing_controls.set(true);
+                        self.pending = Some(event);
+                        self.settle = Some(now + HOVER_REST);
                         return;
                     }
                     _ => self.cancel(hover),
@@ -167,19 +196,40 @@ impl Pointer {
         self.settle = None;
         hover.area.set(None);
         hover.moving_in_tree.set(false);
+        hover.crossing_controls.set(false);
+    }
+
+    fn rested(&mut self, cause: StartCause, now: Instant) -> bool {
+        let Some(due) = self.settle else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        // Software presentation can block for longer than the entire hover
+        // delay. Give queued input a chance to run before treating that as
+        // idle time. A click or wheel still flushes the position directly.
+        if let StartCause::ResumeTimeReached { start, .. } = cause
+            && start < due
+        {
+            return true;
+        }
+        self.settle = Some(now + Duration::from_millis(8));
+        false
     }
 
     fn flush(&mut self, hover: &PassivePointer, mut send: impl FnMut(WindowEvent)) {
         self.settle = None;
         hover.moving_in_tree.set(false);
+        hover.crossing_controls.set(false);
         if let Some(event) = self.pending.take() {
             send(event);
         }
     }
 }
 
-struct Desktop<'a> {
-    inner: eframe::EframeWinitApplication<'a>,
+struct Desktop<'a, T> {
+    inner: T,
     window: &'a Cell<Option<WindowId>>,
     hover: &'a PassivePointer,
     pointer: Pointer,
@@ -193,7 +243,7 @@ fn batch_release(key: &Key, state: ElementState, synthetic: bool) -> bool {
     !synthetic && state == ElementState::Released && matches!(key, Key::Character(_))
 }
 
-impl ApplicationHandler<UserEvent> for Desktop<'_> {
+impl<T: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Desktop<'_, T> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         let _trace = ui_diagnostics::native_callback();
         events.listen_device_events(DeviceEvents::Never);
@@ -242,8 +292,7 @@ impl ApplicationHandler<UserEvent> for Desktop<'_> {
     fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
         let _trace = ui_diagnostics::native_callback();
         self.inner.new_events(events, cause);
-        if let Some(due) = self.pointer.settle
-            && Instant::now() >= due
+        if self.pointer.rested(cause, Instant::now())
             && let Some(id) = self.window.get()
         {
             self.pointer.flush(self.hover, |event| {
@@ -254,7 +303,18 @@ impl ApplicationHandler<UserEvent> for Desktop<'_> {
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         let _trace = ui_diagnostics::native_callback();
+        let previous = self.hover.area.get();
         self.inner.about_to_wait(events);
+        // GDI may have drawn an app-initiated frame in this callback.
+        if previous != self.hover.area.get()
+            && self.pointer.pending.is_some()
+            && let Some(id) = self.window.get()
+        {
+            self.pointer.flush(self.hover, |event| {
+                self.inner.window_event(events, id, event)
+            });
+            events.set_control_flow(ControlFlow::Poll);
+        }
         if let Some(due) = self.pointer.settle {
             match events.control_flow() {
                 ControlFlow::Poll => {}
@@ -333,6 +393,77 @@ mod tests {
     }
 
     #[test]
+    fn sweeping_profiles_and_empty_space_only_delivers_the_position_needed_for_a_click() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: (0..3)
+                    .map(|i| database::Profile {
+                        name: format!("Perfil {i}"),
+                        engine: database::Engine::Oracle,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+        );
+        app.settings_writer = None;
+        app.new_tab(None, String::new(), Some(0));
+        let hover = app.pointer.clone();
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_max(pos2(0., 0.), pos2(1366., 768.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            )
+            .drop_without_applying_deltas();
+        };
+        frame(vec![]);
+        frame(vec![egui::Event::PointerMoved(pos2(100., 100.))]);
+        let mut pointer = Pointer::default();
+        let start = Instant::now();
+        let mut forwarded = 0;
+        for n in 0..1000 {
+            // Cross three collapsed profiles, the gaps and the blank area below.
+            let y = 80. + (n * 7 % 320) as f64;
+            pointer.handle(
+                start + Duration::from_millis(n * 8),
+                &hover,
+                moved(100., y),
+                |_| {
+                    forwarded += 1;
+                    frame(vec![egui::Event::PointerMoved(pos2(100., y as f32))]);
+                },
+            );
+        }
+        assert_eq!(forwarded, 0);
+        assert!(pointer.settle.is_none());
+        let pos = pos2(100., 220.);
+        pointer.handle(start, &hover, moved(100., 220.), |_| panic!("passive move"));
+        let click = WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+        let mut sent = vec![];
+        pointer.handle(start, &hover, click.clone(), |event| sent.push(event));
+        assert_eq!(sent, [moved(100., 220.), click]);
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(pos), button(true)]);
+        frame(vec![button(false)]);
+        assert_eq!(app.selected, Some(2));
+    }
+
+    #[test]
     fn crossing_a_control_boundary_delivers_the_current_position_immediately() {
         let mut pointer = Pointer::default();
         let hover = PassivePointer::default();
@@ -345,6 +476,137 @@ mod tests {
         assert_eq!(sent, [moved(321., 180.), moved(325., 180.)]);
         assert!(pointer.pending.is_none());
         assert!(pointer.settle.is_none());
+    }
+
+    #[test]
+    fn gdi_tab_hover_crosses_immediately_but_reuses_the_same_button() {
+        let hover = PassivePointer::default();
+        hover.defer_hover.set(true);
+        hover
+            .tab_strip
+            .set(Some(Rect::from_min_max(pos2(340., 63.), pos2(880., 95.))));
+        hover.area.set(Some(PassiveArea::Hover(region())));
+        let mut pointer = Pointer::default();
+        let mut sent = Vec::new();
+        let start = Instant::now();
+        let mut move_to = |x, y| pointer.handle(start, &hover, moved(x, y), |e| sent.push(e));
+        move_to(555., 410.); // deferred workspace motion
+        move_to(356., 80.);
+        hover.area.set(Some(PassiveArea::Tab(Rect::from_min_max(
+            pos2(340., 63.),
+            pos2(430., 95.),
+        ))));
+        for x in 357..430 {
+            move_to(x as f64, 80.);
+        }
+        move_to(442., 80.); // close button
+        hover.area.set(Some(PassiveArea::Tab(Rect::from_min_max(
+            pos2(430., 63.),
+            pos2(453., 95.),
+        ))));
+        move_to(444., 80.);
+        move_to(455., 80.); // next tab
+        hover.area.set(Some(PassiveArea::Tab(Rect::from_min_max(
+            pos2(453., 63.),
+            pos2(550., 95.),
+        ))));
+        move_to(456., 135.); // exit
+        assert_eq!(
+            sent,
+            [
+                moved(356., 80.),
+                moved(442., 80.),
+                moved(455., 80.),
+                moved(456., 135.)
+            ]
+        );
+        assert!(pointer.pending.is_none() && pointer.settle.is_none());
+        assert!(!hover.crossing_controls.get());
+    }
+
+    #[test]
+    fn remote_hover_waits_for_rest_across_controls_but_never_for_actions() {
+        let mut pointer = Pointer::default();
+        let hover = PassivePointer::default();
+        hover.area.set(Some(PassiveArea::Hover(region())));
+        hover.defer_hover.set(true);
+        let start = Instant::now();
+        let mut sent = vec![];
+        for n in 0..1000 {
+            let now = start + Duration::from_millis(n * 8);
+            pointer.handle(now, &hover, moved(400. + (n % 600) as f64, 50.), |event| {
+                sent.push(event)
+            });
+            assert_eq!(pointer.settle, Some(now + HOVER_REST));
+        }
+        assert!(sent.is_empty());
+        pointer.flush(&hover, |event| sent.push(event));
+        assert_eq!(sent, [moved(799., 50.)]);
+        let now = start + Duration::from_secs(9);
+        hover.area.set(Some(PassiveArea::Hover(region())));
+        let click = WindowEvent::MouseInput {
+            device_id: DeviceId::dummy(),
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+        };
+        for event in [
+            moved(350., 60.),
+            moved(375., 70.),
+            click.clone(),
+            moved(390., 80.),
+        ] {
+            pointer.handle(now, &hover, event, |event| sent.push(event));
+        }
+        assert_eq!(sent[1..], [moved(375., 70.), click, moved(390., 80.)]);
+        assert!(pointer.settle.is_none());
+        assert!(pointer.pending.is_none());
+    }
+
+    #[test]
+    fn returning_to_the_same_control_cancels_the_remote_hover_timer() {
+        let mut pointer = Pointer::default();
+        let hover = PassivePointer::default();
+        hover.area.set(Some(PassiveArea::Text(region())));
+        hover.defer_hover.set(true);
+        let now = Instant::now();
+        for event in [moved(350., 60.), moved(80., 140.)] {
+            pointer.handle(now, &hover, event, |_| panic!("passive move"));
+        }
+        assert!(pointer.settle.is_none());
+        assert_eq!(pointer.pending, Some(moved(80., 140.)));
+    }
+
+    #[test]
+    fn a_slow_frame_is_not_a_pause_in_pointer_motion() {
+        let mut pointer = Pointer::default();
+        let hover = PassivePointer::default();
+        hover.area.set(Some(PassiveArea::Hover(region())));
+        hover.defer_hover.set(true);
+        let start = Instant::now();
+        pointer.handle(start, &hover, moved(350., 50.), |_| panic!("passive move"));
+        let painted = start + Duration::from_millis(110);
+        assert!(!pointer.rested(
+            StartCause::ResumeTimeReached {
+                start: painted,
+                requested_resume: start + HOVER_REST,
+            },
+            painted,
+        ));
+        assert!(pointer.settle.unwrap() > painted);
+        pointer.handle(painted, &hover, moved(500., 50.), |_| {
+            panic!("passive move")
+        });
+        let due = painted + HOVER_REST;
+        assert!(pointer.rested(
+            StartCause::ResumeTimeReached {
+                start: painted,
+                requested_resume: due,
+            },
+            due,
+        ));
+        let mut sent = vec![];
+        pointer.flush(&hover, |event| sent.push(event));
+        assert_eq!(sent, [moved(500., 50.)]);
     }
 
     #[test]

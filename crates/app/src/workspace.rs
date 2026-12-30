@@ -10,6 +10,14 @@ const RESULTS_HEADER_HEIGHT: f32 = 32.;
 
 struct DraggedTab(Id);
 
+/// Preview the new editor on press. Starting a drag restores the selection,
+/// and only a confirmed click can initiate a database connection.
+pub(crate) struct TabPress {
+    target: Id,
+    previous: Option<Id>,
+    profile: Option<Id>,
+}
+
 enum TabMenuAction {
     TogglePin(Id),
     Rename(Id, String),
@@ -215,25 +223,77 @@ fn tab_button(
 }
 
 impl App {
-    /// egui resolves pointer clicks from the widgets registered in the previous
-    /// pass. Apply that same response before drawing the contextual controls.
-    pub(crate) fn apply_tab_click(&mut self, ctx: &egui::Context) -> Option<Id> {
-        let clicked = ctx.interaction_snapshot(|hit| hit.clicked);
-        let target = clicked.and_then(|clicked| {
-            self.tab_targets.iter().find_map(|&(widget, id, source)| {
-                (widget == clicked).then_some((widget, id, source))
-            })
-        });
-        let (widget, id, source) = target?;
-        if !ctx
-            .read_response(widget)
-            .is_some_and(|response| response.clicked())
-            || !self.tabs.iter().any(|tab| tab.id == id)
+    fn tab_target(&self, widget: egui::Id) -> Option<(Id, crate::ui_diagnostics::TabSource)> {
+        let &(_, id, source) = self.tab_targets.iter().find(|(w, ..)| *w == widget)?;
+        self.tabs
+            .iter()
+            .any(|tab| tab.id == id)
+            .then_some((id, source))
+    }
+
+    fn preview_tab(&mut self, ctx: &egui::Context) -> Option<Id> {
+        if !self.pointer.immediate_tabs
+            || self.dialog.is_some()
+            || !ctx.input(|i| i.pointer.primary_pressed() && i.pointer.primary_down())
         {
             return None;
         }
-        self.select_tab_from_input(id, source);
+        let widget = ctx.viewport(|v| v.hits.click.map(|hit| hit.id))?;
+        let (id, crate::ui_diagnostics::TabSource::Bar) = self.tab_target(widget)? else {
+            return None;
+        };
+        if self.active == Some(id) || !ctx.read_response(widget)?.is_pointer_button_down_on() {
+            return None;
+        }
+        self.tab_press = Some(TabPress {
+            target: id,
+            previous: self.active,
+            profile: self.selected,
+        });
+        self.focus_tab(Some(id));
+        // Keep a partially visible tab under the mouse until release.
+        self.reveal_tab = false;
+        crate::ui_diagnostics::tab_pressed();
         Some(id)
+    }
+
+    /// Use egui's hit test before drawing the contextual controls. The X and
+    /// the tab body are distinct widgets, even when the title is truncated.
+    pub(crate) fn apply_tab_click(&mut self, ctx: &egui::Context) -> Option<Id> {
+        let clicked = ctx
+            .interaction_snapshot(|hit| hit.clicked)
+            .and_then(|widget| {
+                let target = self.tab_target(widget)?;
+                ctx.read_response(widget)?.clicked().then_some(target)
+            });
+        if self.tab_press.is_some() {
+            let finished = ctx.input(|i| {
+                !i.pointer.primary_down()
+                    || i.pointer.is_decidedly_dragging()
+                    || i.events.contains(&egui::Event::WindowFocused(false))
+            });
+            if !finished {
+                return None;
+            }
+            let press = self.tab_press.take()?;
+            if self.active == Some(press.target)
+                && clicked.is_none_or(|(id, _)| id != press.target)
+                && press
+                    .previous
+                    .is_none_or(|id| self.tabs.iter().any(|t| t.id == id))
+            {
+                self.focus_tab(press.previous);
+                self.selected = press.profile;
+                self.reveal_tab = false;
+            }
+        }
+        // A click outside TextEdit can clear its focus on release. Commit
+        // through activate() even when the press already showed this editor.
+        if let Some((id, source)) = clicked {
+            self.select_tab_from_input(id, source);
+            return Some(id);
+        }
+        self.preview_tab(ctx)
     }
 
     fn select_tab_from_input(&mut self, id: Id, source: crate::ui_diagnostics::TabSource) {
@@ -317,6 +377,19 @@ impl App {
                             let accent = self.profile_accent(tab.connection);
                             let (rect, resp, close_button) =
                                 tab_button(ui, tab, accent, active, height, limit, overflow);
+                            if self.pointer.immediate_tabs
+                                && (resp.hovered() || close_button.hovered())
+                            {
+                                let hit = if close_button.hovered() {
+                                    &close_button
+                                } else {
+                                    &resp
+                                };
+                                self.pointer.area.set(Some(
+                                    PassiveArea::Tab(hit.interact_rect.shrink(0.5))
+                                        .in_pixels(ui.pixels_per_point()),
+                                ));
+                            }
                             if resp.drag_started_by(PointerButton::Primary) {
                                 resp.dnd_set_drag_payload(DraggedTab(tab.id));
                                 ui.ctx().request_repaint();
@@ -400,6 +473,13 @@ impl App {
                         }
                     });
                 });
+            if self.pointer.immediate_tabs {
+                let rect = scroll.inner_rect.intersect(ui.clip_rect());
+                let scale = ui.pixels_per_point();
+                self.pointer
+                    .tab_strip
+                    .set(Some(Rect::from_min_max(rect.min * scale, rect.max * scale)));
+            }
             if let (Some(dragged), Some(pos), Some((slot, x))) = (&dragged, pointer, insertion)
                 && scroll.inner_rect.contains(pos)
                 && let Some(from) = self.tabs.iter().position(|tab| tab.id == dragged.0)

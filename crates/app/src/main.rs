@@ -44,9 +44,16 @@ fn main() -> eframe::Result {
         dithering: false,
         ..Default::default()
     };
-    native::run(&mut events, options, |cc| {
-        let mut app = model::App::new(&cc.egui_ctx, preferences);
+    let create = |ctx: &egui::Context| {
+        let mut app = model::App::new(ctx, preferences);
         app.resume_workspace(workspace);
         app
-    })
+    };
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if ui_diagnostics::requested_renderer().is_none()
+        || std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--software"))
+    {
+        return native::software::run(&mut events, options.viewport, create);
+    }
+    native::run(&mut events, options, |cc| create(&cc.egui_ctx))
 }

@@ -290,6 +290,8 @@ pub fn install(ctx: &egui::Context) {
             s.visuals.text_cursor.blink = false;
             s.visuals.text_cursor.preview = false;
             let dark = theme == egui::Theme::Dark;
+            // Only interacting with the bar itself should change its appearance.
+            let handle_opacity = if dark { 0.40 } else { 0.48 };
             s.spacing.scroll = egui::style::ScrollStyle {
                 // Use opacity controls while reserving the same space as a solid bar.
                 floating: true,
@@ -301,8 +303,8 @@ pub fn install(ctx: &egui::Context) {
                 dormant_background_opacity: 1.,
                 active_background_opacity: 1.,
                 interact_background_opacity: 1.,
-                dormant_handle_opacity: if dark { 0.40 } else { 0.48 },
-                active_handle_opacity: if dark { 0.46 } else { 0.54 },
+                dormant_handle_opacity: handle_opacity,
+                active_handle_opacity: handle_opacity,
                 interact_handle_opacity: if dark { 0.60 } else { 0.64 },
                 ..egui::style::ScrollStyle::solid()
             };
@@ -378,6 +380,7 @@ mod tests {
             let style = ctx.global_style();
             let scroll = style.spacing.scroll;
             assert_eq!(scroll.allocated_width(), 10.);
+            assert_eq!(scroll.dormant_handle_opacity, scroll.active_handle_opacity);
             let handle = Palette::new(dark)
                 .text
                 .gamma_multiply(scroll.dormant_handle_opacity);

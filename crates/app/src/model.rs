@@ -600,6 +600,7 @@ pub enum Dialog {
 
 pub struct App {
     pub(crate) native_frame: bool,
+    pub(crate) renderer_info: Option<crate::ui_diagnostics::RendererInfo>,
     pub(crate) ctx: egui::Context,
     pub(crate) pointer: std::rc::Rc<PassivePointer>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -612,6 +613,7 @@ pub struct App {
     pub(crate) navigation_revision: u64,
     pub(crate) tab_targets: Vec<(egui::Id, Id, crate::ui_diagnostics::TabSource)>,
     pub(crate) early_tab_click: Option<Id>,
+    pub(crate) tab_press: Option<crate::workspace::TabPress>,
     inactive_editor_cache: VecDeque<(Id, usize)>,
     session_poll_start: usize,
     catalog_poll_start: usize,
@@ -639,7 +641,11 @@ pub struct App {
 pub(crate) struct PassivePointer {
     /// The single passive region under the pointer, in window pixels.
     pub area: std::cell::Cell<Option<PassiveArea>>,
+    pub immediate_tabs: bool,
+    pub tab_strip: std::cell::Cell<Option<egui::Rect>>,
     pub moving_in_tree: std::cell::Cell<bool>,
+    pub defer_hover: std::cell::Cell<bool>,
+    pub crossing_controls: std::cell::Cell<bool>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -647,6 +653,7 @@ pub(crate) enum PassiveArea {
     Tree(egui::Rect),
     Text(egui::Rect),
     Hover(egui::Rect),
+    Tab(egui::Rect),
 }
 
 impl PassiveArea {
@@ -656,6 +663,7 @@ impl PassiveArea {
             Self::Tree(r) => Self::Tree(pixels(r)),
             Self::Text(r) => Self::Text(pixels(r)),
             Self::Hover(r) => Self::Hover(pixels(r)),
+            Self::Tab(r) => Self::Tab(pixels(r)),
         }
     }
 }
@@ -710,6 +718,7 @@ impl App {
             .collect();
         Self {
             native_frame: false,
+            renderer_info: None,
             ctx: ctx.clone(),
             pointer: Default::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -726,6 +735,7 @@ impl App {
             navigation_revision: 0,
             tab_targets: Vec::new(),
             early_tab_click: None,
+            tab_press: None,
             inactive_editor_cache: VecDeque::new(),
             session_poll_start: 0,
             catalog_poll_start: 0,
@@ -879,7 +889,7 @@ impl App {
         }
     }
 
-    fn focus_tab(&mut self, id: Option<Id>) {
+    pub(crate) fn focus_tab(&mut self, id: Option<Id>) {
         self.schedule_workspace();
         if self.active != id {
             self.navigation_revision = self.navigation_revision.wrapping_add(1);
@@ -921,18 +931,20 @@ impl App {
         }
     }
     pub fn cycle_tabs(&mut self, backwards: bool) {
+        self.step_tabs(usize::from(!backwards), usize::from(backwards));
+    }
+
+    pub(crate) fn step_tabs(&mut self, forward: usize, backward: usize) {
         let count = self.tabs.len();
         if count == 0 {
             return;
         }
         let current = self.tabs.iter().position(|t| Some(t.id) == self.active);
-        let next = match (current, backwards) {
-            (Some(index), true) => (index + count - 1) % count,
-            (Some(index), false) => (index + 1) % count,
-            (None, true) => count - 1,
-            (None, false) => 0,
-        };
-        self.activate(Some(self.tabs[next].id));
+        let start = current.unwrap_or(if forward > 0 { count - 1 } else { 0 });
+        let next = (start + forward % count + count - backward % count) % count;
+        if current != Some(next) {
+            self.activate(Some(self.tabs[next].id));
+        }
     }
     fn tab_close_blocker(&self, tab: &Tab) -> Option<&'static str> {
         if self.saving_script(tab.id) {

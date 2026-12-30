@@ -73,12 +73,160 @@ fn frame(app: &mut App, events: Vec<Event>) {
 }
 
 #[test]
+fn gdi_tab_press_draws_the_new_editor_and_drag_restores_the_previous_selection() {
+    let ctx = Context::default();
+    ctx.set_pixels_per_point(1.5);
+    let mut app = App::new(
+        &ctx,
+        Ok(settings::Settings {
+            profiles: vec![Profile::default(), Profile::default()],
+            ..Default::default()
+        }),
+    );
+    app.settings_writer = None;
+    app.pointer = std::rc::Rc::new(PassivePointer {
+        immediate_tabs: true,
+        ..Default::default()
+    });
+    app.new_tab(None, "SELECT 1;".into(), Some(0));
+    app.new_tab(None, "SELECT 2;".into(), Some(1));
+    let first = app.tabs[0].id;
+    let second = app.tabs[1].id;
+    let draw = |app: &mut App, events| {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1200., 700.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.run_logic(ui.ctx());
+                app.draw_ui(ui);
+            },
+        )
+    };
+    let button = |pos, pressed| Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    draw(&mut app, vec![]).drop_without_applying_deltas();
+    let rect = ctx.read_response(app.tab_targets[0].0).unwrap().rect;
+    let pos = rect.center();
+    let close = rect.right_center() + vec2(10., 0.);
+    draw(&mut app, vec![Event::PointerMoved(pos)]).drop_without_applying_deltas();
+    let Some(PassiveArea::Tab(hit)) = app.pointer.area.get() else {
+        panic!("expected a tab")
+    };
+    assert!(hit.contains(pos * 1.5));
+    assert!(!hit.contains(close * 1.5));
+    assert!(app.pointer.tab_strip.get().unwrap().contains(close * 1.5));
+    let shortcut = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    let pressed = draw(
+        &mut app,
+        vec![button(pos, true), shortcut(egui::Key::Enter)],
+    );
+    assert_eq!(app.active, Some(first));
+    assert_eq!(app.selected, Some(0));
+    assert!(app.dialog.is_none() && app.history.is_empty());
+    assert!(
+        pressed
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "SELECT 1;"))
+    );
+    pressed.drop_without_applying_deltas();
+    draw(&mut app, vec![shortcut(egui::Key::W)]).drop_without_applying_deltas();
+    assert_eq!(app.tabs.len(), 2);
+    assert_eq!(app.tabs[0].editor.text, "SELECT 1;");
+    let below = pos + vec2(0., 70.);
+    draw(&mut app, vec![Event::PointerMoved(below)]).drop_without_applying_deltas();
+    assert_eq!((app.active, app.selected), (Some(second), Some(1)));
+    draw(&mut app, vec![button(below, false)]).drop_without_applying_deltas();
+    draw(
+        &mut app,
+        vec![Event::PointerMoved(close), button(close, true)],
+    )
+    .drop_without_applying_deltas();
+    assert_eq!(app.active, Some(second));
+    draw(
+        &mut app,
+        vec![Event::PointerMoved(below), button(below, false)],
+    )
+    .drop_without_applying_deltas();
+    draw(&mut app, vec![Event::PointerMoved(pos), button(pos, true)])
+        .drop_without_applying_deltas();
+    let revision = app.navigation_revision;
+    assert_eq!(app.active, Some(first));
+    draw(&mut app, vec![button(pos, false)]).drop_without_applying_deltas();
+    assert_eq!(app.active, Some(first));
+    assert!(app.tab_press.is_none());
+    assert_eq!(app.navigation_revision, revision);
+    draw(&mut app, vec![Event::Text("/* test */".into())]).drop_without_applying_deltas();
+    assert!(app.tabs[0].editor.text.contains("/* test */"));
+    assert_eq!(app.tabs[1].editor.text, "SELECT 2;");
+}
+
+#[test]
+fn repeated_ctrl_tab_in_a_single_batch_visits_only_the_final_editor() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Ok(Default::default()));
+    app.settings_writer = None;
+    for _ in 0..4 {
+        app.new_tab(None, String::new(), None);
+    }
+    let key = |backward| Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            shift: backward,
+            ..egui::Modifiers::COMMAND
+        },
+    };
+    let revision = app.navigation_revision;
+    for (events, target) in [
+        (vec![key(false), key(false)], 1),
+        (vec![key(true), key(false), key(true)], 0),
+    ] {
+        ctx.run_ui(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| app.run_logic(ui.ctx()),
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(app.active, Some(app.tabs[target].id));
+    }
+    assert_eq!(app.navigation_revision, revision + 2);
+}
+
+#[test]
 fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     let ctx = Context::default();
     ctx.set_pixels_per_point(1.5);
     let mut app = workspace(&ctx, 120, 50);
     frame(&mut app, vec![]);
+    let profile = pos2(152., 100.);
+    frame(&mut app, vec![Event::PointerMoved(profile)]);
+    let Some(PassiveArea::Hover(profiles)) = app.pointer.area.get() else {
+        panic!("connection above the expanded tree")
+    };
+    let scale = ctx.pixels_per_point();
+    assert!(profiles.contains(profile * scale));
+    assert!(!profiles.contains(pos2(152., 50.) * scale)); // search
+    assert!(!profiles.contains(pos2(app.layout.explorer_width - 2., 100.) * scale)); // splitter
     let pos = pos2(152., 401.);
+    assert!(!profiles.contains(pos * scale));
     frame(&mut app, vec![Event::PointerMoved(pos)]);
     let Some(PassiveArea::Tree(area)) = app.pointer.area.get() else {
         panic!("visible table under pointer")
@@ -87,6 +235,7 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
     assert!(row.contains(pos));
     assert!(area.contains(pos * ctx.pixels_per_point()));
     assert!(area.contains(row.center() * ctx.pixels_per_point()));
+    assert!(!area.contains(profile * scale));
     let text = pos2(605., 180.);
     frame(&mut app, vec![Event::PointerMoved(text)]);
     let Some(PassiveArea::Text(area)) = app.pointer.area.get() else {
@@ -181,6 +330,45 @@ fn moving_updates_the_hover_and_completion_disables_passive_regions() {
 }
 
 #[test]
+fn remote_motion_prevents_a_stale_tooltip_until_the_final_position_arrives() {
+    let ctx = Context::default();
+    let mut app = App::new(&ctx, Ok(Default::default()));
+    app.renderer_info = Some(crate::ui_diagnostics::RendererInfo {
+        summary: "Teste".into(),
+        defer_hover: true,
+    });
+    let delay = ctx.global_style().interaction.tooltip_delay;
+    let mut frame = |time, events, crossing| {
+        app.pointer.crossing_controls.set(crossing);
+        let out = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
+                time: Some(time),
+                events,
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(&mut app, ui, &mut eframe::Frame::_new_kittest()),
+        );
+        assert_eq!(ctx.global_style().interaction.tooltip_delay, delay);
+        let shown = out
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Fechar"));
+        out.drop_without_applying_deltas();
+        shown
+    };
+    let close = Event::PointerMoved(pos2(775., 18.));
+    frame(0., vec![], false);
+    frame(0.1, vec![close.clone()], false);
+    assert!(!frame(0.7, vec![], true));
+    assert!(!frame(0.8, vec![], true));
+    frame(0.9, vec![close], false);
+    frame(1.6, vec![], false);
+    assert!(frame(1.7, vec![], false));
+    assert!(!app.pointer.defer_hover.get());
+}
+
+#[test]
 fn tooltips_sleep_until_the_delay_instead_of_polling_pointer_velocity() {
     for dark in [false, true] {
         let ctx = Context::default();
@@ -231,7 +419,12 @@ fn idle_editor_tree_and_grid_stop_scheduling_visual_repaints_in_both_themes() {
         app.dark = dark;
         theme::apply(&ctx, dark);
         let mut tick = 0;
-        for pos in [pos2(605., 180.), pos2(152., 401.), pos2(560., 610.)] {
+        for pos in [
+            pos2(605., 180.),
+            pos2(152., 100.),
+            pos2(152., 401.),
+            pos2(560., 610.),
+        ] {
             // Advance only the input clock. Allow layout, tooltip and
             // deferred egui passes to settle after the pointer stops.
             for frame in 0..8 {
@@ -369,6 +562,54 @@ fn native_graphics_fallback_creates_one_workspace() {
     })
     .unwrap();
     assert_eq!(starts, 1);
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires a Windows desktop, runs in its own process"]
+fn software_window_handles_worker_wakeup_and_close_while_minimized() {
+    use egui::ViewportCommand;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    let mut events = winit::event_loop::EventLoop::with_user_event()
+        .with_any_thread(true)
+        .build()
+        .unwrap();
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([960., 640.])
+        .with_active(false);
+    let closed = Arc::new(AtomicBool::new(false));
+    crate::native::software::run(&mut events, viewport, |ctx| {
+        let mut app = App::new(ctx, Ok(Default::default()));
+        app.settings_writer = None;
+        app.new_tab(None, "select 42;".into(), None);
+        let started = AtomicBool::new(false);
+        let closed = closed.clone();
+        ctx.on_end_pass(
+            "minimize then close",
+            Arc::new(move |ctx| {
+                if ctx.input(|i| i.viewport().close_requested()) {
+                    closed.store(true, Ordering::Relaxed);
+                } else if ctx.cumulative_frame_nr() > 0 && !started.swap(true, Ordering::Relaxed) {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
+                    let ctx = ctx.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    });
+                } else if ctx.cumulative_frame_nr() == 0 {
+                    ctx.request_repaint();
+                }
+            }),
+        );
+        app
+    })
+    .unwrap();
+    assert!(closed.load(Ordering::Relaxed));
 }
 
 #[test]

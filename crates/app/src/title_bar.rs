@@ -107,6 +107,11 @@ impl App {
                     if item(ui, "Atalhos de teclado", "", true) {
                         self.dialog = Some(Dialog::Shortcuts);
                     }
+                    if let Some(info) = &self.renderer_info {
+                        ui.separator();
+                        ui.label(RichText::new("Renderização").strong());
+                        ui.label(info.summary.as_str());
+                    }
                 });
                 if self.native_frame {
                     return;

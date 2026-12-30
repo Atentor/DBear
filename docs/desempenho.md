@@ -6,16 +6,56 @@ O alvo é um PC com processador de segunda geração, como o Core i3-2100, 4 GB 
 
 ## Resposta da interface
 
-Todos os computadores usam a mesma configuração. A preferência de desempenho de versões anteriores é ignorada e deixa de ser gravada ao salvar as configurações. A escolha do driver Oracle continua independente.
+O DBear identifica a sessão e o adaptador gráfico ao abrir a janela. Consulte **Ajuda → Renderização** para ver esses dados. A preferência de desempenho de versões anteriores é ignorada e deixa de ser gravada ao salvar as configurações. A escolha do driver Oracle continua independente.
 
-- Na tela inicial, nas barras, nas abas e na grade, a janela guarda a posição mais recente enquanto o ponteiro continua sobre o mesmo controle. Ao sair desse controle, a janela encaminha imediatamente a posição para atualizar o realce no próximo quadro.
+- Na tela inicial, nas barras, nas abas e na grade, a janela guarda a posição mais recente enquanto o ponteiro continua sobre o mesmo controle. Em sessão local com GPU, a janela entrega a posição ao sair do controle.
+- Em GDI o realce da barra de abas acompanha a entrada, a saída e a passagem entre o título e o botão de fechar. Dentro do mesmo alvo, a janela guarda a posição sem redesenhar a cada pixel. Nos demais controles, em TS/RDP, com GDI ou quando o WGPU identifica um adaptador de CPU, o realce aguarda uma pausa de 48 ms. Sair de uma dica aberta continua fechando a dica imediatamente.
 - Cliques, teclas e rolagem recebem a última posição antes da ação. Arrastes com botão pressionado, modificadores, menus, sugestões SQL e janelas de diálogo continuam com tratamento direto. As dicas mantêm a espera de meio segundo e agendam o próximo desenho para esse prazo.
-- Ao atravessar as linhas do Explorador sem clicar, a janela encaminha o início do movimento para fechar uma dica e a posição mais recente após uma pausa de 100 ms. Enquanto o ponteiro se move, a árvore dispensa o destaque por linha e as dicas. Uma ação como clique, tecla ou rolagem recebe a posição atual imediatamente.
+- No Explorador, passar o mouse pelas conexões, pelos intervalos entre elas e pela área vazia abaixo mantém a última posição sem agendar redesenhos. A seleção continua destacada. Clique com o botão direito na conexão para ver os detalhes do perfil.
+- Na árvore de objetos de uma conexão expandida, a janela encaminha o início do movimento para fechar uma dica e a posição mais recente após uma pausa de 100 ms. Enquanto o ponteiro se move, a árvore dispensa o destaque por linha e as dicas. Uma ação como clique, tecla ou rolagem recebe a posição atual imediatamente.
 - Na área de texto SQL, o sistema desenha o cursor do mouse. Com o ponteiro em forma de I, sem ações ou sobreposições, a janela guarda a posição mais recente sem agendar um desenho. Seleção, menus e atalhos com modificadores continuam recebendo os movimentos necessários.
 - Cada passo discreto da roda move a área de uma vez. Os gestos em pixels do touchpad e o zoom continuam com o tratamento próprio. As barras de rolagem têm largura fixa. O cursor de texto e o indicador de atividade ficam estáticos. A duração da consulta é atualizada em segundos e a chegada da resposta desperta a interface.
 - A janela processa cada letra ao pressionar a tecla. Quando a soltura de uma tecla de caractere não altera o texto, a janela a entrega junto com o próximo evento ou desenho, antes de processá-lo.
 
-O DBear pede ao WGPU um adaptador de alto desempenho, com fila de apresentação de um quadro e sincronização vertical. Se a inicialização falhar ou o adaptador identificado pelo driver for uma CPU, tenta OpenGL. Quando o WGPU só conseguiu renderização por software e o OpenGL falha, o DBear aceita o adaptador por software para permitir a abertura. Essas tentativas ocorrem antes de criar a área de trabalho. O DBear não repete a abertura de arquivos ou comandos após iniciar a sessão. Não existe classificação por quantidade de núcleos ou suporte a AVX2.
+### GDI no Windows x64
+
+O `DBear.exe` usa GDI por padrão no Windows x64, inclusive em sessões locais. A opção antiga `--software` continua aceita. A IDE desenha texto, ícones e formas na memória do processo, sem criar um dispositivo WGPU ou um contexto OpenGL. O GDI copia os pixels para a janela. A composição da área de trabalho e o envio pelo RDP continuam sob controle do Windows. Confira **GDI · CPU (software)** em **Ajuda → Renderização**.
+
+Em atualizações da IDE, o desenho compara as malhas do quadro atual com as do anterior. Só recompõe a região afetada e apresenta a faixa de linhas correspondente. Um quadro idêntico dispensa a cópia. A IDE mantém uma imagem completa para atender às repinturas solicitadas pelo Windows. Mudanças de tamanho, escala, cor de fundo ou textura podem exigir reconstrução completa. Enquanto a janela está minimizada, as notificações dos bancos e o salvamento continuam sendo processados.
+
+Ao pressionar o título, a barra e o editor já exibem a nova aba. A tentativa de conexão automática por credencial salva aguarda a confirmação do clique. Se o gesto virar um arraste, a IDE restaura a seleção anterior. O botão de fechar e o menu de contexto continuam independentes. Vários atalhos **Ctrl+Tab** e **Ctrl+Shift+Tab** recebidos no mesmo lote levam ao destino final sem preparar os editores intermediários.
+
+Os modos WGPU e OpenGL continuam disponíveis para [medições comparativas](fluidez.md). Nas demais plataformas a seleção automática tenta WGPU e considera OpenGL quando a inicialização falha ou só existe um adaptador de CPU.
+
+### Resposta das abas em GDI
+
+Uma bancada local em 30/12/2026 comparou a primeira versão GDI com a atualização parcial e a seleção ao pressionar. O teste usou Windows x64 em release, Core i3-2100, janela de 1920 × 1080 a 100% parcialmente fora da tela, sete abas de mil linhas de SQL e três perfis fictícios sem conexão. Cada série teve 30 alternâncias entre as duas primeiras abas.
+
+| Medida em GDI | Versão inicial | Versão otimizada |
+|---|---:|---:|
+| Mediana até realçar a aba | 56,8 ms | 1,4 ms |
+| Percentil 95 até realçar a aba | 63,8 ms | 2,2 ms |
+| Mediana do início do clique até exibir o novo editor | 85,4 ms | 5,7 ms |
+| Percentil 95 do início do clique até exibir o novo editor | 102,0 ms | 14,2 ms |
+| CPU do processo durante as trocas | 5,55% | 1,21% |
+
+O teste enviou movimentos a cada 155 ms. Na série de cliques, manteve o botão pressionado por 75 ms e aguardou 150 ms após cada liberação. O tempo começa no envio do movimento ou do pressionamento ao manipulador nativo e termina no retorno da apresentação do primeiro quadro com o alvo correto. A principal diferença no clique vem de antecipar a seleção. Medindo a partir do evento que efetiva a troca em cada versão, a mediana do diagnóstico passou de 10,3 ms após soltar para 6,3 ms após pressionar.
+
+Em uma varredura contínua de 240 movimentos com intervalo de 8 ms pela barra, a versão inicial produziu 4 quadros do egui e a nova produziu 87. A CPU medida ficou em 0,35% e 0,52%, respectivamente. A maior frequência mantém o realce em dia. O GDI pode dispensar a cópia de quadros idênticos. A CPU usa os quatro processadores lógicos como 100% e os valores abaixo de 1% têm baixa precisão. Os tempos locais não incluem a apresentação no monitor nem o transporte pelo RDP.
+
+### Comparação local entre GDI e DirectX por software
+
+Em 30/12/2026, uma bancada temporária no Core i3-2100 comparou os dois modos com o mesmo filtro de mouse. A janela de teste em release x64 tinha 1280 × 790 pixels, escala de 100%, moldura do Windows, três perfis fictícios e sete abas com `select 42;`. A janela ficou parcialmente fora da tela. Nenhum banco estava conectado. Foram duas rodadas em ordem invertida, sem compilação simultânea.
+
+| Medida | Dx12 com Microsoft Basic Render Driver | GDI com DBear 2D |
+|---|---:|---:|
+| CPU do processo ao atravessar as conexões | 12,55% a 13,77% | 0,17% a 0,52% |
+| Quadros no percurso sobre as conexões | 3 | 3 |
+| Mediana da duração dos quadros durante a troca de abas | 106,4 a 106,8 ms | 3,8 a 3,9 ms |
+
+O manipulador nativo recebeu 240 movimentos a intervalos de 8 ms, com 320 ms adicionais para o último realce. A CPU foi estimada pelo tempo do processo dividido pelo tempo decorrido e pelos quatro processadores lógicos. Valores abaixo de 1% têm baixa precisão. Cada rodada alternou duas abas com 12 cliques sintéticos espaçados por 550 ms, produzindo 36 quadros. O tempo por quadro soma a preparação da interface e o tempo até o retorno do renderizador, incluindo quadros posteriores ao clique. A apresentação pode ser assíncrona. Essa medida não indica o tempo do clique até a imagem aparecer no cliente remoto.
+
+Uma terceira rodada coincidiu com uma compilação em parte do teste. A CPU sobre as conexões ficou em 10,98% com Dx12 e 0,35% com GDI. As medianas durante a troca de abas foram 113,3 ms e 5,2 ms, respectivamente.
 
 ### Digitação e abas abertas
 
@@ -35,7 +75,11 @@ O Explorador agrupa sequências de objetos fechados em intervalos e desenha as l
 
 ### Verificação funcional
 
-Os testes exercitam mil movimentos consecutivos dentro de cada área passiva. No texto e dentro da região estável de um controle, nenhuma posição precisa ser encaminhada até a ação seguinte. Na árvore e ao atravessar controles rapidamente, o teste encaminha o início do movimento e a posição final. Essas contagens descrevem eventos enviados à interface. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros. Também são verificados o alvo do clique, a seleção, a rolagem, a preservação do histórico e a recuperação de scripts alterados.
+Os testes exercitam mil movimentos consecutivos dentro de cada área passiva. No texto e dentro da região estável de um controle, nenhuma posição precisa ser encaminhada até a ação seguinte. Na árvore de objetos, o teste encaminha o início do movimento e a posição final. Também se verificam a travessia imediata entre controles em sessão local e a entrega da posição final antes do clique em sessão remota. Atualizações de consultas, mudanças de geometria e outros eventos ainda podem gerar quadros.
+
+O teste `sweeping_profiles_and_empty_space` monta três perfis Oracle fictícios recolhidos e uma aba SQL. Depois de posicionar o mouse no primeiro perfil, simula 1.000 movimentos verticais sobre os perfis, os intervalos e a área vazia. Por fim, verifica se a posição mais recente chega antes do clique e se o terceiro perfil é selecionado.
+
+Na compilação release para Windows x64, o filtro encaminhou 128 movimentos ao egui na revisão `f53ba16` e nenhum após o ajuste. O ensaio usa o filtro de eventos nativos e o layout da interface sem abrir uma sessão de banco ou uma janela gráfica. A contagem mede os eventos encaminhados durante o percurso. A medição de CPU e latência no TS requer uma sessão remota.
 
 Com o editor, a árvore e a grade visíveis, um teste avança o relógio simulado da interface após o último movimento. Ele verifica nos temas claro e escuro que os elementos visuais em repouso param de solicitar novos desenhos. A recuperação periódica e os eventos dos servidores são independentes desse teste.
 
@@ -45,7 +89,21 @@ Para repetir os testes de movimento, clique, arraste, dicas e atalhos sem abrir 
 cargo test --locked -p dbear --bin DBear -- native::tests interaction_tests desktop::tests::hover_region
 ```
 
-### Movimento do mouse na janela do Windows
+### Custo do movimento quando a CPU desenha a janela
+
+Em 30/12/2026, uma bancada temporária em console local comparou a versão com a otimização dos perfis recolhidos e a versão com o agrupamento adicional ao cruzar controles. A janela nativa em release x64 tinha 1280 × 790 pixels, escala de 100%, três perfis fictícios, sete abas SQL e nenhum banco conectado. No Core i3-2100, o modo automático escolheu OpenGL na Intel HD Graphics 2000. Ao solicitar WGPU pelo [diagnóstico](fluidez.md), a máquina usou DX12 com Microsoft Basic Render Driver e registrou o dispositivo como CPU.
+
+Cada trecho recebeu 240 movimentos sintéticos no manipulador nativo do DBear, com intervalo programado de 8 ms, seguido de 320 ms de espera. A tabela mostra uma rodada por versão **com renderização por CPU**. A porcentagem usa o tempo de CPU do processo dividido pelo tempo decorrido e pelos quatro processadores lógicos. Os quadros são contados pelo egui. O trabalho de um quadro lento pode terminar no trecho seguinte.
+
+| Percurso | CPU antes | CPU depois | Quadros antes | Quadros depois |
+| --- | ---: | ---: | ---: | ---: |
+| Barra de ferramentas | 65,2% | 16,9% | 19 | 6 |
+| Abas | 81,4% | 10,8% | 20 | 4 |
+| Travessia entre painéis | 84,1% | 32,9% | 20 | 6 |
+
+As medições são locais e ilustram o custo da renderização por software. Para conferir o adaptador no servidor, abra o DBear dentro da sessão TS e consulte **Ajuda → Renderização**. A indicação **CPU (software)** identifica esse caminho. O nome e o tipo do dispositivo podem ser diferentes no console local e na sessão remota.
+
+### Movimento do mouse na janela do Windows em versões anteriores
 
 O ensaio local comparou o código da área de trabalho antes e depois do ajuste de movimento, em release para Windows x64, com WGPU, Ryzen 7 8700F, GeForce RTX 3060 e escala de 100%. A janela de 1366 × 768 mostrou a tela inicial sem perfis ou uma sessão simulada com 50 mil tabelas, 10 mil linhas SQL e uma grade de 100 linhas × 8 colunas.
 

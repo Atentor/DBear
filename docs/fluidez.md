@@ -4,23 +4,25 @@ Use uma compilação release x64. Abra o DBear em primeiro plano e faça uma cap
 
 ```powershell
 cargo build --locked --release -p dbear
-$env:DBEAR_UI_TRACE = Join-Path $PWD 'target\fluidez-console-wgpu-1.jsonl'
-$env:DBEAR_UI_RENDERER = 'wgpu'
+$env:DBEAR_UI_TRACE = Join-Path $PWD 'target\fluidez-console-gdi-1.jsonl'
+$env:DBEAR_UI_RENDERER = 'auto'
 $dbear = Start-Process .\target\release\DBear.exe -PassThru
 # Faça as ações na janela e feche o DBear normalmente.
 & .\scripts\measure-ui-trace.ps1 -Trace $env:DBEAR_UI_TRACE
 Remove-Item Env:DBEAR_UI_TRACE, Env:DBEAR_UI_RENDERER
 ```
 
-Escolha um caminho novo a cada rodada. Use `auto` para medir a configuração normal ou `glow` para medir OpenGL. Os modos fixos usam as bordas nativas do Windows e exigem a inicialização do renderizador solicitado. A captura identifica o adaptador efetivo, inclusive o dispositivo de CPU que pode surgir como WGPU válido. No Glow, a identificação vem do fornecedor, renderizador e versão informados pelo contexto OpenGL.
+Escolha um caminho novo a cada rodada. No Windows x64, `auto` mede o GDI, identificado na captura por `renderer=software` e `backend=GDI`. Durante a captura, use `wgpu` ou `glow` para testar WGPU ou OpenGL. Ambos exigem a inicialização do renderizador solicitado. A captura identifica o adaptador efetivo, inclusive o dispositivo de CPU que pode surgir como WGPU válido. No Glow, a identificação vem do fornecedor, renderizador e versão informados pelo contexto OpenGL.
 
-O resumo distingue o tempo até o início do passe, aplicação da seleção, saída da interface e retorno do backend. A entrada de clique começa na liberação do botão. Os passes internos descartados pelo egui contam na duração da ação. A troca de aba só completa a amostra quando o quadro levado ao renderizador contém a nova seleção e o conteúdo correspondente. O grupo de digitação inclui quadros em que o editor modificou a revisão do texto. Os campos de duração do quadro são tempos decorridos, que incluem espera da thread por CPU.
+O resumo distingue o tempo até o início do passe, aplicação da seleção, saída da interface e retorno do backend. A troca antecipada na barra registra `pointer_press`. Cliques completos no mesmo lote e seleções no menu registram `pointer_release`. Os passes internos descartados pelo egui contam na duração da ação. A troca de aba só completa a amostra quando o quadro levado ao renderizador contém a nova seleção e o conteúdo correspondente. O grupo de digitação inclui quadros em que o editor modificou a revisão do texto. Os campos de duração do quadro são tempos decorridos, que incluem espera da thread por CPU.
 
 O perfil mede preparação do editor, aplicação de catálogo e de páginas da grade, recuperação, abertura e gravação de scripts, fila e consulta de DDL e restauração do workspace. Operações assíncronas aparecem em registros próprios. Os bytes e itens são contagens de trabalho dos trechos instrumentados. A coluna de memória apresenta o maior valor das amostras de memória privada feitas durante os quadros. Confira se a captura terminou e se a fila de gravação registrou perdas no resumo.
 
 ## Apresentação no host e transporte remoto
 
-O retorno do backend inclui a renderização e o retorno do processamento da janela. Para verificar quando o host apresentou um quadro, capture ETW em paralelo com o PresentMon Console 2.3.1. Inicie a coleta no mesmo PowerShell que abriu a janela do DBear, antes de executar as ações. [Opções do PresentMon Console](https://github.com/GameTechDev/PresentMon/blob/v2.3.1/README-ConsoleApplication.md)
+Em GDI, o tempo do backend inclui a preparação das malhas, a atualização da imagem e a cópia das linhas alteradas para a janela. Um quadro sem mudanças pode terminar sem efetuar a cópia. Esse tempo não mede a chegada ao monitor do cliente remoto.
+
+Para investigar a apresentação na comparação com WGPU, capture ETW em paralelo com o PresentMon Console 2.3.1. Inicie a coleta no mesmo PowerShell que abriu a janela do DBear, antes de executar as ações. [Opções do PresentMon Console](https://github.com/GameTechDev/PresentMon/blob/v2.3.1/README-ConsoleApplication.md)
 
 ```powershell
 $present = Start-Process .\PresentMon-2.3.1-x64.exe -ArgumentList @(
@@ -38,7 +40,7 @@ O script cruza o relógio QPC da captura ETW com o timestamp do DBear. O resumo 
 1. Use os mesmos scripts de 10, 1.000, 2.048, 10.000, 50.000 linhas e uma linha acima de 128 KiB. Reserve séries para poucas abas e para 50 a 200 abas, mantendo tamanho da janela e DPI.
 2. Faça três rodadas de 30 ações ou mais. Separe clique na barra, clique no menu, `Ctrl+Tab`, digitação, arraste e `Ctrl+A`. Meça abertura a frio, retorno com cache e retorno após carga suficiente para expulsar uma aba do cache. Use `-FromSeconds` e `-ToSeconds` para extrair intervalos de uma captura.
 3. Repita com atualização do catálogo, páginas ordenadas ou filtradas na grade, rascunhos modificados, abertura de arquivo e geração de DDL. Use a mesma massa no disco local e na unidade redirecionada. Em um workspace grande, compare a primeira janela e o primeiro quadro do editor.
-4. Repita em console e no TS com um monitor, depois na configuração habitual. Anote resolução, sessões ativas e RTT, e compare WGPU e Glow sob a mesma carga. Use os percentis, os máximos e a contagem de amostras acima de 50 e 100 ms para as metas de [homologação](../DIAGNOSTICO-FLUIDEZ-IDE.md#metas-propostas-para-homologação).
+4. Repita em console e no TS com um monitor, depois na configuração habitual. Anote resolução, sessões ativas e RTT, e compare GDI, WGPU e Glow sob a mesma carga nos ambientes em que estiverem disponíveis. Use os percentis, os máximos e a contagem de amostras acima de 50 e 100 ms para as metas de [homologação](../DIAGNOSTICO-FLUIDEZ-IDE.md#metas-propostas-para-homologação).
 
 ## Alternância de abas na janela nativa
 

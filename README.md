@@ -24,7 +24,9 @@ Para voltar à versão anterior, feche o DBear e execute `.\DBear.exe --rollback
 
 ### Desempenho
 
-O DBear prioriza a aceleração gráfica disponível e usa a mesma configuração de interface em todos os computadores. A rolagem com a roda do mouse é direta e as dicas do Explorador aguardam uma pausa do ponteiro. O editor oferece até 128 sugestões automáticas. Use **Ctrl+Espaço** para ver a lista completa. Scripts maiores podem ter menos etapas de desfazer para poupar memória. Veja o [roteiro de validação em computadores de segunda geração](docs/desempenho.md#como-repetir).
+No Windows x64, abra `DBear.exe` para usar o [desenho 2D pela CPU com GDI](docs/desempenho.md#gdi-no-windows-x64), inclusive em TS/RDP. Confira o modo em **Ajuda → Renderização**. As abas respondem ao entrar com o mouse e mostram o editor ao pressionar o botão esquerdo. No Explorador, clique com o botão direito na conexão para ver os detalhes do perfil.
+
+O editor oferece até 128 sugestões automáticas. Use **Ctrl+Espaço** para ver a lista completa. Scripts maiores podem ter menos etapas de desfazer para poupar memória. Veja o [roteiro de validação em computadores de segunda geração](docs/desempenho.md#como-repetir).
 
 No editor, o DBear pode exibir as linhas antes de concluir a validação das colunas para edição. Passe o ponteiro sobre o tempo da grade para consultar cada etapa. No Oracle nativo, **LOBs sob demanda** permite adiar a leitura de textos e binários grandes. Consulte [Grades e exportação CSV](docs/grades.md) e as [medições de execução SQL](docs/diagnostico-execucao-sql.md).
 
