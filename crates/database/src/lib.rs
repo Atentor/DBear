@@ -175,6 +175,10 @@ impl WorkspaceContext {
             CatalogScope::Group(owner, _) | CatalogScope::Object(owner, ..) => {
                 self.check_owner(owner)
             }
+            CatalogScope::Lookup {
+                schema: Some(owner),
+                ..
+            } => self.check_owner(owner),
             CatalogScope::Search(_, owners) => owners.iter().try_for_each(|s| self.check_owner(s)),
             _ => Ok(()),
         }

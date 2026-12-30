@@ -44,6 +44,70 @@ impl Db {
 }
 
 #[test]
+#[ignore = "Requires a disposable loopback PostgreSQL server"]
+fn exact_catalog_lookup_respects_search_path_and_bound_schema() {
+    let profile = Profile {
+        host: env::var("PGHOST").unwrap(),
+        port: env::var("PGPORT").unwrap().parse().unwrap(),
+        database: env::var("PGDATABASE").unwrap(),
+        user: env::var("PGUSER").unwrap(),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    assert_eq!(profile.host, "127.0.0.1");
+    let password = env::var("PGPASSWORD").unwrap();
+    let (setup, _) = Db::open(&profile, password.clone());
+    let owner = format!("dbear_exact_lookup_{}", std::process::id());
+    setup.sql(&format!(
+        "CREATE SCHEMA {owner};
+         CREATE TABLE {owner}.pg_class (id integer);
+         CREATE TABLE {owner}.\"Odd_%'Case\" (id integer);
+         CREATE TABLE {owner}.\"Odd_AnotherCase\" (id integer);
+         CREATE FUNCTION {owner}.length(text) RETURNS integer LANGUAGE sql AS 'SELECT 1';
+         CREATE FUNCTION {owner}.length(integer) RETURNS integer LANGUAGE sql AS 'SELECT 2';
+         CREATE DOMAIN {owner}.int4 AS pg_catalog.int4"
+    ));
+    let profile = Profile {
+        schema: owner.clone(),
+        ..profile
+    };
+    let (db, context) = Db::open(&profile, password);
+    let lookup = |schema: Option<&str>, name: &str| {
+        db.catalog(CatalogScope::Lookup {
+            schema: schema.map(str::to_owned),
+            name: name.into(),
+        })
+    };
+    for hidden in ["pg_class", "int4"] {
+        let implicit = lookup(None, hidden);
+        assert!(implicit.matches_context(&context));
+        assert!(implicit.schemas[0].objects.is_empty(), "{hidden}");
+        let explicit = lookup(Some(&owner), hidden);
+        let objects = &explicit.schemas[0].objects;
+        assert_eq!(objects.len(), 1, "{hidden}");
+        assert_eq!(objects[0].name, hidden);
+    }
+    let implicit = lookup(None, "length");
+    let explicit = lookup(Some(&owner), "length");
+    assert_eq!(implicit.schemas[0].objects.len(), 1);
+    assert_eq!(explicit.schemas[0].objects.len(), 2);
+    let exact = lookup(None, "Odd_%'Case");
+    let objects = &exact.schemas[0].objects;
+    assert_eq!(objects.len(), 1);
+    assert_eq!(objects[0].name, "Odd_%'Case");
+    assert!(objects[0].columns.is_empty());
+    assert!(lookup(None, "odd_%'case").schemas[0].objects.is_empty());
+    assert!(matches!(
+        db.run(Command::LoadMetadata(CatalogScope::Lookup {
+            schema: Some("pg_catalog".into()),
+            name: "pg_class".into(),
+        })),
+        Event::Error(_)
+    ));
+    setup.sql(&format!("DROP SCHEMA {owner} CASCADE"));
+}
+
+#[test]
 #[ignore = "Requires a disposable loopback PostgreSQL server with CREATEROLE"]
 fn workspace_identity_search_path_transactions_and_async_catalogs() {
     let profile = Profile {

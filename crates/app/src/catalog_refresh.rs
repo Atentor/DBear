@@ -118,6 +118,7 @@ impl Live {
         {
             return;
         }
+        self.navigation_reader.restart_pending();
         reader.failed = false;
         reader.refresh_requested = true;
         // A failed context probe can be retried with the existing

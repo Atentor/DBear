@@ -132,6 +132,7 @@ impl SqlEditor {
         self.undo.text_changed();
         self.dismiss_completion();
         self.demand = Default::default();
+        self.link_gesture = Default::default();
         self.tools.jump_back = None;
         self.tools.original = None;
         // A manual edit invalidates the saved scope. Never silently widen a

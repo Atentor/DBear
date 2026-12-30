@@ -105,6 +105,7 @@ pub struct Live {
     pub(crate) definition_reads: Vec<crate::designer::definition::Pending>,
     pub(crate) script_reads: std::collections::VecDeque<crate::designer::definition::ScriptRead>,
     reader: catalog_reader::Reader,
+    navigation_reader: catalog_reader::Reader,
     pub loading: bool,
     pub activity: Activity,
     pub designing: Option<Id>,
@@ -119,6 +120,7 @@ impl Live {
             editor_used: false,
             session_password: session.manual_password.take(),
             reader: Default::default(),
+            navigation_reader: Default::default(),
             oracle_context: info.oracle_context.clone().map(Ok),
             definition_reads: Vec::new(),
             script_reads: Default::default(),
@@ -186,6 +188,7 @@ impl Live {
         // objects, SET ROLE or search_path on the editor connection.
         self.session.send(Command::LoadCatalog)?;
         self.reader = Default::default();
+        self.navigation_reader.restart_pending();
         self.loading = true;
         Ok(())
     }
@@ -1653,6 +1656,7 @@ impl App {
                 .iter()
                 .any(|t| t.connection == Some(id) && (t.object.is_some() || t.design.is_some()))
         {
+            live.navigation_reader.restart_pending();
             if !live.reader.active() {
                 self.notice = conn.begin_metadata(CatalogScope::Roots, &self.ctx).err();
             } else {

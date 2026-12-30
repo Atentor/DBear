@@ -10,6 +10,12 @@ pub enum CatalogScope {
     Object(String, ObjectKind, u32, String),
     Sizes(Vec<u32>),
     Names,
+    /// One exact SQL identifier, already folded or unquoted for the engine.
+    /// An omitted schema uses unqualified visibility within the workspace.
+    Lookup {
+        schema: Option<String>,
+        name: String,
+    },
     /// Parents of matching children, limited to owners visible in Names.
     Search(String, Vec<String>),
     Full,
@@ -174,9 +180,57 @@ impl Catalog {
         self.schemas = schemas;
     }
 
+    fn merge_lookup(&mut self, updates: Vec<Schema>) {
+        for fragment in updates.into_iter().filter(|s| !s.objects.is_empty()) {
+            let Some(schema) = self.schemas.iter_mut().find(|s| s.name == fragment.name) else {
+                self.schemas.push(fragment);
+                continue;
+            };
+            for incoming in fragment.objects {
+                let objects = &mut schema.objects;
+                let start = objects.partition_point(|o| o.kind < incoming.kind);
+                let end = objects.partition_point(|o| o.kind <= incoming.kind);
+                let existing = objects[start..end]
+                    .iter()
+                    .position(|o| o.oid == incoming.oid || o.name == incoming.name);
+                if let Some(index) = existing {
+                    let current = &mut objects[start + index];
+                    if current.oid == incoming.oid && current.name == incoming.name {
+                        // A name lookup has no columns or child metadata.
+                        continue;
+                    }
+                    if let Some(loaded) = &mut self.partial {
+                        loaded.remove(&CatalogScope::Object(
+                            schema.name.clone(),
+                            current.kind,
+                            current.oid,
+                            current.name.clone(),
+                        ));
+                    }
+                    if let Some(cache) = &mut self.relation_sizes
+                        && sized(current.kind)
+                    {
+                        cache.checked.remove(&current.oid);
+                    }
+                    *current = incoming;
+                } else {
+                    objects.insert(end, incoming);
+                }
+                if let Some(cache) = &mut self.relation_sizes {
+                    cache.positions = None;
+                }
+            }
+        }
+    }
+
     /// Merge only the requested branch. Empty results are authoritative, too.
     /// A relation that was dropped and recreated must never inherit old details.
     pub fn merge(&mut self, scope: CatalogScope, update: Self) {
+        if matches!(scope, CatalogScope::Names | CatalogScope::Group(..))
+            && let Some(loaded) = &mut self.partial
+        {
+            loaded.retain(|s| !matches!(s, CatalogScope::Lookup { .. }));
+        }
         // Keep at most one filter. A new list of identities invalidates hits
         // even if a table has been recreated with the very same name.
         if self.search_parents.is_some()
@@ -205,6 +259,7 @@ impl Catalog {
                 }
                 self.merge_names(update.schemas);
             }
+            CatalogScope::Lookup { .. } => self.merge_lookup(update.schemas),
             CatalogScope::Search(..) => {
                 self.search_parents = Some(update.search_parents.unwrap_or_default())
             }

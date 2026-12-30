@@ -41,6 +41,47 @@ fn key(key: Key, modifiers: Modifiers) -> Event {
     }
 }
 
+fn ctrl_click<'a>(
+    ctx: &Context,
+    editor: &mut SqlEditor,
+    catalog: &'a Catalog,
+    identifier: &str,
+) -> Option<ObjectLink<'a>> {
+    let at = editor.text.find(identifier).unwrap();
+    let column = editor.text[..at].chars().count() + 1;
+    let (shapes, _) = frame(ctx, editor, catalog, vec![]);
+    let pos = shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.text() == editor.text => Some(
+                t.pos
+                    + t.galley
+                        .pos_from_cursor(CCursor::new(column))
+                        .center()
+                        .to_vec2(),
+            ),
+            _ => None,
+        })
+        .unwrap();
+    let modifiers = Modifiers::CTRL | Modifiers::COMMAND;
+    frame(ctx, editor, catalog, vec![Event::PointerMoved(pos)]);
+    frame(
+        ctx,
+        editor,
+        catalog,
+        vec![Event::ModifiersChanged(modifiers)],
+    );
+    assert_eq!(editor.take_catalog_request(), None);
+    let button = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers,
+    };
+    assert!(frame(ctx, editor, catalog, vec![button(true)]).1.is_none());
+    frame(ctx, editor, catalog, vec![button(false)]).1
+}
+
 #[test]
 fn completion_requests_names_then_only_its_relation_and_resumes_once() {
     let ctx = test_context();
@@ -145,48 +186,15 @@ fn ctrl_click_waits_for_the_column_before_following_the_link() {
     let mut cat = catalog();
     cat.partial = Some([CatalogScope::Names].into());
     let columns = std::mem::take(&mut cat.schemas[0].objects[0].columns);
-    let (shapes, _) = frame(&ctx, &mut editor, &cat, vec![]);
-    let pos = shapes
-        .iter()
-        .find_map(|c| match &c.shape {
-            Shape::Text(t) if t.galley.text() == editor.text => Some(
-                t.pos
-                    + t.galley
-                        .pos_from_cursor(CCursor::new(11))
-                        .center()
-                        .to_vec2(),
-            ),
-            _ => None,
-        })
-        .unwrap();
-    let modifiers = Modifiers::CTRL | Modifiers::COMMAND;
-    frame(
-        &ctx,
-        &mut editor,
-        &cat,
-        vec![Event::PointerMoved(pos), Event::ModifiersChanged(modifiers)],
-    );
-    assert_eq!(editor.take_catalog_request(), None);
-    for pressed in [true, false] {
-        let (_, link) = frame(
-            &ctx,
-            &mut editor,
-            &cat,
-            vec![Event::PointerButton {
-                pos,
-                button: PointerButton::Primary,
-                pressed,
-                modifiers,
-            }],
-        );
-        assert!(link.is_none());
-    }
+    assert!(ctrl_click(&ctx, &mut editor, &cat, "titulo").is_none());
     assert_eq!(
         editor.take_catalog_request(),
-        Some(CatalogRequest::Columns {
-            schema: Some("public".into()),
-            name: "tbvideos".into(),
-        })
+        Some(CatalogRequest::Navigate(CatalogScope::Object(
+            "public".into(),
+            ObjectKind::Table,
+            1,
+            "tbvideos".into(),
+        )))
     );
     cat.schemas[0].objects[0].columns = columns;
     cat.partial = None;
@@ -199,4 +207,128 @@ fn ctrl_click_waits_for_the_column_before_following_the_link() {
     );
     assert!(matches!(link, Some(ObjectLink::Column("public", _, col)) if col.name == "titulo"));
     assert!(frame(&ctx, &mut editor, &cat, vec![]).1.is_none());
+}
+
+#[test]
+fn ctrl_click_opens_a_cached_table_without_waiting_for_all_catalog_names() {
+    let ctx = test_context();
+    let mut editor = SqlEditor::new("select * from tbvideos");
+    editor.request_focus();
+    let mut cat = catalog();
+    cat.partial = Some(
+        [CatalogScope::Object(
+            "public".into(),
+            ObjectKind::Table,
+            1,
+            "tbvideos".into(),
+        )]
+        .into(),
+    );
+    let link = ctrl_click(&ctx, &mut editor, &cat, "tbvideos");
+    assert!(matches!(link, Some(ObjectLink::Object("public", obj)) if obj.name == "tbvideos"));
+    assert_eq!(editor.take_catalog_request(), None);
+}
+
+#[test]
+fn ctrl_click_checks_partial_routine_names_for_overloads() {
+    let ctx = test_context();
+    let mut editor = SqlEditor::new("select testar(1)");
+    editor.request_focus();
+    let mut cat = catalog();
+    let mut routine = crate::completion_tests::table("testar(integer)", &[]);
+    routine.kind = ObjectKind::Function;
+    routine.routine_name = Some("testar".into());
+    cat.schemas[0].objects.push(routine.clone());
+    cat.partial = Some(Default::default());
+    assert!(ctrl_click(&ctx, &mut editor, &cat, "testar").is_none());
+    let scope = CatalogScope::Lookup {
+        schema: Some("public".into()),
+        name: "testar".into(),
+    };
+    assert_eq!(
+        editor.take_catalog_request(),
+        Some(CatalogRequest::Navigate(scope.clone()))
+    );
+    routine.name = "testar(text)".into();
+    cat.schemas[0].objects.push(routine);
+    cat.partial.as_mut().unwrap().insert(scope);
+    editor.catalog_updated();
+    assert!(frame(&ctx, &mut editor, &cat, vec![]).1.is_none());
+    assert_eq!(editor.take_catalog_request(), None);
+}
+
+#[test]
+fn ctrl_click_requests_only_its_object_then_its_inspector_details() {
+    let ctx = test_context();
+    let mut editor = SqlEditor::new("select * from public.tbvideos");
+    editor.request_focus();
+    let mut cat = catalog();
+    let object = cat.schemas[0].objects.remove(0);
+    cat.partial = Some(Default::default());
+    assert!(ctrl_click(&ctx, &mut editor, &cat, "tbvideos").is_none());
+    let lookup = CatalogScope::Lookup {
+        schema: Some("public".into()),
+        name: "tbvideos".into(),
+    };
+    assert_eq!(
+        editor.take_catalog_request(),
+        Some(CatalogRequest::Navigate(lookup.clone()))
+    );
+
+    cat.schemas[0].objects.push(object);
+    cat.partial.as_mut().unwrap().insert(lookup);
+    editor.catalog_updated();
+    assert!(frame(&ctx, &mut editor, &cat, vec![]).1.is_none());
+    let details = CatalogScope::Object("public".into(), ObjectKind::Table, 1, "tbvideos".into());
+    assert_eq!(
+        editor.take_catalog_request(),
+        Some(CatalogRequest::Navigate(details.clone()))
+    );
+
+    cat.partial.as_mut().unwrap().insert(details);
+    editor.catalog_updated();
+    let (_, link) = frame(&ctx, &mut editor, &cat, vec![]);
+    assert!(matches!(link, Some(ObjectLink::Object("public", obj)) if obj.name == "tbvideos"));
+    assert!(frame(&ctx, &mut editor, &cat, vec![]).1.is_none());
+}
+
+#[test]
+fn failed_or_abandoned_navigation_cannot_open_a_later_catalog_answer() {
+    for abandon in ["failed", "tab", "caret", "edit"] {
+        let ctx = test_context();
+        let mut editor = SqlEditor::new("select * from public.tbvideos");
+        editor.request_focus();
+        let complete = catalog();
+        let cat = Catalog {
+            partial: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(ctrl_click(&ctx, &mut editor, &cat, "tbvideos").is_none());
+        let Some(CatalogRequest::Navigate(scope)) = editor.take_catalog_request() else {
+            panic!("lookup request")
+        };
+        let events = match abandon {
+            "failed" => {
+                editor.catalog_request_failed(&scope);
+                vec![]
+            }
+            "tab" => {
+                editor.deactivate_view();
+                editor.request_focus();
+                vec![]
+            }
+            "caret" => vec![key(Key::ArrowRight, Modifiers::NONE)],
+            "edit" => vec![Event::Paste("-- alteração\n".into())],
+            _ => unreachable!(),
+        };
+        editor.catalog_updated();
+        assert!(
+            frame(&ctx, &mut editor, &complete, events).1.is_none(),
+            "{abandon}"
+        );
+        assert!(
+            frame(&ctx, &mut editor, &complete, vec![]).1.is_none(),
+            "{abandon}"
+        );
+    }
 }

@@ -53,6 +53,173 @@ impl database::DatabaseSession for Probe {
     }
 }
 
+fn editor_frame(app: &mut App, events: Vec<egui::Event>) -> egui::FullOutput {
+    app.ctx.clone().run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(900., 550.),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ui| app.workspace(ui),
+    )
+}
+
+fn ctrl_click_in_editor(app: &mut App, sql: &str, name: &str) {
+    use egui::{Event, Modifiers, PointerButton, Shape, text::CCursor};
+
+    let out = editor_frame(app, vec![]);
+    let byte = sql.find(name).unwrap();
+    let pos = out
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            Shape::Text(text) if text.galley.text() == sql => {
+                let cursor = CCursor::new(sql[..byte].chars().count() + 1);
+                Some(text.pos + text.galley.pos_from_cursor(cursor).center().to_vec2())
+            }
+            _ => None,
+        })
+        .expect("posição do nome no editor");
+    out.drop_without_applying_deltas();
+    editor_frame(app, vec![Event::PointerMoved(pos)]).drop_without_applying_deltas();
+    let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+    editor_frame(app, vec![Event::ModifiersChanged(ctrl)]).drop_without_applying_deltas();
+    editor_frame(
+        app,
+        vec![Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: ctrl,
+        }],
+    )
+    .drop_without_applying_deltas();
+    editor_frame(
+        app,
+        vec![
+            Event::ModifiersChanged(Modifiers::NONE),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    )
+    .drop_without_applying_deltas();
+}
+
+#[test]
+fn ctrl_click_loads_one_table_while_the_name_list_is_busy() {
+    use database::{Column, DbObject, Engine, Schema};
+
+    let mut app = App::new(
+        &egui::Context::default(),
+        Ok(Settings {
+            profiles: vec![Profile::default()],
+            ..Default::default()
+        }),
+    );
+    let fragment = |objects| Catalog {
+        default_schema: "public".into(),
+        schemas: vec![Schema {
+            name: "public".into(),
+            objects,
+        }],
+        ..Default::default()
+    };
+    let catalog = Catalog {
+        partial: Some([CatalogScope::Roots].into()),
+        ..fragment(vec![])
+    };
+    app.sidebar = false;
+    app.connections[0].connecting = Some(Session::with_catalog(catalog));
+    app.poll();
+    let background = Probe::default();
+    let navigation = Probe::default();
+    let live = app.connections[0].live.as_mut().unwrap();
+    live.reader.session = Some(Session::fixture(Engine::PostgreSql, background.clone()));
+    live.navigation_reader.session = Some(Session::fixture(Engine::PostgreSql, navigation.clone()));
+    let ctx = app.ctx.clone();
+    app.connections[0]
+        .begin_metadata(CatalogScope::Names, &ctx)
+        .unwrap();
+
+    let sql = "select *\nfrom tbvideos a";
+    app.new_tab(None, String::new(), Some(0));
+    app.tab_mut().unwrap().editor.text = sql.into();
+    let query = app.active;
+    ctrl_click_in_editor(&mut app, sql, "tbvideos");
+    app.poll_catalogs();
+    assert_eq!(app.active, query);
+    let lookup = CatalogScope::Lookup {
+        schema: None,
+        name: "tbvideos".into(),
+    };
+    assert_eq!(
+        navigation.commands.borrow().as_slice(),
+        std::slice::from_ref(&lookup)
+    );
+
+    let mut table = DbObject {
+        oid: 42,
+        name: "tbvideos".into(),
+        kind: ObjectKind::Table,
+        routine_name: None,
+        return_type: None,
+        routine_args: None,
+        is_domain: false,
+        ordered_set: false,
+        columns: vec![],
+        table_options: None,
+        size: None,
+        sections: Default::default(),
+    };
+    navigation
+        .replies
+        .borrow_mut()
+        .push_back(Event::Catalog(fragment(vec![table.clone()])));
+    app.poll_catalogs();
+    editor_frame(&mut app, vec![]).drop_without_applying_deltas();
+    app.poll_catalogs();
+    let details = CatalogScope::Object("public".into(), ObjectKind::Table, 42, "tbvideos".into());
+    assert_eq!(*navigation.commands.borrow(), [lookup, details]);
+
+    table.columns.push(Column {
+        name: "id".into(),
+        data_type: "integer".into(),
+        nullable: false,
+        primary_key: true,
+        details: Default::default(),
+    });
+    navigation
+        .replies
+        .borrow_mut()
+        .push_back(Event::Catalog(fragment(vec![table])));
+    app.poll_catalogs();
+    editor_frame(&mut app, vec![]).drop_without_applying_deltas();
+
+    assert_ne!(app.active, query);
+    assert_eq!(app.tab().unwrap().connection, Some(0));
+    assert!(matches!(&app.tab().unwrap().output, Output::Waiting { .. }));
+    assert!(
+        app.tab()
+            .unwrap()
+            .object
+            .as_ref()
+            .unwrap()
+            .spec
+            .same_object(&explorer::ObjectSpec::relation(&current(&app).catalog, 42).unwrap())
+    );
+    assert_eq!(*background.commands.borrow(), [CatalogScope::Names]);
+    assert_eq!(current(&app).reader.outstanding, Some(CatalogScope::Names));
+    assert_eq!(app.tabs[0].editor.text, sql);
+    assert!(app.history.is_empty());
+}
+
 #[test]
 fn late_catalog_cannot_open_an_object_in_another_tab_or_change_its_cache() {
     use database::{Engine, Schema};
@@ -130,7 +297,7 @@ fn late_catalog_cannot_open_an_object_in_another_tab_or_change_its_cache() {
         let reader = &mut app.connections[0].live.as_mut().unwrap().reader;
         reader.outstanding = Some(CatalogScope::Names);
         source.replies.borrow_mut().push_back(reply);
-        assert!(reader.receive(&ctx, &expected).is_err());
+        assert!(reader.receive(&ctx, &expected, None).is_err());
     }
 }
 
@@ -160,7 +327,7 @@ fn oracle_ddl_invalidates_an_already_queued_catalog_reply() {
     assert!(worker.stopped.get());
     assert!(
         live.reader
-            .receive(&egui::Context::default(), &live.info.context)
+            .receive(&egui::Context::default(), &live.info.context, None)
             .unwrap()
             .is_none()
     );
@@ -636,4 +803,158 @@ fn postgres_catalog_lock_does_not_delay_sql() {
             .is_none()
     );
     execute(&format!("DROP SCHEMA {schema} CASCADE"));
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
+fn postgres_catalog_ctrl_click_loads_only_the_target_while_names_are_busy() {
+    let var = |name| env::var(name).unwrap();
+    assert_eq!(var("PGHOST"), "127.0.0.1");
+    assert_eq!(var("PGSSLMODE"), "disable");
+    let profile = Profile {
+        host: var("PGHOST"),
+        port: var("PGPORT").parse().unwrap(),
+        database: var("PGDATABASE"),
+        user: var("PGUSER"),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let holder = Session::connect(profile.clone(), var("PGPASSWORD"), move || {
+        let _ = tx.send(());
+    });
+    let next = || {
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        holder.try_recv().unwrap()
+    };
+    assert!(matches!(next(), Event::Connected(_)));
+    let execute = |sql: &str| {
+        holder.send(Command::Execute(sql.into())).unwrap();
+        let reply = next();
+        assert!(matches!(reply, Event::Finished(_)), "{sql}: {reply:?}");
+    };
+    let schema = format!("dbear_link_{}", std::process::id());
+    execute(&format!("CREATE SCHEMA {schema}"));
+    let tested = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        execute(&format!(
+            "CREATE TABLE {schema}.tbvideos (id int PRIMARY KEY, titulo text); \
+             CREATE TABLE {schema}.untargeted (id int PRIMARY KEY)"
+        ));
+        let profile = Profile {
+            schema: schema.clone(),
+            ..profile
+        };
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(Settings {
+                profiles: vec![profile.clone()],
+                ..Default::default()
+            }),
+        );
+        app.sidebar = false;
+        app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
+        wait(&mut app, |_| true);
+        app.connections[0]
+            .begin_metadata(CatalogScope::Roots, &ctx)
+            .unwrap();
+        wait(&mut app, |live| live.catalog.loaded(&CatalogScope::Roots));
+        assert!(
+            current(&app)
+                .catalog
+                .schemas
+                .iter()
+                .all(|schema| schema.objects.is_empty())
+        );
+
+        let background = Probe::default();
+        app.connections[0].live.as_mut().unwrap().reader.session = Some(Session::fixture(
+            database::Engine::PostgreSql,
+            background.clone(),
+        ));
+        app.connections[0]
+            .begin_metadata(CatalogScope::Names, &ctx)
+            .unwrap();
+
+        let sql = "select *\nfrom tbvideos a";
+        app.new_tab(None, String::new(), Some(0));
+        app.tab_mut().unwrap().editor.text = sql.into();
+        let query = app.active;
+        ctrl_click_in_editor(&mut app, sql, "tbvideos");
+        app.poll_catalogs();
+        let lookup = CatalogScope::Lookup {
+            schema: None,
+            name: "tbvideos".into(),
+        };
+        assert_eq!(
+            current(&app).navigation_reader.outstanding,
+            Some(lookup.clone())
+        );
+        wait(&mut app, |live| live.catalog.loaded(&lookup));
+        assert_eq!(app.active, query);
+        let lookup_objects: Vec<_> = current(&app)
+            .catalog
+            .schemas
+            .iter()
+            .flat_map(|schema| &schema.objects)
+            .collect();
+        let [table] = lookup_objects.as_slice() else {
+            panic!("A busca pelo nome deve carregar só tbvideos");
+        };
+        assert_eq!(table.name, "tbvideos");
+        assert!(table.columns.is_empty());
+        let oid = table.oid;
+        let details =
+            CatalogScope::Object(schema.clone(), ObjectKind::Table, oid, "tbvideos".into());
+        editor_frame(&mut app, vec![]).drop_without_applying_deltas();
+        app.poll_catalogs();
+        assert_eq!(
+            current(&app).navigation_reader.outstanding,
+            Some(details.clone())
+        );
+        wait(&mut app, |live| live.catalog.loaded(&details));
+        editor_frame(&mut app, vec![]).drop_without_applying_deltas();
+        let inspector = app.active;
+        assert_ne!(inspector, query);
+        assert_eq!(app.tab().unwrap().connection, Some(0));
+        let catalog = &current(&app).catalog;
+        let expected = explorer::ObjectSpec::relation(catalog, oid).unwrap();
+        assert!(
+            app.tab()
+                .unwrap()
+                .object
+                .as_ref()
+                .unwrap()
+                .spec
+                .same_object(&expected)
+        );
+        let columns = &catalog
+            .schemas
+            .iter()
+            .find(|s| s.name == schema)
+            .unwrap()
+            .objects[0]
+            .columns;
+        assert_eq!(
+            columns
+                .iter()
+                .map(|col| col.name.as_str())
+                .collect::<Vec<_>>(),
+            ["id", "titulo"]
+        );
+
+        app.activate(query);
+        ctrl_click_in_editor(&mut app, sql, "tbvideos");
+        assert_eq!(app.active, inspector);
+        assert_eq!(app.tabs.len(), 2);
+        assert_eq!(*background.commands.borrow(), [CatalogScope::Names]);
+        assert_eq!(current(&app).reader.outstanding, Some(CatalogScope::Names));
+        assert!(!current(&app).catalog.loaded(&CatalogScope::Names));
+        assert_eq!(app.tabs[0].editor.text, sql);
+        assert!(matches!(app.tabs[0].output, Output::Idle) && app.history.is_empty());
+    }));
+    execute(&format!("DROP SCHEMA {schema} CASCADE"));
+    if let Err(failure) = tested {
+        std::panic::resume_unwind(failure);
+    }
 }

@@ -1,4 +1,5 @@
-//! Auxiliary, read-only catalog session. One outstanding request per profile.
+//! Auxiliary, read-only catalog sessions. The editor can look up a link while
+//! the Explorer is reading a broader portion of the catalog.
 //! Never send a user command or a transaction probe through this channel.
 use super::*;
 use database::{ObjectKind, SessionPurpose};
@@ -10,6 +11,8 @@ use refresh::Refresh;
 #[cfg(test)]
 #[path = "catalog_reader_tests.rs"]
 mod tests;
+
+const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Default)]
 pub(super) struct Reader {
@@ -36,6 +39,9 @@ fn description(scope: &CatalogScope) -> String {
         CatalogScope::Object(schema, _, _, name) => format!("{schema}.{name}"),
         CatalogScope::Sections => "Informações do servidor".into(),
         CatalogScope::Names => "Nomes dos objetos".into(),
+        CatalogScope::Lookup { schema, name } => schema
+            .as_ref()
+            .map_or_else(|| name.clone(), |owner| format!("{owner}.{name}")),
         CatalogScope::Search(..) => "Pesquisa de objetos".into(),
         CatalogScope::Sizes(_) => "Tamanhos".into(),
         CatalogScope::Full => "Catálogo completo".into(),
@@ -95,20 +101,58 @@ impl Reader {
         }
     }
 
-    fn arm(&mut self, ctx: &egui::Context, login: bool) {
+    pub(super) fn restart_pending(&mut self) {
+        let editor = self.editor.take().or_else(|| self.outstanding.take());
+        *self = Self {
+            editor,
+            ..Self::default()
+        };
+    }
+
+    fn begin(
+        &mut self,
+        scope: CatalogScope,
+        ctx: &egui::Context,
+        timeout: Option<Duration>,
+        connect: impl FnOnce() -> Result<Session, String>,
+    ) -> Result<(), String> {
+        if let Some(active) = &self.outstanding {
+            return if active == &scope {
+                Ok(())
+            } else {
+                Err("Já existe uma leitura do catálogo em andamento.".into())
+            };
+        }
+        let login = self.session.is_none();
+        if let Some(worker) = self.session.as_ref() {
+            worker.send(Command::LoadMetadata(scope.clone()))?;
+        } else {
+            self.session = Some(connect()?);
+        }
+        self.idle_since = None;
+        self.outstanding = Some(scope);
+        self.arm(ctx, login, timeout);
+        Ok(())
+    }
+
+    fn arm(&mut self, ctx: &egui::Context, login: bool, timeout: Option<Duration>) {
         let start = Instant::now();
         self.connecting = login;
         self.started = Some(start);
-        if self
+        let limit = if self
             .session
             .as_ref()
             .is_some_and(|s| s.engine == database::Engine::Oracle)
         {
-            let limit = if login {
+            Some(if login {
                 Duration::from_secs(15)
             } else {
                 dbear_oracle::catalog_timeout()
-            };
+            })
+        } else {
+            timeout
+        };
+        if let Some(limit) = limit {
             self.deadline = Some(start + limit);
             ctx.request_repaint_after(limit);
         }
@@ -118,6 +162,7 @@ impl Reader {
         &mut self,
         ctx: &egui::Context,
         expected: &database::WorkspaceContext,
+        timeout: Option<Duration>,
     ) -> Result<Option<(CatalogScope, Catalog)>, String> {
         let Some(worker) = self.session.as_ref() else {
             return Ok(None);
@@ -157,7 +202,7 @@ impl Reader {
                     .as_ref()
                     .ok_or("Pedido de catálogo ausente.")?;
                 worker.send(Command::LoadMetadata(scope.clone()))?;
-                self.arm(ctx, false);
+                self.arm(ctx, false, timeout);
                 Ok(None)
             }
             Some(Event::Error(_)) if matches!(self.outstanding, Some(CatalogScope::Sizes(_))) => {
@@ -213,6 +258,25 @@ impl Reader {
     }
 }
 
+fn open_catalog_session(
+    profile: &Profile,
+    password: Option<&String>,
+    oracle_context: &Option<Result<database::OracleContext, String>>,
+    ctx: &egui::Context,
+) -> Result<Session, String> {
+    let ctx = ctx.clone();
+    let wake = move || ctx.request_repaint();
+    let purpose = SessionPurpose::Catalog(oracle_context.clone().transpose()?);
+    if profile.credential_id.is_some() {
+        Ok(Session::saved(profile.clone(), purpose, wake))
+    } else {
+        let password = password
+            .cloned()
+            .ok_or("Reconecte o perfil para abrir o catálogo.")?;
+        Ok(Session::open(profile.clone(), password, wake, purpose))
+    }
+}
+
 impl Connection {
     pub(super) fn begin_metadata(
         &mut self,
@@ -221,35 +285,76 @@ impl Connection {
     ) -> Result<(), String> {
         let live = self.live.as_mut().unwrap();
         live.info.check_scope(&scope)?;
-        if let Some(active) = &live.reader.outstanding {
-            if active == &scope {
-                return Ok(());
-            }
-            return Err("Já existe uma leitura do catálogo em andamento.".into());
-        }
-        let login = live.reader.session.is_none();
-        if let Some(worker) = live.reader.session.as_ref() {
-            worker.send(Command::LoadMetadata(scope.clone()))?;
-        } else {
-            let ctx = ctx.clone();
-            let wake = move || ctx.request_repaint();
-            let purpose = SessionPurpose::Catalog(live.oracle_context.clone().transpose()?);
-            let worker = if self.profile.credential_id.is_some() {
-                Session::saved(self.profile.clone(), purpose, wake)
-            } else {
-                let password = live
-                    .session_password
-                    .as_deref()
-                    .cloned()
-                    .ok_or("Reconecte o perfil para abrir o catálogo.")?;
-                Session::open(self.profile.clone(), password, wake, purpose)
-            };
-            live.reader.session = Some(worker);
-        }
-        live.reader.idle_since = None;
-        live.reader.outstanding = Some(scope);
-        live.reader.arm(ctx, login);
+        live.reader.begin(scope, ctx, None, || {
+            open_catalog_session(
+                &self.profile,
+                live.session_password.as_deref(),
+                &live.oracle_context,
+                ctx,
+            )
+        })?;
         live.loading = true;
+        Ok(())
+    }
+
+    fn advance_navigation(&mut self, ctx: &egui::Context, tabs: &mut [Tab]) -> Result<(), String> {
+        let Some(live) = self.live.as_mut() else {
+            return Ok(());
+        };
+        // A schema change has to publish its new snapshot before resolving a
+        // pending link. An ordinary Explorer read does not hold up navigation.
+        if live.reconciling_oracle() || (live.loading && !live.reader.active()) {
+            return Ok(());
+        }
+        let reader = &mut live.navigation_reader;
+        if let Some((scope, fragment)) =
+            reader.receive(ctx, &live.info.context, Some(NAVIGATION_TIMEOUT))?
+        {
+            live.catalog.merge(scope, fragment);
+            self.tree.invalidate_catalog();
+            for tab in tabs
+                .iter_mut()
+                .filter(|tab| tab.connection == Some(self.id))
+            {
+                tab.editor.catalog_updated();
+            }
+        }
+        if reader.active() {
+            if let Some(deadline) = reader.deadline {
+                ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+            }
+            return Ok(());
+        }
+        if let Some(scope) = reader.editor.clone() {
+            if !live.catalog.loaded(&scope) {
+                live.info.check_scope(&scope)?;
+                // A ready Explorer session can do the lookup without another
+                // login. If it is busy, the link gets its own read-only session.
+                if reader.session.is_none() && !live.reader.active() {
+                    reader.session = live.reader.session.take();
+                    live.reader.idle_since = None;
+                }
+                return reader.begin(scope, ctx, Some(NAVIGATION_TIMEOUT), || {
+                    open_catalog_session(
+                        &self.profile,
+                        live.session_password.as_deref(),
+                        &live.oracle_context,
+                        ctx,
+                    )
+                });
+            }
+            reader.editor = None;
+        }
+        if let Some(idle) = reader.idle_since {
+            if !live.reader.failed && !live.reader.active() && live.reader.session.is_none() {
+                live.reader.session = reader.session.take();
+                live.reader.idle_since = reader.idle_since.take();
+            } else if let Some(remaining) = Duration::from_secs(60).checked_sub(idle.elapsed()) {
+                ctx.request_repaint_after(remaining);
+            } else {
+                reader.reset_session();
+            }
+        }
         Ok(())
     }
 
@@ -266,7 +371,7 @@ impl Connection {
         if live.reader.failed || (live.loading && !live.reader.active()) {
             return Ok(None);
         }
-        let update = live.reader.receive(ctx, &live.info.context)?;
+        let update = live.reader.receive(ctx, &live.info.context, None)?;
         live.loading = live.reader.active();
         if let Some((scope, fragment)) = update {
             use crate::ui_diagnostics::{self, Stage};
@@ -508,6 +613,32 @@ impl App {
                     ));
                 }
             }
+            if let Err(error) = conn.advance_navigation(&self.ctx, &mut self.tabs) {
+                let live = conn.live.as_mut().unwrap();
+                let mut reader = std::mem::take(&mut live.navigation_reader);
+                let scope = reader.outstanding.take().or_else(|| reader.editor.clone());
+                let superseded = reader.editor.is_some() && reader.editor != scope;
+                if superseded {
+                    live.navigation_reader.editor = reader.editor.take();
+                    self.ctx.request_repaint();
+                }
+                if let Some(scope) = scope {
+                    for tab in self
+                        .tabs
+                        .iter_mut()
+                        .filter(|tab| tab.connection == Some(conn.id))
+                    {
+                        tab.editor.catalog_request_failed(&scope);
+                    }
+                    if !superseded {
+                        self.notice = Some(format!(
+                            "{} · Não foi possível abrir {}. {error}",
+                            conn.profile.name,
+                            description(&scope)
+                        ));
+                    }
+                }
+            }
             if let Some(live) = &mut conn.live
                 && !live.reader.active()
                 && !live.reader.refresh_requested
@@ -597,6 +728,15 @@ impl App {
         };
         let scope = match request {
             CatalogRequest::Objects => CatalogScope::Names,
+            CatalogRequest::Navigate(scope) => {
+                let reader = &mut live.navigation_reader;
+                if live.catalog.loaded(&scope) || reader.editor.as_ref() == Some(&scope) {
+                    return;
+                }
+                reader.editor = Some(scope);
+                self.ctx.request_repaint();
+                return;
+            }
             CatalogRequest::Columns { schema, name } => {
                 let Some((s, obj)) = live
                     .catalog

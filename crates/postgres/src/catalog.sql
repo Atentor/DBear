@@ -1,5 +1,6 @@
 -- Parameters: schema, requested kinds, relation oid, include details,
--- include administration sections, include the designer's type registry.
+-- include administration sections, include the designer's type registry,
+-- exact object name, whether it must be visible without qualification.
 WITH schemas AS (
     SELECT oid, nspname FROM pg_catalog.pg_namespace
     WHERE nspname::text = $1 AND pg_catalog.has_schema_privilege(oid, 'USAGE')
@@ -12,6 +13,8 @@ WITH schemas AS (
      WHERE c.relkind IN ('r','p','v','m','f','S','i','I')
        AND ($2::text[] IS NULL OR c.relkind::text = ANY($2))
        AND ($3::oid IS NULL OR c.oid = $3)
+       AND ($7::text IS NULL OR c.relname = $7::text::name)
+       AND (NOT $8::boolean OR pg_catalog.pg_table_is_visible(c.oid))
     UNION ALL
     SELECT p.pronamespace, NULL::oid,
            pg_catalog.quote_ident(p.proname) || '(' || pg_catalog.pg_get_function_identity_arguments(p.oid) || ')',
@@ -41,12 +44,16 @@ WITH schemas AS (
       LEFT JOIN pg_catalog.pg_aggregate agg ON agg.aggfnoid = p.oid
      WHERE ($2 IS NULL OR (CASE p.prokind WHEN 'p' THEN 'procedure' WHEN 'a' THEN 'aggregate' ELSE 'function' END) = ANY($2))
        AND ($3 IS NULL OR p.oid = $3)
+       AND ($7 IS NULL OR p.proname = $7::text::name)
+       AND (NOT $8 OR pg_catalog.pg_function_is_visible(p.oid))
     UNION ALL
     SELECT t.typnamespace, NULL::oid, t.typname::text, 'type', t.oid, NULL, NULL, t.typtype = 'd', false, NULL
       FROM pg_catalog.pg_type t JOIN schemas s ON s.oid = t.typnamespace
       LEFT JOIN pg_catalog.pg_class c ON c.oid = t.typrelid
      WHERE (t.typrelid = 0 OR c.relkind = 'c') AND t.typisdefined
        AND ($2 IS NULL OR 'type' = ANY($2)) AND ($3 IS NULL OR t.oid = $3)
+       AND ($7 IS NULL OR t.typname = $7::text::name)
+       AND (NOT $8 OR pg_catalog.pg_type_is_visible(t.oid))
        AND NOT (t.typcategory = 'A' AND t.typelem <> 0 AND t.typlen = -1)
 ), details(rel, section, item) AS (
     SELECT conrelid, CASE contype WHEN 'f' THEN 'Chaves estrangeiras' ELSE 'Restrições' END, conname::text

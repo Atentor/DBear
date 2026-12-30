@@ -121,14 +121,14 @@ impl Document {
                             e,
                             Event::PointerMoved(_)
                                 | Event::MouseMoved(_)
+                                | Event::ModifiersChanged(_)
                                 | Event::PointerGone
                                 | Event::MouseWheel { .. }
                                 | Event::Key { pressed: false, .. }
-                        ) || (select_all
-                            && (select_all_event(e) || matches!(e, Event::ModifiersChanged(_))))
+                        ) || (select_all && select_all_event(e))
                             || (copy && matches!(e, Event::Copy))
                             || (editor_drag && matches!(e,
-                                Event::ModifiersChanged(_) | Event::PointerButton {
+                                Event::PointerButton {
                                     button: PointerButton::Primary, pressed: false, ..
                                 }
                             ))

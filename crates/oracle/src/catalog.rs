@@ -48,6 +48,10 @@ fn objects_query<'a>(
             " AND o.object_type IN ('TABLE','MATERIALIZED VIEW','VIEW','INDEX','SEQUENCE','TYPE',
                         'FUNCTION','PROCEDURE','PACKAGE','PACKAGE BODY','TRIGGER','SYNONYM')",
         );
+        if let CatalogScope::Lookup { name, .. } = scope {
+            sql.push_str(" AND o.object_name = :2");
+            args.push(name);
+        }
     }
     (label, sql, args)
 }
@@ -353,6 +357,13 @@ pub(crate) fn populate(
             return Err("O dicionário retornou outro proprietário.".into());
         }
         let name: String = row.get(1)?;
+        if let CatalogScope::Lookup {
+            name: requested, ..
+        } = scope
+            && name != *requested
+        {
+            continue;
+        }
         let Some(kind) = kind(&row.get::<String>(2)?) else {
             continue;
         };
@@ -377,7 +388,12 @@ pub(crate) fn populate(
     let mut keys = BTreeMap::new();
     let mut references = Vec::new();
     remove_backing_tables(&mut objects, scope);
-    if !objects.is_empty() && !matches!(scope, CatalogScope::Names | CatalogScope::Group(..)) {
+    if !objects.is_empty()
+        && !matches!(
+            scope,
+            CatalogScope::Names | CatalogScope::Group(..) | CatalogScope::Lookup { .. }
+        )
+    {
         let objects = &mut objects;
         let mut args = vec![owner.as_str()];
         args.extend(single);
@@ -695,6 +711,21 @@ mod tests {
         assert!(own.contains("sys.user_objects") && own.contains("USER = :1"));
         assert!(!own.contains("sys.all_mviews") && !own.contains("EXISTS"));
         assert_eq!(args, ["Current", "TABLE", "A ' B"]);
+    }
+
+    #[test]
+    fn exact_name_lookup_binds_case_sensitive_identifiers_under_the_workspace_owner() {
+        let scope = CatalogScope::Lookup {
+            schema: None,
+            name: "Mixed_%'Case".into(),
+        };
+        for (user, view) in [("Current", "user_objects"), ("CURRENT", "all_objects")] {
+            let (_, sql, args) = objects_query("Current", &scope, user);
+            assert!(sql.contains(view));
+            assert!(sql.contains("o.object_name = :2"));
+            assert!(!sql.contains("Mixed_%'Case"));
+            assert_eq!(args, ["Current", "Mixed_%'Case"]);
+        }
     }
 
     #[test]

@@ -146,6 +146,7 @@ pub struct SqlEditor {
     tools: tools::Tools,
     completion: Option<completion::Completion>,
     demand: metadata::Demand,
+    link_gesture: navigation::Gesture,
     complete_after: Option<f64>,
     reveal_cursor: bool,
     passive_text_rect: Option<egui::Rect>,
@@ -181,6 +182,7 @@ impl SqlEditor {
             tools: Default::default(),
             completion: None,
             demand: Default::default(),
+            link_gesture: Default::default(),
             complete_after: None,
             reveal_cursor: false,
             passive_text_rect: None,
@@ -203,6 +205,7 @@ impl SqlEditor {
             self.tools.search.engine = engine;
             self.dismiss_completion();
             self.demand = Default::default();
+            self.link_gesture = Default::default();
             self.highlighted = None;
             self.brackets = Default::default();
             self.evicted_source = None;
@@ -241,6 +244,7 @@ impl SqlEditor {
     /// Restore the selection even before this tab has been displayed.
     pub fn restore_selection(&mut self, indices: [usize; 2]) {
         self.demand = Default::default();
+        self.link_gesture = Default::default();
         let extent = indices[0].max(indices[1]);
         let len = self.text.chars().take(extent).count();
         let [anchor, caret] = indices.map(|index| CCursor::new(index.min(len)));
@@ -265,6 +269,8 @@ impl SqlEditor {
     pub fn deactivate_view(&mut self) {
         self.passive_text_rect = None;
         self.dismiss_completion();
+        self.demand = Default::default();
+        self.link_gesture = Default::default();
         if let Some(doc) = &mut self.highlighted {
             doc.pause_analysis(&mut self.brackets);
         }
@@ -458,32 +464,40 @@ impl SqlEditor {
         {
             out.response.request_focus();
         }
-        if catalog.is_none()
-            || !out.response.has_focus()
-            || ui.input(|i| i.pointer.any_pressed() || i.key_pressed(egui::Key::Escape))
+        let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if catalog.is_none() || !can_focus || !out.response.has_focus() || escape {
+            self.link_gesture = Default::default();
+            self.demand = Default::default();
+        } else if ui.input(|i| i.pointer.any_pressed())
+            || out.state.cursor.char_range().is_some_and(|range| {
+                self.highlighted.as_ref().unwrap().clamp_range(range) != previous
+            })
         {
             self.demand = Default::default();
         }
-        let link = catalog.and_then(|catalog| {
-            if out.response.has_focus()
-                && let Some(action) = self.demand.resume(catalog)
-            {
-                match action {
-                    metadata::Retry::Complete(manual) => input.resumed = Some(manual),
-                    metadata::Retry::Follow(byte) => {
-                        return navigation::follow(catalog, &self.text, byte, &mut self.demand);
+        let link = catalog
+            .filter(|_| can_focus && !escape)
+            .and_then(|catalog| {
+                if out.response.has_focus()
+                    && let Some(action) = self.demand.resume(catalog)
+                {
+                    match action {
+                        metadata::Retry::Complete(manual) => input.resumed = Some(manual),
+                        metadata::Retry::Follow(byte) => {
+                            return navigation::follow(catalog, &self.text, byte, &mut self.demand);
+                        }
                     }
                 }
-            }
-            navigation::interact(
-                ui,
-                &mut out,
-                result.inner_rect,
-                previous,
-                catalog,
-                &mut self.demand,
-            )
-        });
+                navigation::interact(
+                    ui,
+                    &mut out,
+                    result.inner_rect,
+                    previous,
+                    catalog,
+                    &mut self.demand,
+                    &mut self.link_gesture,
+                )
+            });
         let doc = self.highlighted.as_ref().unwrap();
         if out.response.has_focus()
             && let Some(range) = out.state.cursor.char_range()

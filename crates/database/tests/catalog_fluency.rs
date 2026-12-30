@@ -113,6 +113,41 @@ fn names_refresh_keeps_details_and_size_only_for_the_same_identity() {
 }
 
 #[test]
+fn exact_lookup_upserts_only_its_objects_and_refresh_clears_misses() {
+    let lookup = |name: &str| CatalogScope::Lookup {
+        schema: None,
+        name: name.into(),
+    };
+    let mut current = catalog(2, true);
+    current.schemas[0].objects[0]
+        .sections
+        .insert("detail".into(), vec!["existing".into()]);
+    let mut fragment = catalog(1, false);
+    let mut new = fragment.schemas[0].objects[0].clone();
+    new.kind = ObjectKind::Function;
+    new.oid = 42;
+    fragment.schemas[0].objects.push(new);
+    current.merge(lookup("table_0"), fragment);
+    assert!(current.loaded(&lookup("table_0")));
+    assert_eq!(current.schemas[0].objects.len(), 3);
+    assert_eq!(
+        current.schemas[0].objects[0].sections["detail"],
+        ["existing"]
+    );
+    assert_eq!(current.schemas[0].objects[0].size.as_deref(), Some("16 kB"));
+    assert_eq!(current.schemas[0].objects[1].oid, 1);
+    assert_eq!(current.schemas[0].objects[2].oid, 42);
+    assert!(!current.loaded(&CatalogScope::Names));
+
+    current.merge(lookup("absent"), Catalog::default());
+    assert!(current.loaded(&lookup("absent")));
+    assert_eq!(current.schemas[0].objects.len(), 3);
+    current.merge(CatalogScope::Names, catalog(2, false));
+    assert!(!current.loaded(&lookup("absent")));
+    assert!(!current.loaded(&lookup("table_0")));
+}
+
+#[test]
 #[ignore = "release CPU benchmark for the first size lookup"]
 fn first_size_lookup() {
     let mut times = Vec::new();

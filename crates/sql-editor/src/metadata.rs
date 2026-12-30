@@ -19,6 +19,7 @@ pub enum CatalogRequest {
         schema: Option<String>,
         name: String,
     },
+    Navigate(CatalogScope),
 }
 
 #[derive(Clone, Copy)]
@@ -44,9 +45,27 @@ impl SqlEditor {
     pub fn catalog_updated(&mut self) {
         self.demand.ready = self.demand.waiting.is_some();
     }
+
+    /// A failed or canceled navigation can be retried by the next click.
+    pub fn catalog_request_failed(&mut self, scope: &CatalogScope) {
+        if self
+            .demand
+            .waiting
+            .as_ref()
+            .is_some_and(|(waiting, _)| waiting == scope)
+        {
+            self.demand = Default::default();
+        }
+    }
 }
 
 impl Demand {
+    pub(super) fn navigate(&mut self, scope: CatalogScope, byte: usize) {
+        self.request = Some(CatalogRequest::Navigate(scope.clone()));
+        self.waiting = Some((scope, Retry::Follow(byte)));
+        self.ready = false;
+    }
+
     pub(super) fn dismiss_completion(&mut self) {
         if matches!(self.waiting, Some((_, Retry::Complete(_)))) {
             *self = Self::default();
@@ -60,6 +79,9 @@ impl Demand {
         self.ready = false;
         let (scope, action) = self.waiting.as_ref()?;
         if !catalog.loaded(scope) {
+            if matches!(action, Retry::Follow(_)) {
+                self.request = Some(CatalogRequest::Navigate(scope.clone()));
+            }
             return None;
         }
         let action = *action;

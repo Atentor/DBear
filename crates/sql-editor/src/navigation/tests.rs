@@ -200,11 +200,15 @@ fn ctrl_hover_and_click_follow_the_visible_glyphs_after_scrolling() {
         modifiers,
     };
     assert!(!frame(&mut editor, vec![button(true, ctrl)]).1);
+    frame(&mut editor, vec![Event::ModifiersChanged(Modifiers::NONE)]);
     let space_pos = right + vec2(1., 0.);
     assert!(
         frame(
             &mut editor,
-            vec![button(false, ctrl), Event::PointerMoved(space_pos)],
+            vec![
+                button(false, Modifiers::NONE),
+                Event::PointerMoved(space_pos)
+            ],
         )
         .1
     );

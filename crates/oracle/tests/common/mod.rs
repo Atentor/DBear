@@ -82,12 +82,39 @@ pub fn verify_fragments(mut run: impl FnMut(Command) -> Event, owner: &str, expe
         let Event::Catalog(fragment) = event else {
             panic!("{scope:?} -> {event:?}")
         };
+        let objects = fragment
+            .schemas
+            .iter()
+            .map(|s| s.objects.len())
+            .sum::<usize>();
         cache.merge(scope, fragment);
+        objects
     };
     load(&mut cache, CatalogScope::Roots);
     assert!(cache.schemas.iter().all(|s| s.objects.is_empty()));
+    let lookup = CatalogScope::Lookup {
+        schema: None,
+        name: expected.name.clone(),
+    };
+    assert_eq!(load(&mut cache, lookup.clone()), 1);
+    let named = &cache.schemas[0].objects;
+    assert_eq!(named.len(), 1);
+    assert_eq!(named[0].oid, expected.oid);
+    assert!(named[0].columns.is_empty());
+    assert!(cache.loaded(&lookup));
+    let wrong_case = expected.name.to_ascii_lowercase();
+    assert_ne!(wrong_case, expected.name);
+    let miss = CatalogScope::Lookup {
+        schema: Some(owner.to_owned()),
+        name: wrong_case,
+    };
+    assert_eq!(load(&mut cache, miss.clone()), 0);
+    assert!(cache.loaded(&miss));
+    assert_eq!(cache.schemas[0].objects.len(), 1);
+
     let group = CatalogScope::Group(owner.to_owned(), ObjectKind::Table);
     load(&mut cache, group);
+    assert!(!cache.loaded(&miss));
     let table = |catalog: &Catalog| {
         catalog
             .schemas

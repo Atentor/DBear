@@ -357,7 +357,7 @@ O depurador executa código real em sessões dedicadas. **Rollback ao final** co
 
 Nos temas claro e escuro, o editor diferencia tabelas, colunas, apelidos, tipos, operadores, parâmetros como `$1` e os valores `TRUE`, `FALSE` e `NULL`. Os pares de parênteses alternam entre três cores conforme a profundidade. O destaque usa o contexto do próprio script e funciona mesmo sem conexão. A cor de um nome não confirma que ele existe no banco.
 
-Em `SELECT * FROM tbvideos a`, segure **Ctrl** e passe o mouse sobre `tbvideos`. Quando o nome ficar sublinhado, clique para abrir a mesma aba de propriedades do duplo clique no Explorador. O DBear usa o catálogo da conexão da consulta e preserva o script e os resultados. Se houver tabelas de mesmo nome em esquemas diferentes, indique o esquema, como em `public.tbvideos`.
+Em `SELECT * FROM tbvideos a`, segure **Ctrl** e passe o mouse sobre `tbvideos`. Quando o nome ficar sublinhado, clique para abrir a mesma aba de propriedades do duplo clique no Explorador. Se faltarem informações, o DBear busca só o objeto clicado na conexão da consulta, mesmo enquanto o Explorador carrega a lista. O script e os resultados são preservados. Se houver tabelas de mesmo nome em esquemas diferentes, indique o esquema, como em `public.tbvideos`.
 
 Use a **lupa** na barra da consulta ou clique com o botão direito no script para abrir as ferramentas de edição. Com o cursor junto a um parêntese ou colchete, o editor destaca as duas pontas e marca em vermelho um delimitador sem par. Aspas e comentários protegem os símbolos que fazem parte do texto. **Enter** mantém o recuo da linha e cria um nível adicional após `(` ou `[`.
 

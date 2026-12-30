@@ -106,7 +106,20 @@ pub(super) async fn load(
     let details = matches!(scope, CatalogScope::Object(..) | CatalogScope::Full);
     let sections = matches!(scope, CatalogScope::Sections | CatalogScope::Full);
     let full = scope == CatalogScope::Full;
-    let args: [&(dyn ToSql + Sync); 6] = [&active_schema, &kinds, &oid, &details, &sections, &full];
+    let (name, unqualified) = match &scope {
+        CatalogScope::Lookup { schema, name } => (Some(name.as_str()), schema.is_none()),
+        _ => (None, false),
+    };
+    let args: [&(dyn ToSql + Sync); 8] = [
+        &active_schema,
+        &kinds,
+        &oid,
+        &details,
+        &sections,
+        &full,
+        &name,
+        &unqualified,
+    ];
     let stream = client.query_raw(include_str!("catalog.sql"), args).await?;
     tokio::pin!(stream);
     while let Some(row) = stream.try_next().await? {
