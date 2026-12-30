@@ -59,6 +59,7 @@ pub struct Tree {
 #[derive(Default)]
 struct Search {
     open_nodes: Option<HashMap<u64, u64>>,
+    collapsed: HashSet<Id>,
     requested: String,
     active: String,
     deadline: Option<f64>,
@@ -110,19 +111,46 @@ pub fn group(kind: ObjectKind) -> (&'static str, Icon) {
     match kind {
         ObjectKind::Table => ("Tabelas", Icon::Table2),
         ObjectKind::View => ("Views", Icon::Eye),
-        ObjectKind::MaterializedView => ("Views materializadas", Icon::Layers),
-        ObjectKind::ForeignTable => ("Tabelas estrangeiras", Icon::Server),
+        ObjectKind::MaterializedView => ("Views materializadas", Icon::ScanEye),
+        ObjectKind::ForeignTable => ("Tabelas estrangeiras", Icon::TableProperties),
         ObjectKind::Function => ("Funções", Icon::SquareFunction),
-        ObjectKind::Procedure => ("Procedures", Icon::Braces),
-        ObjectKind::Index => ("Índices", Icon::ListOrdered),
-        ObjectKind::DataType => ("Tipos de dados", Icon::Braces),
-        ObjectKind::Aggregate => ("Funções agregadas", Icon::SquareFunction),
+        ObjectKind::Procedure => ("Procedures", Icon::SquareLetterP),
+        ObjectKind::Index => ("Índices", Icon::ListTree),
+        ObjectKind::DataType => ("Tipos de dados", Icon::FileType),
+        ObjectKind::Aggregate => ("Funções agregadas", Icon::Sigma),
         ObjectKind::Sequence => ("Sequências", Icon::ListOrdered),
-        ObjectKind::Package => ("Packages", Icon::Folder),
-        ObjectKind::PackageBody => ("Corpos de packages", Icon::Braces),
-        ObjectKind::Synonym => ("Sinônimos", Icon::Copy),
+        ObjectKind::Package => ("Packages", Icon::Package),
+        ObjectKind::PackageBody => ("Corpos de packages", Icon::FileBox),
+        ObjectKind::Synonym => ("Sinônimos", Icon::Link2),
         ObjectKind::Trigger => ("Triggers", Icon::DatabaseZap),
     }
+}
+
+fn section_icon(label: &str) -> Option<Icon> {
+    Some(match label {
+        "Bancos de dados" => Icon::Database,
+        "Serviços e instâncias" | "Servidores estrangeiros" => Icon::Server,
+        "Esquemas" => Icon::FolderTree,
+        "Administrar" => Icon::Settings2,
+        "Armazenamento" | "Espaços de tabelas" => Icon::HardDrive,
+        "Informações do sistema" => Icon::Info,
+        "Papéis" => Icon::Users,
+        "Sessões" => Icon::Activity,
+        "Bloqueios" => Icon::Lock,
+        "Extensões" => Icon::Puzzle,
+        "Publicações" => Icon::Send,
+        "Assinaturas" => Icon::Inbox,
+        "Colunas" => Icon::Columns2,
+        "Restrições" => Icon::KeyRound,
+        "Chaves estrangeiras" => Icon::FolderKey,
+        "Referências" => Icon::Link2,
+        "Índices" => group(ObjectKind::Index).1,
+        "Triggers" | "Triggers de evento" => group(ObjectKind::Trigger).1,
+        "Procedimentos" => group(ObjectKind::Procedure).1,
+        "Políticas" => Icon::Shield,
+        "Regras" => Icon::ListChecks,
+        _ => return None,
+    })
 }
 
 // A distinct scissor per label/suffix breaks batching, even if no pixels
@@ -175,7 +203,7 @@ impl Tree {
         ui: &mut Ui,
         depth: usize,
         expanded: Option<bool>,
-        icon: Icon,
+        icon: impl Into<Option<Icon>>,
         label: &str,
         suffix: &str,
     ) -> Response {
@@ -205,17 +233,13 @@ impl Tree {
                     Icon::ChevronRight
                 },
                 ui::TREE_ARROW_SIZE,
-                p.muted,
+                p.accent,
             );
         }
-        let c = match icon {
-            Icon::KeyRound => p.warning,
-            Icon::Database | Icon::Layers | Icon::Table2 | Icon::Eye | Icon::SquareFunction => {
-                p.accent
-            }
-            _ => p.muted,
-        };
-        glyph(ui, at + vec2(16., 0.), icon, 14., c);
+        let icon = icon.into();
+        if let Some(icon) = icon {
+            glyph(ui, at + vec2(16., 0.), icon, 14., p.accent);
+        }
         let max_width = if suffix.is_empty() {
             0.
         } else {
@@ -247,7 +271,7 @@ impl Tree {
             } else {
                 FontId::proportional(13.)
             },
-            p.text,
+            if icon.is_some() { p.text } else { p.muted },
         );
         if (label_rect.right() > right || suffix_width > max_width) && self.tooltip_ready(ui, &resp)
         {
@@ -277,6 +301,7 @@ impl Tree {
 
     pub fn collapse_all(&mut self) {
         self.open_nodes.clear();
+        self.search.collapsed.clear();
         if let Some(nodes) = self.search.open_nodes.as_mut() {
             nodes.clear();
         }
@@ -291,17 +316,29 @@ impl Tree {
             .contains_key(&key.value())
     }
 
-    fn toggle(&mut self, key: Id, parent: Id) {
+    fn branch_open(&self, key: Id, auto_open: bool) -> bool {
+        self.expanded(key) || (auto_open && !self.search.collapsed.contains(&key))
+    }
+
+    fn set_branch_open(&mut self, key: Id, parent: Id, open: bool) {
         self.dirty = true;
+        if self.search.open_nodes.is_some() {
+            if open {
+                self.search.collapsed.remove(&key);
+            } else {
+                self.search.collapsed.insert(key);
+            }
+        }
         let nodes = self
             .search
             .open_nodes
             .as_mut()
             .unwrap_or(&mut self.open_nodes);
-        if nodes.remove(&key.value()).is_none() {
+        if open {
             nodes.insert(key.value(), parent.value());
             return;
         }
+        nodes.remove(&key.value());
         let remaining = nodes.len();
         let mut parents = HashSet::from([key.value()]);
         while !parents.is_empty() {
@@ -411,6 +448,7 @@ impl Tree {
         self.scope = ui.scope_id().value();
         let previous_menu = self.menu_request.take();
         if self.search.update(ui, filter) {
+            self.search.collapsed.clear();
             self.search.open_nodes =
                 (!self.search.active.is_empty()).then(|| self.open_nodes.clone());
             self.invalidate_catalog();
@@ -485,7 +523,6 @@ impl Tree {
     }
 
     fn render(&mut self, ui: &mut Ui, catalog: &Catalog, view: &Projection, node: &Row) {
-        let searching = !self.search.active.is_empty();
         match *node {
             Row::Database { open, multiple } => {
                 let db = view.database.as_str();
@@ -499,8 +536,8 @@ impl Tree {
                     if multiple { "Conectado" } else { "" },
                 );
                 self.context(ui, &resp, key, Target::Database(db), catalog);
-                if arrow_clicked(&resp, 2) && !resp.double_clicked() && !searching {
-                    self.toggle(key, Id::unique("server").with("dbs"));
+                if arrow_clicked(&resp, 2) && !resp.double_clicked() {
+                    self.set_branch_open(key, Id::unique("server").with("dbs"), !open);
                 }
             }
             Row::Other(i) => {
@@ -518,12 +555,13 @@ impl Tree {
                 let key = projection::schema_key(name);
                 let resp = self.row(ui, 4, Some(open), Icon::Layers, name, "");
                 self.context(ui, &resp, key, Target::Schema(name), catalog);
-                if arrow_clicked(&resp, 4) && !resp.double_clicked() && !searching {
-                    self.toggle(
+                if arrow_clicked(&resp, 4) && !resp.double_clicked() {
+                    self.set_branch_open(
                         key,
                         Id::unique("server")
                             .with(("db", view.database.as_str()))
                             .with("schemas"),
+                        !open,
                     );
                 }
             }
@@ -531,20 +569,12 @@ impl Tree {
                 let folder = &view.folders[index];
                 let group = folder.group(catalog);
                 let sessions = group.label == "Sessões";
-                let icon = if sessions {
-                    Icon::Users
-                } else if folder.open {
-                    Icon::FolderOpen
-                } else {
-                    Icon::Folder
-                };
+                let icon = folder.icon(group.label);
                 let resp = self.row(ui, folder.depth, Some(folder.open), icon, group.label, "");
                 self.context(ui, &resp, folder.key, Target::Folder(group), catalog);
                 if resp.clicked() && !resp.double_clicked() {
                     if arrow_clicked(&resp, folder.depth) {
-                        if !folder.forced {
-                            self.toggle(folder.key, folder.parent);
-                        }
+                        self.set_branch_open(folder.key, folder.parent, !folder.open);
                     } else if sessions {
                         self.action = Some(Action::Sessions(None));
                     }
@@ -557,11 +587,7 @@ impl Tree {
                 let folder = &view.folders[index];
                 let group = folder.group(catalog);
                 let item = &folder.items(catalog)[item];
-                let icon = if group.label == "Sessões" {
-                    Icon::Users
-                } else {
-                    Icon::Braces
-                };
+                let icon = section_icon(group.label).unwrap_or(Icon::FileText);
                 let resp = self.row(ui, folder.depth + 1, None, icon, item, "");
                 self.context(
                     ui,
@@ -594,13 +620,9 @@ impl Tree {
                     obj.size.as_deref().unwrap_or(""),
                 );
                 self.context(ui, &resp, key, Target::Object(schema, obj), catalog);
-                if expandable
-                    && (!searching || !open || self.expanded(key))
-                    && arrow_clicked(&resp, 6)
-                    && !resp.double_clicked()
-                {
-                    self.toggle(key, projection::schema_key(schema).with(obj.kind));
-                    self.index.toggle(at);
+                if expandable && arrow_clicked(&resp, 6) && !resp.double_clicked() {
+                    self.set_branch_open(key, projection::schema_key(schema).with(obj.kind), !open);
+                    self.index.set_expanded(at, !open);
                 }
                 if self.tooltip_ready(ui, &resp) {
                     resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
@@ -637,18 +659,10 @@ impl Tree {
                     Row::PendingGroup(..) => 6,
                     _ => 7,
                 };
-                self.row(
-                    ui,
-                    depth,
-                    None,
-                    Icon::ListOrdered,
-                    "Metadados pendentes",
-                    "",
-                );
+                self.row(ui, depth, None, Icon::Clock, "Metadados pendentes", "");
             }
-            Row::Empty(depth, kind) => {
-                let icon = kind.map_or(Icon::ListOrdered, |k| group(k).1);
-                self.row(ui, depth, None, icon, "Nenhum item", "");
+            Row::Empty(depth) => {
+                self.row(ui, depth, None, None, "Nenhum item", "");
             }
             Row::NoMatches => {
                 ui.colored_label(palette(ui).muted, "Nenhum objeto encontrado");
@@ -669,9 +683,9 @@ mod tests {
             action: Some(Action::Select),
             ..Default::default()
         };
-        tree.toggle(root.with("dbs"), root);
-        tree.toggle(root.with("dbs"), root);
-        tree.toggle(root.with("admin"), root);
+        tree.set_branch_open(root.with("dbs"), root, true);
+        tree.set_branch_open(root.with("dbs"), root, false);
+        tree.set_branch_open(root.with("admin"), root, true);
 
         let mut reopened = Tree::default();
         reopened.restore_expansion(tree.expansion().clone());
@@ -680,7 +694,7 @@ mod tests {
         assert!(reopened.expanded(root.with("admin")));
         assert!(!reopened.expanded(root.with("info")));
         assert!(reopened.selected.is_none() && reopened.action.is_none());
-        reopened.toggle(root.with("admin"), root);
+        reopened.set_branch_open(root.with("admin"), root, false);
         assert!(!reopened.expanded(root.with("admin")));
     }
 

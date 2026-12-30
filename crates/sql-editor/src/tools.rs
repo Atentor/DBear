@@ -238,7 +238,8 @@ impl SqlEditor {
         {
             self.undo.text_changed();
             let mut undo = state.undoer();
-            undo.add_undo(&(self.selection, std::mem::replace(&mut self.text, text)));
+            let previous = std::mem::replace(&mut self.text, text.into()).into_string();
+            undo.add_undo(&(self.selection, previous));
             state.set_undoer(undo);
             Document::sync(
                 &mut self.highlighted,
@@ -350,6 +351,11 @@ impl SqlEditor {
             Command::Jump | Command::Inside | Command::Edit(_) => {
                 self.focus = true;
                 ctx.memory_mut(|m| m.request_focus(self.id));
+                if matches!(action, Command::Jump | Command::Inside)
+                    && let Some(doc) = &mut self.highlighted
+                {
+                    doc.finish_index(self.engine, &mut self.brackets);
+                }
                 match action {
                     Command::Jump => {
                         let target = self

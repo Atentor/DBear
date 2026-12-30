@@ -93,7 +93,7 @@ impl Value {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct Field {
     name: String,
     rename_from: Option<String>,
@@ -750,6 +750,17 @@ pub(super) struct TableForm {
 }
 
 impl TableForm {
+    pub(super) fn has_unsaved_changes(&self, kind: &str, column: Option<&Column>) -> bool {
+        let initial = Self::new(kind, column);
+        self.fields != initial.fields
+            || self.change_type
+            || !self.using.is_empty()
+            || self.change_comment
+            || !self.table_comment.is_empty()
+            || !self.tablespace.is_empty()
+            || self.row_security
+    }
+
     pub(super) fn new(kind: &str, column: Option<&Column>) -> Self {
         let table = kind == "TABLE";
         let original = column.filter(|_| kind == "EDIT COLUMN").cloned();

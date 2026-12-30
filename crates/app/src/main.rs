@@ -16,6 +16,7 @@ mod oracle_object_editor;
 mod provider;
 mod session_monitor;
 mod sessions;
+mod ui_diagnostics;
 mod workspace;
 
 fn main() -> eframe::Result {
@@ -24,6 +25,8 @@ fn main() -> eframe::Result {
         model::update::rollback();
         return Ok(());
     }
+    let _trace =
+        ui_diagnostics::Capture::start().map_err(|err| eframe::Error::AppCreation(err.into()))?;
     let preferences = settings::Settings::load();
     let workspace = settings::WorkspaceFile::local().and_then(model::recovery::Workspace::open);
     let layout = workspace.as_ref().map(|w| w.layout()).unwrap_or_default();

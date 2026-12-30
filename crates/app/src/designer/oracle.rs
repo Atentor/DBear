@@ -128,6 +128,7 @@ fn columns_sql(table: &DbObject, names: &[String]) -> Sql {
         .map(|v| v.join(", "))
 }
 
+#[derive(PartialEq)]
 pub(super) struct OracleForm {
     fields: Vec<Field>,
     selected: Vec<String>,

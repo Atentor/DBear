@@ -1,7 +1,7 @@
 use super::super::{Argument, ArgumentMode};
 use super::*;
 use database::debug::Parameter;
-use egui::TextEdit;
+use egui::{FontId, Margin, TextEdit, vec2};
 
 impl Debugger {
     fn impact(attach: bool, rollback: bool, engine: Engine) -> &'static str {
@@ -29,113 +29,150 @@ impl Debugger {
             .id_salt("debug-arguments")
             .auto_shrink([false; 2])
             .show(ui, |ui| {
-                Frame::NONE.inner_margin(9).show(ui, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if routine.can_attach {
-                            ui.add_enabled_ui(ready && routine.invocation.is_some(), |ui| {
-                                ui.radio_value(&mut self.attach, false, "Executar aqui");
-                            });
-                            ui.add_enabled_ui(ready, |ui| {
-                                ui.radio_value(&mut self.attach, true, "Aguardar chamada externa");
-                            });
+                Frame::NONE
+                    .inner_margin(Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(12., 8.);
+                        ui.horizontal_wrapped(|ui| {
+                            if routine.can_attach {
+                                ui.add_enabled_ui(ready && routine.invocation.is_some(), |ui| {
+                                    ui.radio_value(&mut self.attach, false, "Executar aqui");
+                                });
+                                ui.add_enabled_ui(ready, |ui| {
+                                    ui.radio_value(
+                                        &mut self.attach,
+                                        true,
+                                        "Aguardar chamada externa",
+                                    );
+                                });
+                            }
+                            if self.engine == Engine::PostgreSql
+                                && !self.attach
+                                && routine.invocation.is_some()
+                            {
+                                ui.add_enabled_ui(ready, |ui| {
+                                    ui.checkbox(&mut self.rollback, "Rollback ao final");
+                                });
+                            }
+                        });
+                        if let Some(error) = &self.error {
+                            ui.colored_label(p.danger, error);
                         }
-                        if self.engine == Engine::PostgreSql
-                            && !self.attach
-                            && routine.invocation.is_some()
-                        {
-                            ui.add_enabled_ui(ready, |ui| {
-                                ui.checkbox(&mut self.rollback, "Rollback ao final");
-                            });
-                        }
-                    });
-                    if let Some(error) = &self.error {
-                        ui.colored_label(p.danger, error);
-                    }
-                    if self.attach && self.engine == Engine::Oracle {
-                        ui.label(
+                        if self.attach && self.engine == Engine::Oracle {
+                            ui.label(
                             "Identificador retornado por DBMS_DEBUG.INITIALIZE na sessão de origem",
                         );
-                        ui.add_enabled(
-                            ready,
-                            TextEdit::singleline(&mut *self.session_id)
-                                .id_salt("debug-session-id")
-                                .password(true)
-                                .char_limit(256)
-                                .desired_width(360.),
-                        );
-                    } else if !routine.diagnostic.is_empty() {
-                        ui.colored_label(p.warning, &routine.diagnostic);
-                    }
-                    if self.attach
-                        || (routine.invocation.is_some()
-                            && (!self.rollback
-                                || self.engine == Engine::PostgreSql
-                                || routine.diagnostic.is_empty()))
-                    {
-                        let color = if self.attach || !self.rollback {
-                            p.warning
-                        } else {
-                            p.muted
-                        };
-                        ui.label(
-                            RichText::new(Self::impact(self.attach, self.rollback, self.engine))
-                                .color(color),
-                        );
-                    }
-                    if self.attach || routine.invocation.is_none() {
-                        return;
-                    }
-                    ui.add_space(3.);
-                    if routine.invocation.as_ref().is_some_and(|s| !s.is_empty()) {
-                        ui.label("Bloco PL/SQL para chamar a rotina, sem a barra final (/)");
-                        ui.add_enabled(
-                            ready,
-                            TextEdit::multiline(&mut self.invocation)
-                                .id_salt("debug-invocation")
-                                .code_editor()
-                                .font(theme::script_font())
-                                .desired_rows(4)
-                                .desired_width(f32::INFINITY),
-                        );
-                    } else if routine.parameters.is_empty() {
-                        ui.colored_label(p.muted, "Esta rotina não recebe parâmetros.");
-                    } else {
-                        let mut inputs = self.arguments.iter_mut();
-                        for (i, param) in routine.parameters.iter().enumerate() {
-                            let name = if param.name.is_empty() {
-                                format!("Parâmetro {}", i + 1)
-                            } else {
-                                param.name.clone()
-                            };
-                            let label = format!("{name}  ·  {} {}", param.mode, param.data_type);
-                            let width = ui.available_width();
-                            let narrow = width < 510.;
-                            if narrow {
-                                ui.label(&label);
-                            }
-                            ui.horizontal(|ui| {
-                                if !narrow {
-                                    ui.add_sized(
-                                        [(width * 0.37).min(345.), 26.],
-                                        egui::Label::new(&label).truncate().halign(Align::Min),
-                                    )
-                                    .on_hover_text(&label);
-                                }
-                                if param.input
-                                    && let Some(arg) = inputs.next()
-                                {
-                                    ui.push_id(("debug-arg", self.target.oid, i), |ui| {
-                                        ui.add_enabled_ui(ready, |ui| {
-                                            input(ui, self.engine, param, arg);
-                                        });
-                                    });
-                                } else {
-                                    ui.colored_label(p.muted, "Saída");
-                                }
-                            });
+                            ui.add_enabled(
+                                ready,
+                                TextEdit::singleline(&mut *self.session_id)
+                                    .id_salt("debug-session-id")
+                                    .password(true)
+                                    .char_limit(256)
+                                    .desired_width(360.),
+                            );
+                        } else if !routine.diagnostic.is_empty() {
+                            ui.colored_label(p.warning, &routine.diagnostic);
                         }
-                    }
-                });
+                        if self.attach
+                            || (routine.invocation.is_some()
+                                && (!self.rollback
+                                    || self.engine == Engine::PostgreSql
+                                    || routine.diagnostic.is_empty()))
+                        {
+                            let color = if self.attach || !self.rollback {
+                                p.warning
+                            } else {
+                                p.muted
+                            };
+                            ui.label(
+                                RichText::new(Self::impact(
+                                    self.attach,
+                                    self.rollback,
+                                    self.engine,
+                                ))
+                                .size(12.)
+                                .color(color),
+                            );
+                        }
+                        if self.attach || routine.invocation.is_none() {
+                            return;
+                        }
+                        ui.separator();
+                        if routine.invocation.as_ref().is_some_and(|s| !s.is_empty()) {
+                            ui.label("Bloco PL/SQL para chamar a rotina, sem a barra final (/)");
+                            ui.add_enabled(
+                                ready,
+                                TextEdit::multiline(&mut self.invocation)
+                                    .id_salt("debug-invocation")
+                                    .code_editor()
+                                    .font(theme::script_font())
+                                    .desired_rows(4)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        } else if routine.parameters.is_empty() {
+                            ui.colored_label(p.muted, "Esta rotina não recebe parâmetros.");
+                        } else {
+                            let width = ui.available_width();
+                            let narrow = width
+                                < if self.engine == Engine::Oracle {
+                                    530.
+                                } else {
+                                    380.
+                                };
+                            let label_width = (width * 0.32).min(260.);
+                            let mut inputs = self.arguments.iter_mut();
+                            for (i, param) in routine.parameters.iter().enumerate() {
+                                let name = if param.name.is_empty() {
+                                    format!("Parâmetro {}", i + 1)
+                                } else {
+                                    param.name.clone()
+                                };
+                                let details = format!("  ·  {} {}", param.mode, param.data_type);
+                                let mut label = egui::text::LayoutJob::default();
+                                label.append(
+                                    &name,
+                                    0.,
+                                    egui::TextFormat::simple(bold(13.), p.text),
+                                );
+                                label.append(
+                                    &details,
+                                    0.,
+                                    egui::TextFormat::simple(FontId::proportional(12.), p.muted),
+                                );
+                                let label = egui::Label::new(label);
+                                let inline_label = if narrow {
+                                    ui.add(label.wrap());
+                                    None
+                                } else {
+                                    Some(label)
+                                };
+                                ui.horizontal(|ui| {
+                                    if let Some(label) = inline_label {
+                                        ui.allocate_ui_with_layout(
+                                            vec2(label_width, 0.),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.set_width(label_width);
+                                                ui.add(label.truncate())
+                                                    .on_hover_text(format!("{name}{details}"));
+                                            },
+                                        );
+                                    }
+                                    if param.input
+                                        && let Some(arg) = inputs.next()
+                                    {
+                                        ui.push_id(("debug-arg", self.target.oid, i), |ui| {
+                                            ui.add_enabled_ui(ready, |ui| {
+                                                input(ui, self.engine, param, arg);
+                                            });
+                                        });
+                                    } else {
+                                        ui.weak("Saída");
+                                    }
+                                });
+                            }
+                        }
+                    });
             });
     }
 
@@ -231,13 +268,14 @@ fn input(ui: &mut Ui, engine: Engine, param: &Parameter, arg: &mut Argument) {
         (_, "BOOLEAN" | "PL/SQL BOOLEAN") if oracle => "TRUE ou FALSE",
         _ => "Valor sem aspas SQL",
     };
-    let width = ui.available_width() - if oracle { 0. } else { 88. };
+    let width = ui.available_width() - if oracle { 0. } else { 64. };
     ui.add_enabled(
         arg.mode != Null,
         TextEdit::singleline(&mut arg.value)
             .font(theme::script_font())
             .hint_text(hint)
-            .desired_width(width.clamp(64., 590.)),
+            .margin(Margin::symmetric(8, 5))
+            .desired_width((width - 16.).clamp(24., 560.)),
     );
     if !oracle {
         let mut null = arg.mode == Null;

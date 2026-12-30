@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
+#[path = "object/script.rs"]
+mod script;
+
 const BATCH: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +19,7 @@ enum Page {
     Data(usize),
     All,
     Diagram,
+    Script,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +43,7 @@ pub(crate) struct ObjectState {
     diagram: diagram::Diagram,
     legacy_diagram: Option<ResultSet>,
     missing: bool,
+    script_applied: bool,
 }
 
 impl ObjectState {
@@ -63,6 +68,9 @@ impl ObjectState {
     pub(crate) fn restore(bookmark: ObjectBookmark, profile: &database::Profile) -> Box<Self> {
         let mut state = Self::new(ObjectSpec::offline(bookmark.identity, profile));
         state.missing = true;
+        if bookmark.section == "Script" && state.spec.inline_script() {
+            state.page = Page::Script;
+        }
         state.resume_section = Some(bookmark.section);
         if bookmark.offset.checked_add(BATCH + 1).is_some() {
             state.offset = bookmark.offset;
@@ -101,6 +109,7 @@ impl ObjectState {
             diagram: Default::default(),
             legacy_diagram: None,
             missing: false,
+            script_applied: false,
         }
     }
 
@@ -108,6 +117,7 @@ impl ObjectState {
         match label {
             "Dados" if self.spec.data.is_some() => Page::Data(0),
             "Diagrama" if self.spec.diagram.is_some() => Page::Diagram,
+            "Script" if self.spec.inline_script() => Page::Script,
             _ => Page::Properties(
                 self.spec
                     .sections
@@ -127,6 +137,7 @@ impl ObjectState {
                 .map_or("Propriedades", |section| section.0),
             Page::Data(_) | Page::All => "Dados",
             Page::Diagram => "Diagrama",
+            Page::Script => "Script",
         }
     }
 
@@ -142,6 +153,11 @@ impl ObjectState {
             Page::Data(offset) => self.batch_query(offset),
             Page::All => self.spec.data_sql(None),
             Page::Diagram => diagram::query_for(&self.spec),
+            Page::Script => self
+                .spec
+                .editable_script_query()
+                .map(|(_, query)| query)
+                .unwrap_or_default(),
         }
     }
 
@@ -239,6 +255,9 @@ impl Tab {
     }
 
     pub(crate) fn finish_more(&mut self, result: Result<QueryResult, String>) {
+        use crate::ui_diagnostics::{self, Stage};
+
+        let mut timing = ui_diagnostics::measure(Stage::Grid);
         let Some(o) = &mut self.object else { return };
         o.fetching = false;
         let Output::Finished(current) = &mut self.output else {
@@ -276,6 +295,7 @@ impl Tab {
             );
             return;
         }
+        timing.work(batch.sets[0].rows.len(), batch.budget.bytes());
         current.retain_more(&mut batch);
         let mut next = batch.sets.remove(0);
         o.take_batch(&mut next, o.next_offset);
@@ -302,6 +322,9 @@ impl Tab {
     }
 
     pub(crate) fn bind_object(&mut self, spec: Box<ObjectSpec>, reload: bool) {
+        if self.object.is_some() && !self.dirty() {
+            self.clear_object_script();
+        }
         self.name.clone_from(&spec.title);
         self.object = Some(Box::new(ObjectState::new(spec)));
         if reload {
@@ -316,6 +339,7 @@ impl Tab {
             && !o.missing
             && o.resume_section.is_none()
             && !o.data_page()
+            && o.page != Page::Script
         {
             self.output = Output::Waiting {
                 sql: o.query(),
@@ -360,6 +384,9 @@ impl Tab {
         } else if old != o.spec.path {
             o.summary = None;
             self.output = Output::Idle;
+            if !self.dirty() {
+                self.clear_object_script();
+            }
         }
     }
 }
@@ -415,6 +442,14 @@ impl App {
             return;
         }
         let Some(id) = tab.connection else { return };
+        if page == Page::Script
+            && tab
+                .object
+                .as_ref()
+                .is_some_and(|o| o.page == Page::Script && o.resume_section.is_none())
+        {
+            return;
+        }
         if page == Page::Diagram
             && let Some(o) = &tab.object
             && o.spec.oracle_legacy()
@@ -454,6 +489,14 @@ impl App {
             Page::Data(offset) => o.offset = offset,
             Page::All => o.offset = 0,
             Page::Diagram => {}
+            Page::Script => {
+                tab.output = Output::Idle;
+                if tab.original.is_empty() {
+                    self.load_object_script();
+                }
+                self.schedule_workspace();
+                return;
+            }
         }
         // poll() dispatches this once, even when another tab is still running.
         tab.output = Output::Waiting {
@@ -465,7 +508,11 @@ impl App {
 
     pub(crate) fn reload_object(&mut self) {
         if let Some(o) = self.tab().and_then(|t| t.object.as_ref()) {
-            self.load_page(o.page);
+            if o.page == Page::Script && o.resume_section.is_none() {
+                self.load_object_script();
+            } else {
+                self.load_page(o.page);
+            }
         }
     }
 
@@ -540,12 +587,18 @@ impl App {
                 } else {
                     (Icon::Plug, "Reconectar")
                 };
-                action(ui, icon, label, Kind::Outline)
+                action(ui, icon, label, Kind::Plain)
                     .on_hover_text("F5")
                     .clicked()
             });
             if retry.inner {
                 self.refresh(connection);
+            }
+            if self
+                .tab()
+                .is_some_and(|tab| tab.object_script_page() && !tab.original.is_empty())
+            {
+                self.script_workspace(ui);
             }
             return;
         }
@@ -556,23 +609,27 @@ impl App {
         {
             self.editor_metadata(connection, sql_editor::CatalogRequest::Objects);
         }
-        let live = self
-            .connections
-            .iter()
-            .find(|c| c.id == connection)
-            .and_then(|c| c.live.as_ref());
         let command = ui
             .push_id(("object", id), |ui| {
                 ui.set_width(ui.available_width());
-                self.tabs
-                    .iter_mut()
-                    .find(|tab| tab.id == id)
-                    .unwrap()
-                    .show_object(ui, &path, live)
+                let live = self
+                    .connections
+                    .iter()
+                    .find(|c| c.id == connection)
+                    .and_then(|c| c.live.as_ref());
+                let tab = self.tabs.iter_mut().find(|tab| tab.id == id).unwrap();
+                let (mut body, task) = tab.object_layout(ui, &path, live);
+                if tab.object_script_page() {
+                    self.object_script_workspace(&mut body);
+                    task
+                } else {
+                    tab.show_object(&mut body, &path, live, task)
+                }
             })
             .inner;
         match command {
             Some(Task::Load(page)) => self.load_page(page),
+            Some(Task::Reload) => self.reload_object(),
             Some(Task::More) => self.load_more(connection),
             Some(Task::Cancel) => self.cancel(),
             Some(Task::Menu(explorer::Action::Refresh)) => self.reload_object(),
@@ -590,6 +647,7 @@ impl App {
 enum Task {
     Metadata(database::CatalogScope),
     Load(Page),
+    Reload,
     More,
     Cancel,
     SectionQuery(String),
@@ -598,15 +656,25 @@ enum Task {
 }
 
 impl Tab {
-    fn show_object(&mut self, ui: &mut Ui, path: &str, live: Option<&Live>) -> Option<Task> {
+    fn object_layout(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        live: Option<&Live>,
+    ) -> (Ui, Option<Task>) {
         let p = palette(ui);
         let busy = self.running();
         let catalog = live.map(|l| &l.catalog);
         let script_available = live.is_some() || self.displayed_ddl().is_some();
         let o = self.object.as_mut().unwrap();
         let mut task = None;
-        bar(ui, 36., 6., p.bg, |ui| {
-            let has_script = o.spec.has_script();
+        let header_height = 36.;
+        let header = Rect::from_min_size(
+            ui.next_widget_position(),
+            vec2(ui.available_width(), header_height),
+        );
+        bar(ui, header_height, 6., p.surface, |ui| {
+            let has_script = o.spec.has_script() && !o.spec.inline_script();
             let narrow = ui.available_width() < if has_script { 535. } else { 395. };
             for (page, icon, title) in [
                 (Page::Properties(o.detail), Icon::ListTree, "Propriedades"),
@@ -618,8 +686,9 @@ impl Tab {
                 {
                     continue;
                 }
-                let selected =
-                    page == o.page || (o.page == Page::All && matches!(page, Page::Data(_)));
+                let selected = page == o.page
+                    || (o.page == Page::All && matches!(page, Page::Data(_)))
+                    || (o.page == Page::Script && matches!(page, Page::Properties(_)));
                 if action(
                     ui,
                     icon,
@@ -638,7 +707,7 @@ impl Tab {
                     task = Some(Task::Load(page));
                 }
             }
-            if has_script {
+            if has_script && !o.spec.inline_script() {
                 let reading = live.is_some_and(|live| live.reading_object_script(&o.spec));
                 let enabled = script_available && !o.missing && !reading;
                 let label = if reading {
@@ -647,9 +716,7 @@ impl Tab {
                     "Abrir script"
                 };
                 let open = ui
-                    .add_enabled_ui(enabled, |ui| {
-                        action(ui, Icon::FileCode, label, Kind::Outline)
-                    })
+                    .add_enabled_ui(enabled, |ui| action(ui, Icon::FileCode, label, Kind::Plain))
                     .inner;
                 open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
                 if open
@@ -660,30 +727,8 @@ impl Tab {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if self.saving == Some(Saving::Sent) {
-                    ui::busy(ui);
-                } else if busy {
-                    if tool(ui, Icon::Square, "Cancelar  ·  Ctrl+.") {
-                        task = Some(Task::Cancel);
-                    }
-                } else if tool(ui, Icon::RefreshCw, "Atualizar seção  ·  F5") {
-                    task = Some(Task::Load(o.page));
-                }
-                if tool(
-                    ui,
-                    Icon::SquareTerminal,
-                    "Abrir consulta desta seção no editor SQL",
-                ) {
-                    let sql = match o.page {
-                        Page::Data(offset) => o.spec.data_sql(Some((BATCH, offset))),
-                        Page::Properties(index) => o.spec.sections[index].1.clone(),
-                        Page::Diagram | Page::All => o.query(),
-                    };
-                    task = Some(Task::SectionQuery(sql));
-                }
-                if let Some(catalog) = catalog
-                    && !o.missing
-                {
+                let object_catalog = catalog.filter(|_| !o.missing);
+                if let Some(catalog) = object_catalog {
                     ui.menu_button(theme::icon(Icon::Ellipsis, 16., p.muted), |ui| {
                         if let Some(cmd) = o.spec.show_menu(ui, catalog) {
                             task = Some(Task::Menu(cmd));
@@ -691,13 +736,38 @@ impl Tab {
                     })
                     .response
                     .on_hover_text("Ações do objeto");
-                    if !busy
-                        && self.design.is_none()
-                        && !self.grid.dirty()
-                        && let Some(cmd) = edit_tools(ui, &o.spec, catalog)
-                    {
-                        task = Some(Task::Menu(cmd));
+                }
+                if self.saving == Some(Saving::Sent) {
+                    ui::busy(ui);
+                } else if busy {
+                    if tool(ui, Icon::Square, "Cancelar  ·  Ctrl+.") {
+                        task = Some(Task::Cancel);
                     }
+                } else if tool(ui, Icon::RefreshCw, "Atualizar seção  ·  F5") {
+                    task = Some(Task::Reload);
+                }
+                if o.page != Page::Script
+                    && tool(
+                        ui,
+                        Icon::SquareTerminal,
+                        "Abrir consulta desta seção no editor SQL",
+                    )
+                {
+                    let sql = match o.page {
+                        Page::Data(offset) => o.spec.data_sql(Some((BATCH, offset))),
+                        Page::Properties(index) => o.spec.sections[index].1.clone(),
+                        Page::Diagram | Page::All => o.query(),
+                        Page::Script => unreachable!(),
+                    };
+                    task = Some(Task::SectionQuery(sql));
+                }
+                if let Some(catalog) = object_catalog
+                    && !busy
+                    && self.design.is_none()
+                    && !self.grid.dirty()
+                    && let Some(cmd) = edit_tools(ui, &o.spec, catalog)
+                {
+                    task = Some(Task::Menu(cmd));
                 }
                 if ui.available_width() > 120. {
                     ui::spacer(ui);
@@ -708,12 +778,15 @@ impl Tab {
                 }
             });
         });
+        ui::hline(ui, header.translate(vec2(0., -0.5)));
         if matches!(o.page, Page::Properties(_)) && o.spec.summary.is_some() {
             summary(ui, o.summary.as_ref());
         }
         let mut area = ui.available_rect_before_wrap();
         ui.allocate_space(area.size());
-        if matches!(o.page, Page::Properties(_)) && o.spec.sections.len() > 1 {
+        if matches!(o.page, Page::Properties(_) | Page::Script)
+            && (o.spec.sections.len() > 1 || o.spec.inline_script())
+        {
             let width = if area.width() > 570. { 172. } else { 40. };
             let sidebar = area.with_max_x(area.left() + width);
             let mut child = ui.new_child(UiBuilder::new().max_rect(sidebar));
@@ -723,10 +796,20 @@ impl Tab {
                 .sections
                 .iter()
                 .map(|s| s.0)
+                .chain(o.spec.inline_script().then_some("Script"))
                 .chain(o.spec.is_database().then_some("Sessões"));
-            if let Some(index) = section_nav(&mut child, labels, o.detail) {
+            let selected = if o.page == Page::Script {
+                o.spec.sections.len()
+            } else {
+                o.detail
+            };
+            if let Some(index) = section_nav(&mut child, labels, selected) {
                 if index == o.spec.sections.len() {
-                    task = Some(Task::Menu(explorer::Action::Sessions(None)));
+                    if o.spec.inline_script() && !busy {
+                        task = Some(Task::Load(Page::Script));
+                    } else if o.spec.is_database() {
+                        task = Some(Task::Menu(explorer::Action::Sessions(None)));
+                    }
                 } else if !busy {
                     task = Some(Task::Load(Page::Properties(index)));
                 }
@@ -735,7 +818,20 @@ impl Tab {
         }
         let mut body = ui.new_child(UiBuilder::new().max_rect(area));
         body.set_clip_rect(area.intersect(ui.clip_rect()));
-        let ui = &mut body;
+        (body, task)
+    }
+
+    fn show_object(
+        &mut self,
+        ui: &mut Ui,
+        path: &str,
+        live: Option<&Live>,
+        mut task: Option<Task>,
+    ) -> Option<Task> {
+        let p = palette(ui);
+        let busy = self.running();
+        let catalog = live.map(|l| &l.catalog);
+        let o = self.object.as_mut().unwrap();
         match &mut self.output {
             Output::Waiting { .. } | Output::Running(_) => {
                 bar(ui, 38., 12., p.surface, |ui| {
@@ -759,14 +855,14 @@ impl Tab {
                                 ui.label("O servidor não conseguiu gerar o DDL. Peça ao administrador para verificar os estilos XSL do DBMS_METADATA.");
                             }
                             if let Some(index) = o.spec.sections.iter().position(|(name, _)| *name == "Fonte")
-                                && action(ui, Icon::FileCode, "Ver código-fonte", Kind::Outline).clicked()
+                                && action(ui, Icon::FileCode, "Ver código-fonte", Kind::Plain).clicked()
                             {
                                 task = Some(Task::Load(Page::Properties(index)));
                             }
                         }
                     }
                     ui.add_space(8.);
-                    if action(ui, Icon::RefreshCw, "Atualizar", Kind::Outline).clicked() {
+                    if action(ui, Icon::RefreshCw, "Atualizar", Kind::Plain).clicked() {
                         task = Some(Task::Load(o.page));
                     }
                 });
@@ -802,7 +898,12 @@ impl Tab {
                     let ddl = (o.page_label() == "DDL")
                         .then(|| set.rows.first()?.first()?.as_deref())
                         .flatten();
-                    bar(ui, 32., 9., p.subtle, |ui| {
+                    let header_height = 32.;
+                    let header = Rect::from_min_size(
+                        ui.next_widget_position(),
+                        vec2(ui.available_width(), header_height),
+                    );
+                    bar(ui, header_height, 9., p.subtle, |ui| {
                         let n = set.rows.len();
                         if o.page == Page::All {
                             if self.fetch.is_some() {
@@ -869,7 +970,7 @@ impl Tab {
                                         } else {
                                             ""
                                         },
-                                        Kind::Outline,
+                                        Kind::Plain,
                                     )
                                     .on_hover_text(&label)
                                     .clicked()
@@ -943,6 +1044,7 @@ impl Tab {
                             }
                         });
                     });
+                    ui::hline(ui, header.translate(vec2(0., -0.5)));
                     if let Some(sql) = ddl {
                         ui.push_id(o.page, |ui| {
                             ScrollArea::both().auto_shrink([false; 2]).show(ui, |ui| {
@@ -966,6 +1068,7 @@ impl Tab {
                                     result.grid.as_ref(),
                                     self.saving.is_some(),
                                     path,
+                                    None,
                                 );
                                 if o.more
                                     && ui.ctx().memory(|m| m.top_modal_layer().is_none())
@@ -1094,7 +1197,12 @@ pub(crate) fn section_nav<'a>(
     let p = palette(ui);
     let rect = ui.available_rect_before_wrap();
     ui.painter().rect_filled(rect, 0, p.subtle);
-    ui::rule(ui, rect.right_top(), rect.right_bottom());
+    let border_inset = vec2(0.5, 0.);
+    ui::rule(
+        ui,
+        rect.right_top() - border_inset,
+        rect.right_bottom() - border_inset,
+    );
     let mut selected = None;
     ScrollArea::vertical()
         .auto_shrink([false; 2])
@@ -1104,6 +1212,7 @@ pub(crate) fn section_nav<'a>(
                 let (r, resp) =
                     ui.allocate_exact_size(vec2(ui.available_width(), 27.), Sense::click());
                 let active = index == active_index;
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
                 let icon = match label {
                     "Colunas" | "Atributos" => Icon::Columns2,
                     "Restrições" => Icon::Shield,
@@ -1118,6 +1227,7 @@ pub(crate) fn section_nav<'a>(
                     "Estatísticas" => Icon::ChartColumn,
                     "Sessões" => Icon::Activity,
                     "DDL" => Icon::FileCode,
+                    "Script" => Icon::CodeXml,
                     "Parâmetros" => Icon::Braces,
                     "Tabelas" | "Objetos" => Icon::Table2,
                     "Geral" => Icon::Info,
@@ -1233,6 +1343,70 @@ mod tests {
         let object = tab.object.as_mut().unwrap();
         object.page = object.requested("Geral");
         assert!(tab.displayed_ddl().is_none());
+    }
+
+    #[test]
+    fn object_property_dividers_are_visible_in_both_themes_and_sidebar_widths() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        let object = ObjectState::new(ObjectSpec::relation(&tables(), 10).unwrap());
+        app.add_tab("itens".into(), String::new(), None, Some(Box::new(object)));
+        let tab = app.tab_mut().unwrap();
+        tab.output = Output::Finished(QueryResult {
+            sets: vec![ResultSet {
+                columns: vec!["Propriedade".into(), "Valor".into()],
+                rows: vec![vec![Some("Nome".into()), Some("itens".into())]],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for dark in [false, true] {
+            theme::apply(&ctx, dark);
+            for (width, sidebar_width) in [(540., 40.), (900., 172.)] {
+                let frame = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 520.))),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        let path = "vendas / itens";
+                        let (mut body, task) = tab.object_layout(ui, path, None);
+                        tab.show_object(&mut body, path, None, task);
+                    },
+                );
+                assert!(frame.shapes.iter().any(|painted| matches!(
+                    &painted.shape,
+                    egui::Shape::Rect(rect)
+                        if rect.rect.height() == 36.
+                            && rect.rect.width() == width
+                            && rect.fill == theme::Palette::new(dark).surface
+                )));
+                let lines: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|painted| match &painted.shape {
+                        egui::Shape::LineSegment { points, stroke }
+                            if stroke.color == theme::Palette::new(dark).line
+                                && stroke.width == 1.
+                                && painted.clip_rect.contains(points[0].lerp(points[1], 0.5)) =>
+                        {
+                            Some(*points)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(lines.iter().any(|[a, b]| a.x == b.x
+                    && (b.y - a.y) > 300.
+                    && (a.x - sidebar_width).abs() < 2.));
+                assert!(lines.iter().any(|[a, b]| a.y == b.y
+                    && (a.y - 35.5).abs() < 1.
+                    && (b.x - a.x - width).abs() < 1.));
+                assert!(lines.iter().any(|[a, b]| a.y == b.y
+                    && (b.x - a.x) > width - sidebar_width - 5.
+                    && (a.x - sidebar_width).abs() < 2.));
+                frame.drop_without_applying_deltas();
+            }
+        }
     }
 
     #[test]

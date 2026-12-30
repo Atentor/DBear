@@ -18,6 +18,131 @@ fn regular_scripts() {
 }
 
 #[test]
+#[ignore = "reproducible tab-return benchmark, no graphics driver"]
+fn return_to_scripts() {
+    for lines in [10, 1000, 2048, 10_000, 50_000, 1] {
+        let text = if lines == 1 {
+            format!("select '{}';", "a".repeat(128 * 1024))
+        } else {
+            "select a.id, 'ação' from orders a where a.id = 42;\n".repeat(lines)
+        };
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut first = SqlEditor::new(text);
+        let mut second = SqlEditor::new("select 2;");
+        let frame = |editor: &mut SqlEditor, events| {
+            let start = Instant::now();
+            let mut out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(1100., 660.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| editor.show(ui),
+            );
+            std::hint::black_box(
+                ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point),
+            );
+            out.drop_without_applying_deltas();
+            start.elapsed().as_secs_f64() * 1000.
+        };
+        first.request_focus();
+        let cold = frame(&mut first, vec![]);
+        let estimate = |editor: &SqlEditor| {
+            let start = Instant::now();
+            std::hint::black_box(editor.view_cache_bytes());
+            start.elapsed().as_secs_f64() * 1000.
+        };
+        let first_estimate = estimate(&first);
+        let mut estimates = Vec::new();
+        if lines > 10 {
+            for _ in 0..30 {
+                frame(
+                    &mut first,
+                    vec![
+                        Event::PointerMoved(pos2(240., 160.)),
+                        Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: vec2(0., -960.),
+                            modifiers: Modifiers::NONE,
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Unknown,
+                        },
+                    ],
+                );
+                estimates.push(estimate(&first));
+            }
+            first.restore_selection([0; 2]);
+            frame(&mut first, vec![]);
+        }
+        let mut retained = Vec::new();
+        let mut evicted = Vec::new();
+        let mut select_all = Vec::new();
+        let command = |pressed| Event::Key {
+            key: Key::A,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::COMMAND,
+        };
+        for _ in 0..3 {
+            for run in 0..3 {
+                for _ in 0..30 {
+                    first.deactivate_view();
+                    if run == 1 {
+                        first.evict_view_cache();
+                    }
+                    second.request_focus();
+                    frame(&mut second, vec![]);
+                    first.request_focus();
+                    if run == 2 {
+                        let time = frame(&mut first, vec![command(true)]);
+                        assert_eq!(first.current_sql(), first.text.trim_ascii());
+                        select_all.push(time);
+                        frame(&mut first, vec![command(false)]);
+                        first.restore_selection([0; 2]);
+                        frame(&mut first, vec![]);
+                    } else {
+                        let time = frame(&mut first, vec![]);
+                        if run == 1 {
+                            evicted.push(time);
+                        } else {
+                            retained.push(time);
+                        }
+                    }
+                    assert!(first.view_cache_ready(), "{lines} lines");
+                }
+            }
+        }
+        println!(
+            "return, {lines} source lines, {} bytes, {} cache bytes, cold {cold:.3} ms, first estimate {first_estimate:.3} ms",
+            first.text.len(),
+            first.view_cache_bytes(),
+        );
+        for (phase, times) in [
+            ("retained", &mut retained),
+            ("evicted", &mut evicted),
+            ("select all", &mut select_all),
+            ("after scrolling, estimate cache", &mut estimates),
+        ] {
+            if times.is_empty() {
+                continue;
+            }
+            times.sort_by(f64::total_cmp);
+            println!(
+                "{phase} n={} p50 {:.3} ms p95 {:.3} ms max {:.3} ms >50 ms {} >100 ms {}",
+                times.len(),
+                times[times.len() / 2],
+                times[times.len() * 95 / 100],
+                times.last().unwrap(),
+                times.iter().filter(|&&time| time > 50.).count(),
+                times.iter().filter(|&&time| time > 100.).count(),
+            );
+        }
+    }
+}
+
+#[test]
 #[ignore = "reproducible wheel scrolling benchmark, no graphics driver"]
 fn wheel_scroll() {
     for (lines, selected) in [(10_000, false), (50_000, false), (10_000, true)] {

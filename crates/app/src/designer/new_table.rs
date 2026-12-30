@@ -215,7 +215,7 @@ pub(super) fn create_button(ui: &mut Ui, title: &str) -> bool {
         } else {
             ""
         },
-        Kind::Outline,
+        Kind::Plain,
     )
     .on_hover_text(text)
     .clicked()

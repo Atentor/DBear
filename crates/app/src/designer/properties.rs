@@ -15,6 +15,11 @@ impl Properties {
             draft: options.clone(),
         }
     }
+
+    pub(super) fn has_unsaved_changes(&self) -> bool {
+        self.draft != self.initial
+    }
+
     pub fn show(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let d = &mut self.draft;
         let p = ui::palette(ui);

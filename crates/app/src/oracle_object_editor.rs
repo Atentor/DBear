@@ -59,15 +59,16 @@ impl Tab {
         );
     }
 
-    fn accept_definition(&mut self, sql: String, diagnostics: Vec<invalid::Diagnostic>) {
+    pub(crate) fn accept_definition(&mut self, sql: String, diagnostics: Vec<invalid::Diagnostic>) {
         let selection = self.editor.selection_indices();
         if self.editor.text != sql {
-            self.editor.text.clone_from(&sql);
+            self.original = Arc::new(sql);
+            self.editor.text = Arc::clone(&self.original).into();
             self.editor.restore_selection(selection);
+        } else {
+            self.original = self.editor.text.snapshot();
         }
-        self.original = Arc::new(sql);
         self.set_object_diagnostics(diagnostics);
-        self.refresh_sql_indicator();
     }
 
     fn finish_oracle_compile(
@@ -109,7 +110,6 @@ impl Tab {
         } else {
             self.original = Arc::new(source.sql);
             self.set_object_diagnostics(Vec::new());
-            self.refresh_sql_indicator();
         }
         Some((source.object, report))
     }
@@ -148,6 +148,7 @@ impl App {
         };
         let tab = if let Some(tab) = self.tabs.iter_mut().find(|tab| {
             tab.connection == Some(id)
+                && tab.object.is_none()
                 && tab.oracle_editor.as_ref().is_some_and(|editor| {
                     editor.object == source.object && editor.context == context
                 })
@@ -186,17 +187,27 @@ impl App {
             return false;
         };
         self.dialog.is_none()
+            && (tab.object.is_none() || tab.available_object_script())
             && editor.pending.is_none()
             && editor.confirmation.is_none()
             && !tab.editor.text.trim().is_empty()
             && (invalid::supports_definition_edit(&editor.object.kind) || !tab.dirty())
-            && self
-                .connection(tab.connection)
-                .is_some_and(|c| c.profile.engine == Engine::Oracle && c.live.is_some())
-            && !self
-                .tabs
-                .iter()
-                .any(|t| t.connection == tab.connection && t.recompiling_invalid_objects())
+            && self.connection(tab.connection).is_some_and(|c| {
+                c.profile.engine == Engine::Oracle
+                    && c.live
+                        .as_ref()
+                        .is_some_and(|live| !live.reading_inspector_definition(tab.id))
+            })
+            && !self.tabs.iter().any(|t| {
+                t.connection == tab.connection
+                    && (t.recompiling_invalid_objects()
+                        || t.id != tab.id
+                            && t.oracle_editor.as_ref().is_some_and(|other| {
+                                other.pending.is_some()
+                                    && other.object == editor.object
+                                    && other.context == editor.context
+                            }))
+            })
     }
 
     pub(crate) fn recompile_oracle_object(&mut self) {
@@ -204,7 +215,7 @@ impl App {
             return;
         }
         let tab = self.tab().unwrap();
-        let sql = Arc::new(tab.editor.text.clone());
+        let sql = tab.editor.text.snapshot();
         if self
             .connection(tab.connection)
             .is_some_and(|c| c.profile.production)
@@ -335,47 +346,64 @@ impl App {
         let dirty = tab.dirty();
         let online = conn.live.is_some();
         let editable = invalid::supports_definition_edit(&editor.object.kind);
+        let inside_object = tab.object_script_page();
+        let reading = conn
+            .live
+            .as_ref()
+            .is_some_and(|live| live.reading_inspector_definition(tab.id));
+        let mut revert = false;
         let mut reconnect = false;
-        bar(ui, 35., 8., p.surface, |ui| {
-            ui.label(RichText::new(&tab.name).strong());
-            ui::spacer(ui);
-            if !online {
-                reconnect = ui
-                    .add_enabled_ui(conn.connecting.is_none(), |ui| {
-                        action(ui, Icon::Plug, "Conectar", Kind::Plain)
-                    })
-                    .inner
-                    .clicked();
+        let (message, color) = if reading {
+            ("Carregando script…", p.muted)
+        } else if editor.pending.is_some() {
+            ("Recompilando…", p.muted)
+        } else if let Some(Err(error)) = &editor.status {
+            (error.as_str(), p.danger)
+        } else if !editable && dirty {
+            (
+                "Este tipo permite recompilar apenas a definição salva no Oracle.",
+                p.warning,
+            )
+        } else if let Some(Ok(valid)) = &editor.status {
+            match (*valid, dirty) {
+                (true, false) => ("Válido · Recompilado", p.accent),
+                (false, false) => ("Inválido · Recompilado com erros", p.danger),
+                (true, true) => ("Válido no Oracle · Alterações pendentes", p.warning),
+                (false, true) => ("Inválido no Oracle · Alterações pendentes", p.warning),
             }
-            let (message, color) = if editor.pending.is_some() {
-                ui::busy(ui);
-                ("Recompilando…", p.muted)
-            } else if let Some(Err(error)) = &editor.status {
-                (error.as_str(), p.danger)
-            } else if !editable && dirty {
-                (
-                    "Este tipo permite recompilar apenas a definição salva no Oracle.",
-                    p.warning,
-                )
-            } else if let Some(Ok(valid)) = &editor.status {
-                match (*valid, dirty) {
-                    (true, false) => ("Válido · Recompilado", p.accent),
-                    (false, false) => ("Inválido · Recompilado com erros", p.danger),
-                    (true, true) => ("Válido no Oracle · Alterações pendentes", p.warning),
-                    (false, true) => ("Inválido no Oracle · Alterações pendentes", p.warning),
+        } else if !editable {
+            ("A recompilação usa a definição salva no Oracle.", p.muted)
+        } else if dirty {
+            ("Alterações pendentes de recompilação", p.warning)
+        } else {
+            ("", p.muted)
+        };
+        if !inside_object || !online || !message.is_empty() {
+            bar(ui, 35., 8., p.surface, |ui| {
+                if !inside_object {
+                    ui.label(RichText::new(tab.display_name()).strong());
+                    ui::spacer(ui);
                 }
-            } else if !editable {
-                ("A recompilação usa a definição salva no Oracle.", p.muted)
-            } else if dirty {
-                ("Alterações pendentes de recompilação", p.warning)
-            } else {
-                ("", p.muted)
-            };
-            if !message.is_empty() {
-                ui.add(egui::Label::new(RichText::new(message).color(color)).truncate())
-                    .on_hover_text(message);
-            }
-        });
+                if !online {
+                    reconnect = ui
+                        .add_enabled_ui(conn.connecting.is_none(), |ui| {
+                            action(ui, Icon::Plug, "Conectar", Kind::Plain)
+                        })
+                        .inner
+                        .clicked();
+                }
+                if inside_object && dirty && editor.pending.is_none() && !reading {
+                    revert = action(ui, Icon::Undo2, "Reverter rascunho", Kind::Plain).clicked();
+                }
+                if reading || editor.pending.is_some() {
+                    ui::busy(ui);
+                }
+                if !message.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(message).color(color)).truncate())
+                        .on_hover_text(message);
+                }
+            });
+        }
         if let Some(sql) = &editor.confirmation {
             let mut approved = false;
             let modal = ui::dialog(
@@ -392,7 +420,7 @@ impl App {
                         target_kind(&conn.profile),
                         conn.profile.database
                     ));
-                    ui.strong(&tab.name);
+                    ui.strong(tab.display_name());
                     egui::ScrollArea::both().max_height(175.).show(ui, |ui| {
                         ui.monospace(sql.as_str());
                     });
@@ -425,6 +453,9 @@ impl App {
         }
         if reconnect {
             self.connect(conn_id);
+        }
+        if revert {
+            self.revert_object_script();
         }
     }
 }
@@ -521,7 +552,7 @@ mod tests {
         assert_eq!(first.editor.selection_indices(), [offset; 2]);
         let submitted = source.sql.replace("ausente", "NULL");
         let draft = format!("{submitted}\n-- próxima alteração");
-        app.tab_mut().unwrap().editor.text.clone_from(&draft);
+        app.tab_mut().unwrap().editor.text = draft.as_str().into();
         app.open_invalid_source(profile, source.clone());
         assert_eq!(app.active, Some(id));
         assert_eq!(app.tabs.len(), 1);
@@ -538,7 +569,7 @@ mod tests {
         assert_eq!(report.unwrap().1, CompileStatus::Valid);
         assert_eq!(tab.editor.text, draft);
         assert_eq!(tab.original.as_str(), submitted);
-        assert!(tab.dirty() && tab.dirty_indicator(false));
+        assert!(tab.dirty());
     }
 
     #[test]
@@ -548,7 +579,7 @@ mod tests {
         app.open_invalid_source(profile, source.clone());
         let tab = app.tab_mut().unwrap();
         let submitted = source.sql.replace("ausente", "outra");
-        tab.editor.text.clone_from(&submitted);
+        tab.editor.text = submitted.as_str().into();
         tab.finish_oracle_compile(&submitted, Err("ORA-01031".into()));
         assert!(tab.dirty());
         assert_eq!(tab.original.as_str(), source.sql);
@@ -566,6 +597,6 @@ mod tests {
             .unwrap();
         assert_eq!(status, CompileStatus::Invalid("PLS-00201".into()));
         assert_eq!(tab.editor.selection_indices(), [offset; 2]);
-        assert!(!tab.dirty() && !tab.dirty_indicator(false));
+        assert!(!tab.dirty());
     }
 }

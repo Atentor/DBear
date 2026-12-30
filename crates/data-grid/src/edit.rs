@@ -1,6 +1,6 @@
 use super::*;
 use database::{GridBatch, GridSaved};
-use egui::{TextEdit, UiBuilder, text::CCursorRange};
+use egui::{Panel, TextEdit, UiBuilder, text::CCursorRange};
 use ui::{Kind, action, bar};
 
 pub enum GridRequest {
@@ -39,6 +39,18 @@ pub(super) struct Editor {
 impl DataGrid {
     pub fn dirty(&self) -> bool {
         self.changes.len() != 0 || self.editor.is_some()
+    }
+
+    pub fn has_unsaved_changes(&self, set: Option<&ResultSet>) -> bool {
+        self.changes.len() != 0
+            || self.editor.as_ref().is_some_and(|editor| {
+                !editor.cancel
+                    && editor.modified
+                    && set
+                        .and_then(|set| set.rows.get(editor.row))
+                        .and_then(|row| row.get(editor.col))
+                        .is_none_or(|value| value.as_deref() != Some(editor.text.as_str()))
+            })
     }
 
     pub fn take_request(&mut self) -> Option<GridRequest> {
@@ -101,6 +113,7 @@ impl DataGrid {
         source: Option<&Result<GridTarget, String>>,
         saving: bool,
         destination: &str,
+        footer: Option<GridFooter<'_>>,
     ) {
         let fresh = self.prepare(set);
         self.advance_order(ui.ctx(), set);
@@ -108,19 +121,38 @@ impl DataGrid {
             .and_then(|s| s.as_ref().ok())
             .filter(|t| t.columns.len() == set.columns.len());
         let p = ui::palette(ui);
-        if saving {
-            bar(ui, 32., 8., p.subtle, |ui| {
-                ui::busy(ui);
-                ui.label("Salvando alterações…");
+        Panel::bottom(ui.scope_id().with("grid-toolbar"))
+            .exact_size(TOOLBAR_HEIGHT)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(Frame::NONE)
+            .show(ui, |ui| {
+                if saving {
+                    bar(ui, TOOLBAR_HEIGHT, 8., p.subtle, |ui| {
+                        ui::busy(ui);
+                        ui.label("Salvando alterações…");
+                        if let Some(footer) = footer {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    (footer.trailing)(ui);
+                                    (footer.summary)(ui);
+                                },
+                            );
+                        }
+                    });
+                } else {
+                    self.toolbar(
+                        ui,
+                        set,
+                        target,
+                        source.and_then(|s| s.as_ref().err()).map(String::as_str),
+                        footer,
+                    );
+                }
             });
+        if saving {
             ui.disable();
-        } else {
-            self.toolbar(
-                ui,
-                set,
-                target,
-                source.and_then(|s| s.as_ref().err()).map(String::as_str),
-            );
         }
         if let Some(message) = &self.status {
             let (text, color) = match message {
@@ -601,6 +633,38 @@ mod tests {
     }
 
     #[test]
+    fn pending_data_requires_a_value_change_or_a_staged_row() {
+        let (mut grid, mut set, target) = sample();
+        grid.select((0, 1), false);
+        grid.handle(&mut set, Some(&target), Intent::Edit(false))
+            .unwrap();
+        assert!(grid.dirty());
+        assert!(!grid.has_unsaved_changes(Some(&set)));
+
+        let editor = grid.editor.as_mut().unwrap();
+        editor.text = "Lia".into();
+        editor.modified = true;
+        assert!(grid.has_unsaved_changes(Some(&set)));
+        grid.editor.as_mut().unwrap().text = "Ana".into();
+        assert!(!grid.has_unsaved_changes(Some(&set)));
+
+        grid.editor = None;
+        grid.changes.toggle_delete(&mut set, 0);
+        assert!(grid.has_unsaved_changes(Some(&set)));
+        grid.changes.toggle_delete(&mut set, 0);
+        assert!(!grid.has_unsaved_changes(Some(&set)));
+
+        grid.changes.put(&mut set, 0, 1, Some("Lia".into()));
+        assert!(grid.has_unsaved_changes(Some(&set)));
+        let saved = GridSaved {
+            rows: vec![Some(set.rows[0].clone())],
+            in_transaction: false,
+        };
+        grid.applied(&mut set, saved);
+        assert!(!grid.has_unsaved_changes(Some(&set)));
+    }
+
+    #[test]
     fn revert_button_discards_local_edits_without_a_dialog_or_save_request() {
         use egui::{Event, Modifiers, PointerButton, RawInput, Shape};
 
@@ -621,7 +685,7 @@ mod tests {
                     events,
                     ..Default::default()
                 },
-                |ui| grid.interactive(ui, set, Some(&source), false, "Banco de teste"),
+                |ui| grid.interactive(ui, set, Some(&source), false, "Banco de teste", None),
             )
         };
         let mut frame = render(&mut grid, &mut set, vec![]);

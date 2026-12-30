@@ -27,6 +27,9 @@ mod provider;
 mod session_monitor;
 #[path = "../src/sessions.rs"]
 mod sessions;
+#[allow(dead_code)]
+#[path = "../src/ui_diagnostics.rs"]
+mod ui_diagnostics;
 #[path = "../src/workspace.rs"]
 mod workspace;
 use egui::{Context, Event, Key, Modifiers, ViewportCommand};

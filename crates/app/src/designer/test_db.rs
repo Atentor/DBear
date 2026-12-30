@@ -22,6 +22,7 @@ fn object_drafts_follow_tabs_and_cannot_run_as_sql_or_close_silently() {
     };
     let table = draft(&mut app, "TABLE");
     let view = draft(&mut app, "VIEW");
+    app.toggle_tab_pin(table);
     app.activate(Some(table));
     assert!(app.tab().unwrap().dirty());
     app.execute(true);

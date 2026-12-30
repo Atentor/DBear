@@ -1,5 +1,6 @@
 use super::*;
 
+#[derive(PartialEq)]
 pub(super) struct Routine {
     language: &'static str,
     returns: TypeRef,
@@ -97,7 +98,7 @@ impl Routine {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Function {
     schema: String,
     name: String,
@@ -167,6 +168,7 @@ impl Function {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct EventTrigger {
     event: &'static str,
     handler: Function,
@@ -204,6 +206,7 @@ impl EventTrigger {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct Aggregate {
     preset: &'static str,
     input: TypeRef,

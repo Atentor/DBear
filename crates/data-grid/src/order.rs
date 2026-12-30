@@ -194,6 +194,14 @@ impl Scan {
 pub(super) enum Task {
     Scan(Box<Scan>),
     Sort(PendingSort),
+    Merge(PageMerge),
+}
+
+pub(super) struct PageMerge {
+    from: usize,
+    through: usize,
+    incoming: Option<Vec<usize>>,
+    positions: Vec<usize>,
 }
 
 pub(super) struct PendingSort {
@@ -296,6 +304,22 @@ impl DataGrid {
             return;
         };
         let mut scan = match task {
+            Task::Merge(mut merge) => {
+                if self.editor.is_some() || self.detail_page.is_some() {
+                    self.ordering = Some(Task::Merge(merge));
+                    return;
+                }
+                let started = Instant::now();
+                if !self.place_page(set, &mut merge, Some(started)) {
+                    self.ordering = Some(Task::Merge(merge));
+                } else if self.ordering.is_none() && merge.through < set.rows.len() {
+                    self.merge_page(set, merge.through);
+                }
+                if self.ordering.is_some() {
+                    ctx.request_repaint();
+                }
+                return;
+            }
             Task::Sort(pending) => {
                 match pending.reply.try_recv() {
                     Ok((rows, numeric, through)) => {
@@ -414,24 +438,62 @@ impl DataGrid {
             }
             return;
         }
-        let mut filter = Filter::new(&self.search);
-        let matches =
-            (start..set.rows.len()).filter(|&r| filter.matches(&set.rows[r], &self.exact));
-        let Some((col, direction)) = self.sorting else {
-            rows.extend(matches);
-            return;
-        };
-        let mut incoming: Vec<_> = matches.collect();
-        let value = |i: usize| set.rows[i][col].as_deref();
-        if sort(&mut incoming, direction, self.numeric_sort, value) != self.numeric_sort {
-            // A newly arrived invalid numeric value requires a global text sort.
-            self.reorder(set);
+        if self.sorting.is_none() {
+            let mut filter = Filter::new(&self.search);
+            rows.extend(
+                (start..set.rows.len()).filter(|&r| filter.matches(&set.rows[r], &self.exact)),
+            );
             return;
         }
-        let mut end = rows.len();
-        rows.resize(end + incoming.len(), 0);
-        let mut insert_before = Vec::new();
-        for (i, row) in incoming.into_iter().enumerate().rev() {
+        let mut merge = PageMerge {
+            from: start,
+            through: set.rows.len(),
+            incoming: None,
+            positions: Vec::new(),
+        };
+        if rows.len() > DIRECT_ROWS && incoming_rows > 64 {
+            self.ordering = Some(Task::Merge(merge));
+        } else {
+            self.place_page(set, &mut merge, None);
+        }
+    }
+
+    /// Find insertion points in slices while continuing to show the previous
+    /// order. Publish all indices together so the selection never sees a
+    /// partially merged page.
+    fn place_page(
+        &mut self,
+        set: &ResultSet,
+        merge: &mut PageMerge,
+        started: Option<Instant>,
+    ) -> bool {
+        if self.view_dirty {
+            self.reorder(set);
+            return true;
+        }
+        let Some((col, direction)) = self.sorting else {
+            return true;
+        };
+        let RowOrder::Indexed(rows) = &mut self.order else {
+            self.reorder(set);
+            return true;
+        };
+        let value = |i: usize| set.rows[i][col].as_deref();
+        if merge.incoming.is_none() {
+            let mut filter = Filter::new(&self.search);
+            let mut incoming: Vec<_> = (merge.from..merge.through)
+                .filter(|&r| filter.matches(&set.rows[r], &self.exact))
+                .collect();
+            if sort(&mut incoming, direction, self.numeric_sort, value) != self.numeric_sort {
+                // A newly arrived invalid numeric value requires a global text sort.
+                self.reorder(set);
+                return true;
+            }
+            merge.incoming = Some(incoming);
+        }
+        let incoming = merge.incoming.as_ref().unwrap();
+        let mut end = merge.positions.last().copied().unwrap_or(rows.len());
+        for &row in incoming.iter().rev().skip(merge.positions.len()) {
             let key = value(row);
             let number = if self.numeric_sort {
                 key.and_then(numeric::parse)
@@ -447,14 +509,30 @@ impl DataGrid {
                 };
                 !ordering.is_gt()
             });
+            merge.positions.push(at);
+            end = at;
+            if merge.positions.len().is_multiple_of(32)
+                && started.is_some_and(|started| started.elapsed() >= SCAN_SLICE)
+            {
+                return false;
+            }
+        }
+        let mut end = rows.len();
+        rows.resize(end + incoming.len(), 0);
+        for (i, (&row, &at)) in incoming
+            .iter()
+            .zip(merge.positions.iter().rev())
+            .enumerate()
+            .rev()
+        {
             rows.copy_within(at..end, at + i + 1);
             rows[at + i] = row;
-            if self.selection.anchored() {
-                insert_before.push(at);
-            }
             end = at;
         }
-        insert_before.reverse();
-        self.shift_selection(&insert_before);
+        if self.selection.anchored() {
+            merge.positions.reverse();
+            self.shift_selection(&merge.positions);
+        }
+        true
     }
 }

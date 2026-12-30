@@ -4,11 +4,12 @@ use data_grid::{DataGrid, GridRequest};
 use database::{Catalog, Command, Event, Profile, QueryResult, ServerInfo};
 use explorer::Tree;
 use settings::{Settings, credentials};
-use sql_editor::SqlEditor;
+use sql_editor::{EditorText, SqlEditor};
 use std::{
-    collections::HashSet,
+    cell::RefCell,
+    collections::{HashSet, VecDeque},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use ui::{ConnectAction, ConnectionForm};
@@ -41,8 +42,17 @@ pub(crate) mod update;
 
 pub type Id = u64;
 
+const INACTIVE_EDITOR_CACHE_BYTES: usize = 24 * 1024 * 1024;
+const SESSION_POLL_BUDGET: Duration = Duration::from_millis(2);
+
+struct SqlDirty {
+    text: Weak<String>,
+    original: Weak<String>,
+    changed: bool,
+}
+
 fn unused_accents(used: &HashSet<u32>) -> impl Iterator<Item = u32> + '_ {
-    (0..=u32::MAX).filter(|accent| !used.contains(accent))
+    (0..theme::DBEAR_PROFILE_ACCENT).filter(|accent| !used.contains(accent))
 }
 
 pub(crate) fn profile_driver(profile: &Profile) -> &'static str {
@@ -147,9 +157,13 @@ impl Live {
         command: Command,
         autocommit: bool,
     ) -> Result<(), String> {
+        let replaces_definition = matches!(command, Command::ReplaceDefinition { .. });
         if matches!(
             command,
-            Command::SaveGrid(_) | Command::ApplyDdl(_) | Command::ApplyTableDdl { .. }
+            Command::SaveGrid(_)
+                | Command::ApplyDdl(_)
+                | Command::ApplyTableDdl { .. }
+                | Command::ReplaceDefinition { .. }
         ) {
             self.session
                 .send_scoped(&self.info.context, command, Some(autocommit))?;
@@ -159,6 +173,7 @@ impl Live {
         // Include designer operations even when their successful response is
         // consumed by a catalog refresh before normal tab handling.
         self.activity.track(tab);
+        self.editor_used |= replaces_definition;
         Ok(())
     }
 
@@ -322,6 +337,8 @@ pub enum Fetch {
 pub struct Tab {
     pub id: Id,
     pub name: String,
+    pub(crate) custom_name: Option<String>,
+    pub(crate) pinned: bool,
     pub connection: Option<Id>,
     pub(crate) detached: bool,
     pub object: Option<Box<ObjectState>>,
@@ -336,8 +353,7 @@ pub struct Tab {
     // The immutable file baseline can also back the persisted workspace.
     pub original: Arc<String>,
     generated_sql: Option<Arc<String>>,
-    // Only the tab strip uses this value. Closing and recovery check the live text.
-    inactive_sql_dirty: bool,
+    sql_dirty: RefCell<Option<SqlDirty>>,
     pub output: Output,
     pub(crate) query_progress: Option<Box<QueryProgress>>,
     pub defer_lobs: bool,
@@ -345,13 +361,16 @@ pub struct Tab {
     pub saving: Option<Saving>,
     pub fetch: Option<Fetch>,
     pub set: usize,
-    pub messages: bool,
     pub maintenance_log: Option<(String, String)>,
     pub collapsed: bool,
     pub refresh_after_success: bool,
 }
 
 impl Tab {
+    pub(crate) fn display_name(&self) -> &str {
+        self.custom_name.as_deref().unwrap_or(&self.name)
+    }
+
     pub(crate) fn mark_generated(&mut self) {
         self.generated_sql = Some(Arc::clone(&self.original));
     }
@@ -359,9 +378,12 @@ impl Tab {
     fn pristine_generated(&self) -> bool {
         self.generated_sql
             .as_ref()
-            .is_some_and(|source| source.as_str() == self.editor.text)
+            .is_some_and(|source| self.editor.text.snapshot() == *source)
     }
     fn finish_fetch(&mut self, batch: Result<QueryResult, String>) {
+        use crate::ui_diagnostics::{self, Stage};
+
+        let mut timing = ui_diagnostics::measure(Stage::Grid);
         let fetch = self.fetch.take();
         let all = fetch == Some(Fetch::All);
         let Output::Finished(result) = &mut self.output else {
@@ -373,7 +395,6 @@ impl Tab {
                 result
                     .notices
                     .push_str(&format!("\nFalha ao carregar os LOBs. {err}"));
-                self.messages = true;
                 return;
             }
             Err(err) => {
@@ -391,6 +412,7 @@ impl Tab {
                 .failed("O lote recebido não corresponde à consulta.".into(), false);
             return;
         }
+        timing.work(batch.sets[0].rows.len(), batch.budget.bytes());
         result.retain_more(&mut batch);
         if let Some(handle) = batch.pending_lobs.take() {
             result.pending_lobs = Some(handle);
@@ -416,7 +438,9 @@ impl Tab {
             && self.debugger.is_none()
     }
     pub(crate) fn script_editor(&self) -> bool {
-        self.sql_tab() || self.oracle_editor.is_some()
+        self.sql_tab()
+            || self.object.is_none() && self.oracle_editor.is_some()
+            || self.object_script_page() && !self.original.is_empty()
     }
     pub(crate) fn can_save(&self) -> bool {
         self.script_editor()
@@ -427,17 +451,41 @@ impl Tab {
                 .is_some_and(|form| form.shortcut_save())
     }
     pub fn dirty(&self) -> bool {
-        self.design.is_some() || self.original.as_str() != self.editor.text || self.grid.dirty()
+        self.design.is_some() || self.sql_changed() || self.grid.dirty()
     }
-    pub(crate) fn refresh_sql_indicator(&mut self) {
-        self.inactive_sql_dirty = self.original.as_str() != self.editor.text;
+
+    pub(crate) fn has_unsaved_database_changes(&self) -> bool {
+        let set = match &self.output {
+            Output::Finished(result) => result.sets.get(self.set),
+            _ => None,
+        };
+        self.grid.has_unsaved_changes(set)
+            || self
+                .design
+                .as_ref()
+                .is_some_and(|form| form.has_unsaved_changes())
+            || (self.object.is_some() || self.oracle_editor.is_some()) && self.sql_changed()
     }
-    pub(crate) fn dirty_indicator(&self, active: bool) -> bool {
-        if active {
-            self.dirty()
-        } else {
-            self.design.is_some() || self.inactive_sql_dirty || self.grid.dirty()
+
+    fn sql_changed(&self) -> bool {
+        let text = self.editor.text.snapshot();
+        if Arc::ptr_eq(&text, &self.original) {
+            return false;
         }
+        let mut cached = self.sql_dirty.borrow_mut();
+        if let Some(state) = cached.as_ref()
+            && state.text.as_ptr() == Arc::as_ptr(&text)
+            && state.original.as_ptr() == Arc::as_ptr(&self.original)
+        {
+            return state.changed;
+        }
+        let changed = text != self.original;
+        *cached = Some(SqlDirty {
+            text: Arc::downgrade(&text),
+            original: Arc::downgrade(&self.original),
+            changed,
+        });
+        changed
     }
     pub fn running(&self) -> bool {
         self.design.as_ref().is_some_and(|form| form.pending())
@@ -521,6 +569,12 @@ pub enum Dialog {
     Shortcuts,
     Discard(Id),
     StopDebug(Id),
+    CloseAllTabs(&'static str),
+    RenameTab {
+        id: Id,
+        name: String,
+        focus: bool,
+    },
     Disconnect(Id),
     ForgetPassword(Id),
     Forgetting,
@@ -552,6 +606,12 @@ pub struct App {
     pub selected: Option<Id>,
     pub tabs: Vec<Tab>,
     pub active: Option<Id>,
+    pub(crate) navigation_revision: u64,
+    pub(crate) tab_targets: Vec<(egui::Id, Id, crate::ui_diagnostics::TabSource)>,
+    pub(crate) early_tab_click: Option<Id>,
+    inactive_editor_cache: VecDeque<(Id, usize)>,
+    session_poll_start: usize,
+    catalog_poll_start: usize,
     pub dialog: Option<Dialog>,
     pub notice: Option<String>,
     pub confirmation: Option<(String, Instant)>,
@@ -568,7 +628,6 @@ pub struct App {
     script_task: Option<script_file::Task>,
     writes: preferences::Writes,
     next_id: Id,
-    next_sql: usize,
     pending_relation: Option<(Id, u32, NavigationFocus)>,
     pub(crate) settings_writer: Option<fn(&Settings) -> std::io::Result<()>>,
 }
@@ -610,6 +669,9 @@ impl App {
             .err()
             .map(|e| format!("Configurações indisponíveis. Gravação suspensa. {e}"));
         let mut settings = settings.unwrap_or_default();
+        if let Some(first) = settings.profiles.first_mut() {
+            first.accent = Some(theme::DBEAR_PROFILE_ACCENT);
+        }
         let mut used_accents = HashSet::new();
         for profile in &mut settings.profiles {
             if let Some(accent) = profile.accent
@@ -653,12 +715,17 @@ impl App {
             script_task: None,
             writes: Default::default(),
             next_id: connections.len() as Id,
-            next_sql: 1,
             pending_relation: None,
             selected: (connections.len() == 1).then_some(0),
             connections,
             tabs: vec![],
             active: None,
+            navigation_revision: 0,
+            tab_targets: Vec::new(),
+            early_tab_click: None,
+            inactive_editor_cache: VecDeque::new(),
+            session_poll_start: 0,
+            catalog_poll_start: 0,
             dialog: None,
             settings_writer: notice.is_none().then_some(Settings::save),
             notice,
@@ -711,9 +778,18 @@ impl App {
 
     pub fn new_tab(&mut self, name: Option<String>, sql: String, connection: Option<Id>) {
         let name = name.unwrap_or_else(|| {
-            let n = self.next_sql;
-            self.next_sql += 1;
-            format!("Consulta {n}")
+            let used: HashSet<usize> = self
+                .tabs
+                .iter()
+                .filter_map(|tab| tab.display_name().strip_prefix("Consulta ")?.parse().ok())
+                .collect();
+            // Prefer the new total. If that title is occupied, reuse a free number below it.
+            let total = self.tabs.len() + 1;
+            let number = (1..=total)
+                .rev()
+                .find(|number| !used.contains(number))
+                .unwrap_or(total);
+            format!("Consulta {number}")
         });
         self.add_tab(name, sql, connection, None);
         if connection.is_none() && !self.connections.is_empty() {
@@ -740,13 +816,14 @@ impl App {
         connection: Option<Id>,
         object: Option<Box<ObjectState>>,
     ) -> &mut Tab {
-        self.push_tab_with_original(name, sql.clone(), Arc::new(sql), connection, object)
+        let sql = Arc::new(sql);
+        self.push_tab_with_original(name, Arc::clone(&sql), sql, connection, object)
     }
 
     fn push_tab_with_original(
         &mut self,
         name: String,
-        text: String,
+        text: impl Into<EditorText>,
         original: Arc<String>,
         connection: Option<Id>,
         object: Option<Box<ObjectState>>,
@@ -759,6 +836,8 @@ impl App {
         self.tabs.push(Tab {
             id,
             name,
+            custom_name: None,
+            pinned: false,
             object,
             sessions: None,
             invalid_objects: None,
@@ -770,7 +849,7 @@ impl App {
             original,
             generated_sql: None,
             detached: false,
-            inactive_sql_dirty: false,
+            sql_dirty: Default::default(),
             path: None,
             connection,
             output: Output::Idle,
@@ -780,7 +859,6 @@ impl App {
             saving: None,
             fetch: None,
             set: 0,
-            messages: false,
             maintenance_log: None,
             collapsed: false,
             refresh_after_success: false,
@@ -800,13 +878,19 @@ impl App {
 
     fn focus_tab(&mut self, id: Option<Id>) {
         self.schedule_workspace();
-        // Only the foreground editor accepts input. Compare its text once as
-        // it leaves the foreground instead of scanning every script per frame.
-        if self.active != id
-            && let Some(tab) = self.tab_mut()
-        {
-            tab.refresh_sql_indicator();
-            tab.editor.release_inactive_view();
+        if self.active != id {
+            self.navigation_revision = self.navigation_revision.wrapping_add(1);
+            self.inactive_editor_cache
+                .retain(|(cached, _)| Some(*cached) != id);
+            if let Some(tab) = self.tab_mut() {
+                tab.editor.deactivate_view();
+                let bytes = tab.editor.view_cache_bytes();
+                if bytes > 0 {
+                    let old = tab.id;
+                    self.inactive_editor_cache.push_back((old, bytes));
+                }
+            }
+            self.trim_editor_cache(INACTIVE_EDITOR_CACHE_BYTES);
         }
         self.active = id;
         self.reveal_tab = true;
@@ -815,6 +899,22 @@ impl App {
         }
         if let Some(connection) = self.tab().and_then(|t| t.connection) {
             self.selected = Some(connection);
+        }
+    }
+
+    fn trim_editor_cache(&mut self, budget: usize) {
+        let mut bytes = self
+            .inactive_editor_cache
+            .iter()
+            .map(|&(_, bytes)| bytes)
+            .sum::<usize>();
+        while bytes > budget
+            && let Some((id, cost)) = self.inactive_editor_cache.pop_front()
+        {
+            if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                tab.editor.evict_view_cache();
+            }
+            bytes -= cost;
         }
     }
     pub fn cycle_tabs(&mut self, backwards: bool) {
@@ -831,14 +931,86 @@ impl App {
         };
         self.activate(Some(self.tabs[next].id));
     }
-    pub fn close_tab(&mut self, id: Id, force: bool) {
-        if self.saving_script(id) {
-            self.notice = Some("Aguarde a gravação do script antes de fechar a aba.".into());
+    fn tab_close_blocker(&self, tab: &Tab) -> Option<&'static str> {
+        if self.saving_script(tab.id) {
+            Some("Aguarde a gravação do script antes de fechar a aba.")
+        } else if tab.debug_active() {
+            None
+        } else if tab.compiling_oracle() {
+            Some("Aguarde a conclusão da recompilação antes de fechar a aba.")
+        } else if tab.controlling_session() {
+            Some("Aguarde a resposta do servidor antes de fechar o gerenciador.")
+        } else if tab.running() {
+            Some("Cancele a consulta antes de fechar a aba.")
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn close_all_tabs(&mut self, confirmed: bool) {
+        let closable = || self.tabs.iter().filter(|tab| !tab.pinned);
+        if let Some(message) = closable().find_map(|tab| self.tab_close_blocker(tab)) {
+            self.notice = Some(message.into());
             return;
         }
+        if !confirmed {
+            let warning = match (
+                closable().any(Tab::has_unsaved_database_changes),
+                closable().any(Tab::debug_active),
+            ) {
+                (true, true) => Some(
+                    "Fechar essas abas descarta as edições pendentes de dados e estruturas e interrompe as depurações em andamento.",
+                ),
+                (true, false) => {
+                    Some("Fechar essas abas descarta as edições pendentes de dados e estruturas.")
+                }
+                (false, true) => Some("Fechar essas abas interrompe as depurações em andamento."),
+                (false, false) => None,
+            };
+            if let Some(warning) = warning {
+                self.dialog = Some(Dialog::CloseAllTabs(warning));
+                return;
+            }
+        }
+        let ids: Vec<_> = closable().map(|tab| tab.id).collect();
+        for id in ids {
+            self.close_tab(id, confirmed);
+        }
+    }
+
+    pub(crate) fn toggle_tab_pin(&mut self, id: Id) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return;
+        };
+        let mut tab = self.tabs.remove(index);
+        tab.pinned = !tab.pinned;
+        let boundary = self.tabs.partition_point(|tab| tab.pinned);
+        self.tabs.insert(boundary, tab);
+        self.reveal_tab = true;
+        self.schedule_workspace();
+        self.ctx.request_repaint();
+    }
+
+    pub(crate) fn rename_tab(&mut self, id: Id, name: &str) {
+        let name = name.trim();
+        if !name.is_empty()
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+            && tab.display_name() != name
+        {
+            tab.custom_name = (tab.name != name).then(|| name.to_owned());
+            self.schedule_workspace();
+            self.ctx.request_repaint();
+        }
+    }
+
+    pub fn close_tab(&mut self, id: Id, force: bool) {
         let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
             return;
         };
+        if let Some(message) = self.tab_close_blocker(&self.tabs[index]) {
+            self.notice = Some(message.into());
+            return;
+        }
         if self.tabs[index].debug_active() {
             if force {
                 let debug = self.tabs[index].debugger.as_mut().unwrap();
@@ -849,24 +1021,13 @@ impl App {
             }
             return;
         }
-        if self.tabs[index].compiling_oracle() {
-            self.notice = Some("Aguarde a conclusão da recompilação antes de fechar a aba.".into());
-            return;
-        }
-        if self.tabs[index].controlling_session() {
-            self.notice =
-                Some("Aguarde a resposta do servidor antes de fechar o gerenciador.".into());
-            return;
-        }
-        if self.tabs[index].running() {
-            self.notice = Some("Cancele a consulta antes de fechar a aba.".into());
-            return;
-        }
-        if !force && self.tabs[index].dirty() {
+        if !force && self.tabs[index].has_unsaved_database_changes() {
             self.dialog = Some(Dialog::Discard(id));
             return;
         }
         self.tabs.remove(index);
+        self.inactive_editor_cache
+            .retain(|(cached, _)| *cached != id);
         if self.active == Some(id) {
             self.focus_tab(
                 self.tabs
@@ -874,6 +1035,8 @@ impl App {
                     .or_else(|| self.tabs.last())
                     .map(|t| t.id),
             );
+        } else {
+            self.schedule_workspace();
         }
     }
     pub fn choose(&mut self, action: ChooseAction) {
@@ -1201,7 +1364,13 @@ impl App {
     }
 
     pub fn execute(&mut self, all: bool) {
-        if !all && self.tab().is_some_and(|tab| tab.oracle_editor.is_some()) {
+        if !all && self.tab().is_some_and(Tab::object_script_page) {
+            self.apply_object_script(None);
+        } else if !all
+            && self
+                .tab()
+                .is_some_and(|tab| tab.object.is_none() && tab.oracle_editor.is_some())
+        {
             self.recompile_oracle_object();
         } else {
             self.execute_checked(all, None);
@@ -1209,6 +1378,10 @@ impl App {
     }
 
     pub(crate) fn execute_checked(&mut self, all: bool, approved: Option<(Id, Id, &str)>) {
+        if !all && self.tab().is_some_and(Tab::object_script_page) {
+            self.apply_object_script(approved);
+            return;
+        }
         self.execute_with_parameters(all, approved, None);
     }
 
@@ -1386,7 +1559,6 @@ impl App {
         tab.output = Output::Running(Instant::now());
         tab.set = 0;
         tab.grid = DataGrid::default();
-        tab.messages = false;
         tab.collapsed = false;
         self.notice = None;
     }
@@ -1558,11 +1730,12 @@ impl App {
     pub(crate) fn save_active(&mut self) {
         if self.tab().is_some_and(|t| t.design.is_some()) {
             self.save_design(false);
+        } else if self.tab().is_some_and(Tab::object_script_page) {
+            self.apply_object_script(None);
         } else if let Some(tab) = self.tab_mut()
             && tab.grid.dirty()
         {
             if tab.saving.is_none() {
-                tab.messages = false;
                 tab.collapsed = false;
                 tab.grid.review();
             }
@@ -1637,14 +1810,31 @@ impl App {
     }
 
     pub fn poll(&mut self) {
+        use crate::ui_diagnostics::{self, Stage};
+
+        let mut timing = ui_diagnostics::measure(Stage::Poll);
+        let mut event_count = 0;
         self.poll_preferences();
         self.poll_script();
         self.poll_query_pages();
         let mut failed_login = None;
         let mut designed = Vec::new();
         let mut scripts = Vec::new();
-        for conn in &mut self.connections {
+        let pass_started = Instant::now();
+        let connection_count = self.connections.len();
+        let start = self
+            .session_poll_start
+            .min(connection_count.saturating_sub(1));
+        for offset in 0..connection_count {
+            let index = (start + offset) % connection_count;
+            if event_count > 0 && pass_started.elapsed() >= SESSION_POLL_BUDGET {
+                self.session_poll_start = index;
+                self.ctx.request_repaint();
+                break;
+            }
+            let conn = &mut self.connections[index];
             if let Some(event) = conn.connecting.as_ref().and_then(Session::try_recv) {
+                event_count += 1;
                 let session = conn.connecting.take().unwrap();
                 match event {
                     Event::Connected(info) => {
@@ -1668,12 +1858,17 @@ impl App {
                 }
             }
             let Some(live) = &mut conn.live else { continue };
-            // Each provider accepts one command at a time. Bound even a chain
-            // of synchronously completed follow-up commands in one UI pass.
+            // Yield between whole events. A connection gets its turn even
+            // when the preceding connection spent the entire time budget.
             for i in 0..8 {
+                if i > 0 && pass_started.elapsed() >= SESSION_POLL_BUDGET {
+                    self.ctx.request_repaint();
+                    break;
+                }
                 let Some(mut event) = live.session.try_recv() else {
                     break;
                 };
+                event_count += 1;
                 if i == 7 {
                     self.ctx.request_repaint();
                 }
@@ -1746,7 +1941,7 @@ impl App {
                 if matches!(event, Event::Error(_)) {
                     live.activity.inspect_after_refresh = true;
                 }
-                if let Some(script) = live.finish_script_read(&event) {
+                if let Some(script) = live.finish_script_read(&mut event) {
                     scripts.push((conn.id, script));
                     continue;
                 }
@@ -1787,6 +1982,13 @@ impl App {
                 }
                 match event {
                     Event::Catalog(cat) => {
+                        let mut catalog_timing = ui_diagnostics::measure(Stage::Catalog);
+                        if ui_diagnostics::enabled() {
+                            catalog_timing.work(
+                                cat.schemas.iter().map(|schema| schema.objects.len()).sum(),
+                                0,
+                            );
+                        }
                         if !cat.matches_context(&live.info.context) {
                             self.notice =
                                 Some("O catálogo retornado pertence a outro schema.".into());
@@ -1805,6 +2007,15 @@ impl App {
                     }
                     Event::Finished(mut result) => {
                         if let Some(tab) = tab {
+                            if tab.object_script_page() {
+                                if tab.finish_object_script(&mut result)
+                                    && let Err(error) = live.refresh()
+                                {
+                                    self.notice = Some(error);
+                                }
+                                self.ctx.request_repaint();
+                                continue;
+                            }
                             if tab.fetch.is_some() {
                                 tab.finish_fetch(Ok(result));
                                 self.ctx.request_repaint();
@@ -2059,6 +2270,7 @@ impl App {
                 self.send_sql(id, sql, script);
             }
         }
+        timing.work(event_count, 0);
     }
 }
 
@@ -2124,13 +2336,175 @@ mod provider_tests;
 mod tests {
     use super::*;
 
+    fn stage_grid_insert(app: &mut App) {
+        use database::{GridColumn, GridTarget, ResultSet};
+        use egui::{Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, vec2};
+
+        let ctx = app.ctx.clone();
+        let tab = app.tab_mut().unwrap();
+        let mut set = ResultSet {
+            columns: vec!["id".into()],
+            ..Default::default()
+        };
+        let target = Ok(GridTarget {
+            oid: 1,
+            schema: "public".into(),
+            table: "pedidos".into(),
+            columns: vec![GridColumn {
+                name: "id".into(),
+                attnum: 1,
+                key: true,
+                generated: false,
+                defaulted: false,
+                data_type: "integer".into(),
+                nullable: false,
+            }],
+        });
+        let mut frame = |events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(850., 420.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    tab.grid
+                        .interactive(ui, &mut set, Some(&target), false, "", None)
+                },
+            )
+        };
+        frame(vec![]).drop_without_applying_deltas();
+        let layout = frame(vec![]);
+        let plus = char::from(theme::Icon::Plus).to_string();
+        let pos = layout
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == plus => {
+                    Some(Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("Inserir linha");
+        layout.drop_without_applying_deltas();
+        frame(vec![
+            Event::PointerMoved(pos),
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: Modifiers::NONE,
+            },
+        ])
+        .drop_without_applying_deltas();
+        assert_eq!(set.rows.len(), 1);
+        tab.output = Output::Finished(QueryResult {
+            sets: vec![set],
+            grid: Some(target),
+            ..Default::default()
+        });
+    }
+
+    #[test]
+    fn new_query_number_uses_open_tabs_and_reuses_vacated_titles() {
+        let mut app = App::new(&egui::Context::default(), Ok(Settings::default()));
+        app.new_tab(None, String::new(), None);
+        let pinned = app.active.unwrap();
+        app.toggle_tab_pin(pinned);
+        app.rename_tab(pinned, "teste fixo");
+
+        app.new_tab(None, String::new(), None);
+        let second = app.active.unwrap();
+        assert_eq!(app.tab().unwrap().display_name(), "Consulta 2");
+        app.new_tab(None, String::new(), None);
+        assert_eq!(app.tab().unwrap().display_name(), "Consulta 3");
+
+        app.close_tab(second, false);
+        app.new_tab(None, String::new(), None);
+        assert_eq!(app.tab().unwrap().display_name(), "Consulta 2");
+
+        app.close_all_tabs(false);
+        app.new_tab(None, String::new(), None);
+        assert_eq!(app.tab().unwrap().display_name(), "Consulta 2");
+        assert_eq!(app.tabs[0].display_name(), "teste fixo");
+    }
+
+    #[test]
+    fn closing_all_tabs_waits_for_pending_operations_and_confirms_discard_once() {
+        let mut app = App::new(&egui::Context::default(), Ok(Settings::default()));
+        app.new_tab(None, String::new(), None);
+        stage_grid_insert(&mut app);
+        app.new_tab(None, String::new(), None);
+        app.tab_mut().unwrap().editor.text = "SELECT 2".into();
+        app.tab_mut().unwrap().output = Output::Running(Instant::now());
+        app.close_all_tabs(false);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.notice.is_some() && app.dialog.is_none());
+
+        app.tab_mut().unwrap().output = Output::Idle;
+        app.close_all_tabs(false);
+        assert!(matches!(app.dialog.take(), Some(Dialog::CloseAllTabs(_))));
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.tabs[0].has_unsaved_database_changes());
+        assert_eq!(app.tabs[1].editor.text, "SELECT 2");
+
+        app.tab_mut().unwrap().output = Output::Running(Instant::now());
+        app.close_all_tabs(true);
+        assert_eq!(app.tabs.len(), 2);
+        assert!(app.dialog.is_none());
+
+        app.tab_mut().unwrap().output = Output::Idle;
+        app.close_all_tabs(false);
+        assert!(matches!(app.dialog.take(), Some(Dialog::CloseAllTabs(_))));
+        app.close_all_tabs(true);
+        assert!(app.tabs.is_empty() && app.active.is_none() && app.dialog.is_none());
+
+        app.new_tab(None, String::new(), None);
+        app.close_all_tabs(false);
+        assert!(app.tabs.is_empty() && app.dialog.is_none());
+    }
+
+    #[test]
+    fn closing_all_tabs_ignores_edits_and_operations_on_pinned_tabs() {
+        let mut app = App::new(&egui::Context::default(), Ok(Settings::default()));
+        app.new_tab(None, String::new(), None);
+        let pinned = app.active.unwrap();
+        app.toggle_tab_pin(pinned);
+        stage_grid_insert(&mut app);
+        let tab = app.tab_mut().unwrap();
+        tab.editor.text = "SELECT 1".into();
+        tab.output = Output::Running(Instant::now());
+        app.new_tab(None, String::new(), None);
+
+        app.close_all_tabs(false);
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.active, Some(pinned));
+        assert!(app.dialog.is_none() && app.notice.is_none());
+
+        app.new_tab(None, String::new(), None);
+        app.tab_mut().unwrap().editor.text = "SELECT 2".into();
+        app.close_all_tabs(false);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs[0].id, pinned);
+        assert!(app.tabs[0].pinned && app.tabs[0].running());
+        assert_eq!(app.tabs[0].editor.text, "SELECT 1");
+    }
+
     // Match the desktop's serialized access to Windows Credential Manager.
     #[cfg(windows)]
     static VAULT_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn legacy_and_duplicate_accents_use_free_colors() {
-        let profiles = [None, Some(0), Some(4), Some(0), None]
+        let green = theme::DBEAR_PROFILE_ACCENT;
+        let profiles = [Some(3), Some(0), Some(4), Some(0), None, Some(green)]
             .map(|accent| Profile {
                 accent,
                 ..Profile::default()
@@ -2144,7 +2518,10 @@ mod tests {
             }),
         );
         let accents: Vec<_> = app.connections.iter().map(|c| c.profile.accent).collect();
-        assert_eq!(accents, [Some(1), Some(0), Some(4), Some(2), Some(3)]);
+        assert_eq!(
+            accents,
+            [Some(green), Some(0), Some(4), Some(1), Some(2), Some(3)]
+        );
     }
 
     #[test]
@@ -2376,20 +2753,47 @@ mod tests {
         assert!(credentials::load(&new.0).is_err());
     }
     #[test]
-    fn inactive_sql_indicator_tracks_same_length_edits_and_undo() {
+    fn dirty_state_tracks_same_length_edits_and_undo_across_tabs() {
         let mut app = offline();
         app.new_tab(None, "SELECT 1".into(), Some(0));
         let id = app.active.unwrap();
         app.tab_mut().unwrap().editor.text = "SELECT 2".into();
-        assert!(app.tabs[0].dirty_indicator(true));
+        assert!(app.tabs[0].dirty());
         app.activate(None);
-        assert!(app.tabs[0].dirty_indicator(false));
+        assert!(app.tabs[0].dirty());
 
         app.activate(Some(id));
         app.tab_mut().unwrap().editor.text = "SELECT 1".into();
-        assert!(!app.tabs[0].dirty_indicator(true));
+        assert!(!app.tabs[0].dirty());
         app.activate(None);
-        assert!(!app.tabs[0].dirty_indicator(false));
+        assert!(!app.tabs[0].dirty());
+    }
+
+    #[test]
+    fn inactive_editor_budget_evicts_the_least_recently_used_view() {
+        let mut app = offline();
+        let ctx = app.ctx.clone();
+        let prepare = |app: &mut App| {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.tab_mut().unwrap().editor.show(ui);
+            })
+            .drop_without_applying_deltas();
+        };
+        let first = "SELECT 1;\n".repeat(2048);
+        app.new_tab(None, first.clone(), Some(0));
+        prepare(&mut app);
+        app.tabs[0].editor.restore_selection([5, 10]);
+        app.new_tab(None, "SELECT 2;\n".repeat(2048), Some(0));
+        prepare(&mut app);
+        app.new_tab(None, String::new(), Some(0));
+        assert!(app.tabs[0].editor.view_cache_ready());
+        assert!(app.tabs[1].editor.view_cache_ready());
+
+        app.trim_editor_cache(app.tabs[1].editor.view_cache_bytes());
+        assert!(!app.tabs[0].editor.view_cache_ready());
+        assert!(app.tabs[1].editor.view_cache_ready());
+        assert_eq!(app.tabs[0].editor.selection_indices(), [5, 10]);
+        assert_eq!(app.tabs[0].editor.text, first);
     }
 
     #[test]
@@ -2497,19 +2901,90 @@ mod tests {
     }
 
     #[test]
-    fn closing_preserves_unsaved_and_running_scripts() {
+    fn closing_ignores_sql_drafts_and_protects_running_scripts() {
         let mut app = offline();
-        app.new_tab(None, String::new(), None);
-        let id = app.active.unwrap();
-        app.tab_mut().unwrap().editor.text.push_str("SELECT 10;");
+        for pinned in [false, true] {
+            app.new_tab(None, String::new(), Some(0));
+            let id = app.active.unwrap();
+            if pinned {
+                app.toggle_tab_pin(id);
+            }
+            let tab = app.tab_mut().unwrap();
+            tab.editor.text.push_str("SELECT 10;");
+            tab.output = Output::Running(Instant::now());
+            app.close_tab(id, false);
+            assert_eq!(app.active, Some(id));
+            assert!(app.dialog.is_none() && app.notice.is_some());
+
+            app.tab_mut().unwrap().output = Output::Idle;
+            app.close_tab(id, false);
+            assert!(app.tabs.is_empty() && app.active.is_none() && app.dialog.is_none());
+        }
+    }
+
+    #[test]
+    fn closing_a_grid_confirms_local_edits_and_keeps_the_session_transaction() {
+        let mut app = offline();
+        app.connections[0].connecting = Some(Session::with_catalog(Catalog::default()));
+        app.poll();
+        let live = app.connections[0].live.as_ref().unwrap();
+        let session = live.activity.number;
+        for transaction in [Transaction::Idle, Transaction::Open] {
+            app.connections[0]
+                .live
+                .as_mut()
+                .unwrap()
+                .activity
+                .transaction = transaction;
+            app.new_tab(None, "SELECT id FROM pedidos".into(), Some(0));
+            let id = app.active.unwrap();
+            stage_grid_insert(&mut app);
+            app.close_tab(id, false);
+            assert!(matches!(app.dialog.take(), Some(Dialog::Discard(tab)) if tab == id));
+
+            let tab = app.tab_mut().unwrap();
+            let Output::Finished(result) = &mut tab.output else {
+                panic!("resultado da grade")
+            };
+            tab.grid.applied(
+                &mut result.sets[0],
+                database::GridSaved {
+                    rows: vec![Some(vec![Some("42".into())])],
+                    in_transaction: transaction == Transaction::Open,
+                },
+            );
+            assert_eq!(result.sets[0].rows[0][0].as_deref(), Some("42"));
+            app.close_tab(id, false);
+            assert!(app.tabs.is_empty() && app.active.is_none() && app.dialog.is_none());
+            let activity = &app.connections[0].live.as_ref().unwrap().activity;
+            assert_eq!(activity.number, session);
+            assert_eq!(activity.transaction, transaction);
+            assert!(activity.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn closing_an_edited_linked_definition_requires_confirmation() {
+        let mut app = offline();
+        app.new_tab(None, "CREATE FUNCTION f RETURN NUMBER".into(), None);
+        let tab = app.tab_mut().unwrap();
+        let id = tab.id;
+        tab.oracle_editor = Some(Box::new(
+            crate::oracle_object_editor::OracleObjectEditor::new(
+                dbear_oracle::invalid::Object {
+                    owner: "TESTE".into(),
+                    name: "F".into(),
+                    kind: "FUNCTION".into(),
+                    id: 1,
+                },
+                None,
+            ),
+        ));
+        tab.editor.text.push_str(" AS BEGIN RETURN 1; END;");
         app.close_tab(id, false);
-        assert!(matches!(app.dialog.take(),Some(Dialog::Discard(t)) if t==id));
-        app.tab_mut().unwrap().output = Output::Running(Instant::now());
+        assert!(matches!(app.dialog.take(), Some(Dialog::Discard(tab)) if tab == id));
         app.close_tab(id, true);
-        assert_eq!(app.active, Some(id));
-        app.tab_mut().unwrap().output = Output::Idle;
-        app.close_tab(id, true);
-        assert!(app.tabs.is_empty() && app.active.is_none());
+        assert!(app.tabs.is_empty());
     }
 
     #[test]

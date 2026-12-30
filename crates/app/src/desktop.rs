@@ -93,7 +93,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        if self.exit {
+        if self.exit || ctx.current_pass_index() > 0 {
             return;
         }
         if matches!(self.dialog, Some(Dialog::SavingWorkspace(_))) {
@@ -117,12 +117,19 @@ impl eframe::App for App {
                     )
                 })
         });
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        let debugging = self.tab().is_some_and(|tab| tab.debugger.is_some());
+        let handled = !closing
+            && !debugging
+            && self.dialog.is_none()
+            && ctx.memory(|m| m.top_modal_layer().is_none())
+            && self.prioritize_navigation(ctx);
         self.poll();
         if self.finish_exit_check() {
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
         }
-        if ctx.input(|i| i.viewport().close_requested()) {
+        if closing {
             if !self.request_exit() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             }
@@ -136,12 +143,15 @@ impl eframe::App for App {
         if let Some(updater) = &mut self.updater {
             updater.poll(ctx);
         }
-        if self.dialog.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
+        if handled || self.dialog.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
             return;
         }
-        if let Some(debug) = self.tab_mut().and_then(|t| t.debugger.as_mut())
-            && debug.shortcut(ctx)
+        if let Some(debugger) = self.tab_mut().and_then(|tab| tab.debugger.as_mut())
+            && debugger.shortcut(ctx)
         {
+            return;
+        }
+        if debugging && self.prioritize_navigation(ctx) {
             return;
         }
         let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
@@ -150,15 +160,7 @@ impl eframe::App for App {
         let in_editor_tool = self
             .tab()
             .is_some_and(|tab| tab.script_editor() && tab.editor.tools_focused(ctx));
-        if pressed(shift, Key::N) {
-            self.login(None);
-        } else if pressed(ctrl, Key::N) {
-            self.new_tab(None, String::new(), self.selected);
-        } else if pressed(shift, Key::Tab) {
-            self.cycle_tabs(true);
-        } else if pressed(ctrl, Key::Tab) {
-            self.cycle_tabs(false);
-        } else if pressed(ctrl, Key::O) {
+        if pressed(ctrl, Key::O) {
             self.open_file();
         } else if pressed(shift, Key::S) {
             self.save_file(true);
@@ -211,6 +213,33 @@ enum Nav {
 }
 
 impl App {
+    fn prioritize_navigation(&mut self, ctx: &egui::Context) -> bool {
+        // Apply navigation before a background file or DDL result decides
+        // whether its originating view is still in the foreground.
+        let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        let ctrl = Modifiers::COMMAND;
+        let shift = ctrl | Modifiers::SHIFT;
+        if pressed(shift, Key::N) {
+            self.login(None);
+        } else if pressed(ctrl, Key::N) {
+            self.new_tab(None, String::new(), self.selected);
+        } else {
+            let backwards = pressed(shift, Key::Tab);
+            if !backwards && !pressed(ctrl, Key::Tab) {
+                self.early_tab_click = self.apply_tab_click(ctx);
+                return false;
+            }
+            if !self.tabs.is_empty() {
+                let previous = self.active;
+                self.cycle_tabs(backwards);
+                if self.active != previous {
+                    crate::ui_diagnostics::tab_selected(crate::ui_diagnostics::TabSource::Shortcut);
+                }
+            }
+        }
+        true
+    }
+
     pub(crate) fn workspace_ui(&mut self, ui: &mut Ui) {
         if matches!(self.dialog, Some(Dialog::SavingWorkspace(_))) {
             self.dialogs(ui.ctx());
@@ -426,6 +455,13 @@ impl App {
 
     pub fn shell(&mut self, ui: &mut Ui) {
         self.pointer.area.set(None);
+        let early_tab = self
+            .early_tab_click
+            .take()
+            .or_else(|| self.apply_tab_click(ui.ctx()));
+        self.tab_targets.clear();
+        let chrome_tab = self.active;
+        let chrome_profile = self.tab().map_or(self.selected, |tab| tab.connection);
         let initial_accent = self.workspace_accent();
         theme::set_profile_accent(ui.ctx(), initial_accent);
         theme::color_profile(ui, initial_accent);
@@ -459,7 +495,7 @@ impl App {
         Panel::top("header")
             .frame(Frame::NONE.fill(p.bg))
             .exact_size(WORKSPACE_BAR_HEIGHT)
-            .show_separator_line(true)
+            .show_separator_line(chrome_tab.is_none())
             .show(ui, |ui| {
                 bar(ui, WORKSPACE_BAR_HEIGHT, 0., p.bg, |ui| {
                     ui.spacing_mut().interact_size.y = WORKSPACE_BAR_HEIGHT;
@@ -473,13 +509,33 @@ impl App {
                         widget.corner_radius = egui::CornerRadius::ZERO;
                         widget.bg_stroke = egui::Stroke::NONE;
                     }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 0.;
-                        if self.tabs.len() > 1 {
-                            self.open_tabs_menu(ui);
+                    let strip = ui.max_rect();
+                    let visible_active = ui
+                        .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 0.;
+                            if self.tabs.len() > 1 {
+                                self.open_tabs_menu(ui, early_tab);
+                            }
+                            self.tabstrip(ui, early_tab)
+                        })
+                        .inner;
+                    if chrome_tab.is_some() {
+                        let baseline = strip.with_min_y(strip.bottom() - 1.);
+                        if let Some(active) = visible_active {
+                            ui.painter().rect_filled(
+                                baseline.with_max_x(active.left()),
+                                0,
+                                p.accent,
+                            );
+                            ui.painter().rect_filled(
+                                baseline.with_min_x(active.right()),
+                                0,
+                                p.accent,
+                            );
+                        } else {
+                            ui.painter().rect_filled(baseline, 0, p.accent);
                         }
-                        self.tabstrip(ui);
-                    });
+                    }
                 });
             });
         if let Some(msg) = self.notice.as_ref() {
@@ -501,12 +557,21 @@ impl App {
                 self.confirmation = None;
             }
         }
-        // The explorer and tab strip can change the workspace during this pass.
+        // Keyboard/accessibility activation and buttons that create or close a
+        // tab can change the workspace while the header is already on the painter.
         let accent = self.workspace_accent();
         if accent != initial_accent {
             theme::set_profile_accent(ui.ctx(), accent);
             theme::color_profile(ui, accent);
-            ui.ctx().request_repaint();
+        }
+        let chrome_matches = chrome_tab == self.active
+            && chrome_profile == self.tab().map_or(self.selected, |tab| tab.connection);
+        if !chrome_matches {
+            ui.ctx()
+                .request_discard("Atualizar a barra junto com a aba ativa");
+            if ui.ctx().will_discard() {
+                return;
+            }
         }
         CentralPanel::default()
             .frame(Frame::NONE.fill(p.surface))
@@ -517,6 +582,7 @@ impl App {
                     self.home(ui);
                 }
             });
+        crate::ui_diagnostics::tab_painted(chrome_matches && chrome_tab == self.active);
         self.grid_request();
         self.dialogs(ui.ctx());
         if self.dialog.is_none()
@@ -562,6 +628,23 @@ impl App {
             let production = conn.is_some_and(|c| c.profile.production);
             if production {
                 ui.label(RichText::new("PRODUÇÃO").size(12.).color(p.danger).strong());
+                ui::spacer(ui);
+            }
+            if let Some(message) = self
+                .script_operation_status()
+                .or_else(|| self.definition_loading())
+            {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width().min(175.), 18.),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(message).color(p.muted).size(12.))
+                                .truncate(),
+                        )
+                        .on_hover_text(message);
+                    },
+                );
                 ui::spacer(ui);
             }
             if let Some(debugger) = self.tab().and_then(|tab| tab.debugger.as_ref()) {
@@ -702,7 +785,10 @@ impl App {
                     if self.tab().is_some_and(|tab| tab.invalid_objects.is_some()) {
                         label(ui, "Objetos inválidos")
                             .on_hover_text("A recompilação usa uma conexão própria com o Oracle.");
-                    } else if self.tab().is_some_and(|tab| tab.oracle_editor.is_some()) {
+                    } else if self.tab().is_some_and(|tab| {
+                        tab.oracle_editor.is_some()
+                            && (tab.object.is_none() || tab.object_script_page())
+                    }) {
                         label(ui, "Editor de objeto")
                             .on_hover_text("A recompilação usa uma conexão própria com o Oracle.");
                     } else if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
@@ -882,7 +968,7 @@ impl App {
                             .color(p.muted),
                         );
                         ui.add_space(9.);
-                        if action(ui, Icon::Plus, "Adicionar conexão", Kind::Outline).clicked() {
+                        if action(ui, Icon::Plus, "Adicionar conexão", Kind::Plain).clicked() {
                             self.login(None);
                         }
                     });
@@ -912,19 +998,9 @@ impl App {
                             Icon::ChevronRight
                         },
                         ui::TREE_ARROW_SIZE,
-                        p.muted,
+                        p.accent,
                     );
-                    glyph(
-                        ui,
-                        pt + vec2(26., 0.),
-                        Icon::Database,
-                        15.,
-                        if accent.is_some() || live {
-                            p.accent
-                        } else {
-                            p.muted
-                        },
-                    );
+                    glyph(ui, pt + vec2(26., 0.), Icon::Database, 15., p.accent);
                     let tx = conn.live.as_ref().map(|l| l.activity.transaction);
                     let prefix = if conn.profile.production {
                         "PRODUÇÃO · "
@@ -945,12 +1021,13 @@ impl App {
                         p.text
                     };
                     let paint = ui.painter_at(r);
-                    for (label, font, color, y, right_inset) in [
+                    for (label, font, color, y, left_inset, right_inset) in [
                         (
                             format!("{prefix}{state}{}", conn.profile.name),
                             bold(13.),
                             name_color,
                             0.,
+                            39.,
                             20.,
                         ),
                         (
@@ -958,6 +1035,7 @@ impl App {
                             egui::FontId::proportional(12.),
                             p.muted,
                             18.,
+                            8.,
                             6.,
                         ),
                         (
@@ -970,15 +1048,16 @@ impl App {
                             egui::FontId::proportional(12.),
                             p.muted,
                             34.,
+                            8.,
                             6.,
                         ),
                     ] {
                         let mut text = egui::text::LayoutJob::simple_singleline(label, font, color);
                         text.wrap = egui::text::TextWrapping::truncate_at_width(
-                            (r.width() - 39. - right_inset).max(1.),
+                            (r.width() - left_inset - right_inset).max(1.),
                         );
                         let line = paint.layout_job(text);
-                        paint.galley(pt + vec2(39., y - line.size().y * 0.5), line, color);
+                        paint.galley(pt + vec2(left_inset, y - line.size().y * 0.5), line, color);
                     }
                     let status = egui::pos2(r.right() - 10., pt.y);
                     if connecting || loading {
@@ -990,7 +1069,7 @@ impl App {
                             if live {
                                 p.accent
                             } else {
-                                p.muted.gamma_multiply(0.45)
+                                p.accent.gamma_multiply(0.45)
                             },
                         );
                     }
@@ -1279,7 +1358,7 @@ impl App {
                         }
                         ScrollArea::vertical().max_height(100.).show(ui, |ui| {
                             for tab in self.tabs.iter().filter(|t| state.tabs.contains(&t.id)) {
-                                ui.label(format!("• {}", tab.name));
+                                ui.label(format!("• {}", tab.display_name()));
                             }
                         });
                         ui.separator();
@@ -1493,13 +1572,34 @@ impl App {
             }
             Dialog::Discard(_) => (
                 "Fechar aba?",
-                "As alterações não salvas nesta aba serão perdidas.",
+                "As edições pendentes de dados ou estruturas nesta aba serão descartadas.",
                 "Descartar",
             ),
-            Dialog::StopDebug(_) => (
+            Dialog::StopDebug(id) => (
                 "Encerrar a depuração?",
-                "O DBear vai interromper a depuração e fechar a aba. Uma chamada externa pertence à aplicação que a iniciou. Alterações já confirmadas serão mantidas.",
+                if self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.id == *id && tab.has_unsaved_database_changes())
+                {
+                    "O DBear vai interromper a depuração e fechar a aba, descartando as edições pendentes de dados ou estruturas. Uma chamada externa pertence à aplicação que a iniciou. Alterações já confirmadas serão mantidas."
+                } else {
+                    "O DBear vai interromper a depuração e fechar a aba. Uma chamada externa pertence à aplicação que a iniciou. Alterações já confirmadas serão mantidas."
+                },
                 "Parar e fechar",
+            ),
+            Dialog::RenameTab { .. } => {
+                self.tab_rename_dialog(ctx);
+                return;
+            }
+            Dialog::CloseAllTabs(warning) => (
+                if self.tabs.iter().any(|tab| tab.pinned) {
+                    "Fechar abas não fixadas?"
+                } else {
+                    "Fechar todas as abas?"
+                },
+                *warning,
+                "Fechar abas",
             ),
             Dialog::Disconnect(_) => (
                 "Desconectar do banco?",
@@ -1595,6 +1695,7 @@ impl App {
         if accept {
             match self.dialog.take().unwrap() {
                 Dialog::Discard(id) | Dialog::StopDebug(id) => self.close_tab(id, true),
+                Dialog::CloseAllTabs(_) => self.close_all_tabs(true),
                 Dialog::Disconnect(id) => {
                     if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
                         c.disconnect(&mut self.tabs);
@@ -1955,7 +2056,7 @@ mod tests {
             }),
         );
         app.sidebar = true;
-        app.layout.explorer_width = 300.;
+        app.layout.explorer_width = 264.;
         app.connections[0].connecting =
             Some(crate::provider::Session::with_catalog(database::Catalog {
                 default_schema: "vendas".into(),
@@ -1980,16 +2081,18 @@ mod tests {
                         return None;
                     };
                     let rect = Rect::from_min_size(text.pos, text.galley.size());
-                    (text.galley.text() == label && shape.clip_rect.contains_rect(rect))
-                        .then_some(rect)
+                    (text.galley.text() == label
+                        && !text.galley.elided
+                        && shape.clip_rect.contains_rect(rect))
+                    .then_some(rect)
                 })
                 .unwrap_or_else(|| panic!("Linha da conexão fora do Explorador: {label}"))
         };
         let name = line("Relatórios");
         let database = line(" @ analytics · Schema vendas");
         let endpoint = line("PostgreSQL · api.relatorios.example.org:7777");
-        assert_eq!(name.left(), database.left());
-        assert_eq!(name.left(), endpoint.left());
+        assert!(database.left() < name.left());
+        assert_eq!(database.left(), endpoint.left());
         assert!(name.bottom() <= database.top());
         assert!(database.bottom() <= endpoint.top());
         assert!(!output.shapes.iter().any(|shape| {
@@ -2089,14 +2192,14 @@ mod tests {
                             && r.rect.height() == height && r.rect.bottom() <= bottom)
                     })
                 };
-                assert!(painted(owner.accent, 2., 2. * WORKSPACE_BAR_HEIGHT));
+                assert!(painted(owner.accent, 1., 2. * WORKSPACE_BAR_HEIGHT));
                 assert!(painted(
                     owner.primary,
                     ui::ACTION_HEIGHT,
                     WORKSPACE_BAR_HEIGHT
                 ));
                 assert!(painted(sidebar.tint, 56., 600.));
-                assert!(!painted(sidebar.accent, 2., 2. * WORKSPACE_BAR_HEIGHT));
+                assert!(!painted(sidebar.accent, 1., 2. * WORKSPACE_BAR_HEIGHT));
                 frame.drop_without_applying_deltas();
             }
         }
@@ -2418,9 +2521,26 @@ mod tests {
     #[test]
     fn active_tab_stays_in_the_header_after_resizing_and_switching() {
         let ctx = egui::Context::default();
-        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: [0, 1]
+                    .into_iter()
+                    .map(|accent| database::Profile {
+                        name: format!("Perfil {accent}"),
+                        accent: Some(accent),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }),
+        );
         for index in 1..=16 {
-            app.new_tab(Some(format!("SQL {index}")), String::new(), None);
+            app.new_tab(
+                Some(format!("SQL {index}")),
+                format!("SELECT {index};"),
+                Some(index % 2),
+            );
         }
         let frame = |app: &mut App, width, events| {
             let input = RawInput {
@@ -2460,8 +2580,25 @@ mod tests {
                     modifiers: Modifiers::NONE,
                 });
             }
-            frame(&mut app, width, events).drop_without_applying_deltas();
+            let clicked = frame(&mut app, width, events);
+            assert_eq!(clicked.platform_output.num_completed_passes, 1);
             assert_eq!(app.tab().unwrap().name, "SQL 15");
+            assert_eq!(app.selected, Some(1));
+            let label_color = |label: &str| {
+                clicked.shapes.iter().find_map(|s| match &s.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.galley.job.sections[0].format.color)
+                    }
+                    _ => None,
+                })
+            };
+            assert!(label_color("SELECT 15;").is_some());
+            assert_eq!(label_color("SELECT 16;"), None);
+            assert_eq!(
+                label_color("SQL 15"),
+                Some(theme::Palette::for_profile(app.dark, None).text)
+            );
+            clicked.drop_without_applying_deltas();
             app.cycle_tabs(false);
         }
     }

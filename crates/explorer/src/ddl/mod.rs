@@ -134,6 +134,42 @@ pub(super) fn relation(schema: &str, obj: &DbObject) -> String {
     scoped(schema, &oid(obj), &relation_script(obj.kind, false), None)
 }
 
+pub(super) fn replacement(schema: &str, kind: Kind, object: u32) -> String {
+    let view;
+    let (catalog, namespace, filter, sql) = match kind {
+        Kind::View => {
+            view = format!(
+                r#"WITH {SINGLE}, {RELATIONS}
+SELECT pg_catalog.concat(
+    'CREATE OR REPLACE ', CASE WHEN c.relpersistence = 't' THEN 'TEMPORARY ' END,
+    'VIEW ', c.qname, c.options_sql, E' AS\n',
+    pg_catalog.rtrim(pg_catalog.pg_get_viewdef(c.oid, false), E'; \n\r\t'), ';'
+) AS "DDL" FROM relations c"#
+            );
+            ("pg_class", "relnamespace", "relkind = 'v'", view.as_str())
+        }
+        Kind::Function | Kind::Procedure => (
+            "pg_proc",
+            "pronamespace",
+            if kind == Kind::Function {
+                "prokind IN ('f','w')"
+            } else {
+                "prokind = 'p'"
+            },
+            r#"SELECT pg_catalog.rtrim(pg_catalog.pg_get_functiondef($oid), E' \r\n\t') || ';' AS "DDL""#,
+        ),
+        _ => unreachable!("only replaceable objects have an editable query"),
+    };
+    scoped(
+        schema,
+        &format!(
+            "(SELECT oid FROM pg_catalog.{catalog} WHERE oid = {object}::pg_catalog.oid AND {namespace} = original.namespace AND {filter})"
+        ),
+        sql,
+        None,
+    )
+}
+
 fn oid(obj: &DbObject) -> String {
     oid_in_namespace(obj.kind, obj.oid, "original.namespace")
 }

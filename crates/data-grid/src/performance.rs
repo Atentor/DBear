@@ -172,10 +172,13 @@ fn grid_workload() {
         })
         .collect::<Vec<_>>()
         .into_iter();
+    let mut page_slices = Vec::new();
     measure(
         |_| {
+            let started = Instant::now();
             grid.append(&mut set, batches.next().unwrap());
-            finish(&mut grid, &ctx, &set, &mut slices);
+            page_slices.push(started.elapsed());
+            finish(&mut grid, &ctx, &set, &mut page_slices);
             assert_eq!(grid.order.len(), set.rows.len());
         },
         10,
@@ -184,5 +187,9 @@ fn grid_workload() {
     println!(
         "longest foreground ordering slice: {:?}",
         slices.iter().max()
+    );
+    println!(
+        "longest foreground page slice: {:?}",
+        page_slices.iter().max()
     );
 }

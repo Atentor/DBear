@@ -1,15 +1,29 @@
 //! TextEdit copies the whole script for undo and clones all selected glyphs,
 //! even on a pointer-only redraw. Between interactions reuse the native
-//! geometry and paint just the selected lines in the viewport.
+//! geometry and paint just the selected lines in the viewport. Cursor-only
+//! gestures use the same persisted selection state as TextEdit.
 use super::{Arc, Document, Galley, Rect, Ui, syntax, update_mesh_bounds};
 use egui::{
-    Event, EventFilter, Id, Pos2, Sense, Vec2, WidgetAtomResponse,
+    Event, EventFilter, Id, Key, Modifiers, OutputCommand, PointerButton, Pos2, Sense, Vec2,
+    WidgetAtomResponse,
     emath::GuiRounding as _,
     output::IMEOutput,
     text::{CCursor, CCursorRange},
     text_edit::{TextEditOutput, TextEditState},
     text_selection::visuals::{paint_text_cursor, paint_text_selection},
 };
+
+fn select_all_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key {
+            key: Key::A,
+            pressed: true,
+            modifiers,
+            ..
+        } if modifiers.matches_logically(Modifiers::COMMAND)
+    )
+}
 
 pub(super) struct Passive {
     focused: bool,
@@ -76,7 +90,6 @@ impl Document {
         viewport: Rect,
         range: CCursorRange,
     ) -> Option<TextEditOutput> {
-        let primary = self.layout_cursor(range.primary);
         let cache = self.cache.as_mut()?;
         let saved = cache.passive.as_mut()?;
         let focused = ui.memory(|m| m.has_focus(id));
@@ -85,6 +98,13 @@ impl Document {
         let clip = saved.clip.translate(delta);
         let pos = clip.min.round_to_pixels(ui.pixels_per_point());
         let dragging_elsewhere = ui.ctx().dragged_id().is_some_and(|drag| drag != id);
+        let editor_dragging = focused && ui.ctx().dragged_id() == Some(id);
+        let editor_drag_end = focused && ui.ctx().drag_stopped_id() == Some(id);
+        let editor_drag = editor_dragging || editor_drag_end;
+        let select_all =
+            focused && !editor_drag && ui.input(|i| i.events.iter().any(select_all_event));
+        let copy =
+            focused && !editor_drag && !select_all && ui.input(|i| i.events.contains(&Event::Copy));
         if saved.focused != focused
             || (focused && saved.range != Some(range))
             // Subtracting the scroll offset from both ends of the viewport
@@ -95,7 +115,7 @@ impl Document {
             || !ui.is_enabled()
             || !ui.is_rect_visible(rect)
             || !ui.input(|i| {
-                (!i.pointer.any_down() || dragging_elsewhere)
+                (!i.pointer.any_down() || dragging_elsewhere || editor_drag)
                     && i.events.iter().all(|e| {
                         matches!(
                             e,
@@ -104,15 +124,58 @@ impl Document {
                                 | Event::PointerGone
                                 | Event::MouseWheel { .. }
                                 | Event::Key { pressed: false, .. }
-                        )
+                        ) || (select_all
+                            && (select_all_event(e) || matches!(e, Event::ModifiersChanged(_))))
+                            || (copy && matches!(e, Event::Copy))
+                            || (editor_drag && matches!(e,
+                                Event::ModifiersChanged(_) | Event::PointerButton {
+                                    button: PointerButton::Primary, pressed: false, ..
+                                }
+                            ))
                     })
             })
         {
             return None;
         }
-        let state = TextEditState::load(ui.ctx(), id)?;
+        let mut state = TextEditState::load(ui.ctx(), id)?;
         if state.cursor.char_range() != saved.range {
             return None;
+        }
+        let response = ui.interact(rect, id, Sense::click_and_drag());
+        let select_all = select_all && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A));
+        if select_all {
+            state
+                .cursor
+                .set_char_range(Some(CCursorRange::select_all(&cache.galley)));
+        } else if editor_drag && let Some(pointer) = response.interact_pointer_pos() {
+            let at = cache.galley.cursor_from_pos(pointer - pos);
+            state
+                .cursor
+                .pointer_interaction(ui, &response, at, &cache.galley, editor_dragging);
+        }
+        let selection = state
+            .cursor
+            .char_range()
+            .map(|range| Self::clamp_indexed_range(&self.lines, range));
+        let selected = focused && selection.is_some_and(|selection| selection != range);
+        let range = if selected { selection.unwrap() } else { range };
+        if selected {
+            state.cursor.set_char_range(Some(range));
+            state.clone().store(ui.ctx(), id);
+            saved.range = Some(range);
+            saved.painted = None;
+            saved.since = ui.input(|i| i.time);
+        }
+        if (select_all || editor_drag_end) && !range.is_empty() {
+            ui.ctx().send_cmd(OutputCommand::TextSelectionSettled(
+                range.slice_str(&self.job.text).to_owned(),
+            ));
+        }
+        if copy {
+            ui.input_mut(|i| i.events.retain(|event| !matches!(event, Event::Copy)));
+            if !range.is_empty() {
+                ui.copy_text(range.slice_str(&self.job.text).to_owned());
+            }
         }
         let offset = cache.galley.rows[cache.rows.start].pos.to_vec2();
         let galley = saved.painted.get_or_insert_with(|| {
@@ -160,7 +223,6 @@ impl Document {
             update_mesh_bounds(paint, 0..paint.rows.len());
             galley
         });
-        let response = ui.interact(rect, id, Sense::click_and_drag());
         ui.advance_cursor_after_rect(rect);
         if response.hovered() {
             ui.set_cursor_icon(egui::CursorIcon::Text);
@@ -179,11 +241,15 @@ impl Document {
                     },
                 )
             });
+            let primary = Self::indexed_cursor(&self.lines, range.primary);
             let caret = cache
                 .galley
                 .pos_from_layout_cursor(&primary)
                 .translate(pos.to_vec2())
                 .expand(1.5);
+            if selected {
+                ui.scroll_to_rect(caret, None);
+            }
             if ui.input(|i| i.focused) {
                 paint_text_cursor(ui, &painter, caret, ui.input(|i| i.time) - saved.since);
             }

@@ -10,7 +10,7 @@ Na aba **Dados**, **Exibir todos** inicia a leitura desde o começo do objeto. N
 
 Em uma consulta de leitura compatível no PostgreSQL ou Oracle, você pode ver as primeiras linhas enquanto o DBear mostra **Verificando colunas…**. Nessa etapa, a grade permite leitura. A edição depende da confirmação da tabela, das colunas e da chave. O DBear mantém o cursor, a transação e o esquema da própria sessão. Cancelar, fechar ou executar outro comando descarta a prévia daquela execução.
 
-O tempo no cabeçalho indica quando a primeira página chegou à IDE. Passe o ponteiro sobre ele para ver a espera por conexão, a chegada do lote ao driver, o primeiro desenho da grade em CPU, a conclusão dos metadados e a liberação da sessão após a verificação da transação. O primeiro desenho depende de a aba estar visível. O histórico registra a conclusão do comando. Resultados sem linhas, páginas com mais de 100 linhas ou acima de 1 MiB de dados para a prévia aguardam a resposta definitiva.
+O rodapé mostra **IDE** para a duração até a primeira página chegar à IDE. Passe o ponteiro sobre o valor para ver a espera por conexão, a chegada do lote ao driver, o primeiro desenho da grade em CPU, a conclusão dos metadados e a liberação da sessão após a verificação da transação. O primeiro desenho depende de a aba estar visível. O histórico registra a conclusão do comando. Resultados sem linhas, páginas com mais de 100 linhas ou acima de 1 MiB de dados para a prévia aguardam a resposta definitiva.
 
 ### LOBs sob demanda no Oracle nativo
 
@@ -18,7 +18,7 @@ Por padrão, o DBear lê os valores completos. Antes de executar uma consulta in
 
 Use **Carregar LOBs** para buscar o conteúdo das linhas já recebidas. O DBear usa os localizadores da sessão original sem executar o SQL outra vez. A edição, a exportação e **Exibir todos** aguardam a leitura integral. As próximas páginas passam a trazer os valores completos. Se nenhum LOB precisar de leitura na primeira página, as demais também chegam completas.
 
-Cada sessão mantém até 4.096 localizadores. Ao atingir o limite, os próximos valores são lidos integralmente. Outra execução na sessão, a desconexão ou dois minutos de inatividade podem encerrar a leitura. Se a prévia expirar ou ocorrer uma falha, confira **Mensagens** e execute novamente a consulta quando for seguro. Para restringir o volume, selecione menos linhas ou use uma projeção explícita como `DBMS_LOB.SUBSTR(observacao, 250, 1)` para obter apenas um trecho do texto.
+Cada sessão mantém até 4.096 localizadores. Ao atingir o limite, os próximos valores são lidos integralmente. Outra execução na sessão, a desconexão ou dois minutos de inatividade podem encerrar a leitura. Se a prévia expirar ou ocorrer uma falha, confira a mensagem exibida no painel de resultados e execute novamente a consulta quando for seguro. Para restringir o volume, selecione menos linhas ou use uma projeção explícita como `DBMS_LOB.SUBSTR(observacao, 250, 1)` para obter apenas um trecho do texto.
 
 ### Limites
 

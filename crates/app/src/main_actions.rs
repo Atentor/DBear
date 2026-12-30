@@ -36,8 +36,12 @@ impl App {
             let tab = self.tab();
             let can_cancel = tab.is_some_and(|tab| tab.running() || tab.debug_active());
             let can_run = !can_cancel && tab.is_some_and(|tab| tab.sql_tab() && !tab.grid.dirty());
-            let object_editor = tab.is_some_and(|tab| tab.oracle_editor.is_some());
+            let inline_script = tab.is_some_and(Tab::object_script_page);
+            let object_editor = tab.is_some_and(|tab| {
+                tab.oracle_editor.is_some() && (tab.object.is_none() || inline_script)
+            });
             let can_compile = object_editor && self.can_recompile_oracle_object();
+            let can_apply = inline_script && self.can_apply_object_script();
             let (icon, label, hint, kind) = if object_editor {
                 (
                     Icon::Play,
@@ -56,6 +60,17 @@ impl App {
                     "Cancelar operação · Ctrl+.",
                     Kind::DangerFilled,
                 )
+            } else if inline_script {
+                (
+                    Icon::Play,
+                    "Aplicar",
+                    "Aplicar a definição do objeto · Ctrl+Enter",
+                    if can_apply {
+                        Kind::Primary
+                    } else {
+                        Kind::Plain
+                    },
+                )
             } else {
                 (
                     Icon::Play,
@@ -69,7 +84,7 @@ impl App {
                 icon,
                 (wide || object_editor).then_some(label),
                 hint,
-                can_run || can_cancel || can_compile,
+                can_run || can_cancel || can_compile || can_apply,
                 kind,
             ) {
                 if can_cancel {
@@ -79,6 +94,7 @@ impl App {
                 }
             }
             if !object_editor
+                && !inline_script
                 && button(
                     ui,
                     Icon::ListVideo,
@@ -102,7 +118,7 @@ impl App {
                 tab.editor.open_search();
             }
             self.sql_history(ui);
-            if !object_editor {
+            if !object_editor || inline_script {
                 self.transaction_actions(ui);
             }
             spacer(ui);
@@ -147,6 +163,16 @@ impl App {
                 )
             {
                 self.open_invalid_objects(conn.id);
+            }
+            if button(
+                ui,
+                Icon::CopyX,
+                None,
+                "Fechar todas as abas",
+                self.tabs.iter().any(|tab| !tab.pinned),
+                Kind::Plain,
+            ) {
+                self.close_all_tabs(false);
             }
         });
     }

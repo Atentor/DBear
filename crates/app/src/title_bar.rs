@@ -139,7 +139,9 @@ impl App {
         let tab = self.tab();
         let can_save = tab.is_some_and(Tab::can_save);
         let can_save_as = tab.is_some_and(Tab::script_editor) && !self.script_pending();
-        let save_label = if tab.is_some_and(|t| t.oracle_editor.is_some()) {
+        let save_label = if tab.is_some_and(Tab::object_script_page) {
+            "Aplicar alterações do objeto"
+        } else if tab.is_some_and(|t| t.object.is_none() && t.oracle_editor.is_some()) {
             "Salvar cópia do script…"
         } else {
             "Salvar"
@@ -195,7 +197,20 @@ impl App {
     }
 
     fn query_menu(&mut self, ui: &mut Ui) {
-        if self.tab().is_some_and(|t| t.oracle_editor.is_some()) {
+        if self.tab().is_some_and(Tab::object_script_page)
+            && !self.tab().is_some_and(|t| t.oracle_editor.is_some())
+        {
+            if item(
+                ui,
+                "Aplicar alterações do objeto",
+                "Ctrl+Enter",
+                self.can_apply_object_script(),
+            ) {
+                self.apply_object_script(None);
+            }
+        } else if self.tab().is_some_and(|t| {
+            t.oracle_editor.is_some() && (t.object.is_none() || t.object_script_page())
+        }) {
             if item(
                 ui,
                 "Recompilar objeto",
@@ -205,13 +220,14 @@ impl App {
                 self.recompile_oracle_object();
             }
             return;
-        }
-        let can_run = self.tab().is_some_and(|t| t.sql_tab() && !t.running());
-        if item(ui, "Executar comando ou seleção", "Ctrl+Enter", can_run) {
-            self.execute(false);
-        }
-        if item(ui, "Executar script completo", "Ctrl+Shift+Enter", can_run) {
-            self.execute(true);
+        } else {
+            let can_run = self.tab().is_some_and(|t| t.sql_tab() && !t.running());
+            if item(ui, "Executar comando ou seleção", "Ctrl+Enter", can_run) {
+                self.execute(false);
+            }
+            if item(ui, "Executar script completo", "Ctrl+Shift+Enter", can_run) {
+                self.execute(true);
+            }
         }
         let can_cancel = self.tab().is_some_and(|t| t.running() || t.debug_active());
         if item(ui, "Cancelar operação", "Ctrl+.", can_cancel) {

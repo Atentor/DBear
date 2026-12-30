@@ -574,7 +574,7 @@ fn serve(
                 Command::Execute(sql) => {
                     query::run(conn, &sql, query::Mode::Execute, &mut cursor, &mut lobs, &op)
                 }
-                Command::ApplyTableDdl { .. } | Command::GridScript(_) => {
+                Command::ApplyTableDdl { .. } | Command::ReplaceDefinition { .. } | Command::GridScript(_) => {
                     Err("Operação exclusiva do PostgreSQL.".into())
                 }
                 Command::ApplyDdl(sql) => {

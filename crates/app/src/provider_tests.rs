@@ -248,7 +248,7 @@ fn postgres_restored_definition_tab_keeps_select_cursor_without_reloading_catalo
 
 #[test]
 #[ignore = "Requires a disposable loopback PostgreSQL with PG* variables"]
-fn postgres_editor_opens_the_selected_overload_from_properties_and_explorer() {
+fn postgres_object_scripts_apply_inside_the_inspector() {
     use database::ObjectKind;
     use explorer::{Action, Target};
 
@@ -284,7 +284,9 @@ fn postgres_editor_opens_the_selected_overload_from_properties_and_explorer() {
     app.new_tab(None, format!(
         "BEGIN;
          CREATE FUNCTION {schema}.calcular(valor text) RETURNS integer LANGUAGE sql AS 'SELECT length(valor)';
-         CREATE FUNCTION {schema}.calcular(valor integer) RETURNS integer LANGUAGE sql AS 'SELECT valor + 42';"
+         CREATE FUNCTION {schema}.calcular(valor integer) RETURNS integer LANGUAGE sql AS 'SELECT valor + 42';
+         CREATE PROCEDURE {schema}.incrementar(INOUT valor integer) LANGUAGE sql BEGIN ATOMIC SELECT valor + 1; END;
+         CREATE VIEW {schema}.v_resultado WITH (security_barrier = true) AS SELECT 10 AS valor;"
     ), Some(0));
     app.execute(true);
     wait(&mut app);
@@ -293,21 +295,26 @@ fn postgres_editor_opens_the_selected_overload_from_properties_and_explorer() {
     app.refresh(0);
     wait(&mut app);
     let catalog = &app.connections[0].live.as_ref().unwrap().catalog;
-    let schema = catalog.schemas.iter().find(|s| s.name == schema).unwrap();
-    let [text_function, integer_function] = ["calcular(valor text)", "calcular(valor integer)"]
-        .map(|signature| {
-            let object = schema
-                .objects
-                .iter()
-                .find(|obj| obj.name == signature && obj.kind == ObjectKind::Function)
-                .unwrap();
-            let Some(Action::Inspect { spec, .. }) =
-                Target::Object(&schema.name, object).open(catalog)
-            else {
-                panic!("Função sem propriedades")
-            };
-            spec
-        });
+    let metadata = catalog.schemas.iter().find(|s| s.name == schema).unwrap();
+    let [text_function, integer_function, procedure, view] = [
+        ("calcular(valor text)", ObjectKind::Function),
+        ("calcular(valor integer)", ObjectKind::Function),
+        ("incrementar(INOUT valor integer)", ObjectKind::Procedure),
+        ("v_resultado", ObjectKind::View),
+    ]
+    .map(|(signature, kind)| {
+        let object = metadata
+            .objects
+            .iter()
+            .find(|obj| obj.name == signature && obj.kind == kind)
+            .unwrap();
+        let Some(Action::Inspect { spec, .. }) =
+            Target::Object(&metadata.name, object).open(catalog)
+        else {
+            panic!("Função sem propriedades")
+        };
+        spec
+    });
     app.object_action(
         &ctx,
         0,
@@ -321,23 +328,67 @@ fn postgres_editor_opens_the_selected_overload_from_properties_and_explorer() {
         app.tab().unwrap().object.as_ref().unwrap().page_label(),
         "Geral"
     );
-    click_label(&mut app, "Abrir script");
+    app.sidebar = false;
+    let first = app.active.unwrap();
+    let tabs = app.tabs.len();
+    click_label(&mut app, "Script");
     wait(&mut app);
     let tab = app.tab().unwrap();
-    assert!(tab.sql_tab() && matches!(tab.output, Output::Idle));
+    assert_eq!(tab.id, first);
+    assert_eq!(app.tabs.len(), tabs);
+    assert!(tab.object_script_page() && matches!(tab.output, Output::Idle));
     assert_eq!(tab.connection, Some(0));
     assert!(
         tab.editor.text.contains("CREATE OR REPLACE FUNCTION")
             && tab.editor.text.contains("SELECT length(valor)")
     );
-    let first = tab.id;
     app.tab_mut().unwrap().editor.text.push_str("\n-- rascunho");
+    click_label(&mut app, "DDL");
+    wait(&mut app);
+    assert!(
+        app.tab()
+            .unwrap()
+            .displayed_ddl()
+            .unwrap()
+            .contains("OWNER TO")
+    );
+    click_label(&mut app, "Script");
+    assert!(app.tab().unwrap().editor.text.ends_with("-- rascunho"));
 
     app.object_action(&ctx, 0, Action::OpenScript(integer_function));
     wait(&mut app);
     let tab = app.tab().unwrap();
     assert_ne!(tab.id, first);
-    assert!(tab.sql_tab() && tab.editor.text.contains("SELECT valor + 42"));
+    assert!(tab.object_script_page() && tab.editor.text.contains("SELECT valor + 42"));
+    let changed = tab.editor.text.replace("valor + 42", "valor + 100");
+    app.tab_mut().unwrap().editor.text = format!("{changed}\nSELECT 1;").into();
+    app.execute(false);
+    wait(&mut app);
+    assert!(matches!(app.tab().unwrap().output, Output::Error(_)));
+    assert!(app.tab().unwrap().dirty());
+    app.tab_mut().unwrap().editor.text = changed.into();
+    click_label(&mut app, "Aplicar");
+    wait(&mut app);
+    assert!(matches!(app.tab().unwrap().output, Output::Idle));
+    assert!(!app.tab().unwrap().dirty());
+
+    for (object, original, replacement) in [
+        (procedure, "valor + 1", "valor + 2"),
+        (view, "10 AS", "20 AS"),
+    ] {
+        app.object_action(&ctx, 0, Action::OpenScript(object));
+        wait(&mut app);
+        let tab = app.tab_mut().unwrap();
+        assert!(tab.editor.text.contains(original), "{}", tab.editor.text);
+        tab.editor.text = tab.editor.text.replace(original, replacement).into();
+        app.save_active();
+        wait(&mut app);
+        if let Output::Error(message) = &app.tab().unwrap().output {
+            panic!("{message}");
+        }
+        assert!(matches!(app.tab().unwrap().output, Output::Idle));
+        assert!(!app.tab().unwrap().dirty());
+    }
     app.object_action(&ctx, 0, Action::OpenScript(text_function));
     wait(&mut app);
     assert_eq!(app.active, Some(first));
@@ -352,6 +403,28 @@ fn postgres_editor_opens_the_selected_overload_from_properties_and_explorer() {
             .transaction,
         Transaction::Open
     );
+    app.new_tab(None, format!(
+        "CREATE OR REPLACE FUNCTION {schema}.calcular(valor text) RETURNS integer LANGUAGE sql AS 'SELECT length(valor) + 1';"
+    ), Some(0));
+    app.execute(true);
+    wait(&mut app);
+    result(app.tab().unwrap());
+    app.activate(Some(first));
+    app.execute(false);
+    wait(&mut app);
+    let tab = app.tab().unwrap();
+    assert!(matches!(&tab.output, Output::Error(message) if message.contains("A definição mudou")));
+    assert!(tab.editor.text.ends_with("-- rascunho"));
+
+    app.new_tab(None, "SELECT calcular(1), calcular('abc'::text), (SELECT valor FROM v_resultado); CALL incrementar(40);".into(), Some(0));
+    app.execute(true);
+    wait(&mut app);
+    let rows = &result(app.tab().unwrap()).sets;
+    assert_eq!(
+        rows[0].rows[0],
+        ["101", "4", "20"].map(|value| Some(value.into()))
+    );
+    assert_eq!(rows[1].rows[0][0].as_deref(), Some("42"));
 }
 
 fn click_label(app: &mut App, label: &str) {
@@ -512,15 +585,30 @@ fn postgres_status_controls_resolve_manual_work_across_tabs_without_exiting() {
     assert_eq!(state(&app), Transaction::Idle);
     click_label(&mut app, "Autocommit");
     run(&mut app, "INSERT INTO tx_test VALUES(1)", false);
+    let insert_tab = app.active.unwrap();
     run(&mut app, "SELECT * FROM tx_test", false);
     assert_eq!(state(&app), Transaction::Open);
     assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 1);
+    let query_tab = app.active.unwrap();
+    app.close_tab(query_tab, false);
+    assert!(app.dialog.is_none());
+    assert!(app.tabs.iter().all(|tab| tab.id != query_tab));
+    assert_eq!(state(&app), Transaction::Open);
     click_label(&mut app, &char::from(theme::Icon::Check).to_string());
     click_label(&mut app, "Confirmar (COMMIT)");
     wait(&mut app);
     assert!(app.dialog.is_none() && !app.exit);
     assert_eq!(state(&app), Transaction::Idle);
     assert!(!app.connections[0].profile.autocommit);
+    app.activate(Some(insert_tab));
+    app.tab_mut()
+        .unwrap()
+        .editor
+        .text
+        .push_str("\n-- Conferido");
+    app.close_tab(insert_tab, false);
+    assert!(app.dialog.is_none());
+    assert!(app.tabs.iter().all(|tab| tab.id != insert_tab));
     run(&mut app, "INSERT INTO tx_test VALUES(2)", true);
     assert_eq!(state(&app), Transaction::Open);
     app.new_tab(None, "SELECT 1/0".into(), Some(0));
@@ -757,7 +845,7 @@ fn postgres_workspace_reopens_data_after_reconnection_without_replaying_sql() {
     wait(&mut app);
     assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 1);
     let draft = format!("INSERT INTO public.{name} VALUES (99)");
-    app.tabs[0].editor.text.clone_from(&draft);
+    app.tabs[0].editor.text = draft.clone().into();
     app.tabs[0].output = Output::Waiting {
         sql: draft,
         script: true,

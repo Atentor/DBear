@@ -1,6 +1,9 @@
 use egui::{Color32, FontFamily, FontId, Rgba, RichText, Ui, Visuals};
 pub use lucide_icons::Icon;
 
+/// The first profile uses the built-in DBear palette instead of a generated color.
+pub const DBEAR_PROFILE_ACCENT: u32 = u32::MAX;
+
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub bg: Color32,
@@ -108,9 +111,10 @@ impl Palette {
 
     pub fn for_profile(dark: bool, index: Option<u32>) -> Self {
         let palette = Self::new(dark);
-        index.map_or(palette, |index| {
-            palette.with_accent(profile_color(index, dark), dark)
-        })
+        match index {
+            None | Some(DBEAR_PROFILE_ACCENT) => palette,
+            Some(index) => palette.with_accent(profile_color(index, dark), dark),
+        }
     }
 
     pub fn for_ui(ui: &Ui) -> Self {
@@ -190,8 +194,25 @@ pub fn script_font() -> FontId {
     FontId::new(13.0, FontFamily::Name(SCRIPT_FONT.into()))
 }
 
+struct BorderlessButtons;
+
+impl egui::theme::StyleProvider<egui::widget_style::ButtonStyle> for BorderlessButtons {
+    fn style(
+        &mut self,
+        args: &egui::widget_style::StyleArgs<'_>,
+    ) -> egui::widget_style::ButtonStyle {
+        let mut style: egui::widget_style::ButtonStyle = egui::theme::DefaultStyle.style(args);
+        style.atom_layout.frame = style
+            .atom_layout
+            .frame
+            .apply_stroke_and_expansion_without_layout_shift(egui::Stroke::NONE, 0.);
+        style
+    }
+}
+
 pub fn install(ctx: &egui::Context) {
     use egui::{FontData, FontDefinitions};
+    ctx.replace_widget_theme(BorderlessButtons);
     let mut fonts = FontDefinitions::default();
     fonts.font_data.insert(
         "Lucide".into(),
@@ -268,10 +289,23 @@ pub fn install(ctx: &egui::Context) {
             s.interaction.show_tooltips_only_when_still = false;
             s.visuals.text_cursor.blink = false;
             s.visuals.text_cursor.preview = false;
-            s.spacing.scroll = egui::style::ScrollStyle::solid();
-            s.spacing.scroll.bar_width = 8.;
-            s.spacing.scroll.bar_inner_margin = 2.;
-            s.spacing.scroll.foreground_color = true;
+            let dark = theme == egui::Theme::Dark;
+            s.spacing.scroll = egui::style::ScrollStyle {
+                // Use opacity controls while reserving the same space as a solid bar.
+                floating: true,
+                bar_width: 8.,
+                bar_inner_margin: 2.,
+                floating_width: 8.,
+                floating_allocated_width: 10.,
+                foreground_color: true,
+                dormant_background_opacity: 1.,
+                active_background_opacity: 1.,
+                interact_background_opacity: 1.,
+                dormant_handle_opacity: if dark { 0.40 } else { 0.48 },
+                active_handle_opacity: if dark { 0.46 } else { 0.54 },
+                interact_handle_opacity: if dark { 0.60 } else { 0.64 },
+                ..egui::style::ScrollStyle::solid()
+            };
             s.spacing.scroll.fade.strength = 0.;
             s.spacing.scroll.kinetic.decay_time = 0.;
             s.spacing.scroll.kinetic.rubber_band = false;
@@ -336,9 +370,57 @@ mod tests {
     }
 
     #[test]
+    fn horizontal_and_vertical_scrollbars_use_the_subdued_theme_color() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        for dark in [false, true] {
+            apply(&ctx, dark);
+            let style = ctx.global_style();
+            let scroll = style.spacing.scroll;
+            assert_eq!(scroll.allocated_width(), 10.);
+            let handle = Palette::new(dark)
+                .text
+                .gamma_multiply(scroll.dormant_handle_opacity);
+            let render = || {
+                ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(240., 180.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::ScrollArea::both().show(ui, |ui| {
+                            ui.allocate_space(egui::vec2(600., 600.));
+                        });
+                    },
+                )
+            };
+            render().drop_without_applying_deltas();
+            let frame = render();
+            let handles = frame
+                .shapes
+                .iter()
+                .filter_map(|painted| match &painted.shape {
+                    egui::Shape::Rect(rect) if rect.fill == handle => Some(rect.rect),
+                    _ => None,
+                });
+            assert!(handles.clone().any(|rect| rect.height() == 8.));
+            assert!(handles.clone().any(|rect| rect.width() == 8.));
+            frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
     fn profile_colors_are_distinct_and_legible_in_both_themes() {
         for dark in [false, true] {
-            let mut colors = std::collections::HashSet::new();
+            let standard = Palette::new(dark);
+            let first = Palette::for_profile(dark, Some(DBEAR_PROFILE_ACCENT));
+            assert_eq!(first.accent, standard.accent);
+            assert_eq!(first.tint, standard.tint);
+            assert_eq!(first.primary, standard.primary);
+            let mut colors = std::collections::HashSet::from([first.accent]);
             for index in 0..64 {
                 let p = Palette::for_profile(dark, Some(index));
                 assert!(

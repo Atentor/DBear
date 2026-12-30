@@ -120,10 +120,10 @@ impl App {
                         if ui::tool(ui, Icon::PanelLeft, "Alternar explorador  ·  Ctrl+B") {
                             self.sidebar = !self.sidebar;
                         }
-                        if action(ui, Icon::SquarePlus, "Nova consulta", Kind::Outline).clicked() {
+                        if action(ui, Icon::SquarePlus, "Nova consulta", Kind::Plain).clicked() {
                             self.new_tab(None, String::new(), self.selected);
                         }
-                        if action(ui, Icon::FolderOpen, "Abrir", Kind::Outline)
+                        if action(ui, Icon::FolderOpen, "Abrir", Kind::Plain)
                             .on_hover_text("Abrir arquivo SQL")
                             .clicked()
                         {
@@ -133,7 +133,7 @@ impl App {
                         ui.add_enabled_ui(self.tabs.iter().any(Tab::can_save), |ui| {
                             ui.menu_button("Salvar", |ui| {
                                 for tab in self.tabs.iter().filter(|t| t.can_save()) {
-                                    if ui.button(&tab.name).clicked() {
+                                    if ui.button(tab.display_name()).clicked() {
                                         target = Some(tab.id);
                                         ui.close();
                                     }

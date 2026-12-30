@@ -1,4 +1,5 @@
 use super::{App, Id, Profile, same_target};
+use crate::ui_diagnostics::{self, Stage};
 use std::{
     fs,
     io::{self, BufRead, Write},
@@ -9,11 +10,11 @@ use std::{
 enum Completed {
     Open {
         path: PathBuf,
-        text: String,
-        original: String,
+        text: Arc<String>,
         selected: Option<Id>,
         profile: Option<Box<Profile>>,
         active: Option<Id>,
+        navigation_revision: u64,
     },
     Save(PathBuf, Arc<String>, Id),
     Copy(PathBuf),
@@ -27,6 +28,16 @@ pub(super) struct Task {
 impl App {
     pub(crate) fn script_pending(&self) -> bool {
         self.script_task.is_some()
+    }
+
+    pub(crate) fn script_operation_status(&self) -> Option<&'static str> {
+        self.script_task.as_ref().map(|task| {
+            if task.saving.is_some() {
+                "Salvando script…"
+            } else {
+                "Abrindo script…"
+            }
+        })
     }
 
     fn script_job(
@@ -51,10 +62,13 @@ impl App {
         if self.script_pending() {
             return;
         }
-        if let Some(path) = rfd::FileDialog::new()
-            .add_filter("Script SQL", &["sql"])
-            .pick_file()
-        {
+        let path = {
+            let _timing = ui_diagnostics::operation(Stage::FileDialog);
+            rfd::FileDialog::new()
+                .add_filter("Script SQL", &["sql"])
+                .pick_file()
+        };
+        if let Some(path) = path {
             self.read_script(path);
         }
     }
@@ -67,17 +81,19 @@ impl App {
         let selected = self.selected;
         let profile = self.connection(selected).map(|c| c.profile.clone());
         let active = self.active;
+        let navigation_revision = self.navigation_revision;
         self.script_job(None, move || {
+            let mut timing = ui_diagnostics::operation(Stage::FileRead);
             let sql = fs::read_to_string(&path)
                 .map_err(|e| format!("Falha ao ler o arquivo SQL em UTF-8. {e}"))?;
-            // Allocate the editable copy off the UI thread as well.
+            timing.work(1, sql.len());
             Ok(Completed::Open {
                 path,
-                text: sql.clone(),
-                original: sql,
+                text: Arc::new(sql),
                 selected,
                 profile: profile.map(Box::new),
                 active,
+                navigation_revision,
             })
         });
     }
@@ -90,6 +106,7 @@ impl App {
             return;
         };
         let path = tab.path.clone().filter(|_| !as_new).or_else(|| {
+            let _timing = ui_diagnostics::operation(Stage::FileDialog);
             rfd::FileDialog::new()
                 .add_filter("Script SQL", &["sql"])
                 .set_file_name(format!("{}.sql", tab.name.trim_end_matches(".sql")))
@@ -106,13 +123,11 @@ impl App {
         }
         let original = (!as_new && tab.path.is_some()).then(|| Arc::clone(&tab.original));
         let id = tab.id;
-        let copy = tab.oracle_editor.is_some();
-        let text = if tab.original.as_str() == tab.editor.text {
-            Arc::clone(&tab.original)
-        } else {
-            Arc::new(tab.editor.text.clone())
-        };
+        let copy = tab.object.is_some() || tab.oracle_editor.is_some();
+        let text = tab.editor.text.snapshot();
         self.script_job(Some(id), move || {
+            let mut timing = ui_diagnostics::operation(Stage::FileWrite);
+            timing.work(1, text.len());
             // Compare before staging and once more before the atomic replace.
             let expected = original.as_deref().map(String::as_str);
             if let Some(expected) = expected {
@@ -143,17 +158,21 @@ impl App {
             Ok(Completed::Open {
                 path,
                 text,
-                original,
                 selected,
                 profile,
                 active,
+                navigation_revision,
             }) => {
+                let mut timing = ui_diagnostics::measure(Stage::OpenScript);
+                timing.work(1, text.len());
                 let name = path
                     .file_name()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let foreground =
-                    self.active == active && self.selected == selected && self.dialog.is_none();
+                let foreground = self.active == active
+                    && self.selected == selected
+                    && self.navigation_revision == navigation_revision
+                    && self.dialog.is_none();
                 let selected = self
                     .connection(selected)
                     .filter(|c| {
@@ -163,7 +182,7 @@ impl App {
                     })
                     .map(|c| c.id);
                 let tab =
-                    self.push_tab_with_original(name, text, Arc::new(original), selected, None);
+                    self.push_tab_with_original(name, Arc::clone(&text), text, selected, None);
                 tab.path = Some(path);
                 let id = tab.id;
                 // A slow disk must not redirect typing from another tab.
@@ -179,7 +198,6 @@ impl App {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                     // Edits made since Ctrl+S must remain dirty.
                     tab.original = text;
-                    tab.refresh_sql_indicator();
                     tab.name = path
                         .file_name()
                         .unwrap_or_default()
@@ -274,6 +292,10 @@ pub(crate) mod tests {
         let mut app = App::new(&Default::default(), Ok(Default::default()));
         app.read_script(path.clone());
         wait(&mut app);
+        assert!(Arc::ptr_eq(
+            &app.tabs[0].editor.text.snapshot(),
+            &app.tabs[0].original
+        ));
         app.tabs[0].editor.text = "saved".into();
         app.save_file(false);
         app.tabs[0].editor.text = "new edit".into();
@@ -282,13 +304,12 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(path).unwrap(), "saved");
         assert_eq!(app.tabs[0].original.as_str(), "saved");
         assert!(app.tabs[0].dirty());
-        assert!(app.tabs[0].dirty_indicator(false));
         assert_eq!(app.tab().unwrap().editor.text, "other");
         app.activate(Some(app.tabs[0].id));
         app.save_file(false);
         app.activate(None);
         wait(&mut app);
-        assert!(!app.tabs[0].dirty_indicator(false));
+        assert!(!app.tabs[0].dirty());
     }
     #[test]
     fn failed_write_and_concurrent_edit_keep_the_last_valid_file() {
@@ -342,6 +363,18 @@ pub(crate) mod tests {
         assert_eq!(loaded.connection, Some(0));
         assert_eq!(loaded.editor.text, "select 'ação';");
         assert!(!loaded.dirty());
+
+        let second_path = dir.path().join("later.sql");
+        fs::write(&second_path, "select 2;").unwrap();
+        let original_focus = app.active;
+        app.read_script(second_path.clone());
+        assert_eq!(app.script_operation_status(), Some("Abrindo script…"));
+        app.activate(Some(app.tabs[1].id));
+        app.activate(original_focus);
+        wait(&mut app);
+        assert_eq!(app.active, original_focus);
+        assert_eq!(app.tabs.last().unwrap().path, Some(second_path));
+        assert_eq!(app.script_operation_status(), None);
     }
 
     #[test]

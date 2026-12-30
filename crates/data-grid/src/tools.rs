@@ -9,6 +9,7 @@ impl DataGrid {
         set: &ResultSet,
         target: Option<&GridTarget>,
         reason: Option<&str>,
+        footer: Option<GridFooter<'_>>,
     ) {
         let p = palette(ui);
         let current = self.cell();
@@ -20,7 +21,7 @@ impl DataGrid {
         let multi = self.selection.count > 1;
         let dirty = self.dirty();
         let n = self.changes.len();
-        bar(ui, 32., 6., p.bg, |ui| {
+        bar(ui, TOOLBAR_HEIGHT, 6., p.bg, |ui| {
             let width = ui.available_width();
             let compact = width < 660.;
             ui.spacing_mut().item_spacing.x = 2.;
@@ -155,6 +156,9 @@ impl DataGrid {
                 }
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if let Some(footer) = &footer {
+                    (footer.trailing)(ui);
+                }
                 if updating {
                     ui.colored_label(
                         p.accent,
@@ -205,10 +209,11 @@ impl DataGrid {
                             ));
                         });
                 }
+                let reserved = if footer.is_some() { 145. } else { 14. };
                 let response = ui.add(
                     TextEdit::singleline(&mut self.search)
                         .id_salt("quick-filter")
-                        .desired_width((ui.available_width() - 14.).clamp(50., 224.))
+                        .desired_width((ui.available_width() - reserved).clamp(50., 224.))
                         .hint_text("Filtrar linhas…"),
                 );
                 if response.changed() {
@@ -216,6 +221,12 @@ impl DataGrid {
                 }
                 if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
                     response.request_focus();
+                }
+                if let Some(footer) = footer
+                    && ui.available_width() >= 62.
+                {
+                    spacer(ui);
+                    (footer.summary)(ui);
                 }
             });
         });

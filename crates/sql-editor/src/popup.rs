@@ -204,7 +204,7 @@ impl SqlEditor {
         let mut state = out.state;
         // Keep Tab/Enter or a click as one undoable edit, separate from typing.
         let mut undo = state.undoer();
-        undo.add_undo(&(self.selection, self.text.clone()));
+        undo.add_undo(&(self.selection, self.text.as_str().to_owned()));
         state.set_undoer(undo);
         let end = list.replace.start + item.insert.len();
         self.text.replace_range(list.replace, &item.insert);

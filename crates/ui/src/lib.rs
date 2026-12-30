@@ -64,6 +64,44 @@ pub fn dialog_body_height(ctx: &egui::Context) -> f32 {
     (ctx.content_rect().height() - 176.).max(1.)
 }
 
+pub fn dialog_text_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    value: &mut String,
+    hint: &str,
+    autofocus: bool,
+) -> egui::text_edit::TextEditOutput {
+    ui.scope(|ui| {
+        let p = palette(ui);
+        let focused = autofocus || ui.memory(|memory| memory.has_focus(id));
+        let border = if focused {
+            p.line.lerp_to_gamma(p.accent, 0.48)
+        } else {
+            p.line
+        };
+        let visuals = ui.visuals_mut();
+        visuals.selection.bg_fill = p.tint.lerp_to_gamma(p.accent, 0.12);
+        visuals.selection.stroke.color = p.text;
+        visuals.text_cursor.stroke.color = p.accent;
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .hint_text(hint)
+            .text_color(p.text)
+            // With a custom frame, the text edit uses the frame's own padding.
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.bg)
+                    .stroke((1., border))
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(11, 7)),
+            )
+            .align(Align2::LEFT_CENTER)
+            .desired_width(f32::INFINITY)
+            .show(ui)
+    })
+    .inner
+}
+
 pub fn palette(ui: &Ui) -> Palette {
     Palette::for_ui(ui)
 }
@@ -76,13 +114,13 @@ pub fn glyph(ui: &Ui, at: Pos2, icon: Icon, size: f32, color: Color32) {
         color,
     );
 }
-pub const TREE_ARROW_SIZE: f32 = 17.;
+pub const TREE_ARROW_SIZE: f32 = 19.;
 
 pub fn tree_arrow_clicked(row: &Response, center: Pos2) -> bool {
     row.clicked_by(egui::PointerButton::Primary)
-        && row
-            .interact_pointer_pos()
-            .is_some_and(|pos| Rect::from_center_size(center, vec2(18., 18.)).contains(pos))
+        && row.interact_pointer_pos().is_some_and(|pos| {
+            Rect::from_center_size(center, egui::Vec2::splat(TREE_ARROW_SIZE + 1.)).contains(pos)
+        })
 }
 
 pub fn text(ui: &Ui, at: Pos2, label: &str, font: FontId, color: Color32) -> Rect {
@@ -107,7 +145,6 @@ pub fn spacer(ui: &mut Ui) {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Kind {
     Plain,
-    Outline,
     Primary,
     Danger,
     DangerFilled,
@@ -127,14 +164,17 @@ pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
     };
     let height = ACTION_HEIGHT.max(ui.spacing().interact_size.y);
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    let hovered = response.hovered() || response.has_focus();
+    let focused = response.has_focus();
+    let hovered = response.hovered() || focused;
     let (bg, fg) = match kind {
         Kind::Primary => (
             if hovered { p.primary_hover } else { p.primary },
             Color32::WHITE,
         ),
         Kind::Danger => (
-            if hovered {
+            if focused {
+                p.tint
+            } else if hovered {
                 p.hover
             } else {
                 Color32::TRANSPARENT
@@ -147,8 +187,10 @@ pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
             p.danger,
         ),
         Kind::Selected => (p.tint, p.accent),
-        _ => (
-            if hovered {
+        Kind::Plain => (
+            if focused {
+                p.tint
+            } else if hovered {
                 p.hover
             } else {
                 Color32::TRANSPARENT
@@ -159,19 +201,6 @@ pub fn action(ui: &mut Ui, icon: Icon, label: &str, kind: Kind) -> Response {
     let paint = ui.painter();
     let radius = ui.visuals().widgets.inactive.corner_radius.at_most(5);
     paint.rect_filled(rect, radius, bg);
-    if kind == Kind::Outline || response.has_focus() {
-        let border = if response.has_focus() {
-            p.accent
-        } else {
-            p.line
-        };
-        paint.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1., border),
-            egui::StrokeKind::Inside,
-        );
-    }
     let at = if label.is_empty() {
         rect.center()
     } else {
@@ -188,6 +217,107 @@ pub fn tool(ui: &mut Ui, icon: Icon, hint: &str) -> bool {
     action(ui, icon, "", Kind::Plain)
         .on_hover_text(hint)
         .clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dialog_fields_inset_and_center_the_value_and_placeholder() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for dark in [true, false] {
+            theme::apply(&ctx, dark);
+            for (value, label) in [("teste fixo", "teste fixo"), ("", "Nome da aba")] {
+                let mut field = Rect::NOTHING;
+                let mut value = value.to_owned();
+                let mut render = || {
+                    ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(500., 260.))),
+                            ..Default::default()
+                        },
+                        |_| {
+                            dialog(
+                                &ctx,
+                                egui::Id::unique("test-dialog-field-spacing"),
+                                360.,
+                                |ui| {
+                                    let id = ui.make_persistent_id("name");
+                                    field =
+                                        dialog_text_field(ui, id, &mut value, "Nome da aba", true)
+                                            .response
+                                            .rect;
+                                },
+                            );
+                        },
+                    )
+                };
+                render().drop_without_applying_deltas();
+                let frame = render();
+                let text = frame
+                    .shapes
+                    .iter()
+                    .find_map(|painted| match &painted.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(Rect::from_min_size(text.pos, text.galley.size()))
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!((text.left() - field.left() - 12.).abs() <= 1.);
+                assert!((text.center().y - field.center().y).abs() <= 1.);
+                frame.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn action_and_menu_buttons_have_no_border_including_on_keyboard_focus() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut input = String::new();
+        for dark in [false, true] {
+            theme::apply(&ctx, dark);
+            let mut action_id = None;
+            for focused in [false, true] {
+                if let Some(id) = action_id {
+                    ctx.memory_mut(|memory| memory.request_focus(id));
+                }
+                let mut rects = None;
+                let frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    let action = action(ui, Icon::FileCode, "Abrir script", Kind::Plain);
+                    let menu = ui.menu_button("Mais ações", |_| {});
+                    let edit = ui.text_edit_singleline(&mut input);
+                    action_id = Some(action.id);
+                    assert_eq!(action.has_focus(), focused);
+                    rects = Some((action.rect, menu.response.rect, edit.rect));
+                });
+                let (action_rect, menu_rect, edit_rect) = rects.unwrap();
+                let painted_rects = frame.shapes.iter().filter_map(|painted| {
+                    if let egui::Shape::Rect(rect) = &painted.shape {
+                        Some(rect)
+                    } else {
+                        None
+                    }
+                });
+                assert!(!painted_rects.clone().any(|rect| rect.stroke.width > 0.
+                    && (rect.rect.contains(action_rect.center())
+                        || rect.rect.contains(menu_rect.center()))
+                    && !rect.rect.contains(edit_rect.center())));
+                assert!(painted_rects.clone().any(|rect| rect.stroke.width > 0.
+                    && rect.rect.contains(edit_rect.center())
+                    && !rect.rect.contains(menu_rect.center())));
+                if focused {
+                    assert!(painted_rects.clone().any(|rect| rect.rect == action_rect
+                        && rect.fill == theme::Palette::new(dark).tint));
+                }
+                frame.drop_without_applying_deltas();
+                ctx.memory_mut(|memory| memory.surrender_focus(action_id.unwrap()));
+            }
+        }
+    }
 }
 
 /// Reserve one row without inheriting the default vertical spacing.

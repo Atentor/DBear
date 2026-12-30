@@ -1,12 +1,19 @@
 use crate::{desktop::short, model::*};
 use egui::{
-    Align, Align2, Color32, FontId, Frame, Layout, Panel, Rect, RichText, ScrollArea, Sense, Ui,
-    vec2,
+    Align, Align2, Color32, DragAndDrop, FontId, Frame, Layout, Panel, PointerButton, Rect,
+    RichText, ScrollArea, Sense, Ui, pos2, vec2,
 };
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
 const RESULTS_HEADER_HEIGHT: f32 = 32.;
+
+struct DraggedTab(Id);
+
+enum TabMenuAction {
+    TogglePin(Id),
+    Rename(Id, String),
+}
 
 pub(crate) fn show_all_button(ui: &mut Ui) -> bool {
     let label = if ui.available_width() >= 128. {
@@ -56,6 +63,49 @@ fn tab_width(available: f32, count: usize) -> (f32, bool) {
     ((available / visible as f32).min(210.), count > slots)
 }
 
+fn scroll_dragged_tabs(ui: &Ui, content: Rect, pointer: egui::Pos2) {
+    let viewport = content.intersect(ui.clip_rect());
+    if !viewport.contains(pointer) || !ui.input(|i| i.pointer.primary_down()) {
+        return;
+    }
+    let edge = (viewport.width() * 0.2).min(28.);
+    let delta = if pointer.x < viewport.left() + edge && content.left() < viewport.left() - 0.5 {
+        12.
+    } else if pointer.x > viewport.right() - edge && content.right() > viewport.right() + 0.5 {
+        -12.
+    } else {
+        return;
+    };
+    ui.scroll_with_delta(vec2(delta, 0.));
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(16));
+}
+
+fn tab_icon(tab: &Tab) -> Icon {
+    if tab.invalid_objects.is_some() {
+        Icon::TriangleAlert
+    } else if tab.debugger.is_some() {
+        Icon::Bug
+    } else if tab.sessions.is_some() {
+        Icon::Activity
+    } else if let Some(design) = &tab.design {
+        design.icon()
+    } else if let Some(object) = &tab.object {
+        object.spec.icon
+    } else if let Some(editor) = &tab.oracle_editor {
+        editor
+            .object
+            .object_kind()
+            .map_or(Icon::FileCode, |kind| explorer::group(kind).1)
+    } else if tab.path.is_some() {
+        Icon::FileCode
+    } else if let Some(origin) = &tab.script_origin {
+        origin.icon()
+    } else {
+        Icon::CodeXml
+    }
+}
+
 fn tab_button(
     ui: &mut Ui,
     tab: &Tab,
@@ -64,11 +114,13 @@ fn tab_button(
     height: f32,
     limit: f32,
     fixed: bool,
-) -> (egui::Response, egui::Response) {
+) -> (Rect, egui::Response, egui::Response) {
     let p = theme::Palette::for_profile(ui.visuals().dark_mode, accent);
     let color = if active { p.text } else { p.muted };
-    let mut job = egui::text::LayoutJob::simple_singleline(tab.name.clone(), bold(13.), color);
-    let padding = 62.;
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(tab.display_name().to_owned(), bold(13.), color);
+    let pin_space = if tab.pinned { 14. } else { 0. };
+    let padding = 62. + pin_space;
     job.wrap = egui::text::TextWrapping::truncate_at_width((limit - padding).max(1.));
     let title = ui.painter().layout_job(job);
     let w = if fixed {
@@ -76,48 +128,61 @@ fn tab_button(
     } else {
         (title.size().x.ceil() + padding).min(limit)
     };
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, height), Sense::click());
+    let (_, rect) = ui.allocate_space(vec2(w, height));
     let close_at = rect.right_center() - vec2(14., 0.);
+    let close_rect = Rect::from_center_size(close_at, vec2(22., height)).intersect(rect);
+    let resp = ui.interact(
+        rect.with_max_x(close_rect.left()),
+        ui.make_persistent_id(("tab", tab.id)),
+        Sense::click_and_drag(),
+    );
     let close = ui.interact(
-        Rect::from_center_size(close_at, vec2(22., height)),
+        close_rect,
         ui.make_persistent_id(("close", tab.id)),
         Sense::click(),
     );
     let close_hovered = close.hovered();
-    if resp.hovered() || close_hovered {
-        ui.painter().rect_filled(rect, 0, p.hover);
-    } else if active {
+    if active {
         ui.painter().rect_filled(rect, 0, p.surface);
+    } else if resp.hovered() || close_hovered || resp.dragged_by(PointerButton::Primary) {
+        ui.painter().rect_filled(rect, 0, p.hover);
     }
     if active {
-        let underline = Rect::from_min_size(rect.left_bottom() - vec2(0., 2.), vec2(w, 2.));
-        ui.painter().rect_filled(underline, 0, p.accent);
+        let inner = rect.shrink(0.5);
+        ui.painter().add(egui::Shape::line(
+            vec![
+                egui::pos2(inner.left(), rect.bottom()),
+                inner.left_top(),
+                inner.right_top(),
+                egui::pos2(inner.right(), rect.bottom()),
+            ],
+            egui::Stroke::new(1., p.accent),
+        ));
     }
     let at = rect.left_center();
     glyph(
         ui,
         at + vec2(15., 0.),
-        tab.object
-            .as_ref()
-            .map(|o| o.spec.icon)
-            .or_else(|| tab.design.as_ref().map(|d| d.icon()))
-            .or_else(|| tab.sessions.as_ref().map(|_| Icon::Activity))
-            .or_else(|| tab.invalid_objects.as_ref().map(|_| Icon::FileWarning))
-            .or_else(|| tab.debugger.as_ref().map(|_| Icon::Bug))
-            .unwrap_or(Icon::FileCode),
-        14.,
+        tab_icon(tab),
+        17.,
         if active || accent.is_some() {
             p.accent
         } else {
             p.muted
         },
     );
-    ui.painter()
-        .galley(at + vec2(27., -title.size().y * 0.5), title, color);
+    if tab.pinned {
+        glyph(ui, at + vec2(35., 0.), Icon::Pin, 12., p.accent);
+    }
+    ui.painter().galley(
+        at + vec2(29. + pin_space, -title.size().y * 0.5),
+        title,
+        color,
+    );
     let show_changes = if tab.sql_tab() {
         tab.grid.dirty()
     } else {
-        tab.dirty_indicator(active)
+        tab.dirty()
     };
     if tab.running()
         || tab.recompiling_oracle_object()
@@ -146,15 +211,52 @@ fn tab_button(
         rect.right_top() + vec2(0., 11.),
         rect.right_bottom() - vec2(0., 11.),
     );
-    (resp, close.on_hover_text("Fechar aba  ·  Ctrl+W"))
+    (rect, resp, close.on_hover_text("Fechar aba  ·  Ctrl+W"))
 }
 
 impl App {
-    pub fn tabstrip(&mut self, ui: &mut Ui) {
+    /// egui resolves pointer clicks from the widgets registered in the previous
+    /// pass. Apply that same response before drawing the contextual controls.
+    pub(crate) fn apply_tab_click(&mut self, ctx: &egui::Context) -> Option<Id> {
+        let clicked = ctx.interaction_snapshot(|hit| hit.clicked);
+        let target = clicked.and_then(|clicked| {
+            self.tab_targets.iter().find_map(|&(widget, id, source)| {
+                (widget == clicked).then_some((widget, id, source))
+            })
+        });
+        let (widget, id, source) = target?;
+        if !ctx
+            .read_response(widget)
+            .is_some_and(|response| response.clicked())
+            || !self.tabs.iter().any(|tab| tab.id == id)
+        {
+            return None;
+        }
+        self.select_tab_from_input(id, source);
+        Some(id)
+    }
+
+    fn select_tab_from_input(&mut self, id: Id, source: crate::ui_diagnostics::TabSource) {
+        let previous = self.active;
+        self.activate(Some(id));
+        if self.active != previous {
+            crate::ui_diagnostics::tab_selected(source);
+        }
+    }
+
+    pub fn tabstrip(&mut self, ui: &mut Ui, early: Option<Id>) -> Option<Rect> {
         let p = palette(ui);
         let mut activate = None;
         let mut close = None;
+        let mut menu_action = None;
         let mut add = false;
+        let mut visible_active = None;
+        let mut reorder = None;
+        let dragged = DragAndDrop::payload::<DraggedTab>(ui.ctx());
+        let pointer = dragged
+            .as_ref()
+            .and_then(|_| ui.input(|i| i.pointer.interact_pos()));
+        let mut insertion = None;
         // The open-tabs menu is placed first on the right. Lay out the tabs
         // from left to right in the remaining space.
         bar(ui, ui.available_height(), 0., p.bg, |ui| {
@@ -169,7 +271,7 @@ impl App {
                 previous != Some(width)
             });
             let reveal = std::mem::take(&mut self.reveal_tab) || resized;
-            ScrollArea::horizontal()
+            let scroll = ScrollArea::horizontal()
                 .id_salt("tabs")
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .auto_shrink([true, false])
@@ -189,7 +291,13 @@ impl App {
                             visible.end = (((clip.right() - origin.x) / limit).ceil() as usize)
                                 .min(count)
                                 .max(visible.start);
-                            if reveal
+                            if let Some(pos) = pointer {
+                                let content =
+                                    Rect::from_min_size(origin, vec2(count as f32 * limit, height));
+                                scroll_dragged_tabs(ui, content, pos);
+                            }
+                            if dragged.is_none()
+                                && reveal
                                 && let Some(i) =
                                     self.tabs.iter().position(|t| Some(t.id) == self.active)
                             {
@@ -202,23 +310,79 @@ impl App {
                                 );
                             }
                             ui.add_space(visible.start as f32 * limit);
-                            ui.skip_ahead_auto_ids(visible.start);
                         }
-                        for tab in &self.tabs[visible.clone()] {
+                        for index in visible.clone() {
+                            let tab = &self.tabs[index];
                             let active = Some(tab.id) == self.active;
                             let accent = self.profile_accent(tab.connection);
-                            let (resp, close_button) =
+                            let (rect, resp, close_button) =
                                 tab_button(ui, tab, accent, active, height, limit, overflow);
-                            if active && reveal && !overflow {
+                            if resp.drag_started_by(PointerButton::Primary) {
+                                resp.dnd_set_drag_payload(DraggedTab(tab.id));
+                                ui.ctx().request_repaint();
+                            }
+                            if let Some(pos) = pointer {
+                                if pos.x >= rect.center().x {
+                                    insertion = Some((index + 1, rect.right()));
+                                } else if insertion.is_none() {
+                                    insertion = Some((index, rect.left()));
+                                }
+                            }
+                            if active {
+                                let visible = rect.intersect(ui.clip_rect());
+                                if visible.is_positive() {
+                                    visible_active = Some(visible);
+                                }
+                            }
+                            self.tab_targets.push((
+                                resp.id,
+                                tab.id,
+                                crate::ui_diagnostics::TabSource::Bar,
+                            ));
+                            if active && dragged.is_none() && reveal && !overflow {
                                 resp.scroll_to_me(None);
                             }
                             if resp.clicked() {
                                 activate = Some(tab.id);
                             }
-                            if close_button.clicked() || resp.middle_clicked() {
+                            if close_button.clicked()
+                                || close_button.middle_clicked()
+                                || resp.middle_clicked()
+                            {
                                 close = Some(tab.id);
                             }
-                            let path = tab.object.as_ref().map_or(&tab.name, |o| &o.spec.path);
+                            resp.union(close_button).context_menu(|ui| {
+                                theme::color_profile(ui, accent);
+                                let (icon, label) = if tab.pinned {
+                                    (Icon::PinOff, "Desafixar aba")
+                                } else {
+                                    (Icon::Pin, "Fixar aba")
+                                };
+                                if ui
+                                    .button((theme::icon(icon, 14., palette(ui).muted), label))
+                                    .clicked()
+                                {
+                                    menu_action = Some(TabMenuAction::TogglePin(tab.id));
+                                    ui.close();
+                                }
+                                if ui
+                                    .button((
+                                        theme::icon(Icon::Pencil, 14., palette(ui).muted),
+                                        "Renomear aba",
+                                    ))
+                                    .clicked()
+                                {
+                                    menu_action = Some(TabMenuAction::Rename(
+                                        tab.id,
+                                        tab.display_name().to_owned(),
+                                    ));
+                                    ui.close();
+                                }
+                            });
+                            let path = tab
+                                .object
+                                .as_ref()
+                                .map_or(tab.display_name(), |o| o.spec.path.as_str());
                             resp.on_hover_ui(|ui| {
                                 if let Some(c) = self.connection(tab.connection) {
                                     ui.label(format!(
@@ -236,20 +400,67 @@ impl App {
                         }
                     });
                 });
+            if let (Some(dragged), Some(pos), Some((slot, x))) = (&dragged, pointer, insertion)
+                && scroll.inner_rect.contains(pos)
+                && let Some(from) = self.tabs.iter().position(|tab| tab.id == dragged.0)
+                && slot != from
+                && slot != from + 1
+                && {
+                    let boundary = self.tabs.partition_point(|tab| tab.pinned);
+                    if self.tabs[from].pinned {
+                        slot <= boundary
+                    } else {
+                        slot >= boundary
+                    }
+                }
+            {
+                let rect = scroll.inner_rect;
+                let x = x.clamp(rect.left(), rect.right());
+                let p = theme::Palette::for_profile(
+                    ui.visuals().dark_mode,
+                    self.profile_accent(self.tabs[from].connection),
+                );
+                ui.painter_at(rect).line_segment(
+                    [pos2(x, rect.top() + 3.), pos2(x, rect.bottom() - 3.)],
+                    egui::Stroke::new(2., p.accent),
+                );
+                if ui.input(|i| i.pointer.button_released(PointerButton::Primary)) {
+                    DragAndDrop::clear_payload(ui.ctx());
+                    reorder = Some((from, if slot > from { slot - 1 } else { slot }));
+                }
+            }
             add = tool(ui, Icon::Plus, "Nova consulta  ·  Ctrl+N");
         });
-        if let Some(id) = activate {
-            self.activate(Some(id));
+        if let Some((from, to)) = reorder {
+            let tab = self.tabs.remove(from);
+            self.tabs.insert(to, tab);
+            self.schedule_workspace();
+            ui.ctx().request_repaint();
+        }
+        if let Some(id) = activate.filter(|&id| Some(id) != early) {
+            self.select_tab_from_input(id, crate::ui_diagnostics::TabSource::Bar);
         }
         if let Some(id) = close {
             self.close_tab(id, false);
         }
+        match menu_action {
+            Some(TabMenuAction::TogglePin(id)) => self.toggle_tab_pin(id),
+            Some(TabMenuAction::Rename(id, name)) => {
+                self.dialog = Some(Dialog::RenameTab {
+                    id,
+                    name,
+                    focus: true,
+                });
+            }
+            None => {}
+        }
         if add {
             self.new_tab(None, String::new(), self.selected);
         }
+        visible_active
     }
 
-    pub(crate) fn open_tabs_menu(&mut self, ui: &mut Ui) {
+    pub(crate) fn open_tabs_menu(&mut self, ui: &mut Ui, early: Option<Id>) {
         let p = palette(ui);
         let mut activate = None;
         ui.menu_button(theme::icon(Icon::ChevronDown, 15., p.muted), |ui| {
@@ -263,17 +474,21 @@ impl App {
                     for tab in &self.tabs[rows] {
                         let connection = self.connection(tab.connection);
                         let name = connection.map_or("Sem conexão", |c| &c.profile.name);
-                        let entry = format!("{}  ·  {}", short(&tab.name, 24), short(name, 20));
+                        let entry =
+                            format!("{}  ·  {}", short(tab.display_name(), 24), short(name, 20));
                         let accent = connection.and_then(|c| c.profile.accent);
                         let p = theme::Palette::for_profile(ui.visuals().dark_mode, accent);
                         let color = if accent.is_some() { p.accent } else { p.text };
-                        if ui
-                            .selectable_label(
-                                self.active == Some(tab.id),
-                                RichText::new(entry).color(color),
-                            )
-                            .clicked()
-                        {
+                        let response = ui.selectable_label(
+                            self.active == Some(tab.id),
+                            RichText::new(entry).color(color),
+                        );
+                        self.tab_targets.push((
+                            response.id,
+                            tab.id,
+                            crate::ui_diagnostics::TabSource::Menu,
+                        ));
+                        if response.clicked() {
                             activate = Some(tab.id);
                             ui.close();
                         }
@@ -282,8 +497,52 @@ impl App {
         })
         .response
         .on_hover_text("Abas abertas  ·  Ctrl+Tab");
-        if let Some(id) = activate {
-            self.activate(Some(id));
+        if let Some(id) = activate.filter(|&id| Some(id) != early) {
+            self.select_tab_from_input(id, crate::ui_diagnostics::TabSource::Menu);
+        }
+    }
+
+    pub(crate) fn tab_rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(Dialog::RenameTab { id, name, focus }) = &mut self.dialog else {
+            return;
+        };
+        let mut accept = false;
+        let modal = ui::dialog(ctx, egui::Id::unique(("rename-tab", *id)), 400., |ui| {
+            ui.label(RichText::new("Renomear aba").font(bold(20.)));
+            let input_id = ui.make_persistent_id("tab-name");
+            let mut edit = ui::dialog_text_field(ui, input_id, name, "Nome da aba", *focus);
+            if std::mem::take(focus) {
+                edit.response.request_focus();
+                edit.state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(name.chars().count()),
+                    )));
+                edit.state.store(ui.ctx(), edit.response.id);
+            }
+            let valid = !name.trim().is_empty();
+            accept = valid
+                && edit.response.lost_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                accept |= ui
+                    .add_enabled_ui(valid, |ui| {
+                        action(ui, Icon::Check, "Renomear", Kind::Primary).clicked()
+                    })
+                    .inner;
+                if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                    ui.close();
+                }
+            });
+        });
+        if accept {
+            if let Some(Dialog::RenameTab { id, name, .. }) = self.dialog.take() {
+                self.rename_tab(id, &name);
+            }
+        } else if modal.should_close() {
+            self.dialog = None;
         }
     }
 
@@ -350,7 +609,7 @@ impl App {
                                 }
                             });
                         });
-                        show_notices(ui, tab.id, log);
+                        show_notices(ui, tab.id, log, f32::INFINITY);
                     });
                 if close {
                     tab.maintenance_log = None;
@@ -375,19 +634,10 @@ impl App {
         let (engine, legacy) = profile
             .map(|c| (c.profile.engine, c.profile.oracle_legacy))
             .unwrap_or_default();
-        tab.editor.set_dialect(engine, legacy);
-        let catalog = profile
-            .and_then(|c| c.live.as_ref())
-            .map(|live| &live.catalog);
-        let editor_enabled = self.dialog.is_none();
-        let h = ui.available_height();
-        // The results grid renders first and has its own Ctrl+F row filter.
-        if editor_enabled
-            && tab.editor.has_focus(ui.ctx())
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
-        {
-            tab.editor.open_search();
+        if self.dialog.is_none() {
+            tab.find_in_editor(ui);
         }
+        let h = ui.available_height();
         if tab.oracle_editor.is_none() {
             let destination = profile.map_or_else(String::new, |c| {
                 format!("{}  /  {}", c.profile.name, c.context_label())
@@ -426,11 +676,49 @@ impl App {
                 self.layout.results_height = Some(results.response.rect.height());
             }
         }
+        self.script_workspace(ui);
+    }
+
+    pub(crate) fn script_workspace(&mut self, ui: &mut Ui) {
+        use crate::ui_diagnostics::{self, Stage};
+
+        let tab = self
+            .tabs
+            .iter_mut()
+            .find(|t| Some(t.id) == self.active)
+            .unwrap();
+        let profile = self
+            .connections
+            .iter()
+            .find(|c| Some(c.id) == tab.connection);
+        let (engine, legacy) = profile
+            .map(|c| (c.profile.engine, c.profile.oracle_legacy))
+            .unwrap_or_default();
+        tab.editor.set_dialect(engine, legacy);
+        let catalog = profile
+            .and_then(|c| c.live.as_ref())
+            .map(|live| &live.catalog);
+        let editor_enabled = self.dialog.is_none() && !(tab.object_script_page() && tab.running());
+        if editor_enabled && tab.object_script_page() {
+            tab.find_in_editor(ui);
+        }
+
+        let revision = ui_diagnostics::enabled().then(|| {
+            ui_diagnostics::cache_hit(tab.editor.view_cache_ready());
+            let _prepare = ui_diagnostics::measure(Stage::PrepareEditor);
+            tab.editor.prepare_view(ui.ctx(), catalog);
+            tab.editor.text.revision()
+        });
         let link = ui
             .add_enabled_ui(editor_enabled, |ui| {
+                let mut timing = ui_diagnostics::measure(Stage::Editor);
+                timing.work(1, tab.editor.text.len());
                 tab.editor.show_with_catalog(ui, catalog)
             })
             .inner;
+        if revision.is_some_and(|old| !old.ptr_eq(&tab.editor.text.revision())) {
+            ui_diagnostics::editor_changed();
+        }
         if let Some(link) = link
             && let (Some(profile), Some(catalog)) = (profile, catalog)
         {
@@ -453,125 +741,124 @@ impl App {
 }
 
 impl Tab {
+    // Give the focused editor the shortcut before the results grid handles it.
+    fn find_in_editor(&mut self, ui: &Ui) {
+        if self.editor.has_focus(ui.ctx())
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+        {
+            self.editor.open_search();
+        }
+    }
+
     fn results(&mut self, ui: &mut Ui, destination: &str, native_oracle: bool) {
         let p = palette(ui);
         let mut show_all = false;
-        bar(ui, RESULTS_HEADER_HEIGHT, 6., p.subtle, |ui| {
-            let compact = ui.available_width() < 515.;
-            if action(
-                ui,
-                Icon::Table2,
-                "Resultados",
-                if self.messages {
-                    Kind::Plain
-                } else {
-                    Kind::Selected
-                },
-            )
-            .clicked()
-            {
-                self.messages = false;
-                self.collapsed = false;
+        let progress = self.query_progress.as_deref();
+        let summary = |ui: &mut Ui, rows: Option<usize>, more: bool, elapsed| {
+            let time = progress.and_then(|p| p.elapsed()).unwrap_or(elapsed);
+            let label = ui.label(
+                RichText::new(format!("IDE {}", milliseconds(time)))
+                    .size(12.5)
+                    .color(p.muted),
+            );
+            if let Some(progress) = progress {
+                label.on_hover_ui(|ui| {
+                    ui.label(progress.details(elapsed));
+                });
             }
-            if action(
-                ui,
-                Icon::SquareTerminal,
-                if compact { "" } else { "Mensagens" },
-                if self.messages {
-                    Kind::Selected
-                } else {
-                    Kind::Plain
-                },
-            )
-            .on_hover_text("Mensagens")
-            .clicked()
+            if let Some(rows) = rows
+                && ui.available_width() >= 52.
             {
-                self.messages = true;
-                self.collapsed = false;
-            }
-            if native_oracle {
-                let label = if ui.available_width() >= 540. {
-                    "LOBs sob demanda"
+                ui::spacer(ui);
+                let suffix = if more && ui.available_width() > 105. {
+                    " linhas carregadas"
                 } else {
-                    "LOBs"
+                    " linhas"
                 };
-                ui.checkbox(&mut self.defer_lobs, label)
-                    .on_hover_text("Na próxima consulta desta aba, adiar a leitura de CLOB, NCLOB e BLOB. Carregue os valores para editar ou exportar.");
+                ui.label(
+                    RichText::new(format!("{rows}{suffix}"))
+                        .size(12.5)
+                        .color(p.muted),
+                );
             }
-            if let Output::Finished(result) = &self.output
-                && result.sets.len() > 1
-            {
-                let before = self.set;
-                egui::ComboBox::from_id_salt("result-set")
-                    .width(72.)
-                    .selected_text(format!("# {}", self.set + 1))
-                    .show_ui(ui, |ui| {
-                        for n in 0..result.sets.len() {
-                            ui.selectable_value(&mut self.set, n, format!("Resultado {}", n + 1));
-                        }
-                    });
-                if before != self.set {
-                    self.grid = Default::default();
-                    self.messages = false;
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if tool(
-                    ui,
-                    if self.collapsed {
-                        Icon::ChevronUp
+        };
+        let grid_footer_visible = !self.collapsed
+            && matches!(&self.output, Output::Finished(result)
+                if result.pending_lobs.is_none() && result.sets.get(self.set).is_some());
+        let show_header = !grid_footer_visible
+            || native_oracle
+            || matches!(&self.output, Output::Finished(result)
+                if result.sets.len() > 1 || result.cursor.is_some() || self.fetch.is_some());
+        if show_header {
+            bar(ui, RESULTS_HEADER_HEIGHT, 6., p.subtle, |ui| {
+                if native_oracle {
+                    let label = if ui.available_width() >= 540. {
+                        "LOBs sob demanda"
                     } else {
-                        Icon::ChevronDown
-                    },
-                    "Recolher ou expandir",
-                ) {
-                    self.collapsed = !self.collapsed;
+                        "LOBs"
+                    };
+                    ui.checkbox(&mut self.defer_lobs, label)
+                    .on_hover_text("Na próxima consulta desta aba, adiar a leitura de CLOB, NCLOB e BLOB. Carregue os valores para editar ou exportar.");
                 }
-                if let Output::Finished(result) = &self.output {
-                    let more = result.cursor.is_some() || self.fetch.is_some();
-                    if !more || ui.available_width() > 315. {
-                        let elapsed = self
-                            .query_progress
-                            .as_ref()
-                            .and_then(|progress| progress.elapsed())
-                            .unwrap_or(result.elapsed);
-                        let time = ui.label(
-                            RichText::new(milliseconds(elapsed))
-                                .size(12.5)
-                                .color(p.muted),
-                        );
-                        if let Some(progress) = &self.query_progress {
-                            time.on_hover_ui(|ui| {
-                                ui.label(progress.details(result.elapsed));
-                            });
-                        }
+                if let Output::Finished(result) = &self.output
+                    && result.sets.len() > 1
+                {
+                    let before = self.set;
+                    egui::ComboBox::from_id_salt("result-set")
+                        .width(72.)
+                        .selected_text(format!("# {}", self.set + 1))
+                        .show_ui(ui, |ui| {
+                            for n in 0..result.sets.len() {
+                                ui.selectable_value(
+                                    &mut self.set,
+                                    n,
+                                    format!("Resultado {}", n + 1),
+                                );
+                            }
+                        });
+                    if before != self.set {
+                        self.grid = Default::default();
                     }
-                    if let Some(set) = result.sets.get(self.set)
-                        && ui.available_width() > if more { 185. } else { 85. }
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if !grid_footer_visible
+                        && tool(
+                            ui,
+                            if self.collapsed {
+                                Icon::ChevronUp
+                            } else {
+                                Icon::ChevronDown
+                            },
+                            "Recolher ou expandir",
+                        )
                     {
-                        ui::spacer(ui);
-                        let n = set.rows.len();
-                        let count = if more {
-                            format!("{n} linhas carregadas")
-                        } else {
-                            format!("{n} linhas")
-                        };
-                        ui.label(RichText::new(count).size(12.5).color(p.muted));
+                        self.collapsed = !self.collapsed;
                     }
-                    if more {
-                        if self.fetch.is_some() {
-                            ui::busy(ui);
-                        } else if result.pending_lobs.is_none() {
-                            show_all = show_all_button(ui);
-                            if show_all {
-                                self.messages = false;
-                                self.collapsed = false;
+                    if let Output::Finished(result) = &self.output {
+                        let more = result.cursor.is_some() || self.fetch.is_some();
+                        if self.collapsed || result.pending_lobs.is_some() || result.sets.is_empty()
+                        {
+                            summary(
+                                ui,
+                                result.sets.get(self.set).map(|set| set.rows.len()),
+                                more,
+                                result.elapsed,
+                            );
+                        }
+                        if more {
+                            if self.fetch.is_some() {
+                                ui::busy(ui);
+                            } else if result.pending_lobs.is_none() {
+                                show_all = show_all_button(ui);
+                                if show_all {
+                                    self.collapsed = false;
+                                }
                             }
                         }
                     }
-                }
+                });
             });
-        });
+        }
         if self.collapsed {
             return;
         }
@@ -598,7 +885,7 @@ impl Tab {
                         ui.label(RichText::new("Verificando colunas…").color(p.muted));
                         if let Some(elapsed) = progress.elapsed() {
                             ui.label(
-                                RichText::new(milliseconds(elapsed))
+                                RichText::new(format!("IDE {}", milliseconds(elapsed)))
                                     .size(12.5)
                                     .color(p.muted),
                             )
@@ -652,9 +939,9 @@ impl Tab {
                         );
                     });
                 }
-                if self.messages || result.sets.is_empty() {
+                if result.sets.is_empty() {
                     if !result.notices.is_empty() {
-                        show_notices(ui, self.id, &result.notices);
+                        show_notices(ui, self.id, &result.notices, f32::INFINITY);
                         return;
                     }
                     let s = format!(
@@ -664,6 +951,12 @@ impl Tab {
                     );
                     placeholder(ui, Icon::CircleCheck, "Execução concluída", &s, p.accent);
                 } else if let Some(set) = result.sets.get_mut(self.set) {
+                    if !result.notices.is_empty() {
+                        let height = (ui.available_height() * 0.35).min(112.);
+                        show_notices(ui, self.id, &result.notices, height);
+                    }
+                    let _grid = crate::ui_diagnostics::measure(crate::ui_diagnostics::Stage::Grid);
+                    let collapse = std::cell::Cell::new(false);
                     ui.push_id(self.set, |ui| {
                         if let Some(handle) = &result.pending_lobs {
                             bar(ui, 32., 8., p.subtle, |ui| {
@@ -684,19 +977,33 @@ impl Tab {
                             });
                             self.grid.show(ui, set);
                         } else {
+                            let rows = set.rows.len();
+                            let more = result.cursor.is_some() || self.fetch.is_some();
                             self.grid.interactive(
                                 ui,
                                 set,
                                 result.grid.as_ref(),
                                 self.saving.is_some(),
                                 destination,
+                                Some(data_grid::GridFooter {
+                                    summary: &|ui| summary(ui, Some(rows), more, result.elapsed),
+                                    trailing: &|ui| {
+                                        if tool(ui, Icon::ChevronDown, "Recolher resultados") {
+                                            collapse.set(true);
+                                        }
+                                    },
+                                }),
                             );
                         }
                     });
+                    if collapse.get() {
+                        self.collapsed = true;
+                    }
                     if let Some(progress) = &mut self.query_progress {
                         progress.grid_drawn(ui);
                     }
-                    if (show_all || self.grid.near_end())
+                    if !self.collapsed
+                        && (show_all || self.grid.near_end())
                         && (show_all || ui.ctx().memory(|m| m.top_modal_layer().is_none()))
                         && result.cursor.is_some()
                         && self.fetch.is_none()
@@ -711,10 +1018,11 @@ impl Tab {
     }
 }
 
-fn show_notices(ui: &mut Ui, id: Id, log: &str) {
+fn show_notices(ui: &mut Ui, id: Id, log: &str, max_height: f32) {
     ScrollArea::vertical()
         .id_salt(("server-messages", id))
-        .auto_shrink([false; 2])
+        .max_height(max_height)
+        .auto_shrink([false, max_height.is_finite()])
         .content_margin(10)
         .show(ui, |ui| {
             ui.add(
@@ -752,6 +1060,338 @@ mod tests {
     use super::*;
     use egui::{Context, CornerRadius, Event, RawInput, Shape, pos2};
 
+    fn tab_frame(app: &mut App, width: f32, events: Vec<Event>) -> egui::FullOutput {
+        let ctx = app.ctx.clone();
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(width, 32.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            app.tab_targets.clear();
+            app.tabstrip(ui, None);
+        })
+    }
+
+    fn tab_rect(app: &App, tab: Id) -> Rect {
+        let (widget, ..) = app
+            .tab_targets
+            .iter()
+            .find(|(_, id, _)| *id == tab)
+            .unwrap();
+        app.ctx.read_response(*widget).unwrap().rect
+    }
+
+    fn tab_pointer(pos: egui::Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn tab_context_menu_pins_and_renames_the_right_clicked_tab() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        app.new_tab(Some("Consulta A".into()), String::new(), None);
+        let active = app.active;
+        app.push_tab("Consulta B".into(), "SELECT 2;".into(), None, None);
+        let target = app.tabs[1].id;
+        let frame = |app: &mut App, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(900., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            )
+        };
+        let click = |pos, button| {
+            let button_event = |pressed| Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![
+                Event::PointerMoved(pos),
+                button_event(true),
+                button_event(false),
+            ]
+        };
+        let select_menu_action = |app: &mut App, label: &str| {
+            let target_name = app
+                .tabs
+                .iter()
+                .find(|tab| tab.id == target)
+                .unwrap()
+                .display_name()
+                .to_owned();
+            let strip = frame(app, vec![]);
+            let pos = strip
+                .shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    Shape::Text(text) if text.galley.text() == target_name => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            strip.drop_without_applying_deltas();
+            frame(app, vec![Event::PointerMoved(pos)]).drop_without_applying_deltas();
+            frame(app, click(pos, PointerButton::Secondary)).drop_without_applying_deltas();
+            let menu = frame(app, vec![]);
+            let pos = menu
+                .shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Opção de menu não encontrada: {label}"));
+            menu.drop_without_applying_deltas();
+            frame(app, vec![Event::PointerMoved(pos)]).drop_without_applying_deltas();
+            frame(app, vec![tab_pointer(pos, true)]).drop_without_applying_deltas();
+            frame(app, vec![tab_pointer(pos, false)]).drop_without_applying_deltas();
+        };
+
+        select_menu_action(&mut app, "Fixar aba");
+        assert_eq!(app.tabs[0].id, target);
+        assert!(app.tabs[0].pinned);
+        assert_eq!(app.active, active);
+
+        select_menu_action(&mut app, "Renomear aba");
+        assert!(matches!(app.dialog, Some(Dialog::RenameTab { id, .. }) if id == target));
+        frame(&mut app, vec![]).drop_without_applying_deltas();
+        frame(&mut app, vec![Event::Text("Conferência".into())]).drop_without_applying_deltas();
+        frame(
+            &mut app,
+            vec![Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        )
+        .drop_without_applying_deltas();
+        assert!(app.dialog.is_none());
+        assert_eq!(app.tabs[0].display_name(), "Conferência");
+        assert_eq!(app.tabs[0].editor.text, "SELECT 2;");
+        assert_eq!(app.active, active);
+
+        select_menu_action(&mut app, "Desafixar aba");
+        assert!(!app.tabs.iter().find(|tab| tab.id == target).unwrap().pinned);
+    }
+
+    #[test]
+    fn dragging_tabs_reorders_on_release_and_keeps_the_active_tab() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        for name in ["Primeira", "Segunda", "Terceira"] {
+            app.new_tab(Some(name.into()), String::new(), None);
+        }
+        let order = |app: &App| app.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+        let ids = order(&app);
+        let [first, second, third] = [ids[0], ids[1], ids[2]];
+        tab_frame(&mut app, 700., vec![]).drop_without_applying_deltas();
+        let source = tab_rect(&app, first).center();
+        let target = tab_rect(&app, third).right_center() - vec2(2., 0.);
+        tab_frame(
+            &mut app,
+            700.,
+            vec![Event::PointerMoved(source), tab_pointer(source, true)],
+        )
+        .drop_without_applying_deltas();
+        tab_frame(&mut app, 700., vec![Event::PointerMoved(target)]).drop_without_applying_deltas();
+        assert!(DragAndDrop::has_payload_of_type::<DraggedTab>(&ctx));
+        assert_eq!(order(&app), [first, second, third]);
+        tab_frame(&mut app, 700., vec![tab_pointer(target, false)]).drop_without_applying_deltas();
+        assert_eq!(order(&app), [second, third, first]);
+        assert_eq!(app.active, Some(third));
+
+        tab_frame(&mut app, 700., vec![]).drop_without_applying_deltas();
+        let source = tab_rect(&app, first).center();
+        let target = tab_rect(&app, second).left_center() + vec2(2., 0.);
+        tab_frame(
+            &mut app,
+            700.,
+            vec![Event::PointerMoved(source), tab_pointer(source, true)],
+        )
+        .drop_without_applying_deltas();
+        tab_frame(&mut app, 700., vec![Event::PointerMoved(target)]).drop_without_applying_deltas();
+        let outside = target + vec2(0., 40.);
+        tab_frame(
+            &mut app,
+            700.,
+            vec![Event::PointerMoved(outside), tab_pointer(outside, false)],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(order(&app), [second, third, first]);
+
+        let close = tab_rect(&app, first).right_center() + vec2(11., 0.);
+        tab_frame(
+            &mut app,
+            700.,
+            vec![
+                Event::PointerMoved(close),
+                tab_pointer(close, true),
+                tab_pointer(close, false),
+            ],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(order(&app), [second, third]);
+    }
+
+    #[test]
+    fn dragging_at_the_edge_scrolls_to_tabs_outside_the_viewport() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        for index in 1..=12 {
+            app.new_tab(Some(format!("Consulta {index}")), String::new(), None);
+        }
+        let first = app.tabs[0].id;
+        app.activate(Some(first));
+        for _ in 0..2 {
+            tab_frame(&mut app, 396., vec![]).drop_without_applying_deltas();
+        }
+        let source = tab_rect(&app, first).center();
+        let edge = pos2(396. - 32. - 3., source.y);
+        tab_frame(
+            &mut app,
+            396.,
+            vec![Event::PointerMoved(source), tab_pointer(source, true)],
+        )
+        .drop_without_applying_deltas();
+        tab_frame(&mut app, 396., vec![Event::PointerMoved(edge)]).drop_without_applying_deltas();
+        for _ in 0..55 {
+            tab_frame(&mut app, 396., vec![]).drop_without_applying_deltas();
+        }
+        tab_frame(&mut app, 396., vec![tab_pointer(edge, false)]).drop_without_applying_deltas();
+        assert!(app.tabs.iter().position(|tab| tab.id == first).unwrap() >= 5);
+        assert_eq!(app.active, Some(first));
+    }
+
+    #[test]
+    fn result_filter_stays_at_the_bottom_of_the_grid_when_resized() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        app.new_tab(None, String::new(), None);
+        let tab = app.tab_mut().unwrap();
+        tab.output = Output::Finished(database::QueryResult {
+            sets: vec![database::ResultSet {
+                columns: vec!["status".into()],
+                rows: vec![vec![Some("ready".into())], vec![Some("deleting".into())]],
+                ..Default::default()
+            }],
+            notices: "Aviso do servidor".into(),
+            elapsed: std::time::Duration::from_micros(68_500),
+            ..Default::default()
+        });
+        for height in [260., 420.] {
+            let frame = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(620., height))),
+                    ..Default::default()
+                },
+                |ui| tab.results(ui, "", false),
+            );
+            let filters: Vec<_> = frame
+                .shapes
+                .iter()
+                .filter_map(|painted| match &painted.shape {
+                    Shape::Text(text) if text.galley.text() == "Filtrar linhas…" => {
+                        Some(text.pos.y + text.galley.size().y / 2.)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(!frame.shapes.iter().any(|painted| matches!(
+                &painted.shape,
+                Shape::Rect(rect) if rect.rect.top() == 0.
+                    && rect.rect.height() == RESULTS_HEADER_HEIGHT
+                    && rect.rect.width() == 620.
+            )));
+            assert_eq!(filters.len(), 1);
+            assert!((filters[0] - (height - 16.)).abs() < 3.);
+            let glyph_pos = |icon| {
+                let label = char::from(icon).to_string();
+                frame
+                    .shapes
+                    .iter()
+                    .find_map(|painted| match &painted.shape {
+                        Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.pos + text.galley.size() * 0.5)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let collapse = glyph_pos(Icon::ChevronDown);
+            assert!((collapse.y - filters[0]).abs() < 3.);
+            assert!(collapse.x > glyph_pos(Icon::Download).x);
+            for label in ["2 linhas", "IDE 68.5 ms"] {
+                let matching: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|painted| match &painted.shape {
+                        Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.pos.y + text.galley.size().y / 2.)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(matching.len(), 1);
+                assert!((matching[0] - filters[0]).abs() < 3.);
+            }
+            let has_label = |label| {
+                frame.shapes.iter().any(|painted| {
+                    matches!(&painted.shape, Shape::Text(text) if text.galley.text() == label)
+                })
+            };
+            assert!(has_label("Aviso do servidor"));
+            assert!(has_label("ready"));
+            assert!(!has_label("Resultados"));
+            assert!(!has_label("Mensagens"));
+            frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn oracle_source_tabs_use_object_icons_and_sql_files_use_file_icons() {
+        let ctx = Context::default();
+        let mut app = App::new(&ctx, Ok(settings::Settings::default()));
+        app.new_tab(None, String::new(), None);
+        let tab = app.tab_mut().unwrap();
+        tab.path = Some("consulta.sql".into());
+        assert!(matches!(tab_icon(tab), Icon::FileCode));
+        tab.path = None;
+        for (kind, expected) in [
+            ("FUNCTION", Icon::SquareFunction),
+            ("PROCEDURE", Icon::SquareLetterP),
+            ("PACKAGE BODY", Icon::FileBox),
+            ("TYPE BODY", Icon::FileType),
+            ("TRIGGER", Icon::DatabaseZap),
+        ] {
+            let object = dbear_oracle::invalid::Object {
+                owner: "APP".into(),
+                name: "EXEMPLO".into(),
+                kind: kind.into(),
+                id: 1,
+            };
+            tab.oracle_editor = Some(Box::new(
+                crate::oracle_object_editor::OracleObjectEditor::new(object, None),
+            ));
+            assert_eq!(char::from(tab_icon(tab)), char::from(expected));
+        }
+    }
+
     #[test]
     fn edited_query_tab_keeps_close_icon_and_highlights_on_hover() {
         for dark in [true, false] {
@@ -771,12 +1411,33 @@ mod tests {
                         events,
                         ..Default::default()
                     },
-                    |ui| rect = tab_button(ui, tab, None, active, 32., 180., true).0.rect,
+                    |ui| rect = tab_button(ui, tab, None, active, 32., 180., true).0,
                 );
                 (rect, out)
             };
             for active in [true, false] {
                 let (rect, out) = frame(vec![Event::PointerGone], active);
+                let query_icon = char::from(Icon::CodeXml).to_string();
+                assert!(out.shapes.iter().any(|painted| matches!(
+                    &painted.shape,
+                    Shape::Text(text)
+                        if text.galley.text() == query_icon
+                            && text.galley.job.sections[0].format.font_id == theme::icon_font(17.)
+                )));
+                let edge = rect.shrink(0.5);
+                assert_eq!(
+                    out.shapes.iter().any(|painted| matches!(
+                        &painted.shape,
+                        Shape::Path(path)
+                            if path.points == [
+                                pos2(edge.left(), rect.bottom()),
+                                edge.left_top(),
+                                edge.right_top(),
+                                pos2(edge.right(), rect.bottom()),
+                            ] && !path.closed
+                    )),
+                    active
+                );
                 let close_at = rect.right_center() - vec2(14., 0.);
                 assert!(!out.shapes.iter().any(|painted| matches!(
                     &painted.shape,
@@ -793,8 +1454,9 @@ mod tests {
                             Shape::Rect(fill) => Some(fill),
                             _ => None,
                         });
+                    let background = if active { p.surface } else { p.hover };
                     assert!(fills.clone().any(|fill| fill.rect == rect
-                        && fill.fill == p.hover
+                        && fill.fill == background
                         && fill.corner_radius == CornerRadius::ZERO));
                     let below_close = pos2(close_at.x, rect.bottom() - 1.);
                     assert_eq!(
@@ -802,7 +1464,7 @@ mod tests {
                             .rfind(|fill| fill.rect.contains(below_close))
                             .unwrap()
                             .fill,
-                        if active { p.accent } else { p.hover },
+                        background,
                     );
                     out.drop_without_applying_deltas();
                 }

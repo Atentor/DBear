@@ -33,7 +33,7 @@ fn successive_buffer_mutations_preserve_offsets_across_cursor_moves_and_undo() {
     let mut cache = None;
     let mut text = "select '🐻';\r\n\tselect 'á';\nselect 'fim';".to_owned();
     Document::sync(&mut cache, &mut index, Engine::PostgreSql, &text);
-    let mut buffer = cache.as_ref().unwrap().buffer(text.clone(), 20);
+    let mut buffer = cache.as_ref().unwrap().buffer(text.clone().into(), 20);
     for (start, end, replacement) in [
         (18, 18, "🐼"),
         (11, 20, "ç"),
@@ -453,6 +453,121 @@ fn wheel_scroll_keeps_visible_glyphs_aligned_with_gutter_and_clicks() {
             .unwrap()
             .starts_with(&format!("select 9{number},"))
     );
+}
+
+#[test]
+fn large_selection_gestures_paint_the_viewport_and_keep_native_editing() {
+    let ctx = test_context();
+    let sql = "select 'á🐻';\r\n".repeat(6_000);
+    let mut editor = SqlEditor::new(&sql);
+    editor.request_focus();
+    let frame = |editor: &mut SqlEditor, events| {
+        let mut out = ctx.run_ui(
+            RawInput {
+                events,
+                screen_rect: Some(Rect::from_min_size(Default::default(), vec2(880., 240.))),
+                ..Default::default()
+            },
+            |ui| editor.show(ui),
+        );
+        out.textures_delta.clear();
+        out
+    };
+    let clipped = |out: &egui::FullOutput| {
+        assert!(out.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text) if text.galley.text().contains("select 'á🐻';")
+                && text.galley.rows.len() < 40
+        )));
+    };
+    for _ in 0..3 {
+        frame(&mut editor, vec![]);
+    }
+    let key = |key| Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::COMMAND,
+    };
+    let out = frame(&mut editor, vec![key(Key::A)]);
+    clipped(&out);
+    assert_eq!(editor.selection_indices(), [0, sql.chars().count()]);
+    assert_eq!(editor.current_sql(), sql.trim_ascii());
+    frame(&mut editor, vec![Event::Paste("select 1;".into())]);
+    assert_eq!(editor.text, "select 1;");
+    frame(&mut editor, vec![key(Key::Z)]);
+    assert_eq!(editor.text, sql);
+
+    editor.restore_selection([0; 2]);
+    for _ in 0..3 {
+        frame(&mut editor, vec![]);
+    }
+    let start = pos2(90., 50.);
+    let end = pos2(110., 175.);
+    let click = |pos, pressed| Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    };
+    frame(
+        &mut editor,
+        vec![Event::PointerMoved(start), click(start, true)],
+    );
+    for delta in [-40_000., -30_000., 0.] {
+        let out = frame(
+            &mut editor,
+            vec![
+                Event::PointerMoved(end),
+                Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: vec2(0., delta),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+        clipped(&out);
+    }
+    let out = frame(&mut editor, vec![click(end, false)]);
+    clipped(&out);
+    let [anchor, caret] = editor.selection_indices();
+    assert!(anchor < 50 && caret > 10_000, "{anchor}..{caret}");
+    let expected = sql
+        .chars()
+        .skip(anchor)
+        .take(caret - anchor)
+        .collect::<String>();
+    let out = frame(&mut editor, vec![Event::Copy]);
+    clipped(&out);
+    assert!(out.platform_output.commands.iter().any(|cmd| matches!(
+        cmd, egui::OutputCommand::CopyText(text) if text == &expected
+    )));
+}
+
+#[test]
+fn cold_index_cannot_install_after_its_source_revision_changes() {
+    let engine = Engine::PostgreSql;
+    let text = format!("select (1);\n{}", "select 'á';\n".repeat(12_000));
+    let mut doc = None;
+    let mut index = Brackets::default();
+    Document::sync(&mut doc, &mut index, engine, &text);
+    let pending = Arc::new(Mutex::new(None));
+    let job_result = Arc::downgrade(&pending);
+    let current = doc.as_mut().unwrap();
+    current.pending_index = Some(pending);
+    assert!(!current.index_ready);
+
+    let edited = text.replacen("(1)", "'1'", 1);
+    Document::sync(&mut doc, &mut index, engine, &edited);
+    assert!(job_result.upgrade().is_none());
+    let current = doc.as_mut().unwrap();
+    current.finish_index(engine, &mut index);
+    assert!(current.index_ready);
+    assert_eq!(index.adjacent(7), None);
+    assert_eq!(current.cursor_byte(9), 9);
 }
 
 #[test]

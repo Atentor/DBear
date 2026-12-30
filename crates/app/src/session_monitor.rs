@@ -148,7 +148,7 @@ impl SessionMonitor {
                         } else {
                             "Conectar"
                         },
-                        ui::Kind::Outline,
+                        ui::Kind::Plain,
                     )
                     .clicked();
                 } else if status.is_some() {

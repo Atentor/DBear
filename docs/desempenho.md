@@ -19,17 +19,19 @@ O DBear pede ao WGPU um adaptador de alto desempenho, com fila de apresentação
 
 ### Digitação e abas abertas
 
-Em edições de uma linha visível que preservam as dimensões do texto, o editor reaproveita as posições das linhas e atualiza a coloração até o próximo limite seguro de instrução. Mudanças de estrutura, zoom ou altura podem provocar uma recomposição completa. Os indicadores de alteração nas abas inativas são atualizados ao mudar de aba, restaurar a sessão ou terminar de salvar. A verificação ao fechar continua usando o conteúdo real.
+Em edições de uma linha visível que preservam as dimensões do texto, o editor reaproveita as posições das linhas e atualiza a coloração até o próximo limite seguro de instrução. Mudanças de estrutura, zoom ou altura podem provocar uma recomposição completa. O estado de alteração é calculado por revisão do texto e do original. Voltar ao conteúdo original pelo histórico limpa esse estado.
 
 As sugestões automáticas guardam até 128 opções por vez. Digite mais para restringir as opções ou pressione **Ctrl+Espaço** para abrir a lista completa. Uma busca com poucos resultados ainda pode examinar o catálogo inteiro.
 
-O histórico de desfazer tem uma meta de 8 MiB por aba para as cópias do SQL. Arquivos maiores podem reter menos etapas de desfazer. O editor mantém espaço para pelo menos duas cópias, de modo que arquivos muito grandes e cópias temporárias podem ultrapassar essa meta. Ao sair de uma aba grande, o editor libera os cálculos de desenho, preservando o texto, a seleção, a rolagem e o histórico. A primeira exibição ao voltar à aba pode exigir novo cálculo.
+O histórico de desfazer tem uma meta de 8 MiB por aba para as cópias do SQL. Arquivos maiores podem reter menos etapas de desfazer. O editor mantém espaço para pelo menos duas cópias, de modo que arquivos muito grandes e cópias temporárias podem ultrapassar essa meta. A preparação visual das abas inativas tem um orçamento estimado de 24 MiB por janela. Ao atingir o limite, a janela libera as preparações menos recentes e mantém o texto, a seleção, a rolagem e o histórico das abas.
 
-A recuperação de sessão compartilha o original imutável com a aba. O texto alterado ainda precisa ser copiado antes da gravação em segundo plano. Se houver entrada do usuário perto da verificação periódica de cinco segundos, a captura aguarda uma pausa de 80 ms, com adiamento de até 250 ms em relação ao prazo. Fechar a IDE continua solicitando a gravação final.
+A recuperação de sessão e a gravação de scripts recebem uma referência imutável ao texto de cada revisão. Uma edição posterior preserva a revisão que o worker está gravando. Se houver entrada do usuário perto da verificação periódica de cinco segundos, a captura aguarda uma pausa de 80 ms, com adiamento de até 250 ms em relação ao prazo. Fechar a IDE continua solicitando a gravação final.
+
+O diagnóstico opcional registra as etapas entre a entrada nativa e o retorno do renderizador, além do adaptador e da memória privada do processo. O procedimento inclui a correlação com a apresentação no host e com a tela do cliente TS. [Coleta de fluidez](fluidez.md)
 
 ### Catálogos e resultados
 
-O Explorador agrupa sequências de objetos fechados em intervalos e desenha as linhas visíveis. A grade na ordem original do SQL dispensa um vetor com todos os números de linha. Ordenar e filtrar podem exigir esse índice. A edição guarda os valores originais das células alteradas e recompõe o registro original ao salvar para conferir conflitos. Marcar uma exclusão conserva a linha na página sem duplicá-la.
+O Explorador agrupa sequências de objetos fechados em intervalos e desenha as linhas visíveis. O processamento de eventos das sessões e do catálogo alterna entre as conexões e cede a interface entre eventos completos. A grade na ordem original do SQL dispensa um vetor com todos os números de linha. Ordenar e filtrar podem exigir esse índice. Ao receber novas páginas em uma grade grande e ordenada, a interface calcula em fatias onde inserir as linhas e publica a nova ordem junto com os ajustes da seleção. A edição guarda os valores originais das células alteradas e recompõe o registro original ao salvar para conferir conflitos. Marcar uma exclusão conserva a linha na página sem duplicá-la.
 
 ### Verificação funcional
 

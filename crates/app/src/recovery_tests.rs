@@ -1,5 +1,5 @@
 use super::*;
-use crate::model::{ChooseAction, Dialog, Output};
+use crate::model::{ChooseAction, Output};
 use database::{Catalog, Engine, QueryResult};
 use settings::Settings;
 use std::fs;
@@ -47,6 +47,33 @@ fn frame(app: &mut App) {
 }
 
 #[test]
+fn restart_keeps_pinned_tabs_and_custom_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, profiles());
+    app.new_tab(Some("Consulta normal".into()), String::new(), Some(0));
+    app.new_tab(Some("Consulta original".into()), "SELECT 1".into(), Some(1));
+    let pinned = app.active.unwrap();
+    app.rename_tab(pinned, " Revisão de vendas ");
+    app.toggle_tab_pin(pinned);
+    app.flush_workspace().unwrap();
+    drop(app);
+
+    let mut restored = launch(&file, profiles());
+    assert_eq!(restored.tabs.len(), 2);
+    assert!(restored.tabs[0].pinned && !restored.tabs[1].pinned);
+    assert_eq!(restored.active, Some(restored.tabs[0].id));
+    assert_eq!(restored.tabs[0].name, "Consulta original");
+    assert_eq!(restored.tabs[0].display_name(), "Revisão de vendas");
+    assert_eq!(restored.tabs[0].connection, Some(1));
+    restored.tabs[0].name = "Título atualizado pelo objeto".into();
+    assert_eq!(restored.tabs[0].display_name(), "Revisão de vendas");
+    restored.close_all_tabs(false);
+    assert_eq!(restored.tabs.len(), 1);
+    assert!(restored.tabs[0].pinned);
+}
+
+#[test]
 fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_login() {
     let dir = tempfile::tempdir().unwrap();
     let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
@@ -60,7 +87,6 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     tab.editor.text = "SELECT 'edição';".into();
     tab.editor.restore_selection([14, 8]);
     tab.collapsed = true;
-    tab.messages = true;
     tab.refresh_after_success = true;
     let active = tab.id;
     app.new_tab(None, "SELECT 2 FROM dual".into(), Some(1));
@@ -120,7 +146,7 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
             .unwrap()
             .profile
             .accent,
-        Some(1)
+        Some(theme::DBEAR_PROFILE_ACCENT)
     );
     assert!(!again.tabs[1].dirty());
     assert!(again.tabs[2].sessions.is_some());
@@ -138,7 +164,7 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     assert_eq!(tab.path.as_ref(), Some(&script));
     assert_eq!(tab.editor.text, "SELECT 'edição';");
     assert_eq!(tab.editor.selection_indices(), [14, 8]);
-    assert!(tab.dirty() && tab.collapsed && tab.messages && tab.refresh_after_success);
+    assert!(tab.dirty() && tab.collapsed && tab.refresh_after_success);
     assert!(again.dialog.is_none() && again.notice.is_none());
     assert!(
         again
@@ -157,7 +183,7 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
     assert_eq!(again.layout.explorer_width, 371.);
     assert_eq!(again.layout.results_height, Some(293.));
     again.new_tab(None, String::new(), Some(0));
-    assert_eq!(again.tab().unwrap().name, "Consulta 2");
+    assert_eq!(again.tab().unwrap().name, "Consulta 5");
 }
 
 #[test]
@@ -266,7 +292,7 @@ fn oracle_object_draft_recovers_its_identity_and_loses_the_binding_with_its_prof
         object.clone(),
         Some(context.clone()),
     )));
-    tab.editor.text.clone_from(&draft);
+    tab.editor.text = draft.clone().into();
     tab.editor.restore_selection([5, 7]);
     app.flush_workspace().unwrap();
     drop(app);
@@ -327,7 +353,118 @@ fn object_tabs_survive_two_offline_launches_and_disappear_with_their_profile() {
 }
 
 #[test]
-fn closing_a_tab_discards_it_and_home_is_a_real_selection() {
+fn inline_definition_draft_survives_restart_and_profile_removal() {
+    // Required fields of the SQL payload in the published v0.1.12 workspace reader.
+    #[derive(Deserialize, Serialize)]
+    struct SqlV0112 {
+        text: String,
+        original: Option<String>,
+        path: Option<PathBuf>,
+        selection: [usize; 2],
+        collapsed: bool,
+        messages: bool,
+        refresh_after_success: bool,
+        #[serde(default)]
+        generated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oracle_editor: Option<Box<SavedOracleEditor>>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, profiles());
+    let catalog = Catalog {
+        schemas: vec![database::Schema {
+            name: "public".into(),
+            objects: vec![database::DbObject {
+                oid: 42,
+                name: "vendas".into(),
+                kind: database::ObjectKind::View,
+                routine_name: None,
+                return_type: None,
+                routine_args: None,
+                is_domain: false,
+                ordered_set: false,
+                columns: vec![],
+                table_options: None,
+                size: None,
+                sections: Default::default(),
+            }],
+        }],
+        ..Default::default()
+    };
+    let spec = explorer::ObjectSpec::relation(&catalog, 42).unwrap();
+    app.connections[0].connecting = Some(crate::provider::Session::with_catalog(catalog));
+    app.poll();
+    app.open_object(0, spec, Some("Script"));
+    let base = "CREATE OR REPLACE VIEW public.vendas AS SELECT 1 AS valor;";
+    let draft = base.replace('1', "2");
+    let tab = app.tab_mut().unwrap();
+    tab.accept_definition(base.into(), vec![]);
+    tab.editor.text = draft.clone().into();
+    tab.editor.restore_selection([7, 12]);
+    app.flush_workspace().unwrap();
+    drop(app);
+
+    let saved: serde_json::Value = serde_json::from_slice(&file.read().unwrap().unwrap()).unwrap();
+    assert_eq!(saved["version"], 1);
+    let saved_tab = &saved["tabs"][0];
+    assert!(saved_tab.get("object_draft").is_none());
+    let sql = &saved_tab["content"]["Sql"];
+    let legacy: SqlV0112 = serde_json::from_value(sql.clone()).unwrap();
+    assert_eq!(legacy.text, draft);
+    assert_eq!(legacy.original.as_deref(), Some(base));
+    assert_eq!(legacy.selection, [7, 12]);
+
+    let restored = launch(&file, profiles());
+    let tab = restored.tab().unwrap();
+    assert!(tab.object_script_page() && tab.dirty());
+    assert_eq!(tab.editor.text, draft);
+    assert_eq!(tab.original.as_str(), base);
+    assert_eq!(tab.editor.selection_indices(), [7, 12]);
+    assert!(!restored.can_apply_object_script());
+    drop(restored);
+
+    let restored = launch(&file, vec![profiles().remove(1)]);
+    let tab = restored.tab().unwrap();
+    assert!(tab.detached && tab.sql_tab() && tab.dirty());
+    assert_eq!(tab.connection, None);
+    assert_eq!(tab.editor.text, draft);
+    drop(restored);
+
+    // A write from v0.1.12 will omit the bookmark. The SQL and its base survive.
+    let mut rolled_back = saved.clone();
+    rolled_back["tabs"][0]["content"]["Sql"] = serde_json::to_value(&legacy).unwrap();
+    file.write(&serde_json::to_vec(&rolled_back).unwrap())
+        .unwrap();
+    let restored = launch(&file, profiles());
+    let tab = restored.tab().unwrap();
+    assert!(tab.sql_tab() && tab.dirty());
+    assert_eq!(tab.connection, Some(0));
+    assert_eq!(tab.editor.text, draft);
+    assert_eq!(tab.original.as_str(), base);
+    drop(restored);
+
+    // Preserve drafts from development builds that wrote a separate object_draft.
+    let mut development = saved.clone();
+    development["tabs"][0]["content"] = serde_json::json!({ "Object": sql["object"] });
+    development["tabs"][0]["object_draft"] = serde_json::json!({
+        "text": draft,
+        "original": base,
+        "selection": [7, 12],
+    });
+    file.write(&serde_json::to_vec(&development).unwrap())
+        .unwrap();
+    let restored = launch(&file, profiles());
+    let tab = restored.tab().unwrap();
+    assert!(tab.object_script_page() && tab.dirty());
+    assert_eq!(tab.connection, Some(0));
+    assert_eq!(tab.editor.text, draft);
+    assert_eq!(tab.editor.selection_indices(), [7, 12]);
+}
+
+#[test]
+fn closing_sql_draft_needs_no_confirmation_and_keeps_home_selected() {
     let dir = tempfile::tempdir().unwrap();
     let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
     let mut app = launch(&file, vec![]);
@@ -340,8 +477,8 @@ fn closing_a_tab_discards_it_and_home_is_a_real_selection() {
     assert!(again.active.is_none());
     let id = again.tabs[0].id;
     again.close_tab(id, false);
-    assert!(matches!(again.dialog, Some(Dialog::Discard(_))));
-    again.close_tab(id, true);
+    assert!(again.tabs.is_empty() && again.dialog.is_none());
+    assert!(again.active.is_none());
     again.flush_workspace().unwrap();
     drop(again);
     assert!(launch(&file, vec![]).tabs.is_empty());
@@ -525,7 +662,7 @@ fn concurrent_process_drafts_survive_abrupt_exit() {
         assert_eq!(app.tabs[1].editor.text, "janela dois");
         assert_eq!(app.tabs[1].connection, Some(1));
         assert!(app.tabs.iter().all(|t| t.dirty() && !t.running()));
-        assert!(app.tabs.iter().all(|t| t.dirty_indicator(false)));
+        assert!(app.tabs.iter().all(|t| t.dirty()));
     }
 }
 

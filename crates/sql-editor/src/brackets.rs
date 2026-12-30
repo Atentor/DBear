@@ -60,9 +60,22 @@ impl Unchanged {
         }
         (prefix, suffix)
     }
+
+    pub(super) fn unindexed(old: &str, new: &str) -> Self {
+        let (prefix, suffix) = Self::between(old, new);
+        Self {
+            prefix,
+            suffix,
+            rescanned: 0..new.len(),
+        }
+    }
 }
 
 impl Brackets {
+    pub(super) fn cache_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<Bracket>() + self.1.capacity() * size_of::<Boundary>()
+    }
+
     #[cfg(test)]
     fn new(text: &str) -> Self {
         let mut index = Self::default();
@@ -90,6 +103,16 @@ impl Brackets {
     }
 
     pub(super) fn update(&mut self, engine: database::Engine, old: &str, text: &str) -> Unchanged {
+        self.update_while(engine, old, text, || true).unwrap()
+    }
+
+    pub(super) fn update_while(
+        &mut self,
+        engine: database::Engine,
+        old: &str,
+        text: &str,
+        mut current_revision: impl FnMut() -> bool,
+    ) -> Option<Unchanged> {
         let (prefix, suffix) = Unchanged::between(old, text);
         let first = self.1.partition_point(|b| b.byte <= prefix);
         let start = self.1[..first].last().copied().unwrap_or_default();
@@ -100,7 +123,10 @@ impl Brackets {
         let mut block = sql::AtomicBlock::default();
         let mut current = start;
         let mut resume = None;
-        for (kind, token) in sql::tokens(engine, &text[start.byte..]) {
+        for (i, (kind, token)) in sql::tokens(engine, &text[start.byte..]).enumerate() {
+            if i % 1024 == 0 && !current_revision() {
+                return None;
+            }
             let at = current.character;
             current.byte += token.len();
             current.character += token.chars().count();
@@ -170,11 +196,11 @@ impl Brackets {
         };
         self.0.splice(start.entries..end, entries);
         self.1.splice(first..stop, boundaries);
-        Unchanged {
+        Some(Unchanged {
             prefix,
             suffix,
             rescanned: start.byte..current.byte,
-        }
+        })
     }
 
     pub(super) fn adjacent(&self, cursor: usize) -> Option<(usize, Option<usize>)> {

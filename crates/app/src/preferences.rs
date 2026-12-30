@@ -113,6 +113,9 @@ impl App {
     fn finish_forget(&mut self, id: Id, remove: bool) {
         if remove {
             self.connections.retain(|c| c.id != id);
+            if let Some(first) = self.connections.first_mut() {
+                first.profile.accent = Some(theme::DBEAR_PROFILE_ACCENT);
+            }
             self.tabs.retain(|t| {
                 t.connection != Some(id)
                     || (t.object.is_none()
@@ -205,17 +208,20 @@ impl App {
             .connection(existing)
             .filter(|c| c.saved)
             .map(|c| c.profile.clone());
-        profile.accent = self
-            .connection(existing)
-            .and_then(|c| c.profile.accent)
-            .or_else(|| {
-                let used = self
-                    .connections
-                    .iter()
-                    .filter_map(|c| c.profile.accent)
-                    .collect();
-                unused_accents(&used).next()
-            });
+        profile.accent = if self.connections.is_empty() {
+            Some(theme::DBEAR_PROFILE_ACCENT)
+        } else {
+            self.connection(existing)
+                .and_then(|c| c.profile.accent)
+                .or_else(|| {
+                    let used = self
+                        .connections
+                        .iter()
+                        .filter_map(|c| c.profile.accent)
+                        .collect();
+                    unused_accents(&used).next()
+                })
+        };
         let saved = login.form.remember;
         let mut form = ConnectionForm::new(profile.clone(), saved);
         form.remember_password = login.form.remember_password;
@@ -341,26 +347,23 @@ mod tests {
     }
 
     #[test]
-    fn login_assigns_a_free_accent_and_keeps_it_when_the_profile_is_edited() {
+    fn first_connection_uses_dbear_green_through_creation_edits_and_removal() {
         let ctx = egui::Context::default();
-        let original = Profile {
-            name: "Vendas".into(),
-            accent: Some(3),
-            ..Profile::default()
-        };
-        let mut app = App::new(
-            &ctx,
-            Ok(Settings {
-                profiles: vec![original.clone()],
-                ..Settings::default()
-            }),
-        );
+        let mut app = App::new(&ctx, Ok(Settings::default()));
+        let green = theme::DBEAR_PROFILE_ACCENT;
         app.settings_writer = Some(|settings| {
             let accents: Vec<_> = settings.profiles.iter().map(|p| p.accent).collect();
-            assert_eq!(accents, [Some(3), Some(0)]);
+            assert_eq!(accents.first(), Some(&Some(theme::DBEAR_PROFILE_ACCENT)));
+            if accents.len() == 2 {
+                assert_eq!(accents[1], Some(0));
+            }
             Ok(())
         });
-        for (existing, name, accent) in [(None, "Compras", 0), (Some(0), "Pedidos", 3)] {
+        for (existing, name, accent) in [
+            (None, "Vendas", green),
+            (None, "Compras", 0),
+            (Some(0), "Pedidos", green),
+        ] {
             app.login(existing);
             let session = Session::with_catalog(database::Catalog::default());
             let Some(Event::Connected(info)) = session.try_recv() else {
@@ -368,8 +371,8 @@ mod tests {
             };
             let profile = Profile {
                 name: name.into(),
-                accent: existing.is_none().then_some(3),
-                ..original.clone()
+                accent: Some(3),
+                ..Profile::default()
             };
             app.save_login(profile, session, info);
             let start = Instant::now();
@@ -382,6 +385,10 @@ mod tests {
             assert_eq!(connection.profile.name, name);
             assert_eq!(connection.profile.accent, Some(accent));
         }
+        app.finish_forget(0, true);
+        finish(&mut app);
+        assert_eq!(app.connections[0].profile.name, "Compras");
+        assert_eq!(app.connections[0].profile.accent, Some(green));
     }
 
     #[test]

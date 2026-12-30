@@ -12,8 +12,10 @@ mod source;
 
 type Sql = Result<String, String>;
 
+#[derive(PartialEq)]
 pub(super) struct GeneralForm(Object);
 
+#[derive(PartialEq)]
 enum Object {
     Database(Database),
     Schema(String),
@@ -260,6 +262,7 @@ fn optional_name(sql: &mut String, prefix: &str, name: &str) -> Result<(), Strin
 
 /// Routine signatures and foreign tables share catalog types with local columns.
 /// Sequence-producing serial shortcuts are only available for local columns.
+#[derive(PartialEq)]
 struct TypeRef {
     ty: DataType,
     array: bool,
@@ -303,7 +306,7 @@ impl TypeRef {
 }
 
 /// Typed, named parameters or imported columns. SQL type tokens always come from the picker.
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Fields(Vec<(String, TypeRef)>);
 
 impl Fields {
@@ -340,7 +343,7 @@ impl Fields {
         if let Some(index) = remove {
             self.0.remove(index);
         }
-        if ui::action(ui, Icon::Plus, add, ui::Kind::Outline).clicked() {
+        if ui::action(ui, Icon::Plus, add, ui::Kind::Plain).clicked() {
             self.0.push((String::new(), TypeRef::plain("text")));
         }
     }
@@ -357,7 +360,7 @@ impl Fields {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Database {
     owner: String,
     template: String,
@@ -420,7 +423,7 @@ impl Database {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Role {
     login: bool,
     create_db: bool,
@@ -451,6 +454,7 @@ impl Role {
     }
 }
 
+#[derive(PartialEq)]
 struct Sequence {
     ty: &'static str,
     start: String,

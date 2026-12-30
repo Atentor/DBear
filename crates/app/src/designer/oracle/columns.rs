@@ -34,6 +34,7 @@ fn legacy_types_reject_identity_boolean_and_extended_lengths() {
     assert!(field.definition(&catalog).is_err());
 }
 
+#[derive(PartialEq)]
 pub(super) struct Field {
     pub name: String,
     pub pk: bool,
@@ -418,7 +419,7 @@ impl OracleForm {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Colunas").font(theme::bold(15.)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui::action(ui, Icon::Plus, "Adicionar coluna", ui::Kind::Outline).clicked() {
+                if ui::action(ui, Icon::Plus, "Adicionar coluna", ui::Kind::Plain).clicked() {
                     self.fields.push(Field::default());
                 }
             });

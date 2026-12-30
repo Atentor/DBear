@@ -159,7 +159,7 @@ impl DataPumpDialog {
             ui.horizontal(|ui| match &mut self.stage {
                 Stage::Running { job, stopping, .. } => {
                     if !*stopping
-                        && action(ui, Icon::Square, "Interromper trabalho", Kind::Outline).clicked()
+                        && action(ui, Icon::Square, "Interromper trabalho", Kind::Plain).clicked()
                     {
                         job.cancel();
                         *stopping = true;
@@ -190,7 +190,7 @@ impl DataPumpDialog {
                             }
                         }
                     }
-                    if confirm && action(ui, Icon::ArrowLeft, "Voltar", Kind::Outline).clicked() {
+                    if confirm && action(ui, Icon::ArrowLeft, "Voltar", Kind::Plain).clicked() {
                         self.stage = Stage::Options;
                         self.error = None;
                     }

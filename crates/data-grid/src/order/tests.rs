@@ -98,6 +98,33 @@ fn sorted_cursor_merge_keeps_physical_selection_and_ctrl_holes() {
 }
 
 #[test]
+fn pages_received_during_a_large_merge_keep_order_and_selection() {
+    let (mut grid, mut set) = numbers(
+        (0..=DIRECT_ROWS)
+            .map(|index| one(&(index * 2).to_string()))
+            .collect(),
+    );
+    grid.sort(&set, 0);
+    advance_until(&mut grid, &set, |grid| grid.ordering.is_none());
+    grid.pick((3, 0), Axis::Cell, false, false);
+
+    grid.append(
+        &mut set,
+        (0..128).map(|i| one(&(i * 2 + 1).to_string())).collect(),
+    );
+    assert!(matches!(grid.ordering, Some(Task::Merge(_))));
+    grid.append(&mut set, vec![one("-1")]);
+    assert_eq!(grid.selected_row(), Some(3));
+    advance_until(&mut grid, &set, |grid| grid.ordering.is_none());
+
+    assert_eq!(grid.order.len(), set.rows.len());
+    assert_eq!(grid.order.row(0), set.rows.len() - 1);
+    assert_eq!(grid.order.row(7), 3);
+    assert!(grid.in_range(7, 0));
+    assert!(!grid.in_range(3, 0));
+}
+
+#[test]
 fn later_search_discards_pending_reply_and_preserves_unicode_and_null_semantics() {
     let (mut grid, mut set) = numbers((0..DIRECT_ROWS + 1).map(|i| one(&i.to_string())).collect());
     grid.sort(&set, 0);

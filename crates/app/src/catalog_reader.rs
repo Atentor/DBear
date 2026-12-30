@@ -269,6 +269,17 @@ impl Connection {
         let update = live.reader.receive(ctx, &live.info.context)?;
         live.loading = live.reader.active();
         if let Some((scope, fragment)) = update {
+            use crate::ui_diagnostics::{self, Stage};
+
+            let mut timing = ui_diagnostics::measure(Stage::Catalog);
+            if ui_diagnostics::enabled() {
+                let objects = fragment
+                    .schemas
+                    .iter()
+                    .map(|schema| schema.objects.len())
+                    .sum();
+                timing.work(objects, 0);
+            }
             let sizes = matches!(scope, CatalogScope::Sizes(_));
             let refreshing = live.reader.refresh.is_some();
             if let Some(refresh) = &mut live.reader.refresh {
@@ -422,6 +433,8 @@ fn action_scope(action: &Action, catalog: &Catalog) -> Option<CatalogScope> {
 
 impl App {
     pub(super) fn poll_catalogs(&mut self) {
+        const CATALOG_BUDGET: Duration = Duration::from_millis(2);
+
         let mut actions = Vec::new();
         let mut designs = Vec::new();
         // No tabs are added or removed until the collected actions run.
@@ -436,7 +449,17 @@ impl App {
         {
             self.pending_relation = None;
         }
-        for conn in &mut self.connections {
+        let started = Instant::now();
+        let count = self.connections.len();
+        let start = self.catalog_poll_start.min(count.saturating_sub(1));
+        for offset in 0..count {
+            let index = (start + offset) % count;
+            if offset > 0 && started.elapsed() >= CATALOG_BUDGET {
+                self.catalog_poll_start = index;
+                self.ctx.request_repaint();
+                break;
+            }
+            let conn = &mut self.connections[index];
             if let Some(live) = &mut conn.live
                 && live
                     .reader

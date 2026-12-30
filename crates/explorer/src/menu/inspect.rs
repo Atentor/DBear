@@ -15,6 +15,18 @@ enum Key {
     Item(Option<u32>, String, String),
 }
 
+impl Key {
+    fn icon(&self) -> Icon {
+        match self {
+            Self::Database => Icon::Database,
+            Self::Schema(_) => Icon::Layers,
+            Self::Object(kind, _) => group(*kind).1,
+            Self::Column(..) => Icon::Columns2,
+            Self::Item(_, label, _) => crate::section_icon(label).unwrap_or(Icon::FileText),
+        }
+    }
+}
+
 /// A tab can be identified offline. Only a live catalog can supply its queries.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObjectIdentity {
@@ -23,6 +35,12 @@ pub struct ObjectIdentity {
     key: Key,
     title: String,
     path: String,
+}
+
+impl ObjectIdentity {
+    pub fn icon(&self) -> Icon {
+        self.key.icon()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -121,6 +139,24 @@ impl ObjectSpec {
 
     pub fn has_script(&self) -> bool {
         self.script_query().is_some()
+    }
+
+    pub fn inline_script(&self) -> bool {
+        self.replaceable_definition()
+            || self.engine() == Engine::PostgreSql
+                && matches!(
+                    self.key,
+                    Key::Object(Kind::Function | Kind::Procedure | Kind::View, _)
+                )
+    }
+
+    pub fn editable_script_query(&self) -> Option<(u32, String)> {
+        let Key::Object(kind, oid) = self.key else {
+            return None;
+        };
+        let owner = self.owner()?;
+        (self.engine() == Engine::PostgreSql && self.inline_script())
+            .then(|| (oid, crate::ddl::replacement(owner, kind, oid)))
     }
 
     pub fn is_database(&self) -> bool {
@@ -333,20 +369,7 @@ impl ObjectSpec {
     }
 
     fn empty(dialect: Dialect, key: Key, title: String, path: String) -> Self {
-        let icon = match &key {
-            Key::Database => Icon::Database,
-            Key::Schema(_) => Icon::Layers,
-            Key::Object(kind, _) => group(*kind).1,
-            Key::Column(..) => Icon::Columns2,
-            Key::Item(_, label, _) => match label.as_str() {
-                "Papéis" | "Sessões" => Icon::Users,
-                "Bloqueios" | "Chaves estrangeiras" | "Restrições" => Icon::KeyRound,
-                "Políticas" => Icon::Shield,
-                "Índices" => Icon::ListOrdered,
-                "Servidores estrangeiros" => Icon::Server,
-                _ => Icon::Braces,
-            },
-        };
+        let icon = key.icon();
         Self {
             key,
             dialect,

@@ -1,5 +1,6 @@
 //! The navigator passes the catalog identity, never a pre-filled SQL script.
-use database::{Column, DbObject};
+use crate::group;
+use database::{Column, DbObject, ObjectKind as Kind};
 use theme::Icon;
 
 #[derive(Debug, Clone)]
@@ -19,33 +20,33 @@ impl Design {
         let (title, icon) = match kind {
             "DATABASE" => ("Banco de dados", Icon::Database),
             "SCHEMA" => ("Esquema", Icon::Layers),
-            "TABLE" => ("Tabela", Icon::Table2),
-            "VIEW" => ("View", Icon::Eye),
-            "MATERIALIZED VIEW" => ("View materializada", Icon::Layers),
-            "FOREIGN TABLE" => ("Tabela estrangeira", Icon::Server),
-            "INDEX" => ("Índice", Icon::ListOrdered),
-            "FUNCTION" => ("Função", Icon::SquareFunction),
-            "PROCEDURE" => ("Procedure", Icon::Braces),
-            "PACKAGE" => ("Package", Icon::Folder),
-            "PACKAGE BODY" => ("Corpo de package", Icon::Braces),
-            "SYNONYM" => ("Sinônimo", Icon::Copy),
-            "SEQUENCE" => ("Sequência", Icon::ListOrdered),
-            "TYPE" => ("Tipo de dados", Icon::Braces),
-            "AGGREGATE" => ("Função agregada", Icon::SquareFunction),
-            "EXTENSION" => ("Extensão", Icon::Plus),
+            "TABLE" => ("Tabela", group(Kind::Table).1),
+            "VIEW" => ("View", group(Kind::View).1),
+            "MATERIALIZED VIEW" => ("View materializada", group(Kind::MaterializedView).1),
+            "FOREIGN TABLE" => ("Tabela estrangeira", group(Kind::ForeignTable).1),
+            "INDEX" => ("Índice", group(Kind::Index).1),
+            "FUNCTION" => ("Função", group(Kind::Function).1),
+            "PROCEDURE" => ("Procedure", group(Kind::Procedure).1),
+            "PACKAGE" => ("Package", group(Kind::Package).1),
+            "PACKAGE BODY" => ("Corpo de package", group(Kind::PackageBody).1),
+            "SYNONYM" => ("Sinônimo", group(Kind::Synonym).1),
+            "SEQUENCE" => ("Sequência", group(Kind::Sequence).1),
+            "TYPE" => ("Tipo de dados", group(Kind::DataType).1),
+            "AGGREGATE" => ("Função agregada", group(Kind::Aggregate).1),
+            "EXTENSION" => ("Extensão", Icon::Puzzle),
             "ROLE" => ("Papel", Icon::Users),
-            "PUBLICATION" => ("Publicação", Icon::Folder),
-            "SUBSCRIPTION" => ("Assinatura", Icon::Folder),
+            "PUBLICATION" => ("Publicação", Icon::Send),
+            "SUBSCRIPTION" => ("Assinatura", Icon::Inbox),
             "EVENT TRIGGER" => ("Trigger de evento", Icon::DatabaseZap),
             "COLUMN" => ("Coluna", Icon::Columns2),
             "CONSTRAINT" => ("Restrição", Icon::KeyRound),
-            "FOREIGN KEY" => ("Chave estrangeira", Icon::KeyRound),
-            "TRIGGER" => ("Trigger", Icon::DatabaseZap),
+            "FOREIGN KEY" => ("Chave estrangeira", Icon::FolderKey),
+            "TRIGGER" => ("Trigger", group(Kind::Trigger).1),
             "POLICY" => ("Política", Icon::Shield),
             "RULE" => ("Regra", Icon::ListChecks),
 
             "EDIT COLUMN" => ("Editar coluna", Icon::Columns2),
-            "EDIT TABLE" => ("Editar tabela", Icon::Table2),
+            "EDIT TABLE" => ("Editar tabela", group(Kind::Table).1),
             _ => unreachable!("unsupported designer kind"),
         };
         Self {

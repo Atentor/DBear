@@ -26,8 +26,14 @@ use theme::{Icon, Palette, icon_font};
 const ROW: f32 = 23.0;
 const CELL_PADDING: i8 = 7;
 const HEADER: f32 = 26.0;
+const TOOLBAR_HEIGHT: f32 = 32.0;
 const GUTTER: f32 = 40.0;
 const PAGE_BYTES: usize = 16 * 1024;
+
+pub struct GridFooter<'a> {
+    pub summary: &'a dyn Fn(&mut Ui),
+    pub trailing: &'a dyn Fn(&mut Ui),
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Direction {
@@ -881,7 +887,7 @@ fn type_icon(ty: &str) -> Icon {
         "VARCHAR2" | "NVARCHAR2" | "CHAR" | "NCHAR" | "CLOB" | "NCLOB" | "LONG" => Icon::Type,
         "BLOB" | "RAW" | "BFILE" => Icon::Binary,
         "DATE" | "TIMESTAMP" => Icon::CalendarClock,
-        "BOOLEAN" => Icon::ToggleRight,
+        "BOOLEAN" => Icon::SquareCheck,
         "JSON" => Icon::Braces,
         "INTERVAL" => Icon::Clock,
         "ROWID" | "UROWID" => Icon::Fingerprint,
@@ -891,7 +897,7 @@ fn type_icon(ty: &str) -> Icon {
         "numeric" | "decimal" | "real" | "double" | "float4" | "float8" | "money" => {
             Icon::DecimalsArrowRight
         }
-        "boolean" | "bool" => Icon::ToggleRight,
+        "boolean" | "bool" => Icon::SquareCheck,
         "date" => Icon::Calendar,
         "timestamp" | "timestamptz" => Icon::CalendarClock,
         "time" | "timetz" | "interval" => Icon::Clock,
@@ -945,7 +951,9 @@ mod tests {
             ("int8", Icon::Hash),
             ("integer", Icon::Hash),
             ("numeric(15,2)", Icon::DecimalsArrowRight),
-            ("bool", Icon::ToggleRight),
+            ("bool", Icon::SquareCheck),
+            ("boolean", Icon::SquareCheck),
+            ("BOOLEAN", Icon::SquareCheck),
             ("timestamp(3) with time zone", Icon::CalendarClock),
             ("jsonb", Icon::Braces),
             ("integer[]", Icon::Brackets),

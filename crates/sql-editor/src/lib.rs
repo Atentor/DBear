@@ -35,14 +35,102 @@ use egui::{
     vec2,
 };
 use layout::Document;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    fmt,
+    ops::{Deref, DerefMut},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use theme::Palette;
 use undo::UndoOwner;
 
 const PADDING: i8 = 9;
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EditorText(Arc<String>);
+
+impl EditorText {
+    /// Share the current revision with recovery or a file-writing worker.
+    pub fn snapshot(&self) -> Arc<String> {
+        Arc::clone(&self.0)
+    }
+
+    /// Observe revision identity without retaining or copying its text.
+    pub fn revision(&self) -> Weak<String> {
+        Arc::downgrade(&self.0)
+    }
+
+    fn into_string(self) -> String {
+        Arc::unwrap_or_clone(self.0)
+    }
+}
+
+impl From<Arc<String>> for EditorText {
+    fn from(text: Arc<String>) -> Self {
+        Self(text)
+    }
+}
+
+impl From<String> for EditorText {
+    fn from(text: String) -> Self {
+        Self(Arc::new(text))
+    }
+}
+
+impl From<&String> for EditorText {
+    fn from(text: &String) -> Self {
+        text.as_str().into()
+    }
+}
+
+impl From<&str> for EditorText {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+impl Deref for EditorText {
+    type Target = String;
+
+    fn deref(&self) -> &String {
+        &self.0
+    }
+}
+
+impl DerefMut for EditorText {
+    fn deref_mut(&mut self) -> &mut String {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl<T: AsRef<str> + ?Sized> PartialEq<T> for EditorText {
+    fn eq(&self, other: &T) -> bool {
+        self.as_str() == other.as_ref()
+    }
+}
+
+impl PartialEq<EditorText> for String {
+    fn eq(&self, other: &EditorText) -> bool {
+        other == self
+    }
+}
+
+impl PartialEq<EditorText> for &str {
+    fn eq(&self, other: &EditorText) -> bool {
+        other == self
+    }
+}
+
+impl fmt::Display for EditorText {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.as_str().fmt(formatter)
+    }
+}
+
 pub struct SqlEditor {
-    pub text: String,
+    pub text: EditorText,
     engine: Engine,
     oracle_legacy: bool,
     id: Id,
@@ -51,6 +139,8 @@ pub struct SqlEditor {
     restore_cursor: bool,
     position: (usize, usize),
     highlighted: Option<Document>,
+    view_revision: Weak<String>,
+    evicted_source: Option<EditorText>,
     undo: UndoOwner,
     brackets: brackets::Brackets,
     tools: tools::Tools,
@@ -71,7 +161,7 @@ impl Default for SqlEditor {
 }
 
 impl SqlEditor {
-    pub fn new(text: impl Into<String>) -> Self {
+    pub fn new(text: impl Into<EditorText>) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let text = text.into();
         Self {
@@ -84,6 +174,8 @@ impl SqlEditor {
             restore_cursor: false,
             position: (1, 1),
             highlighted: None,
+            view_revision: Weak::new(),
+            evicted_source: None,
             undo: Default::default(),
             brackets: Default::default(),
             tools: Default::default(),
@@ -112,6 +204,8 @@ impl SqlEditor {
             self.dismiss_completion();
             self.demand = Default::default();
             self.highlighted = None;
+            self.brackets = Default::default();
+            self.evicted_source = None;
             self.diagnostics.clear();
         }
     }
@@ -147,7 +241,8 @@ impl SqlEditor {
     /// Restore the selection even before this tab has been displayed.
     pub fn restore_selection(&mut self, indices: [usize; 2]) {
         self.demand = Default::default();
-        let len = self.text.chars().count();
+        let extent = indices[0].max(indices[1]);
+        let len = self.text.chars().take(extent).count();
         let [anchor, caret] = indices.map(|index| CCursor::new(index.min(len)));
         self.selection = CCursorRange::two(anchor, caret);
         self.restore_cursor = true;
@@ -166,22 +261,37 @@ impl SqlEditor {
         self.passive_text_rect
     }
 
-    /// Keep the native editing state, selection and scroll position. Small
-    /// tabs retain their layouts so switching between them remains cheap.
-    pub fn release_inactive_view(&mut self) {
+    /// Hide transient interaction state while retaining the prepared view.
+    pub fn deactivate_view(&mut self) {
         self.passive_text_rect = None;
         self.dismiss_completion();
-        if let Some(doc) = &mut self.highlighted
-            && (self.text.len() >= 128 * 1024 || doc.count() >= 2048)
-        {
+        if let Some(doc) = &mut self.highlighted {
+            doc.pause_analysis(&mut self.brackets);
+        }
+    }
+
+    /// Estimate allocations attributable to the prepared view.
+    pub fn view_cache_bytes(&self) -> usize {
+        self.highlighted
+            .as_ref()
+            .map_or(0, |doc| doc.cache_bytes() + self.brackets.cache_bytes())
+    }
+
+    pub fn view_cache_ready(&self) -> bool {
+        self.view_revision.as_ptr() == Arc::as_ptr(&self.text.0)
+            && self.highlighted.as_ref().is_some_and(Document::cache_ready)
+    }
+
+    /// Keep native editing state, selection and scroll position.
+    pub fn evict_view_cache(&mut self) {
+        if let Some(doc) = self.highlighted.take() {
             self.brackets = Default::default();
-            if self.tools.needs_text_snapshot() || !self.diagnostics.is_empty() {
-                // Preserve scoped search when re-opening the tab. An external
-                // edit while inactive must still invalidate the old scope.
-                doc.release_rows();
-            } else {
-                self.highlighted = None;
-            }
+            // The unchanged buffer shares its allocation with the snapshot.
+            // A change during inactivity still invalidates a scoped search.
+            self.evicted_source = ((self.tools.needs_text_snapshot()
+                || !self.diagnostics.is_empty())
+                && doc.matches(&self.text))
+            .then(|| self.text.clone());
         }
     }
 
@@ -195,6 +305,33 @@ impl SqlEditor {
         self.show_with_catalog(ui, None);
     }
 
+    /// Synchronize the source and pick up lexical analysis for this revision.
+    pub fn prepare_view(&mut self, ctx: &egui::Context, catalog: Option<&Catalog>) {
+        if let Some(catalog) = catalog {
+            self.set_dialect(catalog.engine, catalog.oracle_legacy);
+        }
+        if self.view_revision.as_ptr() != Arc::as_ptr(&self.text.0) || self.highlighted.is_none() {
+            let unchanged = self
+                .evicted_source
+                .take()
+                .is_some_and(|source| source == self.text);
+            if Document::sync(
+                &mut self.highlighted,
+                &mut self.brackets,
+                self.engine,
+                &self.text,
+            ) && !unchanged
+            {
+                self.text_changed();
+            }
+            self.view_revision = Arc::downgrade(&self.text.0);
+        }
+        self.highlighted
+            .as_mut()
+            .unwrap()
+            .poll_index(ctx, self.engine, &mut self.brackets);
+    }
+
     /// Returns a borrowed catalog target only when the user follows a link.
     pub fn show_with_catalog<'a>(
         &mut self,
@@ -203,18 +340,8 @@ impl SqlEditor {
     ) -> Option<ObjectLink<'a>> {
         self.passive_text_rect = None;
         self.undo.prepare(ui.ctx(), self.id, &self.text);
-        if let Some(catalog) = catalog {
-            self.set_dialect(catalog.engine, catalog.oracle_legacy);
-        }
+        self.prepare_view(ui.ctx(), catalog);
         let palette = Palette::for_ui(ui);
-        if Document::sync(
-            &mut self.highlighted,
-            &mut self.brackets,
-            self.engine,
-            &self.text,
-        ) {
-            self.text_changed();
-        }
         self.show_diagnostic(ui);
         let can_focus = ui.is_enabled() && ui.memory(|m| m.allows_interaction(ui.layer_id()));
         let focus_requested = can_focus && std::mem::take(&mut self.focus);
@@ -479,6 +606,14 @@ impl SqlEditor {
                     && i.pointer.hover_pos().is_some_and(|p| text_rect.contains(p))
             });
         self.show_completion(ui, out, input, previous, catalog);
+        if self.view_revision.as_ptr() != Arc::as_ptr(&self.text.0)
+            && self
+                .highlighted
+                .as_ref()
+                .is_some_and(|doc| doc.matches(&self.text))
+        {
+            self.view_revision = Arc::downgrade(&self.text.0);
+        }
         if passive
             && self.completion.is_none()
             && self.complete_after.is_none()
@@ -526,6 +661,18 @@ mod tests {
     use egui::{Event, Key, Modifiers, RawInput, Rect};
 
     #[test]
+    fn recovery_snapshots_share_text_until_the_editor_changes() {
+        let original = Arc::new("select 'á';".to_owned());
+        let mut editor = SqlEditor::new(Arc::clone(&original));
+        assert!(Arc::ptr_eq(&original, &editor.text.snapshot()));
+        let revision = editor.text.revision();
+        editor.text.push_str("\nselect '🐻';");
+        assert!(!revision.ptr_eq(&editor.text.revision()));
+        assert_eq!(&*original, "select 'á';");
+        assert_eq!(editor.text, "select 'á';\nselect '🐻';");
+    }
+
+    #[test]
     fn passive_pointer_area_excludes_gutter_controls_scrollbars_and_popup() {
         let ctx = test_context();
         let mut editor = SqlEditor::new("select 1;\n".repeat(120));
@@ -568,7 +715,7 @@ mod tests {
         run(&mut editor, body, Modifiers::NONE, None);
         let search = run(&mut editor, body, Modifiers::NONE, None).unwrap();
         assert!(search.top() > rect.top());
-        editor.release_inactive_view();
+        editor.deactivate_view();
         assert!(editor.passive_text_rect().is_none());
         assert!(editor.highlighted.is_some());
     }
@@ -600,7 +747,10 @@ mod tests {
         let pasted = "\r\nselect 'água';".repeat(8500);
         frame(&mut editor, vec![Event::Paste(pasted.clone())]);
         assert_eq!(editor.text, format!("select 1;{pasted}"));
-        editor.release_inactive_view();
+        editor.deactivate_view();
+        assert!(editor.view_cache_ready());
+        assert_ne!(editor.view_cache_bytes(), 0);
+        editor.evict_view_cache();
         assert!(editor.highlighted.is_none());
         assert_eq!(editor.selection_indices(), [editor.text.chars().count(); 2]);
         editor.request_focus();

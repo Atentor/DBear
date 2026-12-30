@@ -1,11 +1,12 @@
 //! The tree shares its scroll area with other connections. Keep just the
 //! positions of expanded rows, so scrolling can jump straight to a viewport.
 //! The owning connection invalidates this projection when it merges metadata.
-use super::{Group, Tree, group};
+use super::{Group, Tree, group, section_icon};
 use database::{Catalog, CatalogScope, DbObject, Engine, ObjectKind as Kind};
 use egui::Id;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ops::Range;
+use theme::Icon;
 
 #[derive(Clone, Copy)]
 pub(super) struct ObjectAt {
@@ -23,7 +24,7 @@ impl ObjectAt {
 #[derive(Clone, Copy)]
 enum Owner {
     Root,
-    Schema(usize),
+    Schema(usize, Kind),
     Object { at: ObjectAt, show_all: bool },
 }
 
@@ -32,19 +33,29 @@ pub(super) struct Folder {
     pub key: Id,
     pub parent: Id,
     pub open: bool,
-    pub forced: bool,
     name: &'static str,
     owner: Owner,
 }
 
 impl Folder {
+    pub fn icon(&self, label: &str) -> Icon {
+        if let Owner::Schema(_, kind) = self.owner {
+            return group(kind).1;
+        }
+        section_icon(label).unwrap_or(if self.open {
+            Icon::FolderOpen
+        } else {
+            Icon::Folder
+        })
+    }
+
     pub fn group<'a>(&self, catalog: &'a Catalog) -> Group<'a> {
         match self.owner {
             Owner::Root => Group::new(match self.name {
                 "Servidor" | "Banco" => "Informações do sistema",
                 label => label,
             }),
-            Owner::Schema(i) => Group::schema(self.name, &catalog.schemas[i].name),
+            Owner::Schema(i, _) => Group::schema(self.name, &catalog.schemas[i].name),
             Owner::Object { at, .. } => {
                 let (schema, obj) = at.get(catalog);
                 Group::table(self.name, schema, obj)
@@ -70,7 +81,7 @@ pub(super) enum Row {
     Item(usize, usize),
     Object(ObjectAt, bool),
     Column(ObjectAt, usize),
-    Empty(usize, Option<Kind>),
+    Empty(usize),
     Loading(usize),
     PendingGroup(usize, Kind),
     PendingObject(ObjectAt),
@@ -143,11 +154,13 @@ pub(super) struct ObjectIndex {
 }
 
 impl ObjectIndex {
-    pub fn toggle(&mut self, at: ObjectAt) {
-        if let Some(schema) = self.schemas.get_mut(&at.schema)
-            && !schema.expanded.remove(&at.object)
-        {
-            schema.expanded.insert(at.object);
+    pub fn set_expanded(&mut self, at: ObjectAt, open: bool) {
+        if let Some(schema) = self.schemas.get_mut(&at.schema) {
+            if open {
+                schema.expanded.insert(at.object);
+            } else {
+                schema.expanded.remove(&at.object);
+            }
         }
     }
 }
@@ -410,7 +423,7 @@ impl Projection {
         };
         if view.folder(tree, 1, root.with("dbs"), label, root, search) {
             let multiple = catalog.databases.iter().any(|name| name != database);
-            let open = search || tree.expanded(db);
+            let open = tree.branch_open(db, search);
             found |= search && contains(database, needle);
             view.rows.push(Row::Database { open, multiple });
             if open {
@@ -505,7 +518,7 @@ impl Projection {
         );
         if search && view.request.is_some() {
             view.rows.push(Row::Loading(1));
-        } else if search && !found {
+        } else if search && !found && tree.search.collapsed.is_empty() {
             view.rows.push(Row::NoMatches);
         }
         view
@@ -525,7 +538,7 @@ impl Projection {
         key: Id,
         name: &'static str,
         parent: Id,
-        forced: bool,
+        auto_open: bool,
     ) -> bool {
         self.add_folder(Folder {
             depth,
@@ -533,8 +546,7 @@ impl Projection {
             name,
             parent,
             owner: Owner::Root,
-            forced,
-            open: forced || tree.expanded(key),
+            open: tree.branch_open(key, auto_open),
         })
     }
 
@@ -551,18 +563,17 @@ impl Projection {
             Owner::Object { show_all: true, .. } => "",
             _ => tree.search.active.as_str(),
         };
-        let forced = !needle.is_empty();
+        let searching = !needle.is_empty();
         let folder = Folder {
             depth,
             key,
             parent,
             owner,
             name,
-            forced,
-            open: forced || tree.expanded(key),
+            open: tree.branch_open(key, searching),
         };
         let items = folder.items(catalog);
-        let all = !forced || contains(folder.group(catalog).label, needle);
+        let all = !searching || contains(folder.group(catalog).label, needle);
         let mut matches = items
             .iter()
             .enumerate()
@@ -578,7 +589,7 @@ impl Projection {
                 return true;
             }
             if items.is_empty() {
-                self.rows.push(Row::Empty(depth + 1, None));
+                self.rows.push(Row::Empty(depth + 1));
             }
             if all {
                 self.rows.run(Row::Item(index, 0), items.len());
@@ -650,7 +661,11 @@ impl Projection {
                 continue;
             }
             found = true;
-            self.rows.push(Row::Schema(i, true));
+            let open = tree.branch_open(schema_id, searching);
+            self.rows.push(Row::Schema(i, open));
+            if !open {
+                continue;
+            }
             for kind in kinds(catalog.engine) {
                 let objects = indexed.groups.get(&kind).map_or(&[][..], Vec::as_slice);
                 if searching && objects.is_empty() {
@@ -664,20 +679,24 @@ impl Projection {
                     parent: schema_id,
                     depth: 5,
                     name: group(kind).0,
-                    owner: Owner::Schema(i),
-                    open: searching || tree.expanded(key),
-                    forced: searching,
+                    owner: Owner::Schema(i, kind),
+                    open: tree.branch_open(key, searching),
                 }) {
                     continue;
                 }
                 if !loaded {
                     self.rows.push(Row::PendingGroup(i, kind));
                 } else if objects.is_empty() {
-                    self.rows.push(Row::Empty(6, Some(kind)));
+                    self.rows.push(Row::Empty(6));
                 }
                 for (range, all) in objects {
                     let mut first = range.start;
                     let open = |object: usize| {
+                        let obj = &schema.objects[object];
+                        let object_key = key.with(obj.oid);
+                        if !*all && !tree.branch_open(object_key, true) {
+                            return;
+                        }
                         let start = ObjectAt {
                             schema: i,
                             object: first,
@@ -685,10 +704,9 @@ impl Projection {
                         self.rows.run(Row::Object(start, false), object - first);
                         first = object + 1;
                         let at = ObjectAt { schema: i, object };
-                        let obj = &schema.objects[object];
                         self.rows.push(Row::Object(at, true));
                         if has_details(&schema.name, obj) {
-                            self.children(tree, catalog, at, key.with(obj.oid), *all, &sections);
+                            self.children(tree, catalog, at, object_key, *all, &sections);
                         } else {
                             self.rows.push(Row::PendingObject(at));
                         }
@@ -751,8 +769,7 @@ impl Projection {
                 owner,
                 parent: key,
                 depth: 7,
-                open: !all || tree.expanded(cols_key),
-                forced: !all,
+                open: tree.branch_open(cols_key, !all),
             })
         {
             if all {

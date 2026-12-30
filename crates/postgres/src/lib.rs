@@ -3,6 +3,7 @@ pub mod backup;
 mod catalog;
 mod cursor;
 pub mod debug;
+mod definition;
 mod grid_save;
 mod grid_source;
 mod query;
@@ -205,6 +206,7 @@ impl Session {
         | Command::Interactive { sql, .. }
         | Command::ApplyDdl(sql)
         | Command::ApplyTableDdl { sql, .. }
+        | Command::ReplaceDefinition { sql, .. }
         | Command::GridQuery(sql)
         | Command::GridScript(sql)
         | Command::TableData(sql) = &command
@@ -407,6 +409,10 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
 ) -> Result<(), String> {
     let token = client.cancel_token();
     let mut active: Option<Cursor> = None;
+    // The last explicit check describes the user's transaction. Closing an
+    // automatic cursor rolls back only its own transaction, and closing a
+    // cursor in the user's transaction leaves that transaction open.
+    let mut confirmed_transaction = None;
     loop {
         let request = if let Some(cursor) = &mut active {
             tokio::select! {
@@ -477,6 +483,9 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         );
         let table = matches!(command, Command::TableData(_));
         let script = matches!(command, Command::GridScript(_));
+        // No other command can run on this socket between requests. Consume
+        // the observation once, since any SQL can change the session state.
+        let previous_transaction = confirmed_transaction.take();
         notices.borrow_mut().clear();
         let outcome = {
             let operation = async {
@@ -485,7 +494,10 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                 if expected.is_some()
                     || matches!(
                         &command,
-                        Command::ApplyDdl(_) | Command::ApplyTableDdl { .. } | Command::SaveGrid(_)
+                        Command::ApplyDdl(_)
+                            | Command::ApplyTableDdl { .. }
+                            | Command::ReplaceDefinition { .. }
+                            | Command::SaveGrid(_)
                     )
                 {
                     let current = client.query_one(SESSION_IDENTITY, &[]).await?;
@@ -499,7 +511,13 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                 }
                 let manual =
                     !autocommit && query::needs_transaction(&command, &mut notices.borrow_mut());
-                if manual && !cursor::transaction_open(client).await? {
+                let transaction_open = || async {
+                    match previous_transaction {
+                        Some(open) => Ok(open),
+                        None => cursor::transaction_open(client).await,
+                    }
+                };
+                if manual && !transaction_open().await? {
                     client.batch_execute("BEGIN").await?;
                 }
                 match command {
@@ -555,6 +573,16 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         client, &sql, &schema, &table, oid, column, autocommit,
                     )
                     .await),
+                    Command::ReplaceDefinition {
+                        sql,
+                        original,
+                        query,
+                        schema,
+                        oid,
+                    } => Ok(definition::apply(
+                        client, &sql, &original, &query, &schema, oid, autocommit,
+                    )
+                    .await),
                     Command::FetchRows(handle) => {
                         Cursor::fetch(client, &mut active, handle, database::QUERY_BATCH_SIZE)
                             .await
@@ -570,20 +598,26 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                     | Command::TableData(sql) => {
                         let parsed = query::single_query(&sql);
                         let read_query = parsed.as_deref().is_some_and(query::is_read_select);
-                        let mut result = if table {
-                            query::run(client, &sql, query::Mode::Batch).await?
-                        } else if !script && read_query {
-                            Cursor::open(client, &sql, &mut active, manual).await?
+                        let mut result = if !table && !script && read_query {
+                            let owned = !manual && !transaction_open().await?;
+                            Cursor::open(client, &sql, &mut active, owned, delivery.as_ref())
+                                .await?
                         } else {
-                            query::run(client, &sql, query::Mode::Script).await?
+                            let mode = if table {
+                                query::Mode::Batch
+                            } else {
+                                query::Mode::Script
+                            };
+                            let result = query::run(client, &sql, mode).await?;
+                            if read_query
+                                && let Some(delivery) = &delivery
+                                && let [set] = result.sets.as_slice()
+                            {
+                                delivery.preview(set);
+                            }
+                            result
                         };
                         result.read_query = read_query;
-                        if read_query
-                            && let Some(delivery) = &delivery
-                            && let [set] = result.sets.as_slice()
-                        {
-                            delivery.preview(set);
-                        }
                         result.grid = Some(match result.sets.as_mut_slice() {
                             [set] => {
                                 grid_source::identify(client, &sql, parsed.as_deref(), set).await
@@ -645,6 +679,10 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             cursor.failed(client).await.map_err(describe)?;
         }
         match outcome {
+            Ok(Event::TransactionOpen(open)) => {
+                confirmed_transaction = Some(open);
+                emit(Event::TransactionOpen(open));
+            }
             Ok(Event::Finished(mut result)) => {
                 if let Some(Ok(target)) = &result.grid
                     && let Err(error) = workspace.check_owner(&target.schema)

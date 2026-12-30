@@ -19,6 +19,13 @@ pub struct Object {
 }
 
 impl Object {
+    pub fn object_kind(&self) -> Option<database::ObjectKind> {
+        match self.kind.as_str() {
+            "TYPE BODY" => Some(database::ObjectKind::DataType),
+            kind => crate::catalog::kind(kind),
+        }
+    }
+
     pub fn from_catalog(owner: &str, object: &database::DbObject) -> Self {
         Self {
             owner: owner.to_owned(),

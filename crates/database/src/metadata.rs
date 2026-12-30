@@ -33,6 +33,14 @@ fn sized(kind: ObjectKind) -> bool {
     )
 }
 
+fn carry_name_details(object: &mut DbObject, previous: &mut DbObject, details: bool) {
+    if details {
+        std::mem::swap(object, previous);
+    } else if let Some(size) = previous.size.take() {
+        object.size = Some(size);
+    }
+}
+
 impl Catalog {
     pub fn matches_context(&self, context: &crate::WorkspaceContext) -> bool {
         self.engine == context.engine
@@ -64,7 +72,13 @@ impl Catalog {
         }
         let cache = self.relation_sizes.get_or_insert_default();
         let positions = cache.positions.get_or_insert_with(|| {
-            let mut index = HashMap::new();
+            let count = self
+                .schemas
+                .iter()
+                .flat_map(|schema| &schema.objects)
+                .filter(|object| sized(object.kind))
+                .count();
+            let mut index = HashMap::with_capacity(count);
             for (i, schema) in self.schemas.iter().enumerate() {
                 for (j, obj) in schema.objects.iter().enumerate() {
                     // pg_proc and pg_type can have the very same OID as pg_class.
@@ -104,31 +118,52 @@ impl Catalog {
                 }
             })
             .collect();
-        if !expanded.is_empty() || self.relation_sizes.is_some() {
+        let has_metadata = !expanded.is_empty() || self.relation_sizes.is_some();
+        let aligned = has_metadata
+            && self.schemas.len() == schemas.len()
+            && self.schemas.iter().zip(&schemas).all(|(old, new)| {
+                old.name == new.name
+                    && old.objects.len() == new.objects.len()
+                    && old.objects.iter().zip(&new.objects).all(|(old, new)| {
+                        old.oid == new.oid && old.kind == new.kind && old.name == new.name
+                    })
+            });
+        if aligned {
+            // A names refresh usually returns the same identities in the same order.
+            // Validate all positions before transferring anything from the old snapshot.
+            for (old, new) in self.schemas.iter_mut().zip(&mut schemas) {
+                for (previous, object) in old.objects.iter_mut().zip(&mut new.objects) {
+                    let details = expanded.get(&(object.kind, object.oid))
+                        == Some(&(new.name.as_str(), object.name.as_str()));
+                    carry_name_details(object, previous, details);
+                }
+            }
+        } else if has_metadata {
             let mut existing = HashMap::new();
-            for schema in &mut self.schemas {
-                for obj in schema.objects.drain(..) {
+            for (i, schema) in self.schemas.iter().enumerate() {
+                for (j, obj) in schema.objects.iter().enumerate() {
                     let id = (obj.kind, obj.oid);
                     let details =
                         expanded.get(&id) == Some(&(schema.name.as_str(), obj.name.as_str()));
                     if details || obj.size.is_some() {
-                        existing.insert(id, (schema.name.as_str(), obj, details));
+                        // Keep the objects in place. Moving their full records through
+                        // a hash table makes names refreshes expensive after size lookups.
+                        existing.insert(id, (i, j, details));
                     }
                 }
             }
-            if !existing.is_empty() {
-                for schema in &mut schemas {
-                    for obj in &mut schema.objects {
-                        if let Some((owner, old, details)) = existing.remove(&(obj.kind, obj.oid))
-                            && schema.name == owner
-                            && obj.name == old.name
-                        {
-                            if details {
-                                *obj = old;
-                            } else {
-                                obj.size = old.size;
-                            }
-                        }
+            'schemas: for schema in &mut schemas {
+                for obj in &mut schema.objects {
+                    if existing.is_empty() {
+                        break 'schemas;
+                    }
+                    if let Some((i, j, details)) = existing.remove(&(obj.kind, obj.oid))
+                        && let old_schema = &mut self.schemas[i]
+                        && schema.name == old_schema.name
+                        && let old = &mut old_schema.objects[j]
+                        && obj.name == old.name
+                    {
+                        carry_name_details(obj, old, details);
                     }
                 }
             }

@@ -266,8 +266,7 @@ impl BackupDialog {
                 match &mut self.stage {
                     Stage::Running { job, stopping, .. } => {
                         ui.add_enabled_ui(!*stopping, |ui| {
-                            if action(ui, Icon::Square, "Cancelar operação", Kind::Outline)
-                                .clicked()
+                            if action(ui, Icon::Square, "Cancelar operação", Kind::Plain).clicked()
                             {
                                 job.cancel();
                                 *stopping = true;
@@ -415,7 +414,7 @@ impl BackupDialog {
                 ui,
                 Icon::RefreshCw,
                 "Tentar download novamente",
-                Kind::Outline,
+                Kind::Plain,
             )
             .clicked()
         {
@@ -495,7 +494,7 @@ fn choose_path(ui: &mut Ui, label: &str, path: Option<&Path>, hint: &str) -> boo
     let p = palette(ui);
     ui.label(RichText::new(label).font(bold(14.)));
     ui.horizontal(|ui| {
-        let pick = action(ui, Icon::FolderOpen, "Escolher", Kind::Outline).clicked();
+        let pick = action(ui, Icon::FolderOpen, "Escolher", Kind::Plain).clicked();
         let text = path.map_or_else(|| hint.to_owned(), |p| p.display().to_string());
         let color = if path.is_some() { p.text } else { p.muted };
         let label = egui::Label::new(RichText::new(&text).color(color))

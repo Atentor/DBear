@@ -150,7 +150,7 @@ fn identity(owner: &str, kind: ObjectKind, name: String, oid: u32) -> DbObject {
     }
 }
 
-fn kind(name: &str) -> Option<ObjectKind> {
+pub(super) fn kind(name: &str) -> Option<ObjectKind> {
     Some(match name {
         "TABLE" => ObjectKind::Table,
         "VIEW" => ObjectKind::View,

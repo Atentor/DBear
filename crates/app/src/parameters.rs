@@ -168,34 +168,56 @@ impl App {
         let mut run = false;
         let modal = ui::dialog(ctx, egui::Id::unique("sql-parameters"), 480., |ui| {
             theme::color_profile(ui, accent);
-            ui.heading("Parâmetros da consulta");
-            ui.label("Informe um número, texto ou NULL. Use aspas simples para manter um número como texto.");
+            ui.label(egui::RichText::new("Parâmetros da consulta").font(theme::bold(20.)));
+            ui.weak("Informe um número, texto ou NULL. Use aspas simples para manter um número como texto.");
             egui::ScrollArea::vertical()
                 .max_height((ui::dialog_body_height(ctx) - 90.).clamp(72., 400.))
                 .show(ui, |ui| {
-                    egui::Grid::new("parameter-fields")
-                        .num_columns(2)
-                        .show(ui, |ui| {
-                            for (name, value) in &mut params.fields {
-                                ui.monospace(name.as_str());
-                                let response = ui.text_edit_singleline(value);
-                                if params.focus_first {
-                                    response.request_focus();
-                                    params.focus_first = false;
-                                }
-                                run |= response.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                ui.end_row();
+                    let longest = params
+                        .fields
+                        .iter()
+                        .map(|(name, _)| name.chars().count())
+                        .max()
+                        .unwrap_or_default() as f32;
+                    let label_width = (longest * 8. + 8.)
+                        .max(64.)
+                        .min(ui.available_width() * 0.38);
+                    ui.spacing_mut().item_spacing.y = 8.;
+                    for (name, value) in &mut params.fields {
+                        ui.horizontal(|ui| {
+                            let (_, label) = ui.allocate_space(egui::vec2(label_width, 0.));
+                            let focus = std::mem::take(&mut params.focus_first);
+                            let id = ui.make_persistent_id(("parameter", name.as_str()));
+                            let response =
+                                ui::dialog_text_field(ui, id, value, "Valor", focus).response;
+                            let label = egui::Rect::from_x_y_ranges(
+                                label.x_range(),
+                                response.rect.y_range(),
+                            );
+                            ui.put(
+                                label,
+                                egui::Label::new(egui::RichText::new(name.as_str()).monospace())
+                                    .truncate()
+                                    .halign(egui::Align::Min),
+                            )
+                            .on_hover_text(name.as_str());
+                            if focus {
+                                response.request_focus();
                             }
+                            run |= response.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         });
+                    }
                 });
             ui.separator();
             let ready = params.fields.iter().all(|(_, v)| !v.trim().is_empty());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 run |= ui
-                    .add_enabled(ready, egui::Button::new("Executar"))
-                    .clicked();
-                if ui.button("Cancelar").clicked() {
+                    .add_enabled_ui(ready, |ui| {
+                        ui::action(ui, theme::Icon::Play, "Executar", ui::Kind::Primary).clicked()
+                    })
+                    .inner;
+                if ui::action(ui, theme::Icon::X, "Cancelar", ui::Kind::Plain).clicked() {
                     ui.close();
                 }
             });
@@ -219,6 +241,54 @@ impl App {
 mod tests {
     use super::*;
     use settings::Settings;
+
+    #[test]
+    fn parameter_names_are_centered_on_the_matching_inputs() {
+        let ctx = egui::Context::default();
+        let profile = Profile::default();
+        let mut app = App::new(&ctx, Ok(Settings::default()));
+        let mut params = Parameters::new(
+            &profile,
+            0,
+            0,
+            false,
+            "SELECT :filter, :owner",
+            &Default::default(),
+        )
+        .unwrap();
+        params.fields[1].1 = "demo".into();
+        app.dialog = Some(Dialog::Parameters(Box::new(params)));
+        let mut render = || {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(720., 420.),
+                    )),
+                    ..Default::default()
+                },
+                |_| app.parameter_dialog(&ctx),
+            )
+        };
+        render().drop_without_applying_deltas();
+        let frame = render();
+        let center_y = |label| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|painted| match &painted.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos.y + text.galley.size().y / 2.)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        for (name, input) in [(":filter", "Valor"), (":owner", "demo")] {
+            assert!((center_y(name) - center_y(input)).abs() <= 1.);
+        }
+        frame.drop_without_applying_deltas();
+    }
 
     #[test]
     fn oracle_cost_filters_ignore_literals_and_share_repeated_parameters() {

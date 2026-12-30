@@ -68,6 +68,7 @@ enum Phase {
     Draft,
     Running,
     Refreshing,
+    AppliedWithoutCatalog,
     Uncertain,
 }
 
@@ -78,6 +79,7 @@ pub(crate) struct Designer {
     relation: String,
     name: String,
     form: Form,
+    original_rename: Option<String>,
     children: Vec<Child>,
     child: Option<usize>,
     phase: Phase,
@@ -113,27 +115,13 @@ impl Designer {
             _ => Form::General(Box::new(GeneralForm::new(kind))),
         };
         Self {
-            schema: spec.schema.clone().unwrap_or_else(|| {
-                if engine == Engine::Oracle {
-                    String::new()
-                } else {
-                    "public".into()
-                }
-            }),
+            schema: Self::initial_schema(&spec, engine).into(),
             relation: spec.relation.clone().unwrap_or_default(),
-            name: if kind == "EDIT TABLE" {
-                spec.relation.clone().unwrap_or_default()
-            } else if kind == "EDIT COLUMN" {
-                spec.column
-                    .as_ref()
-                    .map(|c| c.name.clone())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            },
+            name: Self::initial_name(&spec).into(),
             source: None,
             spec,
             form,
+            original_rename: None,
             children: Vec::new(),
             child: None,
             phase: Phase::Draft,
@@ -164,9 +152,61 @@ impl Designer {
             options: None,
         };
         let mut draft = Self::new(spec, instance);
+        if let Form::Change(change) = &form {
+            draft.original_rename.clone_from(&change.new_name);
+        }
         draft.form = form;
         draft.source = source;
         draft
+    }
+
+    fn initial_schema(spec: &Design, engine: Engine) -> &str {
+        spec.schema
+            .as_deref()
+            .unwrap_or(if engine == Engine::Oracle {
+                ""
+            } else {
+                "public"
+            })
+    }
+
+    fn initial_name(spec: &Design) -> &str {
+        match spec.kind {
+            "EDIT TABLE" => spec.relation.as_deref().unwrap_or_default(),
+            "EDIT COLUMN" => spec.column.as_ref().map_or("", |c| c.name.as_str()),
+            _ => "",
+        }
+    }
+
+    pub(crate) fn has_unsaved_changes(&self) -> bool {
+        if !matches!(self.phase, Phase::Draft | Phase::Uncertain) {
+            return false;
+        }
+        let engine = if matches!(self.form, Form::Oracle(_)) {
+            Engine::Oracle
+        } else {
+            Engine::PostgreSql
+        };
+        self.name != Self::initial_name(&self.spec)
+            || self.schema != Self::initial_schema(&self.spec, engine)
+            || self.relation != self.spec.relation.as_deref().unwrap_or_default()
+            || !self.children.is_empty()
+            || match &self.form {
+                Form::Oracle(form) => **form != oracle::OracleForm::new(&self.spec),
+                Form::Properties(form) => form.has_unsaved_changes(),
+                Form::Table(form) => {
+                    form.has_unsaved_changes(self.spec.kind, self.spec.column.as_ref())
+                }
+                Form::Relation(form) => form.has_unsaved_changes(
+                    self.spec.kind,
+                    self.spec.column.as_ref().map(|column| column.name.as_str()),
+                ),
+                Form::General(form) => **form != GeneralForm::new(self.spec.kind),
+                Form::Change(change) => change.new_name != self.original_rename,
+                Form::Maintenance(_) => false,
+                Form::Alter(form) => form.has_unsaved_changes(),
+                Form::Component(form) => form.has_unsaved_changes(),
+            }
     }
 
     fn parent<'a>(&self, catalog: &'a Catalog) -> Option<&'a DbObject> {
@@ -350,7 +390,7 @@ impl Designer {
     }
 
     pub(crate) fn catalog_failed(&mut self, error: &str) {
-        self.phase = Phase::Uncertain;
+        self.phase = Phase::AppliedWithoutCatalog;
         self.error = Some(format!(
             "Comando aplicado. Falha ao atualizar o catálogo. {error}"
         ));
@@ -472,12 +512,18 @@ pub(crate) fn receive(live: &mut Live, form: &mut Designer, event: &Event) -> bo
             live.designing = None;
         }
         Event::Disconnected(e) => {
-            let prefix = if form.phase == Phase::Refreshing {
-                "Comando aplicado. Catálogo indisponível."
+            let (phase, prefix) = if form.phase == Phase::Refreshing {
+                (
+                    Phase::AppliedWithoutCatalog,
+                    "Comando aplicado. Catálogo indisponível.",
+                )
             } else {
-                "Resultado incerto. Verifique o banco antes de repetir."
+                (
+                    Phase::Uncertain,
+                    "Resultado incerto. Verifique o banco antes de repetir.",
+                )
             };
-            form.phase = Phase::Uncertain;
+            form.phase = phase;
             form.error = Some(format!("{prefix} {e}"));
             live.designing = None;
         }

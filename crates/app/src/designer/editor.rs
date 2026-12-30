@@ -146,14 +146,8 @@ impl App {
             return;
         }
         if catalog.engine == Engine::Oracle {
-            if object.replaceable_definition() {
-                let Some(Target::Object(owner, unit)) = object.target(catalog) else {
-                    self.notice =
-                        Some("O objeto não está no catálogo. Atualize o Explorador.".into());
-                    return;
-                };
-                let target = dbear_oracle::invalid::Object::from_catalog(owner, unit);
-                self.read_oracle_definition(id, target);
+            if object.inline_script() {
+                self.open_object(id, object, Some("Script"));
             }
             return;
         }
@@ -232,7 +226,7 @@ impl App {
                     && t.object.as_ref().is_some_and(|o| o.spec.same_object(&spec))
             }) {
                 let tab_id = tab.id;
-                if tab.design.is_some() || tab.grid.dirty() || tab.running() {
+                if tab.design.is_some() || tab.dirty() || tab.running() || tab.compiling_oracle() {
                     self.activate(Some(tab_id));
                     self.notice =
                         Some("Conclua a operação atual ou reverta as alterações desta aba.".into());

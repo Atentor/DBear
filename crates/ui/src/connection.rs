@@ -549,7 +549,7 @@ impl ConnectionForm {
                                     self.available_databases = None;
                                 }
                                 if self.profile.show_all_databases
-                                    && action(ui, Icon::List, "Listar bancos", Kind::Outline)
+                                    && action(ui, Icon::List, "Listar bancos", Kind::Plain)
                                         .on_hover_text("Consultar os bancos disponíveis com o usuário e a senha informados.")
                                         .clicked()
                                 {
@@ -667,7 +667,7 @@ impl ConnectionForm {
             ui.separator();
             ui.horizontal(|ui| {
                 ui.add_enabled_ui(!busy, |ui| {
-                    if action(ui, Icon::Cable, "Testar", Kind::Outline).clicked() {
+                    if action(ui, Icon::Cable, "Testar", Kind::Plain).clicked() {
                         match self.validated() {
                             Ok(p) => act = Some(ConnectAction::Test(p)),
                             Err(e) => self.status = Some(Err(e)),

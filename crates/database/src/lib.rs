@@ -184,7 +184,9 @@ impl WorkspaceContext {
         match command {
             Command::LoadMetadata(scope) => self.check_scope(scope),
             Command::SaveGrid(batch) => self.check_owner(&batch.target.schema),
-            Command::ApplyTableDdl { schema, .. } => self.check_owner(schema),
+            Command::ApplyTableDdl { schema, .. } | Command::ReplaceDefinition { schema, .. } => {
+                self.check_owner(schema)
+            }
             _ => Ok(()),
         }
     }
@@ -556,6 +558,14 @@ pub enum Command {
         table: String,
         oid: u32,
         column: Option<(String, i32)>,
+    },
+    /// PostgreSQL definition loaded by the inspector for one existing object.
+    ReplaceDefinition {
+        sql: String,
+        original: std::sync::Arc<String>,
+        query: String,
+        schema: String,
+        oid: u32,
     },
     GridQuery(String),
     Interactive {

@@ -1,7 +1,7 @@
 //! One forward-only cursor per shared session. A new command releases it
 //! before running, so editor commands never inherit our transaction.
 use super::query::{self, Mode};
-use database::{GridCursor, QUERY_BATCH_SIZE, QueryResult};
+use database::{GridCursor, PageDelivery, QUERY_BATCH_SIZE, QueryResult};
 use std::{
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
@@ -53,40 +53,51 @@ impl Cursor {
         client: &Client,
         sql: &str,
         active: &mut Option<Self>,
-        manual: bool,
+        owned: bool,
+        delivery: Option<&PageDelivery>,
     ) -> Result<QueryResult, Error> {
         let start = Instant::now();
-        // The worker has already ensured the manual transaction is open.
-        let owned = !manual && !transaction_open(client).await?;
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let (lease, released) = oneshot::channel();
-        if owned {
-            // A SELECT can call a function that writes to the database.
-            client.batch_execute("BEGIN READ ONLY").await?;
-        }
+        // Extended protocol rejects multiple statements even if the SQL
+        // parser and server disagree on statement boundaries.
+        let declare = format!("DECLARE dbear_grid_{id} NO SCROLL CURSOR FOR {sql}");
+        // The driver sends requests in first-poll order. DECLARE without
+        // WITH HOLD requires a transaction, so a failed BEGIN cannot leave
+        // an executable cursor. Always return the first error in the pipeline.
+        let begin = async {
+            if owned {
+                client.batch_execute("BEGIN READ ONLY").await?;
+            }
+            Ok::<_, Error>(())
+        };
+        let (begun, declared, fetched) = tokio::join!(
+            biased;
+            begin,
+            client.execute_typed(&declare, &[]),
+            Self::read_batch(client, id, QUERY_BATCH_SIZE),
+        );
+        begun?;
         *active = Some(Self {
             id,
             released,
             owned,
         });
-        // Extended protocol rejects multiple statements even if the SQL
-        // parser and server disagree on statement boundaries.
-        let declare = format!("DECLARE dbear_grid_{id} NO SCROLL CURSOR FOR {sql}");
-        // tokio-postgres sends requests in first-poll order. Drain both
-        // responses, but prefer the original error if DECLARE aborted the
-        // transaction and FETCH consequently failed with 25P02.
-        let (declared, fetched) = tokio::join!(
-            biased;
-            client.execute_typed(&declare, &[]),
-            Self::read_batch(client, id, QUERY_BATCH_SIZE),
-        );
         declared?;
+        let fetched = fetched?;
+        if let Some(delivery) = delivery
+            && let [set] = fetched.sets.as_slice()
+        {
+            // The read-only preview can arrive while a short cursor is
+            // closed. The session stays busy until cleanup and metadata finish.
+            delivery.preview(set);
+        }
         let mut result = Self::finish_fetch(
             client,
             active,
             GridCursor { id, lease },
             QUERY_BATCH_SIZE,
-            fetched?,
+            fetched,
         )
         .await?;
         result.elapsed = start.elapsed();

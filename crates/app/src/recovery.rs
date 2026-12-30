@@ -74,6 +74,8 @@ struct Snapshot {
     selected: Option<usize>,
     tabs: Vec<SavedTab>,
     active: Option<usize>,
+    // Older DBear versions still read the sequential counter.
+    #[serde(default)]
     next_sql: usize,
 }
 
@@ -95,14 +97,19 @@ struct SavedTab {
     #[serde(default)]
     detached: bool,
     name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    custom_name: Option<String>,
+    #[serde(default)]
+    pinned: bool,
     profile: Option<usize>,
     content: Content,
+    // Read drafts written by builds that stored them alongside Content::Object.
+    #[serde(default, skip_serializing)]
+    object_draft: Option<Box<SavedObjectDraft>>,
 }
 
-/// A cursor move or a change in another tab should not copy every SQL
-/// buffer again. Compare bytes before sharing, even if a tab was reordered.
 /// Keep the version-1 JSON contract: each saved buffer is a plain string.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Eq, Deserialize)]
 #[serde(from = "String")]
 struct SavedText(Arc<String>);
 
@@ -118,15 +125,9 @@ impl Serialize for SavedText {
     }
 }
 
-impl SavedText {
-    fn capture(text: &str, previous: Option<&Self>) -> Self {
-        if let Some(old) = previous
-            && old.0.as_str() == text
-        {
-            old.clone()
-        } else {
-            Self::from(text.to_owned())
-        }
+impl PartialEq for SavedText {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
     }
 }
 
@@ -134,6 +135,23 @@ impl SavedText {
 struct SavedOracleEditor {
     object: dbear_oracle::invalid::Object,
     context: Option<database::OracleContext>,
+}
+
+#[derive(PartialEq, Deserialize)]
+struct SavedObjectDraft {
+    text: SavedText,
+    original: SavedText,
+    selection: [usize; 2],
+    oracle_editor: Option<SavedOracleEditor>,
+}
+
+impl SavedOracleEditor {
+    fn capture(editor: &OracleObjectEditor) -> Self {
+        Self {
+            object: editor.object.clone(),
+            context: editor.context.clone(),
+        }
+    }
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -144,12 +162,16 @@ enum Content {
         path: Option<PathBuf>,
         selection: [usize; 2],
         collapsed: bool,
+        // DBear 0.1.12 requires this field when it reads the workspace after rollback.
+        #[serde(default)]
         messages: bool,
         refresh_after_success: bool,
         #[serde(default)]
         generated: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oracle_editor: Option<Box<SavedOracleEditor>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        object: Option<Box<ObjectBookmark>>,
     },
     Object(ObjectBookmark),
     Sessions(crate::sessions::SessionPreferences),
@@ -158,6 +180,10 @@ enum Content {
 
 impl Snapshot {
     fn capture(app: &App) -> Self {
+        use crate::ui_diagnostics::{self, Stage};
+
+        let mut timing = ui_diagnostics::measure(Stage::Recovery);
+        let mut bytes = 0;
         // Indices refer only to the profiles and tabs inside this snapshot.
         // Runtime IDs and the order in settings.json can change on every launch.
         let mut profiles = Vec::new();
@@ -178,43 +204,36 @@ impl Snapshot {
         let index = |id| ids.iter().position(|&saved| Some(saved) == id);
         let mut active = None;
         let mut tabs = Vec::new();
-        let previous = app.recovery.as_ref().and_then(|w| w.saved.as_ref());
         for tab in &app.tabs {
             let profile = index(tab.connection);
-            let content = if tab.script_editor() {
-                // The original is immutable and can outlive the tab, including
-                // while a background write is still serializing this snapshot.
-                let base = SavedText(Arc::clone(&tab.original));
-                let (text, original) = if tab.editor.text == base.0.as_str() {
-                    (base, None)
-                } else {
-                    let old_text = previous
-                        .and_then(|snapshot| snapshot.tabs.get(tabs.len()))
-                        .and_then(|saved| match &saved.content {
-                            Content::Sql { text, .. } => Some(text),
-                            _ => None,
-                        });
-                    (SavedText::capture(&tab.editor.text, old_text), Some(base))
-                };
+            let content = if tab.object.is_none() && tab.script_editor()
+                || tab.object.is_some() && tab.sql_changed()
+            {
+                let text = SavedText(tab.editor.text.snapshot());
+                let original = tab
+                    .sql_changed()
+                    .then(|| SavedText(Arc::clone(&tab.original)));
+                bytes += text.0.len() + original.as_ref().map_or(0, |base| base.0.len());
                 Content::Sql {
                     text,
                     original,
                     path: tab.path.clone(),
                     selection: tab.editor.selection_indices(),
                     collapsed: tab.collapsed,
-                    messages: tab.messages,
+                    messages: false,
                     refresh_after_success: tab.refresh_after_success,
                     generated: tab.pristine_generated(),
                     oracle_editor: tab
                         .oracle_editor
                         .as_ref()
                         .filter(|_| profile.is_some())
-                        .map(|editor| {
-                            Box::new(SavedOracleEditor {
-                                object: editor.object.clone(),
-                                context: editor.context.clone(),
-                            })
-                        }),
+                        .map(|editor| Box::new(SavedOracleEditor::capture(editor))),
+                    // Older releases recover the same text as a standalone SQL tab.
+                    object: tab
+                        .object
+                        .as_ref()
+                        .filter(|_| profile.is_some())
+                        .map(|object| Box::new(object.bookmark())),
                 }
             } else if let Some(object) = &tab.object
                 && profile.is_some()
@@ -237,10 +256,14 @@ impl Snapshot {
             tabs.push(SavedTab {
                 detached: tab.detached || (tab.connection.is_some() && profile.is_none()),
                 name: tab.name.clone(),
+                custom_name: tab.custom_name.clone(),
+                pinned: tab.pinned,
                 profile,
                 content,
+                object_draft: None,
             });
         }
+        timing.work(tabs.len(), bytes);
         Self {
             version: VERSION,
             layout: app.layout,
@@ -250,15 +273,25 @@ impl Snapshot {
             selected: index(app.selected),
             tabs,
             active,
-            next_sql: app.next_sql,
+            next_sql: app
+                .tabs
+                .iter()
+                .filter_map(|tab| tab.name.strip_prefix("Consulta ")?.parse::<usize>().ok())
+                .max()
+                .unwrap_or_default()
+                .max(app.tabs.len())
+                .saturating_add(1),
         }
     }
 
     fn restore(&self, app: &mut App) {
+        use crate::ui_diagnostics::{self, Stage};
+
+        let mut timing = ui_diagnostics::operation(Stage::Restore);
+        let mut sql_bytes = 0;
         app.layout = self.layout;
         app.sidebar = self.sidebar;
         app.unbound_filter.clone_from(&self.filter);
-        app.next_sql = self.next_sql.clamp(1, usize::MAX / 2);
         let ids: Vec<_> = self
             .profiles
             .iter()
@@ -307,21 +340,24 @@ impl Snapshot {
                     path,
                     selection,
                     collapsed,
-                    messages,
                     refresh_after_success,
                     generated,
                     oracle_editor,
+                    object,
+                    ..
                 } => {
+                    sql_bytes += text.0.len();
+                    let object = object.as_deref().and_then(|bookmark| {
+                        app.connection(connection)
+                            .map(|c| ObjectState::restore(bookmark.clone(), &c.profile))
+                    });
                     let tab = app.push_tab_with_original(
                         name,
-                        text.0.as_ref().clone(),
+                        Arc::clone(&text.0),
                         Arc::clone(&original.as_ref().unwrap_or(text).0),
                         connection,
-                        None,
+                        object,
                     );
-                    if original.is_some() {
-                        tab.refresh_sql_indicator();
-                    }
                     tab.detached =
                         saved.detached || (saved.profile.is_some() && connection.is_none());
                     if *generated && connection.is_some() {
@@ -330,7 +366,6 @@ impl Snapshot {
                     tab.path.clone_from(path);
                     tab.editor.restore_selection(*selection);
                     tab.collapsed = *collapsed;
-                    tab.messages = *messages;
                     tab.refresh_after_success = *refresh_after_success;
                     if let Some(editor) = oracle_editor
                         && connection.is_some()
@@ -343,10 +378,10 @@ impl Snapshot {
                     tab
                 }
                 Content::Object(bookmark) => {
-                    let Some(c) = app.connection(connection) else {
+                    let Some(connection_state) = app.connection(connection) else {
                         continue;
                     };
-                    let object = ObjectState::restore(bookmark.clone(), &c.profile);
+                    let object = ObjectState::restore(bookmark.clone(), &connection_state.profile);
                     app.push_tab(name, String::new(), connection, Some(object))
                 }
                 Content::Sessions(prefs) => {
@@ -360,6 +395,8 @@ impl Snapshot {
                     tab
                 }
             };
+            tab.custom_name.clone_from(&saved.custom_name);
+            tab.pinned = saved.pinned;
             if Some(i) == self.active {
                 active = Some(tab.id);
             }
@@ -372,6 +409,7 @@ impl Snapshot {
         if missing && app.notice.is_none() {
             app.notice = Some("Perfil removido ou alterado. Os scripts afetados ficaram sem conexão e os respectivos painéis não foram reabertos.".into());
         }
+        timing.work(self.tabs.len(), sql_bytes);
     }
 
     fn write(&self, file: &WorkspaceFile) -> io::Result<()> {
@@ -391,7 +429,13 @@ pub(crate) struct Workspace {
 
 impl Workspace {
     pub fn open(file: WorkspaceFile) -> io::Result<Self> {
+        use crate::ui_diagnostics::{self, Stage};
+
+        let mut timing = ui_diagnostics::operation(Stage::WorkspaceLoad);
         let (file, lease, saved) = instances::open(file)?;
+        if let Some(saved) = &saved {
+            timing.work(saved.tabs.len(), 0);
+        }
         Ok(Self {
             file,
             _lease: lease,
@@ -409,6 +453,24 @@ impl Workspace {
                 let mut snapshot: Snapshot = serde_json::from_slice(&Zeroizing::new(bytes))?;
                 if snapshot.version != VERSION {
                     return Err(io::Error::other("Versão da área de trabalho incompatível."));
+                }
+                for tab in &mut snapshot.tabs {
+                    if let (Content::Object(bookmark), Some(draft)) =
+                        (&tab.content, tab.object_draft.take())
+                    {
+                        tab.content = Content::Sql {
+                            text: draft.text,
+                            original: Some(draft.original),
+                            path: None,
+                            selection: draft.selection,
+                            collapsed: false,
+                            messages: false,
+                            refresh_after_success: false,
+                            generated: false,
+                            oracle_editor: draft.oracle_editor.map(Box::new),
+                            object: Some(Box::new(bookmark.clone())),
+                        };
+                    }
                 }
                 let [width, height] = &mut snapshot.layout.size;
                 *width = width.clamp(800., 16384.);
@@ -483,9 +545,8 @@ impl App {
             return;
         }
         let now = Instant::now();
-        // Capture copies the changed SQL before handing off to the writer.
-        // Give the key that triggered this pass a chance to reach the
-        // screen first. Continuous typing cannot starve periodic recovery.
+        // Give the key that triggered this pass a chance to reach the screen
+        // before capturing the session. Continuous typing cannot starve recovery.
         if interacted && workspace.scheduled {
             workspace.quiet_after =
                 Some((now + INPUT_PAUSE).min(workspace.next_check + MAX_DEFERRAL));

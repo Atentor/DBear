@@ -6,6 +6,13 @@ struct Source {
     table: String,
 }
 
+impl PartialEq for Source {
+    fn eq(&self, other: &Self) -> bool {
+        // Drawing the picker prefills its browsing schema only.
+        self.table == other.table && (self.table.is_empty() || self.schema == other.schema)
+    }
+}
+
 impl Source {
     fn show<'a>(
         &mut self,
@@ -75,7 +82,7 @@ impl Source {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct View {
     source: Source,
     selected: Vec<String>,
@@ -179,7 +186,7 @@ impl View {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 pub(super) struct ForeignTable {
     server: String,
     remote_schema: String,
@@ -246,6 +253,7 @@ impl ForeignTable {
 
 const OPERATIONS: [&str; 4] = ["INSERT", "UPDATE", "DELETE", "TRUNCATE"];
 
+#[derive(PartialEq)]
 pub(super) struct Publication {
     source: Source,
     scope: &'static str,

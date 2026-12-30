@@ -486,6 +486,59 @@ fn reopening_a_branch_only_reveals_its_immediate_children() {
 }
 
 #[test]
+fn search_results_can_be_collapsed_at_each_level() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut catalog = catalog(1);
+    catalog.schemas[0].objects[0]
+        .sections
+        .insert("Índices".into(), vec!["pedidos_pk".into()]);
+    let mut tree = tables_open();
+    let original_expansion = tree.expansion().clone();
+    let mut now = 0.;
+    let mut draw = |events, filter: &str| {
+        now += 1.;
+        frame(&ctx, &mut tree, &catalog, now, 0., filter, events)
+    };
+
+    draw(vec![], "_pk");
+    let mut screen = draw(vec![], "_pk");
+    for (branch, child) in [
+        ("Índices", "pedidos_pk"),
+        ("pedidos_00001", "Índices"),
+        ("Tabelas", "pedidos_00001"),
+        ("public", "Tabelas"),
+        ("Esquemas", "public"),
+        ("db", "Esquemas"),
+        ("Bancos de dados", "db"),
+    ] {
+        assert!(screen.has(child), "{child} should start visible");
+        draw(screen.click_arrow(branch), "_pk");
+        screen = draw(vec![], "_pk");
+        assert!(screen.has(branch));
+        assert!(
+            !screen.has(child),
+            "collapsing {branch} should hide {child}"
+        );
+        assert!(!screen.has("Nenhum objeto encontrado"));
+        draw(screen.click_arrow(branch), "_pk");
+        screen = draw(vec![], "_pk");
+        assert!(
+            screen.has(child),
+            "reopening {branch} should reveal {child}"
+        );
+    }
+
+    draw(screen.click_arrow("Índices"), "_pk");
+    draw(vec![], "pedidos_pk");
+    assert!(draw(vec![], "pedidos_pk").has("pedidos_pk"));
+    let cleared = draw(vec![], "");
+    assert!(cleared.has("pedidos_00001"));
+    assert!(!cleared.has("pedidos_pk"));
+    assert_eq!(tree.expansion(), &original_expansion);
+}
+
+#[test]
 fn mixed_groups_preserve_positions_after_expansion_collapse_and_filter() {
     let ctx = Context::default();
     theme::install(&ctx);

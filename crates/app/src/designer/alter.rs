@@ -122,6 +122,13 @@ fn picker<'a>(ui: &mut Ui, label: &str, value: &mut Value, items: impl Iterator<
 }
 
 impl AlterForm {
+    pub(super) fn has_unsaved_changes(&self) -> bool {
+        self.clear_comment
+            || self.comment.changed()
+            || self.owner.as_ref().is_some_and(Value::changed)
+            || self.fields.iter().any(|field| field.value.changed())
+    }
+
     pub(crate) fn new(object: &ObjectSpec, catalog: &Catalog) -> Option<Self> {
         let (kind, target) = match object.target(catalog)? {
             Target::Database(name) => ("DATABASE", ident(name).ok()?),

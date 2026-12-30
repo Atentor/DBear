@@ -136,9 +136,7 @@ impl Debugger {
                 && self.watches.len() < 100
                 && !self.watches.contains(&name);
             let submit = ui
-                .add_enabled_ui(valid, |ui| {
-                    action(ui, Icon::Plus, "Monitorar", Kind::Outline)
-                })
+                .add_enabled_ui(valid, |ui| action(ui, Icon::Plus, "Monitorar", Kind::Plain))
                 .inner
                 .on_disabled_hover_text(
                     "Informe um nome novo, com até 256 bytes. Limite de 100 variáveis.",

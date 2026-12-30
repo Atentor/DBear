@@ -102,14 +102,14 @@ fn check_local(column: &str, columns: &[String]) -> Result<(), String> {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct ColumnChoice {
     local: String,
     foreign: String,
     descending: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct Reference {
     schema: String,
     table: String,
@@ -208,6 +208,7 @@ impl Reference {
     }
 }
 
+#[derive(PartialEq)]
 struct Condition {
     column: String,
     op: &'static str,
@@ -307,6 +308,7 @@ impl Condition {
     }
 }
 
+#[derive(PartialEq)]
 pub(super) struct RelationForm {
     pub(super) pk_block: Option<&'static str>,
     fields: Vec<ColumnChoice>,
@@ -329,6 +331,17 @@ pub(super) struct RelationForm {
 }
 
 impl RelationForm {
+    pub(super) fn has_unsaved_changes(&self, kind: &str, column: Option<&str>) -> bool {
+        let mut initial = Self::new(kind);
+        if let Some(column) = column {
+            initial.preselect(column);
+        }
+        // These are populated by the catalog while simply drawing the draft.
+        initial.pk_block = self.pk_block;
+        initial.reference.schema.clone_from(&self.reference.schema);
+        self != &initial
+    }
+
     pub(super) fn primary(&self) -> bool {
         self.constraint == "PRIMARY KEY"
     }
@@ -912,6 +925,7 @@ impl RelationForm {
     }
 }
 
+#[derive(PartialEq)]
 struct Trigger {
     stamp: bool,
     date_column: String,

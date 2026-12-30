@@ -4,7 +4,7 @@
 //! metrics between lines of the same length. The Galley job always contains
 //! the complete original text, including all UTF-8 and line endings.
 use crate::{
-    PADDING,
+    EditorText, PADDING,
     brackets::{Brackets, Unchanged},
     syntax::{self, Colors},
 };
@@ -15,14 +15,23 @@ use egui::{
     text::{CCursor, CCursorRange, CharIndex, LayoutJob},
 };
 use std::{
+    cell::Cell,
     collections::HashMap,
     ops::Range,
-    sync::{Arc, OnceLock, Weak, mpsc},
+    sync::{Arc, Mutex, OnceLock, Weak, mpsc},
     time::Duration,
 };
 
 const EXTRA_ROWS: usize = 6;
 const LARGE_BLOCK: usize = 64 * 1024;
+const DEFERRED_INDEX: usize = 128 * 1024;
+
+struct IndexJob {
+    engine: Engine,
+    source: Arc<LayoutJob>,
+    result: Weak<Mutex<Option<Brackets>>>,
+    ctx: egui::Context,
+}
 
 mod passive;
 #[cfg(test)]
@@ -81,6 +90,7 @@ struct Cached {
     dark: bool,
     colored: bool,
     passive: Option<passive::Passive>,
+    line_bytes: Cell<Option<usize>>,
 }
 
 pub(super) struct Document {
@@ -90,6 +100,10 @@ pub(super) struct Document {
     probe: Option<Arc<Galley>>,
     cache: Option<Cached>,
     analysis: Option<Analysis>,
+    /// While a cold document is being indexed, the actual text, row offsets
+    /// and caret geometry remain usable with plain styling.
+    index_ready: bool,
+    pending_index: Option<Arc<Mutex<Option<Brackets>>>>,
 }
 
 /// Selectable source views share the editor's syntax analysis and viewport
@@ -108,19 +122,94 @@ impl ReadOnlyLayout {
             self.document = None;
         }
         Document::sync(&mut self.document, &mut self.index, engine, text);
-        self.document
-            .as_mut()
-            .unwrap()
-            .layout(ui, engine, &self.index, viewport)
+        let doc = self.document.as_mut().unwrap();
+        doc.poll_index(ui.ctx(), engine, &mut self.index);
+        doc.layout(ui, engine, &self.index, viewport)
     }
 }
 
 impl Document {
-    pub(super) fn release_rows(&mut self) {
-        self.lines = Vec::new();
-        self.probe = None;
-        self.cache = None;
-        self.analysis = None;
+    pub(super) fn cache_bytes(&self) -> usize {
+        self.job.text.capacity()
+            + self.lines.capacity() * size_of::<Line>()
+            + self.pending_index.as_ref().map_or(0, |pending| {
+                pending
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or(0, Brackets::cache_bytes)
+            })
+            + self
+                .analysis
+                .as_ref()
+                .and_then(|analysis| analysis.colors.get())
+                .map_or(0, Colors::cache_bytes)
+            + self.cache.as_ref().map_or(0, |cache| {
+                use egui::epaint::{
+                    Vertex,
+                    text::{Glyph, PlacedRow, Row},
+                };
+                let line_layouts = cache.line_bytes.get().unwrap_or_else(|| {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut previous = None;
+                    let bytes = self
+                        .lines
+                        .iter()
+                        .filter_map(|line| line.layout.as_ref())
+                        .filter(|galley| {
+                            let layout = Arc::as_ptr(galley);
+                            previous.replace(layout) != Some(layout) && seen.insert(layout)
+                        })
+                        .map(|galley| {
+                            size_of::<Galley>()
+                                + galley.job.text.capacity()
+                                + galley.job.sections.capacity()
+                                    * size_of::<egui::text::LayoutSection>()
+                                + size_of::<Row>()
+                                + size_of::<PlacedRow>()
+                                + galley.rows[0].glyphs.capacity() * size_of::<Glyph>()
+                                + galley.num_vertices * size_of::<Vertex>()
+                                + galley.num_indices * size_of::<u32>()
+                        })
+                        .sum();
+                    cache.line_bytes.set(Some(bytes));
+                    bytes
+                });
+                let buffers = [
+                    Some(&cache.galley),
+                    cache.spare.as_ref(),
+                    cache.passive.as_ref().and_then(|v| v.painted.as_ref()),
+                ];
+                line_layouts
+                    + buffers
+                        .into_iter()
+                        .flatten()
+                        .map(|g| g.rows.capacity() * size_of::<PlacedRow>())
+                        .sum::<usize>()
+                    // Account for meshes duplicated to paint selection.
+                    + cache.galley.num_vertices * size_of::<Vertex>()
+                    + cache.galley.num_indices * size_of::<u32>()
+            })
+    }
+
+    pub(super) fn cache_ready(&self) -> bool {
+        self.cache.is_some()
+    }
+
+    pub(super) fn pause_analysis(&mut self, index: &mut Brackets) {
+        if let Some(pending) = self.pending_index.take()
+            && let Some(result) = pending.lock().unwrap().take()
+        {
+            *index = result;
+            self.index_ready = true;
+        }
+        if self
+            .analysis
+            .as_ref()
+            .is_some_and(|analysis| analysis.colors.get().is_none())
+        {
+            self.analysis = None;
+        }
     }
 
     pub(super) fn sync(
@@ -130,31 +219,98 @@ impl Document {
         text: &str,
     ) -> bool {
         if let Some(doc) = cache {
-            if doc.lines.is_empty() {
-                let changed = doc.job.text != text;
-                *cache = None;
-                Self::sync(cache, index, engine, text);
-                return changed;
-            }
             if doc.job.text == text {
                 return false;
             }
-            let unchanged = index.update(engine, &doc.job.text, text);
+            let unchanged = if doc.index_ready {
+                index.update(engine, &doc.job.text, text)
+            } else {
+                Unchanged::unindexed(&doc.job.text, text)
+            };
             doc.update_lines(text, unchanged);
             doc.job = Arc::new(syntax::plain(text.to_owned(), false));
             doc.analysis = None;
+            doc.pending_index = None;
         } else {
             *index = Brackets::default();
-            index.update(engine, "", text);
+            let index_ready = text.len() < DEFERRED_INDEX;
+            if index_ready {
+                index.update(engine, "", text);
+            }
             *cache = Some(Self {
                 job: Arc::new(syntax::plain(text.to_owned(), false)),
                 lines: scan_lines(text, 0, 0).collect(),
                 probe: None,
                 cache: None,
                 analysis: None,
+                index_ready,
+                pending_index: None,
             });
         }
         true
+    }
+
+    pub(super) fn poll_index(&mut self, ctx: &egui::Context, engine: Engine, index: &mut Brackets) {
+        if self.index_ready {
+            return;
+        }
+        if let Some(pending) = &self.pending_index {
+            let result = pending.lock().unwrap().take();
+            if let Some(result) = result {
+                *index = result;
+                self.pending_index = None;
+                self.index_ready = true;
+            }
+            return;
+        }
+        static QUEUE: OnceLock<mpsc::SyncSender<IndexJob>> = OnceLock::new();
+        let queue = QUEUE.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<IndexJob>(1);
+            let _ = std::thread::Builder::new()
+                .name("sql-index".into())
+                .spawn(move || {
+                    for job in rx {
+                        if job.result.strong_count() == 0 {
+                            continue;
+                        }
+                        let mut index = Brackets::default();
+                        if index
+                            .update_while(job.engine, "", &job.source.text, || {
+                                job.result.strong_count() != 0
+                            })
+                            .is_some()
+                            && let Some(result) = job.result.upgrade()
+                        {
+                            *result.lock().unwrap() = Some(index);
+                            job.ctx.request_repaint();
+                        }
+                    }
+                });
+            tx
+        });
+        let result = Arc::new(Mutex::new(None));
+        let job = IndexJob {
+            engine,
+            source: Arc::clone(&self.job),
+            result: Arc::downgrade(&result),
+            ctx: ctx.clone(),
+        };
+        match queue.try_send(job) {
+            Ok(()) => self.pending_index = Some(result),
+            Err(mpsc::TrySendError::Full(_)) => {
+                ctx.request_repaint_after(Duration::from_millis(16))
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => self.finish_index(engine, index),
+        }
+    }
+
+    /// Explicit bracket commands must work even before a cold index returns.
+    pub(super) fn finish_index(&mut self, engine: Engine, index: &mut Brackets) {
+        if !self.index_ready {
+            self.pending_index = None;
+            index.update(engine, "", &self.job.text);
+            self.index_ready = true;
+        }
     }
 
     /// Rescan complete edited lines, retaining the metrics of the others.
@@ -215,20 +371,26 @@ impl Document {
     // SQL rows never wrap. Use their character offsets instead of walking
     // all previous rows to convert each end of a selection on every frame.
     pub(super) fn layout_cursor(&self, cursor: CCursor) -> LayoutCursor {
-        let row = self
-            .lines
-            .partition_point(|l| l.first_char <= cursor.index.0)
-            - 1;
-        let line = &self.lines[row];
+        Self::indexed_cursor(&self.lines, cursor)
+    }
+
+    fn indexed_cursor(lines: &[Line], cursor: CCursor) -> LayoutCursor {
+        let row = lines.partition_point(|l| l.first_char <= cursor.index.0) - 1;
+        let line = &lines[row];
         LayoutCursor {
             row,
             column: CharIndex((cursor.index.0 - line.first_char).min(line.chars)),
         }
     }
 
-    pub(super) fn clamp_range(&self, mut range: CCursorRange) -> CCursorRange {
+    pub(super) fn clamp_range(&self, range: CCursorRange) -> CCursorRange {
+        Self::clamp_indexed_range(&self.lines, range)
+    }
+
+    fn clamp_indexed_range(lines: &[Line], mut range: CCursorRange) -> CCursorRange {
         for cursor in [&mut range.primary, &mut range.secondary] {
-            let line = self.line_at(cursor.index.0);
+            let at = Self::indexed_cursor(lines, *cursor);
+            let line = &lines[at.row];
             let end = line.first_char + line.chars;
             cursor.index.0 = cursor.index.0.min(end);
             cursor.prefer_next_row = cursor.index.0 < end;
@@ -259,7 +421,7 @@ impl Document {
         line.bytes.start + text.byte_index_from_char_index(CharIndex(column)).0
     }
 
-    pub(super) fn buffer(&self, text: String, caret: usize) -> Buffer {
+    pub(super) fn buffer(&self, text: EditorText, caret: usize) -> Buffer {
         let line = self.line_at(caret);
         Buffer {
             text,
@@ -311,7 +473,8 @@ impl Document {
         let bytes = self.lines[rows.start].bytes.start..self.lines[rows.end - 1].bytes.end;
         let scope = index.scope(bytes, self.job.text.len());
         let large = scope.len() > LARGE_BLOCK;
-        let ready = !large || Analysis::poll(&mut self.analysis, ui, engine, &self.job, &scope);
+        let ready = self.index_ready
+            && (!large || Analysis::poll(&mut self.analysis, ui, engine, &self.job, &scope));
         if let Some(c) = &self.cache
             && c.dirty.is_none()
             && c.dark == dark
@@ -344,6 +507,7 @@ impl Document {
                 }
             });
             c.patch(&self.job, &self.lines);
+            c.line_bytes.set(None);
             return Arc::clone(&c.galley);
         }
         // A line keeps its colors when the viewport moves within the same
@@ -371,7 +535,7 @@ impl Document {
             scope
         };
         let text = &self.job.text[scope.clone()];
-        let parsed = (!large).then(|| Colors::parse(engine, text));
+        let parsed = (ready && !large).then(|| Colors::parse(engine, text));
         let colors = parsed
             .as_ref()
             .or_else(|| self.analysis.as_ref()?.colors.get());
@@ -440,6 +604,7 @@ impl Document {
             cache.colored = ready;
             cache.hidden_width = None;
             cache.spare = None;
+            cache.line_bytes.set(None);
             update_mesh_bounds(galley, cache.rows.clone());
             return Arc::clone(&cache.galley);
         }
@@ -462,6 +627,7 @@ impl Document {
             rows,
             colored: ready,
             passive,
+            line_bytes: Cell::new(None),
         });
         galley
     }
@@ -533,7 +699,7 @@ impl Cached {
 /// (even an empty selection) and again for the insertion. Start at the
 /// caret's line instead and follow consecutive mutations within one pass.
 pub(super) struct Buffer {
-    pub text: String,
+    pub text: EditorText,
     byte: usize,
     character: usize,
 }
@@ -587,7 +753,7 @@ impl TextBuffer for Buffer {
     }
 
     fn replace_with(&mut self, text: &str) {
-        text.clone_into(&mut self.text);
+        self.text = text.into();
         self.byte = 0;
         self.character = 0;
     }

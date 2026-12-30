@@ -220,7 +220,8 @@ fn oracle_invalid_objects_desktop_roundtrip() {
     assert_eq!(editor.cursor(), (line, column));
     editor.text = editor
         .text
-        .replace("DBEAR_UNDECLARED_CALL", "DBEAR_MISSING_B");
+        .replace("DBEAR_UNDECLARED_CALL", "DBEAR_MISSING_B")
+        .into();
     frame(&mut app, vec![]);
     let compile = locate(&mut app, "Recompilar");
     click(&mut app, compile);
@@ -233,7 +234,7 @@ fn oracle_invalid_objects_desktop_roundtrip() {
     });
     let editor = &mut app.tab_mut().unwrap().editor;
     assert_eq!(editor.cursor(), (line, column));
-    editor.text = editor.text.replace("DBEAR_MISSING_B()", "3");
+    editor.text = editor.text.replace("DBEAR_MISSING_B()", "3").into();
     // With part of the text selected, Ctrl+Enter must still submit the whole object.
     editor.restore_selection([0, 6]);
     frame(&mut app, vec![]);
@@ -318,14 +319,18 @@ fn oracle_invalid_objects_desktop_roundtrip() {
             page: Some("Geral"),
         },
     );
-    let button = locate(&mut app, "Abrir script");
+    let inspector_id = app.active;
+    assert_ne!(inspector_id, Some(script_id));
+    locate(&mut app, "Propriedade");
+    let button = locate(&mut app, "Script");
     click(&mut app, button);
     locate(&mut app, "Recompilar");
-    assert_eq!(app.active, Some(script_id));
+    assert_eq!(app.active, inspector_id);
+    assert!(app.tab().unwrap().object_script_page());
     app.open_invalid_objects(0);
     app.object_action(&ctx, 0, explorer::Action::OpenScript(spec));
     locate(&mut app, "Recompilar");
-    assert_eq!(app.active, Some(script_id));
+    assert_eq!(app.active, inspector_id);
     assert!(
         app.tab()
             .unwrap()
@@ -333,6 +338,18 @@ fn oracle_invalid_objects_desktop_roundtrip() {
             .text
             .contains("LENGTH('café') + 3 * 2;")
     );
+    let tab = app.tab_mut().unwrap();
+    tab.editor.text = tab.editor.text.replace("3 * 2", "3 * 4").into();
+    let compile = locate(&mut app, "Recompilar");
+    click(&mut app, compile);
+    wait_for(&mut app, "Recompilação na aba do objeto", |labels| {
+        labels
+            .iter()
+            .any(|(text, _)| text.contains("Válido · Recompilado"))
+            .then_some(())
+    });
+    assert_eq!(app.active, inspector_id);
+    assert!(!app.tab().unwrap().dirty());
     for object in [name, fixable, dependency] {
         assert!(matches!(
             execute(format!("DROP PROCEDURE {object}")),

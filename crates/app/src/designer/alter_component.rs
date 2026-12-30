@@ -39,7 +39,7 @@ const TIMING: &[(&str, &str)] = &[
     ),
 ];
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, PartialEq)]
 struct Values {
     comment: String,
     execution: usize,
@@ -67,6 +67,16 @@ pub(crate) struct ComponentForm {
 }
 
 impl ComponentForm {
+    pub(super) fn has_unsaved_changes(&self) -> bool {
+        self.name != self.original
+            || self.draft != self.initial
+            || self.remove_comment
+            || self.validate
+            || self.timing != 0
+            || !self.tablespace.is_empty()
+            || !self.roles.is_empty()
+    }
+
     pub(crate) fn new(object: &ObjectSpec, catalog: &Catalog) -> Option<Self> {
         let form = match object.target(catalog)? {
             Target::Object(schema, obj) if obj.kind == ObjectKind::Index => {

@@ -537,7 +537,7 @@ impl Designer {
             if self.phase == Phase::Running && !self.stop_requested {
                 return ui
                     .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if action(ui, Icon::Square, "Interromper", Kind::Outline).clicked() {
+                        if action(ui, Icon::Square, "Interromper", Kind::Plain).clicked() {
                             Intent::Stop
                         } else {
                             Intent::None
@@ -548,7 +548,7 @@ impl Designer {
             return Intent::None;
         }
         let compact = ui.available_width() < 368.;
-        let close = if self.phase == Phase::Uncertain {
+        let close = if matches!(self.phase, Phase::Uncertain | Phase::AppliedWithoutCatalog) {
             "Fechar"
         } else {
             "Cancelar"
@@ -728,4 +728,47 @@ fn render_sql(ui: &mut Ui, sql: &str, engine: Engine) {
             let job = sql_editor::highlight_for(engine, sql, ui.visuals().dark_mode);
             ui.add(Label::new(job).wrap().selectable(true));
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_and_rendering_designer_forms_does_not_create_pending_edits() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for (kind, engine) in [
+            ("TABLE", Engine::PostgreSql),
+            ("VIEW", Engine::PostgreSql),
+            ("FOREIGN KEY", Engine::PostgreSql),
+            ("PROCEDURE", Engine::Oracle),
+        ] {
+            let mut spec = Design::new(kind, Some("vendas"), None);
+            if kind == "FOREIGN KEY" {
+                spec.relation = Some("pedidos".into());
+                spec.parent = Some(42);
+            }
+            let catalog = Catalog {
+                engine,
+                ..Default::default()
+            };
+            let mut draft = Designer::new_for(spec, egui::Id::unique(kind), engine);
+            assert!(!draft.has_unsaved_changes(), "{kind}");
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                draft.show(ui, "Teste", &catalog, true, true);
+            })
+            .drop_without_applying_deltas();
+            assert!(!draft.has_unsaved_changes(), "{kind}");
+            draft.name = "temporário".into();
+            assert!(draft.has_unsaved_changes(), "{kind}");
+            draft.phase = Phase::Uncertain;
+            assert!(draft.has_unsaved_changes(), "{kind}");
+            draft.catalog_failed("Teste");
+            assert!(!draft.has_unsaved_changes(), "{kind}");
+            draft.phase = Phase::Draft;
+            draft.name.clear();
+            assert!(!draft.has_unsaved_changes(), "{kind}");
+        }
+    }
 }

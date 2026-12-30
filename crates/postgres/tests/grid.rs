@@ -503,11 +503,27 @@ fn automatic_cursor_never_commits_a_partial_function_call_batch() {
     assert_eq!(count(), cell("0"));
 
     let single = "SELECT pg_temp.log_fetch(1)";
+    assert!(matches!(
+        db.submit(Command::CheckTransaction, true),
+        Event::TransactionOpen(false)
+    ));
     db.query(Command::GridQuery(single.into()));
     assert_eq!(count(), cell("0"));
+
+    // A BEGIN issued after an idle check invalidates that observation.
+    assert!(matches!(
+        db.submit(Command::CheckTransaction, true),
+        Event::TransactionOpen(false)
+    ));
     db.execute("BEGIN");
     db.query(Command::GridQuery(single.into()));
     assert_eq!(count(), cell("1"));
+    assert!(matches!(
+        db.submit(Command::CheckTransaction, true),
+        Event::TransactionOpen(true)
+    ));
+    db.query(Command::GridQuery("SELECT pg_temp.log_fetch(2)".into()));
+    assert_eq!(count(), cell("2"));
     db.execute("ROLLBACK");
     assert_eq!(count(), cell("0"));
 
@@ -900,4 +916,143 @@ fn grid_rolls_back_a_conflicting_batch_and_preserves_the_outer_transaction() {
     assert_eq!(db.execute(sql).sets[0].rows, inside);
     db.execute("ROLLBACK");
     assert_eq!(db.execute(sql).sets[0].rows, baseline);
+}
+
+#[test]
+#[ignore = "Requires a disposable loopback PostgreSQL with two connections"]
+fn definition_replacement_keeps_concurrent_ddl_and_prior_transaction_work() {
+    assert_eq!(env::var("PGHOST").unwrap(), "127.0.0.1");
+    let schema = format!("dbear_definition_{}", std::process::id());
+    let writer = Worker::scoped(Some(&schema));
+    let external = Worker::connect();
+    let low_privilege_role =
+        writer.execute("SHOW is_superuser").sets[0].rows[0][0].as_deref() == Some("on");
+    if low_privilege_role {
+        writer.execute(&format!(
+            "CREATE ROLE {schema} NOLOGIN;
+             GRANT USAGE, CREATE ON SCHEMA {schema} TO {schema};
+             SET ROLE {schema}"
+        ));
+        external.execute(&format!("SET ROLE {schema}"));
+    }
+    writer.execute(&format!(
+        "CREATE TABLE {schema}.pending (id integer);
+         CREATE VIEW {schema}.sales AS SELECT 1 AS amount;
+         CREATE FUNCTION {schema}.calc(value integer DEFAULT 1)
+         RETURNS integer LANGUAGE sql AS 'SELECT value + 1';
+         CREATE FUNCTION {schema}.calc(value text)
+         RETURNS integer LANGUAGE sql AS 'SELECT length(value)'"
+    ));
+    let pid = writer.execute("SELECT pg_catalog.pg_backend_pid()").sets[0].rows[0][0]
+        .as_ref()
+        .unwrap()
+        .parse::<u32>()
+        .unwrap();
+    for (regclass, object, replace_from, external_sql, check, expected, isolation) in [
+        (
+            "regclass",
+            "sales",
+            "1 AS",
+            format!("CREATE OR REPLACE VIEW {schema}.sales AS SELECT 2 AS amount"),
+            format!("SELECT amount FROM {schema}.sales"),
+            "2",
+            "REPEATABLE READ",
+        ),
+        (
+            "regprocedure",
+            "calc(integer)",
+            "value + 1",
+            format!(
+                "CREATE OR REPLACE FUNCTION {schema}.calc(value integer DEFAULT 1)
+                 RETURNS integer LANGUAGE sql AS 'SELECT value + 2'"
+            ),
+            format!("SELECT {schema}.calc(1)"),
+            "3",
+            "READ COMMITTED",
+        ),
+    ] {
+        let oid = writer
+            .execute(&format!("SELECT '{schema}.{object}'::{regclass}::oid"))
+            .sets[0]
+            .rows[0][0]
+            .as_ref()
+            .unwrap()
+            .parse::<u32>()
+            .unwrap();
+        let definition = if regclass == "regclass" {
+            format!(
+                "SELECT 'CREATE OR REPLACE VIEW {schema}.{object} AS ' ||
+                  pg_catalog.pg_get_viewdef({oid}::pg_catalog.oid)"
+            )
+        } else {
+            format!("SELECT pg_catalog.pg_get_functiondef({oid}::pg_catalog.oid)")
+        };
+        writer.execute(&format!(
+            "BEGIN ISOLATION LEVEL {isolation}; INSERT INTO {schema}.pending VALUES (42)"
+        ));
+        let original = writer.execute(&definition).sets[0].rows[0][0]
+            .clone()
+            .unwrap();
+        let replacement = if regclass == "regclass" {
+            "3 AS"
+        } else {
+            "value + 3"
+        };
+        let edited = original.replace(replace_from, replacement);
+        assert_ne!(original, edited);
+        external.execute("BEGIN");
+        external.execute(&external_sql);
+        writer
+            .session
+            .send_with_autocommit(
+                Command::ReplaceDefinition {
+                    sql: edited,
+                    original: original.into(),
+                    query: definition,
+                    schema: schema.clone(),
+                    oid,
+                },
+                false,
+            )
+            .unwrap();
+        let blocking =
+            format!("SELECT pg_catalog.pg_backend_pid() = ANY(pg_catalog.pg_blocking_pids({pid}))");
+        let started = std::time::Instant::now();
+        while external.execute(&blocking).sets[0].rows[0][0].as_deref() != Some("t") {
+            assert!(started.elapsed() < Duration::from_secs(8));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        external.execute("COMMIT");
+        let event = writer.next();
+        assert!(
+            matches!(&event, Event::Error(message)
+                if message.contains("A definição mudou") || message.contains("tuple concurrently updated")),
+            "{event:?}"
+        );
+        assert_eq!(
+            writer
+                .execute(&format!("SELECT id FROM {schema}.pending"))
+                .sets[0]
+                .rows,
+            [vec![cell("42")]]
+        );
+        writer.execute("ROLLBACK");
+        assert_eq!(
+            external.execute(&check).sets[0].rows,
+            [vec![cell(expected)]]
+        );
+    }
+    assert_eq!(
+        external
+            .execute(&format!("SELECT {schema}.calc('abc'::text)"))
+            .sets[0]
+            .rows,
+        [vec![cell("3")]]
+    );
+    if low_privilege_role {
+        external.execute("RESET ROLE");
+        writer.execute(&format!(
+            "RESET ROLE; DROP OWNED BY {schema}; DROP ROLE {schema}"
+        ));
+    }
 }

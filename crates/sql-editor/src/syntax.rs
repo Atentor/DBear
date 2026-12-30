@@ -324,6 +324,10 @@ pub(super) fn plain(text: String, dark: bool) -> LayoutJob {
 pub(super) struct Colors(Vec<(usize, Role)>);
 
 impl Colors {
+    pub(super) fn cache_bytes(&self) -> usize {
+        self.0.capacity() * size_of::<(usize, Role)>()
+    }
+
     pub(super) fn parse(engine: Engine, text: &str) -> Self {
         let tokens: Vec<_> = sql::tokens(engine, text).collect();
         let roles = classify(engine, &tokens);

@@ -2,6 +2,7 @@
 //! Window cursor events carry the absolute positions used for hit testing.
 //! DBear doesn't need a second stream of relative device motion events.
 use crate::model::{App, PassiveArea, PassivePointer};
+use crate::ui_diagnostics;
 use eframe::UserEvent;
 use std::{
     cell::Cell,
@@ -24,6 +25,15 @@ pub fn run(
     mut options: eframe::NativeOptions,
     create: impl FnOnce(&eframe::CreationContext<'_>) -> App,
 ) -> eframe::Result {
+    if let Some(renderer) = ui_diagnostics::requested_renderer() {
+        options.renderer = renderer;
+        // Compare the same native frame across both backends. Early Windows
+        // GL drivers can clip the client area with custom decorations.
+        if cfg!(windows) {
+            options.viewport = options.viewport.with_decorations(true);
+        }
+        return try_run(events, options, |cc| Some(create(cc)));
+    }
     // WGPU can succeed with a CPU rasterizer even when the display driver
     // provides accelerated OpenGL. Try it before accepting software rendering.
     // Never start a second workspace after the first has been created.
@@ -75,6 +85,10 @@ fn try_run(
             window.set(cc.winit_window().map(|w| w.id()));
             app.native_frame = cc.winit_window().is_some_and(|w| w.is_decorated());
             app.pointer = hover.clone();
+            if ui_diagnostics::enabled() {
+                ui_diagnostics::renderer_ready(cc);
+                return Ok(Box::new(ui_diagnostics::InstrumentedApp(app)));
+            }
             Ok(Box::new(app))
         }),
         events,
@@ -181,6 +195,7 @@ fn batch_release(key: &Key, state: ElementState, synthetic: bool) -> bool {
 
 impl ApplicationHandler<UserEvent> for Desktop<'_> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
+        let _trace = ui_diagnostics::native_callback();
         events.listen_device_events(DeviceEvents::Never);
         self.inner.resumed(events);
     }
@@ -190,6 +205,8 @@ impl ApplicationHandler<UserEvent> for Desktop<'_> {
             self.inner.window_event(events, id, event);
             return;
         }
+        let _trace = ui_diagnostics::native_callback();
+        ui_diagnostics::window_event(&event);
         if let Some(release) = self.release.take() {
             self.inner.window_event(events, id, release);
         }
@@ -223,6 +240,7 @@ impl ApplicationHandler<UserEvent> for Desktop<'_> {
     }
 
     fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
+        let _trace = ui_diagnostics::native_callback();
         self.inner.new_events(events, cause);
         if let Some(due) = self.pointer.settle
             && Instant::now() >= due
@@ -235,6 +253,7 @@ impl ApplicationHandler<UserEvent> for Desktop<'_> {
     }
 
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let _trace = ui_diagnostics::native_callback();
         self.inner.about_to_wait(events);
         if let Some(due) = self.pointer.settle {
             match events.control_flow() {
@@ -246,6 +265,7 @@ impl ApplicationHandler<UserEvent> for Desktop<'_> {
     }
 
     fn user_event(&mut self, events: &ActiveEventLoop, event: UserEvent) {
+        let _trace = ui_diagnostics::native_callback();
         self.inner.user_event(events, event);
     }
 
