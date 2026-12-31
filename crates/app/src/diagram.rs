@@ -7,24 +7,26 @@ use egui::{
 use std::collections::{HashMap, HashSet};
 use theme::{Icon, bold};
 use ui::{glyph, palette, tool};
+#[path = "diagram/tools.rs"]
+mod tools;
 
 pub(crate) fn query_for(spec: &explorer::ObjectSpec) -> String {
     let oid = spec.diagram.expect("relation with a diagram");
     match spec.engine() {
         database::Engine::PostgreSql => query(oid),
-        database::Engine::Oracle if spec.oracle_legacy() => legacy_query(oid),
-        database::Engine::Oracle => oracle_query(oid),
+        database::Engine::Oracle if spec.oracle_legacy() => legacy_query(&oid.to_string()),
+        database::Engine::Oracle => oracle_query(oid, &oid.to_string()),
     }
 }
 
 // 10g/11g expand repeated joins to the dictionary views very aggressively.
 // Fetch only the links and reuse the relation metadata already in the catalog.
-fn legacy_query(oid: u32) -> String {
+fn legacy_query(seeds: &str) -> String {
     format!(
         r#"WITH root_object AS (
-    SELECT /*+ materialize */ owner, object_name FROM sys.all_objects WHERE object_id = {oid}
+    SELECT /*+ materialize */ owner, object_name FROM sys.all_objects WHERE object_id IN ({seeds}) AND subobject_name IS NULL AND object_type='TABLE'
 ), edges AS (
-    SELECT /*+ materialize */ f.owner, f.table_name, f.constraint_name, p.owner AS other_owner, p.table_name AS other_table, p.constraint_name AS other_key
+    SELECT /*+ materialize */ DISTINCT f.owner, f.table_name, f.constraint_name, p.owner AS other_owner, p.table_name AS other_table, p.constraint_name AS other_key
     FROM sys.all_constraints f JOIN sys.all_constraints p ON p.owner = f.r_owner AND p.constraint_name = f.r_constraint_name
     CROSS JOIN root_object r
     WHERE f.constraint_type = 'R' AND ((f.owner = r.owner AND f.table_name = r.object_name)
@@ -152,12 +154,12 @@ pub(crate) fn legacy_rows(edges: &ResultSet, catalog: &Catalog, root: u32) -> Re
 
 // Keep the graph renderer independent of the dictionary. Oracle foreign keys
 // point to a named constraint, and its columns are paired by POSITION.
-fn oracle_query(oid: u32) -> String {
+fn oracle_query(oid: u32, seeds: &str) -> String {
     format!(
         r#"WITH root_object AS (
-    SELECT owner, object_name FROM all_objects WHERE object_id = {oid}
+    SELECT owner, object_name FROM all_objects WHERE object_id IN ({seeds}) AND subobject_name IS NULL AND object_type='TABLE'
 ), edges AS (
-    SELECT c.owner src_owner, c.table_name src_table, c.constraint_name fk_name,
+    SELECT DISTINCT c.owner src_owner, c.table_name src_table, c.constraint_name fk_name,
            p.owner dst_owner, p.table_name dst_table, p.constraint_name pk_name
     FROM all_constraints c
     JOIN all_constraints p ON p.owner = c.r_owner AND p.constraint_name = c.r_constraint_name
@@ -194,13 +196,17 @@ ORDER BY CASE WHEN o.object_id = {oid} THEN 0 ELSE 1 END, o.owner, o.object_name
 /// Match both ends of a composite key by position. Keep the selected relation
 /// first, including when there are no foreign keys or even no columns.
 pub(crate) fn query(oid: u32) -> String {
+    postgres_query(oid, &format!("{oid}::oid"))
+}
+
+fn postgres_query(oid: u32, seeds: &str) -> String {
     format!(
         r#"WITH fk AS (
     SELECT k.oid, k.conname, k.conrelid AS src, k.conkey[i] AS src_col,
            k.confrelid AS dst, k.confkey[i] AS dst_col
     FROM pg_catalog.pg_constraint k
     CROSS JOIN LATERAL pg_catalog.generate_subscripts(k.conkey, 1) AS s(i)
-    WHERE k.contype = 'f' AND (k.conrelid = {oid}::oid OR k.confrelid = {oid}::oid)
+    WHERE k.contype = 'f' AND (k.conrelid IN ({seeds}) OR k.confrelid IN ({seeds}))
 ), relations AS (
     SELECT {oid}::oid AS id UNION SELECT src FROM fk UNION SELECT dst FROM fk
 )
@@ -348,7 +354,7 @@ impl<'a> Graph<'a> {
         vec2(x - GAP + if has_loop { 58. } else { 20. }, height + 24.)
     }
 
-    fn draw(&self, ui: &mut Ui) -> Option<u32> {
+    fn draw(&self, ui: &mut Ui, offsets: &mut Positions) -> Option<u32> {
         let p = palette(ui);
         let mut hovered = None;
         let mut open = None;
@@ -371,11 +377,23 @@ impl<'a> Graph<'a> {
                 accent,
             );
             label(ui, header, &t.title, bold(14.), accent, false);
-            if ui
-                .interact(header, ui.make_persistent_id(("entity", i)), Sense::click())
-                .on_hover_text(format!("{}\nDuplo clique para abrir a tabela", t.title))
-                .double_clicked()
-            {
+            let header_response = ui
+                .interact(
+                    header,
+                    ui.make_persistent_id(("entity", t.oid)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_text(format!(
+                    "{}\nArraste para posicionar. Duplo clique para abrir a tabela.",
+                    t.title
+                ));
+            if header_response.dragged() {
+                let delta = header_response.drag_delta();
+                let entry = offsets.entry(t.oid.to_owned()).or_default();
+                entry[0] = (entry[0] + delta.x.round() as i32).clamp(-100000, 100000);
+                entry[1] = (entry[1] + delta.y.round() as i32).clamp(-100000, 100000);
+            }
+            if header_response.double_clicked() {
                 open = t.oid.parse().ok();
             }
             if t.columns.is_empty() {
@@ -493,9 +511,17 @@ fn label(ui: &Ui, row: Rect, value: &str, font: FontId, color: Color32, right: b
     ui.painter().galley(pos2(x, y), text, color);
 }
 
+pub(crate) type Positions = std::collections::BTreeMap<String, [i32; 2]>;
+
 #[derive(Default)]
 pub(crate) struct Diagram {
     view: Option<Rect>,
+    pub(crate) offsets: Positions,
+    levels: Vec<Vec<u32>>,
+    pub(crate) reload: bool,
+    pub(crate) partial: bool,
+    filter: String,
+    message: Option<String>,
 }
 
 impl Diagram {
@@ -506,14 +532,27 @@ impl Diagram {
             ui.colored_label(p.muted, "Tabela indisponível. Atualize o catálogo.");
             return None;
         }
-        let size = graph.layout();
+        self.tools(ui, &graph);
+        graph.filter(&self.filter);
+        graph.layout();
+        for t in &mut graph.tables {
+            if let Some([x, y]) = self.offsets.get(t.oid) {
+                t.rect = t.rect.translate(vec2(*x as f32, *y as f32));
+            }
+        }
+        let bounds = graph
+            .tables
+            .iter()
+            .fold(Rect::NOTHING, |r, t| r.union(t.rect))
+            .expand(34.);
+        let size = bounds.size();
         let mut viewport = ui.available_size();
         viewport.y -= 32. + ui.spacing().item_spacing.y;
         if viewport.min_elem() <= 0. {
             return None;
         }
         let fit = (viewport / size).min_elem().min(1.);
-        let center = (size * 0.5).to_pos2();
+        let center = bounds.center();
         let view = self
             .view
             .get_or_insert_with(|| Rect::from_center_size(center, viewport / fit));
@@ -528,6 +567,9 @@ impl Diagram {
             }
             if tool(ui, Icon::Focus, "Ajustar à janela") {
                 *view = Rect::from_center_size(center, viewport / fit);
+            }
+            if tool(ui, Icon::Download, "Exportar diagrama filtrado em SVG") {
+                self.message = graph.save_svg(bounds).err().map(|e| e.to_string());
             }
             ui::spacer(ui);
             let summary = if graph.links.is_empty() {
@@ -548,7 +590,7 @@ impl Diagram {
         egui::Scene::new()
             .zoom_range(fit.min(0.4)..=2.)
             .scroll_zooms(true)
-            .show(ui, view, |ui| graph.draw(ui))
+            .show(ui, view, |ui| graph.draw(ui, &mut self.offsets))
             .inner
     }
 }

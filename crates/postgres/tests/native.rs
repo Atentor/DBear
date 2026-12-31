@@ -131,6 +131,59 @@ fn native_session() {
     assert_eq!(result.sets[2].columns, ["id"]);
     assert!(result.sets[2].rows.is_empty());
 
+    execute("CREATE TEMP TABLE bind_test(id int PRIMARY KEY, a text, b numeric, c date)");
+    execute("BEGIN");
+    let bound = |sql: &str, values: &[Option<&str>]| {
+        let (mut delivery, _) = database::PageDelivery::new(Box::new(|| {}), false);
+        delivery.binds = values.iter().map(|v| v.map(str::to_owned)).collect();
+        session
+            .send(Command::Interactive {
+                sql: sql.to_owned(),
+                script: false,
+                delivery,
+            })
+            .unwrap();
+        let Event::Finished(result) = next() else {
+            panic!("expected bound result for {sql}")
+        };
+        result
+    };
+    let result = bound(
+        "INSERT INTO bind_test VALUES ($1::integer, $2::text, $3::numeric, $4::date)",
+        &[
+            Some("1"),
+            Some("D'Avila; --"),
+            Some("12345678901234567890.010"),
+            Some("2024-02-29"),
+        ],
+    );
+    assert_eq!(result.affected, 1);
+    let result = bound(
+        "SELECT id, a, b, c FROM bind_test WHERE id = $1::integer",
+        &[Some("1")],
+    );
+    assert_eq!(
+        result.sets[0].rows[0],
+        [
+            Some("1".into()),
+            Some("D'Avila; --".into()),
+            Some("12345678901234567890.010".into()),
+            Some("2024-02-29".into())
+        ]
+    );
+    let result = bound("SELECT $1::text, $2::text", &[Some("001"), None]);
+    assert_eq!(result.sets[0].rows[0], [Some("001".into()), None]);
+    execute("ROLLBACK");
+    assert!(execute("SELECT * FROM bind_test").sets[0].rows.is_empty());
+    let result = bound(
+        "SELECT i FROM generate_series(1, $1::integer) i",
+        &[Some("250")],
+    );
+    assert_eq!(result.sets[0].rows.len(), database::QUERY_BATCH_SIZE);
+    assert!(result.cursor.is_some());
+    drop(result);
+    execute("DROP TABLE bind_test");
+
     execute(
         r#"BEGIN;
                SET LOCAL quote_all_identifiers = off;
@@ -359,6 +412,24 @@ fn native_session() {
         event => panic!("expected cancellation, got {event:?}"),
     }
     assert_eq!(execute("SELECT 1").affected, 1);
+    execute("BEGIN");
+    execute("CREATE TEMP TABLE savepoint_target (id int)");
+    execute("INSERT INTO savepoint_target VALUES (1)");
+    execute("SAVEPOINT DBR_1_1");
+    execute("INSERT INTO savepoint_target VALUES (2)");
+    session.send(Command::Execute("SELECT 1/0".into())).unwrap();
+    assert!(matches!(next(), Event::Error(_)));
+    session.send(Command::CheckTransaction).unwrap();
+    assert!(matches!(next(), Event::TransactionAborted));
+    execute("ROLLBACK TO SAVEPOINT DBR_1_1");
+    session.send(Command::CheckTransaction).unwrap();
+    assert!(matches!(next(), Event::TransactionOpen(true)));
+    execute("RELEASE SAVEPOINT DBR_1_1");
+    assert_eq!(
+        execute("SELECT COUNT(*) FROM savepoint_target").sets[0].rows[0][0].as_deref(),
+        Some("1")
+    );
+    execute("ROLLBACK");
     verify_drop_during_query(profile.clone(), execute);
     execute("SET idle_session_timeout = '300ms'");
     assert!(matches!(next(), Event::Disconnected(_)));
@@ -378,15 +449,23 @@ fn native_session() {
         );
         events.recv_timeout(Duration::from_secs(15)).unwrap();
         assert!(matches!(session.try_recv(), Some(Event::Connected(_))));
-        session.send(Command::Execute(sql.into())).unwrap();
-        events
-            .recv_timeout(Duration::from_secs(3))
-            .expect("COPY left the worker waiting for input");
-        match session.try_recv() {
-            Some(Event::Disconnected(message)) => assert!(message.contains("COPY"), "{message}"),
-            event => panic!("expected immediate disconnect for {sql}, got {event:?}"),
-        }
-        assert!(session.send(Command::LoadCatalog).is_err());
+        session
+            .send(Command::Execute(
+                "BEGIN; CREATE TEMP TABLE pending_before_copy(id int)".into(),
+            ))
+            .unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(session.try_recv(), Some(Event::Finished(_))));
+        let error = session.send(Command::Execute(sql.into())).unwrap_err();
+        assert!(error.contains("COPY"), "{error}");
+        session.send(Command::GridScript(
+            "SELECT to_regclass('pg_temp.copy_test') IS NULL FROM pending_before_copy RIGHT JOIN (VALUES (1)) v(x) ON true; ROLLBACK".into()
+        )).unwrap();
+        events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let Some(Event::Finished(result)) = session.try_recv() else {
+            panic!("session or transaction lost after {sql}")
+        };
+        assert_eq!(result.sets[0].rows[0][0].as_deref(), Some("t"));
     }
 
     // Optional: the same disposable server under an address absent from its SAN.

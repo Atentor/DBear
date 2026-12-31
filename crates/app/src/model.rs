@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 
 #[path = "activity.rs"]
 mod activity;
+#[path = "admin/mod.rs"]
+pub(crate) mod admin;
 #[path = "catalog_reader.rs"]
 mod catalog_reader;
 #[path = "debugger/mod.rs"]
@@ -26,6 +28,8 @@ mod debugger;
 mod dialog_test;
 #[path = "font_dialog.rs"]
 mod font_dialog;
+#[path = "oracle_client_setup.rs"]
+mod oracle_client_setup;
 #[path = "parameters.rs"]
 mod parameters;
 #[path = "preferences.rs"]
@@ -40,14 +44,20 @@ use database::CatalogScope;
 use query_progress::QueryProgress;
 #[path = "csv_export.rs"]
 mod csv_export;
+#[path = "reconnect.rs"]
+mod reconnect;
 #[path = "recovery.rs"]
 pub(crate) mod recovery;
+#[path = "transfer/mod.rs"]
+mod transfer;
 pub use activity::{Activity, HistoryEntry, Transaction, TxRequest};
 #[path = "script_file.rs"]
 mod script_file;
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[path = "update/mod.rs"]
 pub(crate) mod update;
+#[path = "workbench.rs"]
+mod workbench;
 
 pub type Id = u64;
 
@@ -95,6 +105,7 @@ pub struct Connection {
     pub profile: Profile,
     pub(crate) bound_context: Option<database::WorkspaceContext>,
     pub saved: bool,
+    reconnect: Option<Box<reconnect::Lost>>,
     pub connecting: Option<Session>,
     pub live: Option<Live>,
     pub open: bool,
@@ -104,8 +115,9 @@ pub struct Connection {
 }
 
 pub struct Live {
+    health: reconnect::Health,
     editor_used: bool,
-    // Only for manual logins without a saved credential. Cleared on disconnect.
+    // Keep manual credentials in memory across network loss until explicit disconnect.
     session_password: Option<Zeroizing<String>>,
     pub session: Session,
     pub info: ServerInfo,
@@ -126,6 +138,7 @@ pub struct Live {
 impl Live {
     fn new(mut session: Session, info: ServerInfo, profile: &Profile) -> Self {
         Self {
+            health: Default::default(),
             editor_used: false,
             session_password: session.manual_password.take(),
             reader: Default::default(),
@@ -154,6 +167,7 @@ impl Live {
 
     pub fn busy(&self) -> bool {
         self.running.is_some()
+            || self.probing()
             || self.reading_script_on_session()
             || self.loading
                 && self.session.engine == database::Engine::PostgreSql
@@ -249,21 +263,43 @@ impl Connection {
         } else {
             database
         };
+        let role = context
+            .and_then(|c| c.effective_role.as_deref())
+            .map_or(String::new(), |r| format!(" → {r}"));
         format!(
-            "{user} @ {database} · Schema {}",
+            "{user}{role} @ {database} · Schema {}",
             if schema.is_empty() { "—" } else { schema }
         )
     }
 
     pub(crate) fn disconnect(&mut self, tabs: &mut [Tab]) {
+        self.reconnect = None;
+        self.connecting = None;
+        self.release_session(tabs, false);
+    }
+
+    fn release_session(&mut self, tabs: &mut [Tab], lost: bool) {
         if let Some(live) = &mut self.live {
             live.fail_refreshing_design(tabs, "Conexão encerrada.");
         }
         self.live = None;
-        self.tree.collapse_all();
+        if lost {
+            self.tree.invalidate_catalog();
+        } else {
+            self.tree.collapse_all();
+        }
         self.open = false;
         for tab in tabs.iter_mut().filter(|t| t.connection == Some(self.id)) {
-            tab.query_progress = None;
+            if let Some(object) = &mut tab.object {
+                object.session_closed();
+            }
+            if !lost || !matches!(tab.output, Output::Waiting { .. }) {
+                tab.query_progress = None;
+            }
+            if !lost && matches!(tab.output, Output::Waiting { .. }) {
+                tab.prepared = None;
+                tab.output = Output::Idle;
+            }
             if matches!(tab.fetch, Some(Fetch::Lobs | Fetch::LoadingLobs)) {
                 tab.finish_fetch(Err("A conexão foi encerrada.".into()));
             }
@@ -355,6 +391,7 @@ pub struct Tab {
     pub(crate) detached: bool,
     pub object: Option<Box<ObjectState>>,
     pub sessions: Option<Box<crate::session_monitor::SessionMonitor>>,
+    pub(crate) admin: Option<Box<admin::Center>>,
     pub(crate) invalid_objects: Option<Box<crate::invalid_objects::InvalidObjects>>,
     pub(crate) oracle_editor: Option<Box<crate::oracle_object_editor::OracleObjectEditor>>,
     pub(crate) script_origin: Option<Box<crate::designer::definition::ScriptOrigin>>,
@@ -365,13 +402,18 @@ pub struct Tab {
     // The immutable file baseline can also back the persisted workspace.
     pub original: Arc<String>,
     generated_sql: Option<Arc<String>>,
+    expected: Option<Box<admin::Expected>>,
     sql_dirty: RefCell<Option<SqlDirty>>,
     pub output: Output,
+    pub(crate) retrying: bool,
+    prepared: Option<Box<parameters::Prepared>>,
+    pub(crate) private_query: bool,
     pub(crate) query_progress: Option<Box<QueryProgress>>,
     pub defer_lobs: bool,
     pub grid: DataGrid,
     pub saving: Option<Saving>,
     pub fetch: Option<Fetch>,
+    pub(crate) lob_export: Option<database::LobExport>,
     pub set: usize,
     pub maintenance_log: Option<(String, String)>,
     pub collapsed: bool,
@@ -396,6 +438,7 @@ impl Tab {
         use crate::ui_diagnostics::{self, Stage};
 
         let mut timing = ui_diagnostics::measure(Stage::Grid);
+        self.lob_export = None;
         let fetch = self.fetch.take();
         let all = fetch == Some(Fetch::All);
         let Output::Finished(result) = &mut self.output else {
@@ -445,6 +488,7 @@ impl Tab {
         self.object.is_none()
             && self.design.is_none()
             && self.sessions.is_none()
+            && self.admin.is_none()
             && self.invalid_objects.is_none()
             && self.oracle_editor.is_none()
             && self.debugger.is_none()
@@ -519,6 +563,7 @@ impl Tab {
 pub struct Login {
     pub existing: Option<Id>,
     pub form: ConnectionForm,
+    oracle_client_lookup: oracle_client_setup::Lookup,
     pending: Option<PendingLogin>,
     commit: Option<preferences::Commit>,
     check: Option<preferences::Job<()>>,
@@ -572,8 +617,15 @@ pub enum ChooseAction {
 }
 
 pub enum Dialog {
+    SqlWorkbench(Box<workbench::Panel>),
+    Comparison(Box<admin::Comparison>),
+    Fleet,
+    CheckChange(Box<admin::Check>),
+    RowReview(Box<admin::RowReview>),
+    ReviewDesign(Id, database::SessionContext, String),
     Parameters(Box<parameters::Parameters>),
     Export(Box<csv_export::Export>),
+    Transfer(Box<transfer::Transfer>),
     Backup(Box<crate::backup::BackupDialog>),
     DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
@@ -596,6 +648,7 @@ pub enum Dialog {
     Forgetting,
     Forget(Id),
     ConfirmWrite {
+        origin: Option<database::SessionContext>,
         tab: Id,
         connection: Id,
         sql: String,
@@ -612,6 +665,11 @@ pub enum Dialog {
 }
 
 pub struct App {
+    snapshot: Option<admin::Snapshot>,
+    pub(crate) ledger: admin::Ledger,
+    #[cfg(windows)]
+    tunnels: admin::Tunnels,
+    pending_session: Option<admin::NewSession>,
     pub(crate) ctx: egui::Context,
     pub(crate) pointer: std::rc::Rc<PassivePointer>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -629,9 +687,13 @@ pub struct App {
     session_poll_start: usize,
     catalog_poll_start: usize,
     pub dialog: Option<Dialog>,
+    oracle_client_installer: oracle_client_setup::Installer,
     pub notice: Option<String>,
     pub confirmation: Option<(String, Instant)>,
     parameter_values: settings::ParameterValues,
+    sql_libraries: settings::SqlLibraries,
+    closed_drafts: VecDeque<workbench::Draft>,
+    query_locations: VecDeque<(Id, Option<Id>, [usize; 2])>,
     pub dark: bool,
     setup_completed: bool,
     pub(crate) fonts: FontPreferences,
@@ -713,6 +775,7 @@ impl App {
                 id: i as Id,
                 profile,
                 saved: true,
+                reconnect: None,
                 connecting: None,
                 live: None,
                 open: false,
@@ -720,14 +783,36 @@ impl App {
                 points: Default::default(),
             })
             .collect();
+        let mut purge = false;
+        for library in settings.sql_libraries.values_mut() {
+            let n = library.entries.len();
+            activity::trim(library);
+            purge |= n != library.entries.len();
+        }
+        let mut writes = preferences::Writes::default();
+        writes.dirty = purge;
+        let ledger = admin::Ledger::load(settings.operation_history);
+        let pending = ledger.pending();
+        // Test harnesses can inject their own writer, but must never update
+        // the account's real profile when the ledger schedules a background save.
+        #[cfg(test)]
+        let writer: fn(&Settings) -> std::io::Result<()> = |_| Ok(());
+        #[cfg(not(test))]
+        let writer = Settings::save;
         Self {
             ctx: ctx.clone(),
             pointer: Default::default(),
+            snapshot: None,
+            #[cfg(windows)]
+            tunnels: Default::default(),
+            ledger,
+            pending_session: None,
             #[cfg(all(windows, target_arch = "x86_64"))]
             updater: update::Updater::for_release(),
             logo: crate::brand::Logo::new(ctx),
             script_task: None,
-            writes: Default::default(),
+            oracle_client_installer: Default::default(),
+            writes,
             next_id: connections.len() as Id,
             pending_relation: None,
             selected: (connections.len() == 1).then_some(0),
@@ -742,10 +827,20 @@ impl App {
             session_poll_start: 0,
             catalog_poll_start: 0,
             dialog: None,
-            settings_writer: notice.is_none().then_some(Settings::save),
+            settings_writer: notice.is_none().then_some(writer),
             notice: notice.or(key_warning),
-            confirmation: None,
+            confirmation: (pending > 0).then(|| {
+                (
+                    format!(
+                        "{pending} pendências de conferência em Consulta → Inventário de conexões."
+                    ),
+                    Instant::now(),
+                )
+            }),
             parameter_values: settings.parameter_values,
+            sql_libraries: settings.sql_libraries,
+            closed_drafts: VecDeque::new(),
+            query_locations: VecDeque::new(),
             dark: settings.dark,
             setup_completed: settings.setup_completed,
             fonts: settings.fonts,
@@ -791,6 +886,39 @@ impl App {
 
     pub fn connection(&self, id: Option<Id>) -> Option<&Connection> {
         self.connections.iter().find(|c| Some(c.id) == id)
+    }
+
+    pub(crate) fn connection_read_only(&self, id: Id) -> bool {
+        self.connection(Some(id))
+            .is_some_and(|c| c.profile.read_only)
+    }
+
+    pub(crate) fn toggle_connection_read_only(&mut self, id: Id) {
+        let Some(index) = self.connections.iter().position(|c| c.id == id) else {
+            return;
+        };
+        let conn = &self.connections[index];
+        let enable = !conn.profile.read_only;
+        if enable {
+            let mut tabs = self.tabs.iter().filter(|tab| tab.connection == Some(id));
+            if !self.can_change_autocommit(conn)
+                || tabs.clone().any(|tab| {
+                    tab.debug_active() || tab.compiling_oracle() || tab.running_session_action()
+                })
+            {
+                self.notice = Some("Conclua as operações e a transação deste perfil antes de ativar o modo somente leitura.".into());
+                return;
+            }
+            if tabs.any(|tab| tab.grid.dirty()) {
+                self.notice = Some("Salve ou reverta as alterações da grade antes de ativar o modo somente leitura.".into());
+                return;
+            }
+        }
+        self.connections[index].profile.read_only = enable;
+        self.notice = None;
+        if self.connections[index].saved {
+            self.persist();
+        }
     }
 
     pub fn new_tab(&mut self, name: Option<String>, sql: String, connection: Option<Id>) {
@@ -857,6 +985,7 @@ impl App {
             pinned: false,
             object,
             sessions: None,
+            admin: None,
             invalid_objects: None,
             oracle_editor: None,
             script_origin: None,
@@ -865,16 +994,21 @@ impl App {
             editor,
             original,
             generated_sql: None,
+            expected: None,
             detached: false,
             sql_dirty: Default::default(),
             path: None,
             connection,
             output: Output::Idle,
+            retrying: false,
             query_progress: None,
+            prepared: None,
+            private_query: false,
             defer_lobs: false,
             grid: DataGrid::default(),
             saving: None,
             fetch: None,
+            lob_export: None,
             set: 0,
             maintenance_log: None,
             collapsed: false,
@@ -887,7 +1021,7 @@ impl App {
         if let Some(id) = self.tab().and_then(|t| t.connection)
             && self
                 .connection(Some(id))
-                .is_some_and(|c| c.profile.credential_id.is_some())
+                .is_some_and(|c| c.profile.credential_id.is_some() || c.can_resume())
         {
             self.connect(id);
         }
@@ -1044,6 +1178,7 @@ impl App {
             self.dialog = Some(Dialog::Discard(id));
             return;
         }
+        self.retain_closed_sql(index);
         self.tabs.remove(index);
         self.inactive_editor_cache
             .retain(|(cached, _)| *cached != id);
@@ -1090,9 +1225,6 @@ impl App {
                 {
                     tab.connection = Some(id);
                 }
-                if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
-                    c.open = true;
-                }
                 self.connect(id);
             }
             ChooseAction::Tab | ChooseAction::Execute(_) => {
@@ -1119,7 +1251,7 @@ impl App {
         }
     }
 
-    // A saved login starts a single background session for this profile.
+    // Reuse a saved credential or the in-memory login after involuntary loss.
     // It never rewrites the profile, switches tabs or changes TLS.
     pub(crate) fn connect(&mut self, id: Id) -> bool {
         let Some(c) = self.connections.iter_mut().find(|c| c.id == id) else {
@@ -1128,18 +1260,10 @@ impl App {
         if c.live.is_some() || c.connecting.is_some() {
             return true;
         }
-        if c.profile.credential_id.is_none() {
-            c.open = false;
+        if !c.start_login(&self.ctx) {
             self.login(Some(id));
             return false;
         }
-        let ctx = self.ctx.clone();
-        c.connecting = Some(Session::saved(
-            c.worker_profile(),
-            database::SessionPurpose::Editor,
-            move || ctx.request_repaint(),
-        ));
-        c.open = true;
         self.notice = None;
         true
     }
@@ -1156,6 +1280,7 @@ impl App {
         self.dialog = Some(Dialog::Login(Box::new(Login {
             existing: id,
             form,
+            oracle_client_lookup: Default::default(),
             check,
             commit: None,
             unlock: None,
@@ -1229,6 +1354,7 @@ impl App {
         self.dialog = Some(Dialog::Login(Box::new(Login {
             existing: None,
             form: ConnectionForm::new(profile, false),
+            oracle_client_lookup: Default::default(),
             check: None,
             commit: None,
             unlock: None,
@@ -1243,6 +1369,9 @@ impl App {
         if login.commit.is_some() {
             self.complete_login(ctx);
             return;
+        }
+        if self.oracle_client_installer.poll() {
+            login.oracle_client_lookup = Default::default();
         }
         if let Some(result) = login.unlock.as_ref().and_then(|(_, _, job)| job.poll()) {
             let (profile, purpose, _) = login.unlock.take().unwrap();
@@ -1300,15 +1429,28 @@ impl App {
                     self.save_login(profile, session, info);
                     return;
                 }
-                Event::Disconnected(e) | Event::Error(e) => login.form.status = Some(Err(e)),
+                Event::Disconnected(e) | Event::Error(e) => {
+                    if profile.oracle_legacy {
+                        login.oracle_client_lookup = Default::default();
+                    }
+                    login.form.status = Some(Err(e));
+                }
                 _ => {}
             }
         }
-        match login.form.show(
+        login.oracle_client_lookup.poll(ctx, &login.form.profile);
+        let client = self.oracle_client_installer.setup(&login.oracle_client_lookup, &login.form);
+        let action = login.form.show(
             ctx,
             login.pending.is_some() || login.unlock.is_some() || login.check.is_some(),
-        ) {
+            client,
+        );
+        match action {
             Some(ConnectAction::Cancel) => self.dialog = None,
+            Some(ConnectAction::DownloadOracleClient) => {
+                login.form.status = None;
+                self.oracle_client_installer.start(ctx);
+            }
             Some(ConnectAction::PickCa) => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("Certificado PEM", &["pem", "crt", "cer"])
@@ -1325,6 +1467,24 @@ impl App {
                     login
                         .form
                         .set_oracle_client_dir(path.to_string_lossy().into_owned());
+                }
+            }
+            Some(ConnectAction::PickOracleTns) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("tnsnames.ora", &["ora"])
+                    .pick_file()
+                {
+                    login.form.import_oracle_tns(&path);
+                }
+            }
+            Some(ConnectAction::PickOracleWallet) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .set_title("Pasta local confiável com ewallet.pem")
+                    .pick_folder()
+                {
+                    login
+                        .form
+                        .set_oracle_wallet_dir(path.to_string_lossy().into_owned());
                 }
             }
             Some(action) => {
@@ -1382,6 +1542,9 @@ impl App {
                 login.authenticate(ctx, profile, purpose, password);
             }
             None => {}
+        }
+        if let Some(Dialog::Login(login)) = &mut self.dialog {
+            login.oracle_client_lookup.poll(ctx, &login.form.profile);
         }
     }
 
@@ -1448,6 +1611,12 @@ impl App {
             self.choose(ChooseAction::Execute(all));
             return;
         };
+        if engine == database::Engine::PostgreSql
+            && let Err(error) = database::postgres_sql::check_copy(&sql)
+        {
+            self.notice = Some(error);
+            return;
+        }
         // An approval is valid only for the exact selection, tab and profile shown.
         if let Some(expected) = approved {
             if expected != (tab_id, id, sql.as_str()) {
@@ -1459,6 +1628,7 @@ impl App {
                 .map(|_| "Ambiente de produção. Confira o destino e o trecho de SQL que será executado.")
         }) {
             self.dialog = Some(Dialog::ConfirmWrite {
+                origin:self.connection(Some(id)).and_then(|c|c.live.as_ref()).map(|l|l.info.context.clone()),
                 warning,
                 tab: tab_id,
                 connection: id,
@@ -1475,30 +1645,45 @@ impl App {
             self.notice = Some("Aguarde a consulta em andamento nesta conexão.".into());
             return;
         }
+        if values.is_none() && !self.validate_change(&sql, all) {
+            return;
+        }
         let Some(connection) = self.connection(Some(id)) else {
             return;
         };
         let profile = &connection.profile;
-        let sql = if let Some(params) = values {
-            if !params.matches(profile) {
+        let (sql, prepared) = if let Some(params) = values {
+            if !params.matches(connection) {
                 self.notice = Some("A conexão mudou. Revise e execute novamente.".into());
                 return;
             }
-            let rendered = params.render(engine);
+            let (rendered, prepared) = match params.prepare(engine) {
+                Ok(result) => result,
+                Err(error) => {
+                    self.notice = Some(error);
+                    return;
+                }
+            };
             params.remember(&mut self.parameter_values);
             self.persist();
-            rendered
-        } else if let Some(params) =
+            (rendered, Some(Box::new(prepared)))
+        } else if let Some(mut params) =
             parameters::Parameters::new(profile, tab_id, id, all, &sql, &self.parameter_values)
         {
+            params.origin = connection
+                .live
+                .as_ref()
+                .map(|live| live.info.context.clone());
             self.dialog = Some(Dialog::Parameters(Box::new(params)));
             return;
         } else {
-            sql
+            (sql, None)
         };
         if !self.connect(id) {
             return;
         }
+        self.tab_mut().unwrap().retrying = false;
+        self.tab_mut().unwrap().prepared = prepared;
         self.tab_mut().unwrap().query_progress = Some(Box::new(QueryProgress::new(requested)));
         if self
             .connection(Some(id))
@@ -1524,16 +1709,31 @@ impl App {
         let Some(live) = &mut connection.live else {
             return;
         };
-        let history = (tab.sql_tab() && sql.len() <= 256 * 1024).then(|| sql.clone());
+        if live.check_before_send(&self.ctx) {
+            tab.output = Output::Waiting { sql, script };
+            tab.collapsed = false;
+            return;
+        }
+        let prepared = tab.prepared.take();
+        tab.private_query = prepared.as_ref().is_some_and(|p| p.private);
+        let original = prepared.as_ref().map_or(&sql, |p| &p.template);
+        let history = (tab.sql_tab() && original.len() <= 256 * 1024).then(|| original.clone());
+        if tab.sql_tab() {
+            live.activity.sent_sql(live.session.engine, original);
+        }
         let command = match &tab.object {
             None if tab.sql_tab() => {
                 let defer_lobs = live.session.engine == database::Engine::Oracle
                     && !connection.profile.oracle_legacy
                     && tab.defer_lobs;
-                let delivery = tab
+                let mut delivery = tab
                     .query_progress
                     .get_or_insert_with(|| Box::new(QueryProgress::new(Instant::now())))
                     .delivery(self.ctx.clone(), defer_lobs);
+                delivery.read_only = connection.profile.read_only;
+                if let Some(prepared) = prepared {
+                    delivery.binds = prepared.binds;
+                }
                 Command::Interactive {
                     sql,
                     script,
@@ -1560,10 +1760,25 @@ impl App {
             live.session.send_scoped(&live.info.context, command, None)
         };
         if let Err(e) = sent {
+            // A closed worker can reject the request between the readiness
+            // check and dispatch. Only regenerate built-in inspector reads.
+            if tab.object.is_some()
+                && !tab.object_script_page()
+                && !tab.retrying
+                && live.disconnect_pending(&self.ctx)
+            {
+                tab.output = Output::Waiting {
+                    sql: String::new(),
+                    script: false,
+                };
+                return;
+            }
             tab.query_progress = None;
             tab.output = Output::Error(e);
             return;
         }
+        live.health.read =
+            (tab.object.is_some() && !tab.object_script_page() && !tab.retrying).then_some(tab_id);
         live.running = Some(tab_id);
         live.editor_used |= tab.sql_tab();
         if let Some(sql) = history {
@@ -1594,6 +1809,7 @@ impl App {
             && tab.fetch != Some(Fetch::LoadingLobs)
         {
             if tab.fetch == Some(Fetch::Lobs) {
+                tab.lob_export = None;
                 tab.fetch = None;
                 return;
             }
@@ -1630,6 +1846,7 @@ impl App {
         if let Some(tab) = self.tab_mut()
             && matches!(tab.output, Output::Waiting { .. })
         {
+            tab.prepared = None;
             tab.query_progress = None;
             tab.output = Output::Idle;
             return;
@@ -1640,12 +1857,15 @@ impl App {
         {
             progress.clear_preview();
         }
-        if let Some(tab) = self.tab()
+        if let Some((id, connection)) = self.tab().map(|t| (t.id, t.connection))
             && let Some(live) = self
-                .connection(tab.connection)
-                .and_then(|c| c.live.as_ref())
-            && live.running == Some(tab.id)
+                .connections
+                .iter_mut()
+                .find(|c| Some(c.id) == connection)
+                .and_then(|c| c.live.as_mut())
+            && live.running == Some(id)
         {
+            live.health.read = None;
             live.session.cancel();
         }
     }
@@ -1691,6 +1911,13 @@ impl App {
         {
             if !live.busy() {
                 self.notice = live.refresh().err();
+                // An explicit refresh is safe to repeat once. A refresh after
+                // DDL or another automatic refresh never sets this flag.
+                live.health.refresh_catalog =
+                    self.notice.is_none() || live.disconnect_pending(&self.ctx);
+                if live.health.refresh_catalog {
+                    self.notice = None;
+                }
             }
         } else {
             self.connect(id);
@@ -1728,9 +1955,15 @@ impl App {
                     self.open_relation(id, oid);
                 }
             }
+            Some(GridRequest::CheckRow(row)) => self.check_row(row),
             Some(GridRequest::Save) => {
                 let Some(id) = tab.connection else { return };
-                if tab.running() || !self.connect(id) {
+                let running = tab.running();
+                if self.connection_read_only(id) {
+                    self.notice = Some(admin::READ_ONLY.into());
+                    return;
+                }
+                if running || !self.connect(id) {
                     return;
                 }
                 self.tab_mut().unwrap().saving = Some(Saving::Waiting);
@@ -1819,7 +2052,16 @@ impl App {
             }
             let command = if load_lobs {
                 tab.fetch = Some(Fetch::LoadingLobs);
-                Command::LoadLobs(result.pending_lobs.as_ref().unwrap().id)
+                let id = result.pending_lobs.as_ref().unwrap().id;
+                if let Some(request) = tab.lob_export.take() {
+                    if request.id != id || tab.grid.masked_count() != 0 || tab.private_query {
+                        tab.finish_fetch(Err("A seleção mudou ou está protegida.".into()));
+                        continue;
+                    }
+                    Command::SaveLob(request)
+                } else {
+                    Command::LoadLobs(id)
+                }
             } else if tab.fetch == Some(Fetch::All) {
                 Command::FetchBulkBatch(result.cursor.take().unwrap())
             } else {
@@ -1838,6 +2080,8 @@ impl App {
         let mut timing = ui_diagnostics::measure(Stage::Poll);
         let mut event_count = 0;
         self.poll_preferences();
+        self.poll_independent_query();
+        self.poll_admin();
         self.poll_script();
         self.poll_query_pages();
         let mut failed_login = None;
@@ -1863,15 +2107,38 @@ impl App {
                     Event::Connected(info) => {
                         if let Err(error) = conn.verify_context(&info) {
                             conn.open = false;
+                            conn.reconnect = None;
                             self.notice = Some(error);
                             continue;
                         }
                         conn.bound_context = Some(info.context.workspace().clone());
-                        conn.live = Some(Live::new(session, info, &conn.profile));
+                        let recovery = conn.reconnect.take();
+                        if recovery.is_some() {
+                            self.confirmation = Some((
+                                format!(
+                                    "{} · Conexão restabelecida em nova sessão.",
+                                    conn.profile.name
+                                ),
+                                Instant::now(),
+                            ));
+                        }
+                        let mut live = Live::new(session, info, &conn.profile);
+                        if recovery.is_some_and(|lost| lost.refresh_catalog) {
+                            self.notice = live.refresh().err();
+                        }
+                        conn.live = Some(live);
                     }
                     Event::Disconnected(err) | Event::Error(err) => {
                         conn.open = false;
-                        if self.dialog.is_none() && failed_login.is_none() {
+                        if let Some(lost) = &mut conn.reconnect {
+                            lost.refresh_catalog = false;
+                        }
+                        if conn.can_resume() {
+                            self.notice = Some(format!(
+                                "{} · Não foi possível reconectar. Tente novamente ou edite a conexão. {err}",
+                                conn.profile.name
+                            ));
+                        } else if self.dialog.is_none() && failed_login.is_none() {
                             failed_login = Some((conn.id, err));
                         } else {
                             self.notice = Some(format!("{} · {err}", conn.profile.name));
@@ -1888,18 +2155,22 @@ impl App {
                     self.ctx.request_repaint();
                     break;
                 }
-                let Some(mut event) = live.session.try_recv() else {
+                let Some(mut event) = live.receive(&self.ctx) else {
                     break;
                 };
                 event_count += 1;
                 if i == 7 {
                     self.ctx.request_repaint();
                 }
+                if matches!(event, Event::Pong) {
+                    continue;
+                }
                 if let Some(Dialog::Export(export)) = &mut self.dialog
                     && export.receive(live, &mut event)
                 {
                     continue;
                 }
+                self.ledger.response(live, &self.tabs, &event);
                 let change = live.session.take_catalog_change();
                 let mut invalidate = change.ddl;
                 if let Some(context) = change.context.map(|result| result.and_then(|mut context| {
@@ -1946,10 +2217,23 @@ impl App {
                             )));
                         }
                     } else if request != TxRequest::Inspect {
-                        let message = if request == TxRequest::Commit {
-                            "Transação confirmada."
-                        } else {
-                            "Transação revertida. Atualize o catálogo e os dados exibidos."
+                        if matches!(request, TxRequest::Rollback | TxRequest::RollbackTo(_)) {
+                            for tab in self
+                                .tabs
+                                .iter_mut()
+                                .filter(|t| t.connection == Some(conn.id))
+                            {
+                                tab.after_rollback_to(matches!(request, TxRequest::RollbackTo(_)));
+                            }
+                        }
+                        let message = match request {
+                            TxRequest::Commit => "Transação confirmada.",
+                            TxRequest::Savepoint(_) => "Ponto de salvamento criado.",
+                            TxRequest::Release(_) => "Ponto liberado. A transação continua aberta.",
+                            TxRequest::RollbackTo(_) => {
+                                "Reversão até o ponto concluída. Atualize o catálogo e os dados exibidos."
+                            }
+                            _ => "Transação revertida. Atualize o catálogo e os dados exibidos.",
                         };
                         self.confirmation =
                             Some((format!("{} · {message}", conn.profile.name), Instant::now()));
@@ -1991,6 +2275,12 @@ impl App {
                         .iter_mut()
                         .find(|t| t.id == id && t.connection == Some(conn.id))
                 });
+                if tab
+                    .as_ref()
+                    .is_some_and(|t| t.private_query && t.saving.is_none())
+                {
+                    parameters::Prepared::mask(&mut event);
+                }
                 if let Some(t) = &tab
                     && (t.sql_tab() && t.fetch.is_some() || matches!(event, Event::Error(_)))
                     && !matches!(event, Event::Disconnected(_))
@@ -2000,8 +2290,17 @@ impl App {
                 if tab
                     .as_ref()
                     .is_some_and(|t| t.sql_tab() && matches!(t.output, Output::Running(_)))
+                    && let Some(row) =
+                        HistoryEntry::finish(&mut self.history, live.activity.number, &event)
+                    && conn.saved
+                    && activity::archive(&mut self.sql_libraries, &conn.profile, row)
                 {
-                    HistoryEntry::finish(&mut self.history, live.activity.number, &event);
+                    self.writes.dirty = true;
+                    self.ctx.request_repaint();
+                }
+                if !matches!(event, Event::Disconnected(_)) {
+                    live.health.read = None;
+                    live.health.refresh_catalog = false;
                 }
                 match event {
                     Event::Catalog(cat) => {
@@ -2080,6 +2379,19 @@ impl App {
                             }
                         }
                     }
+                    Event::LobSaved { id, bytes } => {
+                        if let Some(tab) = tab
+                            && tab.fetch == Some(Fetch::LoadingLobs)
+                        {
+                            tab.fetch = None;
+                            if let Output::Finished(result) = &mut tab.output
+                                && result.pending_lobs.as_ref().is_some_and(|c| c.id == id)
+                            {
+                                self.confirmation =
+                                    Some((format!("LOB salvo · {bytes} bytes"), Instant::now()));
+                            }
+                        }
+                    }
                     Event::LobsLoaded { id, cells } => {
                         if let Some(tab) = tab
                             && tab.fetch == Some(Fetch::LoadingLobs)
@@ -2087,7 +2399,7 @@ impl App {
                         {
                             match result.apply_lobs(id, cells) {
                                 Ok(()) => {
-                                    tab.grid = Default::default();
+                                    tab.grid.refresh_same_columns();
                                     tab.fetch = None;
                                 }
                                 Err(err) => tab.finish_fetch(Err(err)),
@@ -2126,6 +2438,7 @@ impl App {
                         }
                     }
                     Event::Disconnected(err) => {
+                        let interrupted = tab.is_some() || live.designing.is_some();
                         if let Some(tab) = tab {
                             if tab.fetch.is_some() {
                                 tab.finish_fetch(Err(err.clone()));
@@ -2139,14 +2452,14 @@ impl App {
                                 ));
                             }
                         }
-                        self.notice = Some(format!(
-                            "{} · {err} A sessão foi encerrada.",
-                            conn.profile.name
-                        ));
-                        conn.disconnect(&mut self.tabs);
+                        match conn.lost_session(&mut self.tabs, &self.ctx, &err, interrupted) {
+                            Ok(status) => self.confirmation = Some((status, Instant::now())),
+                            Err(message) => self.notice = Some(message),
+                        }
                         break;
                     }
-                    Event::Connected(_)
+                    Event::Pong
+                    | Event::Connected(_)
                     | Event::Databases(_)
                     | Event::TransactionOpen(_)
                     | Event::TransactionAborted => {}
@@ -2180,6 +2493,7 @@ impl App {
         }
         self.send_script_reads();
         self.poll_session_monitors();
+        self.persist_operations();
         self.poll_invalid_objects();
         self.poll_oracle_definitions();
         self.poll_oracle_object_editors();
@@ -2238,6 +2552,10 @@ impl App {
                 continue;
             }
             tab.saving = None;
+            if conn.profile.read_only {
+                tab.grid.failed(admin::READ_ONLY.into(), false);
+                continue;
+            }
             let Some(live) = &mut conn.live else {
                 tab.grid.failed(
                     "Falha ao conectar. As alterações não foram enviadas.".into(),
@@ -2284,9 +2602,18 @@ impl App {
                 continue;
             }
             if conn.is_none_or(|c| c.live.is_none()) {
+                self.tabs[i].prepared = None;
                 self.tabs[i].query_progress = None;
                 self.tabs[i].output =
                     Output::Error("Falha ao conectar. O SQL não foi enviado.".into());
+            } else if self.tabs[i].object.as_ref().is_some_and(|o| o.rebind)
+                && let Some(connection) = self
+                    .connections
+                    .iter_mut()
+                    .find(|c| Some(c.id) == self.tabs[i].connection)
+                && !connection.rebind(&mut self.tabs[i], &self.ctx)
+            {
+                continue;
             } else if let Output::Waiting { sql, script } =
                 std::mem::replace(&mut self.tabs[i].output, Output::Idle)
             {
@@ -2335,6 +2662,7 @@ fn same_driver(a: &Profile, b: &Profile) -> bool {
             || (a.oracle_sid == b.oracle_sid
                 && a.oracle_legacy == b.oracle_legacy
                 && a.oracle_allow_10g == b.oracle_allow_10g
+                && a.oracle_wallet_dir == b.oracle_wallet_dir
                 && (!a.oracle_legacy || a.oracle_client_dir == b.oracle_client_dir)))
 }
 

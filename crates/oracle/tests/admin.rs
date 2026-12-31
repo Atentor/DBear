@@ -150,6 +150,14 @@ fn current_session_is_protected_and_controls_are_scoped() {
 fn plan_uses_existing_cursor() {
     let p = profile();
     let monitor = Client::new(&p, true);
+    let selection = monitor.run(Command::ExplainSelection {
+        sql: "SELECT 42 FROM dual".into(),
+        measure: false,
+    });
+    assert!(
+        matches!(&selection,Event::SessionPlan(lines) if lines.iter().any(|line|line.contains("SELECT STATEMENT"))),
+        "{selection:?}"
+    );
     let other = Client::new(&p, false);
     let function = format!("DBEAR_DELAY_{}", std::process::id());
     other.exec(&format!(
@@ -213,6 +221,7 @@ fn export_and_restore_schema() {
             import,
             directory: "DATA_PUMP_DIR".into(),
             file: file.clone(),
+            ..Default::default()
         };
         let job =
             pump::Job::start(p.clone(), env::var("ORACLE_PASSWORD").unwrap(), request).unwrap();
@@ -239,4 +248,80 @@ fn export_and_restore_schema() {
         Some("DBear")
     );
     client.exec(&format!("DROP TABLE {name} PURGE"));
+}
+
+#[test]
+#[ignore = "Requires disposable DBEAR_WS_DBA and DBEAR_PUMP accounts in an isolated Oracle PDB"]
+fn export_and_restore_schema_delegated() {
+    let mut source = profile();
+    source.user = "DBEAR_PUMP".into();
+    if let Ok(path) = env::var("DBEAR_TEST_OCI") {
+        source.oracle_legacy = true;
+        source.oracle_client_dir = path;
+    }
+    let mut delegated = source.clone();
+    delegated.user = "DBEAR_WS_DBA".into();
+    delegated.schema = "DBEAR_RESTORE".into();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis();
+    let name = format!("DBEAR_D{stamp}");
+    let src = Client::new(&source, false);
+    let dst = Client::new(&delegated, false);
+    src.exec(&format!(
+        "CREATE TABLE {name} (id NUMBER PRIMARY KEY, label VARCHAR2(8))"
+    ));
+    src.exec(&format!("INSERT INTO {name} VALUES (7,'original')"));
+    src.exec("COMMIT");
+    let perform = |profile: &Profile, import: bool| {
+        let request = pump::Request {
+            import,
+            directory: "DATA_PUMP_DIR".into(),
+            file: format!("{name}.dmp"),
+            tables: vec![name.clone()],
+            source_schema: if import {
+                source.user.clone()
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        };
+        let job = pump::Job::start(
+            profile.clone(),
+            env::var("ORACLE_PASSWORD").unwrap(),
+            request,
+        )
+        .unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(pump::Status::Finished(result)) = job.poll() {
+                break result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(180));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    perform(&source, false).unwrap();
+    let report = perform(&delegated, true).unwrap();
+    assert!(report.contains("DBEAR_RESTORE") && report.contains(&name));
+    assert!(!report.contains(&env::var("ORACLE_PASSWORD").unwrap()));
+    let value = |db: &Client, owner: &str| {
+        db.exec(&format!("SELECT label FROM {owner}.{name} WHERE id=7"))
+            .sets[0]
+            .rows[0][0]
+            .clone()
+            .unwrap()
+    };
+    assert_eq!(value(&dst, "DBEAR_RESTORE"), "original");
+    dst.exec(&format!("UPDATE DBEAR_RESTORE.{name} SET label='target'"));
+    dst.exec("COMMIT");
+    assert!(
+        perform(&delegated, true).is_err(),
+        "Skipped tables must not be reported as verified"
+    );
+    assert_eq!(value(&dst, "DBEAR_RESTORE"), "target");
+    assert_eq!(value(&src, "DBEAR_PUMP"), "original");
+    dst.exec(&format!("DROP TABLE DBEAR_RESTORE.{name} PURGE"));
+    src.exec(&format!("DROP TABLE {name} PURGE"));
 }

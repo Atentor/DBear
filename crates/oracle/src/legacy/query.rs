@@ -1,6 +1,10 @@
 //! OCI executes each statement once and keeps an owned result set for later fetches.
 use super::{Operation, grid, values};
-use crate::{Failure, Result, autocommit::SqlCommit, query::output as dbms};
+use crate::{
+    Failure, Result,
+    autocommit::SqlCommit,
+    query::{READ_ONLY, output as dbms, read_only_statements},
+};
 use database::{
     Event, GridCursor, MAX_ROWS, QueryResult, ResultSet, oracle_sql::checked_statements,
 };
@@ -58,6 +62,7 @@ enum End {
 }
 
 fn batch(
+    exporting: bool,
     rows: &mut Cursor,
     op: &Operation,
     limit: usize,
@@ -70,6 +75,11 @@ fn batch(
         ..Default::default()
     };
     while set.rows.len() < limit {
+        // Stop before consuming a row. Unlike a grid, the exporter releases the previous
+        // batch, so only the current page and one potentially wide row need to fit.
+        if exporting && *remaining <= QUERY_BYTES - 4 * 1024 * 1024 {
+            return Ok((set, End::More));
+        }
         op.check()?;
         let Some(row) = rows.next() else {
             return Ok((set, End::Done));
@@ -89,6 +99,7 @@ fn batch(
 }
 
 pub(super) fn fetch(
+    exporting: bool,
     active: &mut Option<Active>,
     handle: GridCursor,
     batch_size: usize,
@@ -102,7 +113,13 @@ pub(super) fn fetch(
     if cursor.expired() {
         return Err("Cursor encerrado. Execute a consulta novamente.".into());
     }
-    let (set, end) = batch(&mut cursor.rows, op, batch_size, &mut cursor.remaining)?;
+    let mut budget = QUERY_BYTES;
+    let remaining = if exporting {
+        &mut budget
+    } else {
+        &mut cursor.remaining
+    };
+    let (set, end) = batch(exporting, &mut cursor.rows, op, batch_size, remaining)?;
     let mut result = QueryResult {
         sets: vec![set],
         elapsed: started.elapsed(),
@@ -214,7 +231,7 @@ fn execute(
         conn.execute("BEGIN SYS.DBMS_OUTPUT.ENABLE(1000000); END;", &[])?;
         op.check()?;
     }
-    if let Err(error) = stmt.execute(&[]) {
+    if let Err(error) = stmt.execute(&bind_args(op)) {
         if plsql {
             op.changes.executed(sql, false, true);
             let _ = conn.execute("BEGIN SYS.DBMS_OUTPUT.DISABLE; END;", &[]);
@@ -253,19 +270,41 @@ fn execute(
     Ok(())
 }
 
+fn bind_args(op: &Operation) -> Vec<&dyn oracle::sql_type::ToSql> {
+    op.delivery
+        .iter()
+        .flat_map(|d| d.binds.iter())
+        .map(|v| v as &dyn oracle::sql_type::ToSql)
+        .collect()
+}
+
 pub(super) fn run(
     conn: &Connection,
     sql: &str,
     mode: Mode,
     active: &mut Option<Active>,
+    read_transaction: &mut bool,
     op: &Operation,
 ) -> Result<Event> {
     let started = Instant::now();
-    let statements = checked_statements(sql)?;
+    let read_only = op.read_only();
+    let statements = if read_only {
+        read_only_statements(sql)?
+    } else {
+        checked_statements(sql)?
+    };
     if statements.is_empty() {
         return Err("Informe um comando SQL ou PL/SQL.".into());
     }
     let single = statements.len() == 1;
+    if !single && op.delivery.as_ref().is_some_and(|d| !d.binds.is_empty()) {
+        return Err("Parâmetros vinculados exigem um único comando.".into());
+    }
+    if read_only {
+        op.check()?;
+        conn.execute("SET TRANSACTION READ ONLY", &[])?;
+        *read_transaction = true;
+    }
     let paged = single && mode == Mode::Editor;
     let mut remaining = if single { QUERY_BYTES } else { SCRIPT_BYTES };
     let mut result = QueryResult::default();
@@ -280,6 +319,9 @@ pub(super) fn run(
             .exclude_from_cache()
             .build()?;
         if !stmt.is_query() {
+            if read_only {
+                return Err(READ_ONLY.into());
+            }
             if stmt.is_dml() || stmt.is_plsql() {
                 commit.before_write(|| super::transaction_open(conn))?;
                 op.check()?;
@@ -302,7 +344,7 @@ pub(super) fn run(
             }
             continue;
         }
-        let mut rows = stmt.into_result_set::<Row>(&[])?;
+        let mut rows = stmt.into_result_set::<Row>(&bind_args(op))?;
         if remaining == 0 || result.sets.len() >= 100 {
             result.truncated = true;
             continue;
@@ -314,13 +356,17 @@ pub(super) fn run(
         } else {
             MAX_ROWS
         };
-        let (mut set, end) = batch(&mut rows, op, limit, &mut remaining)?;
+        let (mut set, end) = batch(false, &mut rows, op, limit, &mut remaining)?;
         if single && matches!(mode, Mode::Table | Mode::Editor) {
             result.read_query = true;
             if let Some(delivery) = &op.delivery {
                 delivery.preview(&set);
             }
-            result.grid = Some(grid::identify(conn, sql, &mut set));
+            result.grid = Some(if read_only {
+                Err(READ_ONLY.into())
+            } else {
+                grid::identify(conn, sql, &mut set).map_err(|e| op.auxiliary_error(e))
+            });
             op.check()?;
         }
         result.sets.push(set);

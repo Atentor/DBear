@@ -32,6 +32,7 @@ struct Probe {
     commands: std::rc::Rc<std::cell::RefCell<Vec<CatalogScope>>>,
     replies: std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<Event>>>,
     stopped: std::rc::Rc<std::cell::Cell<bool>>,
+    reject_send: bool,
 }
 
 impl database::DatabaseSession for Probe {
@@ -39,6 +40,9 @@ impl database::DatabaseSession for Probe {
         let Command::LoadMetadata(scope) = command else {
             panic!("unexpected SQL on the catalog connection")
         };
+        if self.reject_send {
+            return Err("Canal encerrado.".into());
+        }
         self.commands.borrow_mut().push(scope);
         Ok(())
     }
@@ -50,6 +54,198 @@ impl database::DatabaseSession for Probe {
     }
     fn cancel(&self) {
         self.stopped.set(true);
+    }
+}
+
+fn workspace(engine: database::Engine) -> database::SessionContext {
+    database::WorkspaceContext {
+        engine,
+        schema: "APP".into(),
+        user: "reader".into(),
+        ..Default::default()
+    }
+    .into()
+}
+
+fn connected(owner: &database::SessionContext) -> Event {
+    Event::Connected(database::ServerInfo {
+        context: owner.workspace().clone().into(),
+        version: String::new(),
+        oracle_context: None,
+        connect_elapsed: Default::default(),
+    })
+}
+
+#[test]
+fn reconnects_only_the_interrupted_metadata_scope_within_its_budget() {
+    let ctx = egui::Context::default();
+    let scope = CatalogScope::Group("APP".into(), ObjectKind::Table);
+    for engine in [database::Engine::PostgreSql, database::Engine::Oracle] {
+        for reject_send in [false, true] {
+            let owner = workspace(engine);
+            let first = Probe {
+                reject_send,
+                ..Default::default()
+            };
+            first
+                .replies
+                .borrow_mut()
+                .push_back(Event::Disconnected("10054".into()));
+            let mut reader = Reader::link_fixture(Session::fixture(engine, first));
+            let new = Probe::default();
+            new.replies.borrow_mut().extend([
+                connected(&owner),
+                Event::Catalog(Catalog {
+                    engine,
+                    default_schema: "APP".into(),
+                    ..Default::default()
+                }),
+            ]);
+            let opened = std::cell::Cell::new(0);
+            let connect = || {
+                opened.set(opened.get() + 1);
+                Ok(Session::fixture(engine, new.clone()))
+            };
+            let limit = Some(NAVIGATION_TIMEOUT);
+            reader
+                .begin(scope.clone(), &ctx, &owner, limit, connect)
+                .unwrap();
+            let deadline = reader.retry_deadline.or(reader.deadline).unwrap();
+            let started = reader.started;
+            if !reject_send {
+                assert!(
+                    reader
+                        .receive(&ctx, &owner, limit, connect)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            assert!(reader.retrying && reader.connecting);
+            assert!(reader.deadline.unwrap() <= deadline);
+            assert!(new.commands.borrow().is_empty());
+            assert!(
+                reader
+                    .receive(&ctx, &owner, limit, connect)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(reader.started, started);
+            assert_eq!(reader.deadline, Some(deadline));
+            assert_eq!(
+                new.commands.borrow().as_slice(),
+                std::slice::from_ref(&scope)
+            );
+            let (resolved, _) = reader
+                .receive(&ctx, &owner, limit, connect)
+                .unwrap()
+                .unwrap();
+            assert_eq!(resolved, scope);
+            assert!(!reader.active() && reader.deadline.is_none());
+            new.replies
+                .borrow_mut()
+                .push_back(Event::Disconnected("idle".into()));
+            assert!(
+                reader
+                    .receive(&ctx, &owner, limit, connect)
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(opened.get(), 1);
+            assert!(reader.session.is_none());
+        }
+    }
+}
+
+#[test]
+fn cancelled_expired_replaced_and_denied_metadata_reads_do_not_reconnect() {
+    let ctx = egui::Context::default();
+    let owner = workspace(database::Engine::Oracle);
+    let never = || panic!("unexpected automatic login");
+    for outcome in ["cancel", "discard", "deadline", "session", "sql", "login"] {
+        let probe = Probe::default();
+        let session = Session::fixture(owner.engine, probe.clone());
+        let mut reader = if outcome == "login" {
+            let mut r = Reader::default();
+            r.begin(CatalogScope::Roots, &ctx, &owner, None, || Ok(session))
+                .unwrap();
+            r
+        } else {
+            let mut r = Reader::link_fixture(session);
+            r.begin(CatalogScope::Roots, &ctx, &owner, None, never)
+                .unwrap();
+            r
+        };
+        let mut origin = owner.clone();
+        match outcome {
+            "cancel" => reader.cancel_link(),
+            "discard" => reader.discard = true,
+            "deadline" => reader.deadline = Some(Instant::now()),
+            "session" => origin = owner.workspace().clone().into(),
+            _ => {}
+        }
+        probe.replies.borrow_mut().push_back(if outcome == "sql" {
+            Event::Error("10054".into())
+        } else {
+            Event::Disconnected("10054".into())
+        });
+        let res = reader.receive(&ctx, &origin, None, never);
+        if outcome == "discard" {
+            assert!(res.unwrap().is_none() && !reader.active());
+        } else {
+            assert!(res.is_err(), "{outcome}");
+        }
+    }
+}
+
+#[test]
+fn catalog_replacement_must_match_workspace_and_cannot_retry_again() {
+    let ctx = egui::Context::default();
+    let owner = workspace(database::Engine::PostgreSql);
+    let limit = Some(NAVIGATION_TIMEOUT);
+    let never = || panic!("unexpected extra login");
+    for outcome in ["workspace", "login", "deadline", "read"] {
+        let first = Probe::default();
+        let mut reader = Reader::link_fixture(Session::fixture(owner.engine, first.clone()));
+        reader
+            .begin(CatalogScope::Names, &ctx, &owner, limit, never)
+            .unwrap();
+        first
+            .replies
+            .borrow_mut()
+            .push_back(Event::Disconnected("10054".into()));
+        let next = Probe::default();
+        reader
+            .receive(&ctx, &owner, limit, || {
+                Ok(Session::fixture(owner.engine, next.clone()))
+            })
+            .unwrap();
+        let mut info = owner.workspace().clone();
+        if outcome == "workspace" {
+            info.user = "other".into();
+        } else if outcome == "deadline" {
+            reader.deadline = Some(Instant::now());
+        }
+        next.replies.borrow_mut().push_back(if outcome == "login" {
+            Event::Disconnected("login".into())
+        } else {
+            connected(&info.into())
+        });
+        if outcome == "read" {
+            assert!(
+                reader
+                    .receive(&ctx, &owner, limit, never)
+                    .unwrap()
+                    .is_none()
+            );
+            next.replies
+                .borrow_mut()
+                .push_back(Event::Disconnected("10054".into()));
+        }
+        assert!(
+            reader.receive(&ctx, &owner, limit, never).is_err(),
+            "{outcome}"
+        );
+        assert_eq!(next.commands.borrow().len(), usize::from(outcome == "read"));
     }
 }
 
@@ -289,7 +485,7 @@ fn late_catalog_cannot_open_an_object_in_another_tab_or_change_its_cache() {
     );
     let wrong = app.connections[1].live.as_ref().unwrap().info.clone();
     assert!(app.connections[0].verify_context(&wrong).is_err());
-    let expected = app.connections[0].bound_context.clone().unwrap();
+    let expected = current(&app).info.context.clone();
     for reply in [
         Event::Connected(wrong),
         Event::Catalog(app.connections[1].live.as_ref().unwrap().catalog.clone()),
@@ -297,7 +493,7 @@ fn late_catalog_cannot_open_an_object_in_another_tab_or_change_its_cache() {
         let reader = &mut app.connections[0].live.as_mut().unwrap().reader;
         reader.outstanding = Some(CatalogScope::Names);
         source.replies.borrow_mut().push_back(reply);
-        assert!(reader.receive(&ctx, &expected, None).is_err());
+        assert!(reader.receive(&ctx, &expected, None, || panic!()).is_err());
     }
 }
 
@@ -327,7 +523,12 @@ fn oracle_ddl_invalidates_an_already_queued_catalog_reply() {
     assert!(worker.stopped.get());
     assert!(
         live.reader
-            .receive(&egui::Context::default(), &live.info.context, None)
+            .receive(
+                &egui::Context::default(),
+                &live.info.context,
+                None,
+                || panic!()
+            )
             .unwrap()
             .is_none()
     );

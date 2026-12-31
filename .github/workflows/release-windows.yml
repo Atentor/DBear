@@ -79,11 +79,17 @@ jobs:
       - name: Preparar a compilação para testes
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev postgresql-common
+          if ! apt-cache show postgresql-client-18 >/dev/null 2>&1; then
+            sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          fi
+          sudo apt-get install -y postgresql-client-18
           rustup toolchain install stable --profile minimal --no-self-update
           rustup default stable
       - name: Exercitar as sessões, os editores e as gravações em bancos descartáveis
         shell: pwsh
+        env:
+          DBADMIN_PG_BIN: /usr/lib/postgresql/18/bin
         run: ./scripts/test-oracle.ps1 -ReleaseChecks -OracleImage gvenzl/oracle-free:23-slim
 
   build:
@@ -137,6 +143,8 @@ jobs:
             throw 'Configuração de assinatura inválida.'
           }
           $version = (Get-Item -LiteralPath target/release/DBear.exe).VersionInfo.ProductVersion
+          $tested = (Get-FileHash -LiteralPath target/release/DBear.exe -Algorithm SHA256).Hash
+          "Windows x64 · compilação $version · SHA-256 pré-assinatura $tested" >> $env:GITHUB_STEP_SUMMARY
           if ($env:DBEAR_RELEASE_TAG -cmatch '^v?([0-9]+\.[0-9]+\.[0-9]+)$' -and $Matches[1] -cne $version) {
             throw 'Tag and product version do not match.'
           }

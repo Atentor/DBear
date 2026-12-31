@@ -35,6 +35,8 @@ pub(super) struct View {
     scroll: bool,
     watch: String,
     focused_input: Option<egui::Id>,
+    pub(super) template: Option<usize>,
+    pub(super) specification: bool,
     seen_messages: usize,
     result: Option<(database::ResultSet, data_grid::DataGrid)>,
 }
@@ -101,7 +103,20 @@ impl Debugger {
             .size_range(118.0_f32.min(max)..=max)
             .resizable(true)
             .show(ui, |ui| self.inspector(ui));
-        if self.source.text.is_empty() {
+        if self.view.specification
+            && let Some(text) = self
+                .routine
+                .as_ref()
+                .and_then(|r| r.specification.as_deref())
+        {
+            ScrollArea::both().id_salt("package-spec").show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(RichText::new(text).font(theme::script_text_font(ui)))
+                        .extend()
+                        .selectable(true),
+                );
+            });
+        } else if self.source.text.is_empty() {
             let hint = match self.state {
                 State::Loading => "Consultando o código da rotina e os recursos de depuração…",
                 State::Failed => "Consulte o diagnóstico em Mensagens.",
@@ -244,8 +259,20 @@ impl Debugger {
                 ui.label(RichText::new("PRODUÇÃO").color(p.danger).font(bold(12.)));
                 ui::spacer(ui);
             }
+            let spec = self.routine.as_ref().and_then(|r| r.specification.as_ref());
+            if spec.is_some() {
+                ui.selectable_value(&mut self.view.specification, false, "Corpo");
+                ui.selectable_value(&mut self.view.specification, true, "Especificação");
+            }
             if !self.source.text.is_empty() && ui::tool(ui, Icon::Copy, "Copiar código-fonte") {
-                ui.ctx().copy_text(self.source.text.clone());
+                ui.ctx().copy_text(
+                    if self.view.specification {
+                        spec.unwrap_or(&self.source.text)
+                    } else {
+                        &self.source.text
+                    }
+                    .clone(),
+                );
             }
             if let Some(pause) = &self.paused
                 && pause.line > 0
@@ -259,6 +286,7 @@ impl Debugger {
                 .clicked()
             {
                 self.reveal = true;
+                self.view.specification = false;
             }
             let title = if self.source.title.is_empty() {
                 &self.target.name

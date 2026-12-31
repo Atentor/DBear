@@ -2,7 +2,8 @@ pub(crate) mod compile;
 pub(crate) mod output;
 use super::{Operation, Result, autocommit::SqlCommit, grid, lobs};
 use database::{
-    Event, GridCursor, MAX_ROWS, QueryResult, ResultSet, oracle_sql::checked_statements,
+    Event, GridCursor, MAX_ROWS, QueryResult, ResultSet,
+    oracle_sql::{Kind, checked_statements, tokens},
 };
 use oracledb::{Connection, Cursor};
 use std::{
@@ -18,6 +19,58 @@ const MAX_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_QUERY_BYTES: usize = 64 * 1024 * 1024;
 const QUERY_LIMIT: &str =
     "Resultado parcial. Limite de 64 MiB. Refine a consulta para obter os dados restantes.\n";
+pub(super) const READ_ONLY: &str =
+    "Perfil somente leitura na IDE. Execute apenas consultas SELECT sem bloqueio de linhas.";
+
+pub(super) fn read_only_statements(sql: &str) -> std::result::Result<Vec<&str>, String> {
+    let statements = checked_statements(sql)?;
+    if statements.is_empty() || statements.iter().any(|sql| !read_only_select(sql)) {
+        return Err(READ_ONLY.into());
+    }
+    Ok(statements)
+}
+
+fn read_only_select(sql: &str) -> bool {
+    let mut code = tokens(sql).filter(|(kind, _)| !matches!(kind, Kind::Space | Kind::Comment));
+    let Some((Kind::Word, mut previous)) = code.next() else {
+        return false;
+    };
+    if !(previous.eq_ignore_ascii_case("select") || previous.eq_ignore_ascii_case("with")) {
+        return false;
+    }
+    let mut found_select = previous.eq_ignore_ascii_case("select");
+    let mut nesting = 0_usize;
+    for (kind, word) in code {
+        if kind == Kind::Word
+            && (word.eq_ignore_ascii_case("nextval")
+                || previous.eq_ignore_ascii_case("for") && word.eq_ignore_ascii_case("update")
+                || previous.eq_ignore_ascii_case("with")
+                    && (word.eq_ignore_ascii_case("function")
+                        || word.eq_ignore_ascii_case("procedure")))
+        {
+            return false;
+        }
+        if !found_select {
+            match word {
+                "(" => nesting += 1,
+                ")" => nesting = nesting.saturating_sub(1),
+                _ if nesting == 0 && kind == Kind::Word => {
+                    if word.eq_ignore_ascii_case("select") {
+                        found_select = true;
+                    } else if ["insert", "update", "delete", "merge"]
+                        .iter()
+                        .any(|keyword| word.eq_ignore_ascii_case(keyword))
+                    {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        previous = word;
+    }
+    found_select
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -58,6 +111,7 @@ impl Active {
 }
 
 fn batch(
+    exporting: bool,
     cursor: &mut Cursor,
     op: &Operation,
     limit: usize,
@@ -74,6 +128,11 @@ fn batch(
         ..Default::default()
     };
     while set.rows.len() < limit {
+        // Stop before consuming a row. Unlike a grid, the exporter releases the previous
+        // batch, so only the current page and one potentially wide row need to fit.
+        if exporting && *remaining <= MAX_QUERY_BYTES - 4 * 1024 * 1024 {
+            return Ok((set, true));
+        }
         op.check()?;
         let Some(row) = cursor.next() else {
             return Ok((set, false));
@@ -96,6 +155,7 @@ fn batch(
 }
 
 pub(super) fn fetch(
+    exporting: bool,
     active: &mut Option<Active>,
     handle: GridCursor,
     batch_size: usize,
@@ -112,7 +172,21 @@ pub(super) fn fetch(
     }
     // Explicit bulk reads and CSV export always need the complete values.
     let mut page = lobs.page(batch_size == database::QUERY_BATCH_SIZE, c.rows_sent);
-    let (set, more) = batch(&mut c.cursor, op, batch_size, &mut c.remaining, &mut page)?;
+    let mut budget = MAX_QUERY_BYTES;
+    let remaining = if exporting {
+        &mut budget
+    } else {
+        &mut c.remaining
+    };
+    let (set, more) = batch(
+        exporting,
+        &mut c.cursor,
+        op,
+        batch_size,
+        remaining,
+        &mut page,
+    )?;
+    let limited = *remaining == 0;
     c.rows_sent += set.rows.len();
     let mut result = QueryResult {
         sets: vec![set],
@@ -120,7 +194,7 @@ pub(super) fn fetch(
         elapsed: started.elapsed(),
         ..Default::default()
     };
-    if more && c.remaining == 0 {
+    if more && limited {
         result.truncated = true;
         result.notices.push_str(QUERY_LIMIT);
     } else if more {
@@ -137,15 +211,35 @@ pub(super) fn run(
     mode: Mode,
     active: &mut Option<Active>,
     lobs: &mut lobs::Store,
+    read_transaction: &mut bool,
     op: &Operation,
 ) -> Result<Event> {
     let started = Instant::now();
-    let statements = checked_statements(sql)?;
+    let read_only = op.read_only();
+    let statements = if read_only {
+        read_only_statements(sql)?
+    } else {
+        checked_statements(sql)?
+    };
     if statements.is_empty() {
         return Err("Informe um comando SQL ou PL/SQL.".into());
     }
     let mut result = QueryResult::default();
     let single = statements.len() == 1;
+    let binds: Vec<&dyn oracledb::ToDbValue> = op
+        .delivery
+        .iter()
+        .flat_map(|d| d.binds.iter())
+        .map(|v| v as &dyn oracledb::ToDbValue)
+        .collect();
+    if !binds.is_empty() && !single {
+        return Err("Parâmetros vinculados exigem um único comando.".into());
+    }
+    if read_only {
+        op.check()?;
+        conn.execute("SET TRANSACTION READ ONLY", &[])?;
+        *read_transaction = true;
+    }
     let paged = single && mode == Mode::Editor;
     let mut remaining = if single {
         MAX_QUERY_BYTES
@@ -165,7 +259,7 @@ pub(super) fn run(
         }
         let mut stmt = builder.build()?;
         if stmt.is_query() {
-            let mut cursor = stmt.query(&[])?;
+            let mut cursor = stmt.query(&binds)?;
             if result.sets.len() >= MAX_SETS || remaining == 0 {
                 result.truncated = true;
                 continue;
@@ -179,13 +273,17 @@ pub(super) fn run(
             };
             let defer = paged && op.delivery.as_ref().is_some_and(|d| d.defer_lobs);
             let mut page = lobs.page(defer, 0);
-            let (mut set, full) = batch(&mut cursor, op, limit, &mut remaining, &mut page)?;
+            let (mut set, full) = batch(false, &mut cursor, op, limit, &mut remaining, &mut page)?;
             if single && matches!(mode, Mode::Editor | Mode::Table) {
                 result.read_query = true;
                 if let Some(delivery) = &op.delivery {
                     delivery.preview(&set);
                 }
-                result.grid = Some(grid::identify(conn, sql, &mut set));
+                result.grid = Some(if read_only {
+                    Err(READ_ONLY.into())
+                } else {
+                    grid::identify(conn, sql, &mut set).map_err(|e| op.auxiliary_error(e))
+                });
                 op.check()?;
             }
             result.pending_lobs = lobs.retain(page, remaining);
@@ -209,6 +307,9 @@ pub(super) fn run(
                     || result.sets.last().is_some_and(|set| set.rows.len() < limit);
             }
         } else {
+            if read_only {
+                return Err(READ_ONLY.into());
+            }
             let plsql = stmt.is_plsql();
             if stmt.is_dml() || plsql {
                 commit.before_write(|| grid::transaction_open(conn))?;
@@ -219,7 +320,7 @@ pub(super) fn run(
                 op.check()?;
             }
             let previous_warning = conn.last_warning()?;
-            let done = match stmt.execute(&[]) {
+            let done = match stmt.execute(&binds) {
                 Ok(done) => done,
                 Err(err) => {
                     if plsql {

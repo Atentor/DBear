@@ -71,6 +71,23 @@ fn oracle_drafts_guard_dialect_identifiers_and_statement_boundaries() {
 }
 
 #[test]
+fn identifier_limit_follows_compatibility_and_server_not_transport() {
+    let mut server = Catalog {
+        engine: Engine::Oracle,
+        server_version_num: 190000,
+        oracle_compatible: Some(120100),
+        ..Default::default()
+    };
+    assert!(short_identifiers(&server));
+    server.oracle_compatible = Some(120200);
+    assert!(!short_identifiers(&server));
+    server.oracle_compatible = None;
+    assert!(!short_identifiers(&server));
+    server.server_version_num = 120100;
+    assert!(short_identifiers(&server));
+}
+
+#[test]
 fn legacy_designer_rejects_long_names_and_modern_ddl() {
     let catalog = Catalog {
         engine: Engine::Oracle,
@@ -295,7 +312,7 @@ fn oracle_ddl_inspectors_and_diagram() {
     let catalog = live.catalog();
     let owner = &catalog.default_schema;
     assert_eq!(catalog.engine, Engine::Oracle);
-    assert_eq!(catalog.oracle_legacy, legacy);
+    assert_eq!(catalog.oracle_legacy, catalog.server_version_num < 120000);
     live.inspect(&ObjectSpec::created(&catalog, "SCHEMA", "", owner).unwrap());
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)

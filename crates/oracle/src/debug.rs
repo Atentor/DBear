@@ -80,6 +80,7 @@ pub fn run(
             return controller.external(&ctrl, session_id, &launch, &target);
         }
         let call = invocation::call(&target, &initial, &launch)?;
+        let cursor = invocation::cursor_output(&launch.invocation)?;
         let exec = Db::login(&profile, &password)?;
         if crate::context::workspace(exec.dictionary(), &profile)? != workspace
             || ctrl.instance()? != exec.instance()?
@@ -90,6 +91,8 @@ pub fn run(
         if initial.source != latest.source
             || initial.parameters != latest.parameters
             || initial.invocation != latest.invocation
+            || initial.templates != latest.templates
+            || initial.specification != latest.specification
         {
             return Err("A rotina mudou. Reabra a depuração antes de executar.".into());
         }
@@ -135,14 +138,28 @@ pub fn run(
                 Db::Oci(c) => Some(c.clone()),
                 _ => None,
             };
-            let count = call.columns.len();
+            let columns = call.columns;
             let worker = thread::Builder::new()
                 .name("oracle-debug-target".into())
                 .spawn_scoped(scope, move || {
                     // Only this call can span several interactive pauses.
-                    let values = exec
-                        .timeout(1800)
-                        .and_then(|()| exec.call_invocation(&sql, binds, count));
+                    let values = exec.timeout(1800).and_then(|()| {
+                        if cursor {
+                            return exec.cursor_preview(&sql);
+                        }
+                        let values = exec.call_invocation(&sql, binds, columns.len())?;
+                        Ok(Output {
+                            columns,
+                            rows: if values.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![values]
+                            },
+                            summary:
+                                "Oracle · depuração concluída. Rollback da transação pendente."
+                                    .into(),
+                        })
+                    });
                     (exec, values)
                 })
                 .map_err(|e| e.to_string())?;
@@ -220,15 +237,7 @@ pub fn run(
         if matches!(outcome, Outcome::NotReached) {
             return Err("A chamada não parou na rotina selecionada. Confira o bloco, o objeto e o privilégio DEBUG. Transação pendente revertida.".into());
         }
-        emit(Event::Finished(Output {
-            columns: call.columns,
-            rows: if values.is_empty() {
-                Vec::new()
-            } else {
-                vec![values]
-            },
-            summary: "Oracle · depuração concluída. Rollback da transação pendente.".into(),
-        }));
+        emit(Event::Finished(values));
         Ok(())
     };
     session().map_err(|e| e.to_string())

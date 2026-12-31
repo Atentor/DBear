@@ -16,6 +16,7 @@ pub(super) struct Cursor {
     pub id: u64,
     pub released: oneshot::Receiver<()>,
     owned: bool,
+    editor_read_only: bool,
 }
 
 // The driver does not expose the transaction status in ReadyForQuery.
@@ -35,6 +36,10 @@ pub(super) async fn transaction_open(client: &Client) -> Result<bool, Error> {
 impl Cursor {
     pub(super) fn owned(&self) -> bool {
         self.owned
+    }
+
+    pub(super) fn editor_read_only(&self) -> bool {
+        self.editor_read_only
     }
 
     pub async fn close(self, client: &Client) -> Result<(), Error> {
@@ -71,20 +76,33 @@ impl Cursor {
             }
             Ok::<_, Error>(())
         };
-        let (begun, declared, fetched) = tokio::join!(
-            biased;
-            begin,
-            client.execute_typed(&declare, &[]),
-            Self::read_batch(client, id, QUERY_BATCH_SIZE),
-        );
-        begun?;
+        let binds = delivery.map_or(&[][..], |d| d.binds.as_slice());
+        let (declared, fetched) = if binds.is_empty() {
+            let (begun, declared, fetched) = tokio::join!(
+                biased;
+                begin,
+                client.execute_typed(&declare, &[]),
+                Self::read_batch(client, id, QUERY_BATCH_SIZE),
+            );
+            begun?;
+            (declared, Some(fetched))
+        } else {
+            // Preparing the bound DECLARE requires another network round trip.
+            // Do not issue FETCH before DECLARE has actually executed.
+            begin.await?;
+            (query::execute_bound(client, &declare, binds).await, None)
+        };
         *active = Some(Self {
             id,
             released,
             owned,
+            editor_read_only: delivery.is_some_and(|request| request.read_only),
         });
         declared?;
-        let fetched = fetched?;
+        let fetched = match fetched {
+            Some(result) => result?,
+            None => Self::read_batch(client, id, QUERY_BATCH_SIZE).await?,
+        };
         if let Some(delivery) = delivery
             && let [set] = fetched.sets.as_slice()
         {

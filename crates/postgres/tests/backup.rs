@@ -2,7 +2,7 @@
 use database::{Command, Event, Profile, QueryResult, TlsMode};
 use restgo_postgres::{
     Session,
-    backup::{Job, Operation, Scope},
+    backup::{Job, Operation, ReviewJob, Scope, Selection},
 };
 use std::{
     env, fs,
@@ -115,6 +115,36 @@ fn reindex_and_restore_custom_archive() {
         }
     };
     let run = |db, operation| finish(start(db, operation));
+    let review = |profile: &Profile, operation, selection| {
+        let job = ReviewJob::start(
+            profile.clone(),
+            || Ok(zeroize::Zeroizing::new(env::var("PGPASSWORD").unwrap())),
+            bin.clone(),
+            file.clone(),
+            operation,
+            selection,
+            true,
+        )
+        .unwrap();
+        let start = Instant::now();
+        loop {
+            if let Some(result) = job.poll() {
+                break result;
+            }
+            assert!(start.elapsed() < Duration::from_secs(45));
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    };
+    let apply = |profile: &Profile, review| {
+        finish(
+            Job::start_reviewed(
+                profile.clone(),
+                || Ok(zeroize::Zeroizing::new(env::var("PGPASSWORD").unwrap())),
+                review,
+            )
+            .unwrap(),
+        )
+    };
     let sql = connect(&source.profile);
     sql("CREATE TABLE antes (id int);
          CREATE TABLE itens (id int PRIMARY KEY, nome text);
@@ -144,6 +174,15 @@ fn reindex_and_restore_custom_archive() {
     run(&source.profile, Operation::Dump(Scope::All)).unwrap();
     let archive = fs::read(&file).unwrap();
     assert!(archive.starts_with(b"PGDMP"));
+    let secret = env::var("PGPASSWORD").unwrap();
+    if secret.len() >= 16 {
+        assert!(
+            !archive
+                .windows(secret.len())
+                .any(|v| v == secret.as_bytes()),
+            "Unexpected test credential in the dump"
+        );
+    }
     let missing = Profile {
         database: format!("missing {suffix}"),
         ..profile
@@ -169,6 +208,32 @@ fn reindex_and_restore_custom_archive() {
     job.cancel();
     assert!(finish(job).unwrap_err().contains("cancelado"));
     sql("ROLLBACK").unwrap();
+    sql("BEGIN; LOCK TABLE itens IN ACCESS EXCLUSIVE MODE").unwrap();
+    // Terminate only the client's own pg_dump worker on this test's locked
+    // table. A transport loss must never replace the last known good file.
+    let observe = connect(&source.profile);
+    let mut job = start(&source.profile, Operation::Dump(Scope::All));
+    let wait = Instant::now();
+    let mut killed = false;
+    loop {
+        if let Some(result) = job.poll() {
+            assert!(killed && result.is_err());
+            break;
+        }
+        let drop_worker = observe(
+            "SELECT pg_terminate_backend(a.pid)
+            FROM pg_stat_activity a JOIN pg_locks l ON l.pid=a.pid
+            WHERE a.datname=current_database() AND a.usename=current_user
+              AND a.application_name IN ('DBear','pg_dump') AND a.pid<>pg_backend_pid()
+              AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database())
+              AND l.relation='itens'::regclass AND NOT l.granted",
+        )
+        .unwrap();
+        killed |= !drop_worker.sets[0].rows.is_empty();
+        assert!(wait.elapsed() < Duration::from_secs(15));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    sql("ROLLBACK").unwrap();
     drop(sql);
     assert_eq!(fs::read(&file).unwrap(), archive);
 
@@ -181,7 +246,18 @@ fn reindex_and_restore_custom_archive() {
             },
         )
     };
-    restore(false).unwrap();
+    let import = Operation::Restore {
+        clean: false,
+        ownership: false,
+    };
+    let inspected = review(&target.profile, import, Selection::Database).unwrap();
+    assert!(inspected.summary.contains("TABLE DATA public itens"));
+    assert!(inspected.preview.contains("CREATE TABLE"));
+    let report = apply(&target.profile, inspected).unwrap();
+    assert!(report.contains("Inventário verificado"), "{report}");
+    if secret.len() >= 16 {
+        assert!(!report.contains(&secret));
+    }
     let sql = connect(&target.profile);
     let state = || {
         let result =
@@ -226,6 +302,22 @@ fn reindex_and_restore_custom_archive() {
         ..target.profile.clone()
     };
     run(&scoped_source, Operation::Dump(Scope::Data)).unwrap();
+    let missing_schema = Profile {
+        schema: "Me.other".into(),
+        ..target.profile.clone()
+    };
+    assert!(
+        run(&missing_schema, import).is_err(),
+        "An empty selection must fail"
+    );
+    assert!(
+        review(
+            &target.profile,
+            import,
+            Selection::Schemas(vec!["Me.other".into()])
+        )
+        .is_err()
+    );
     let listing = std::process::Command::new(
         Operation::Restore {
             clean: false,
@@ -261,5 +353,54 @@ fn reindex_and_restore_custom_archive() {
     assert_eq!(
         contents.sets[0].rows[0],
         [Some("11".into()), Some("99".into())]
+    );
+    source_sql(r#"CREATE VIEW "Me.*".other_items AS SELECT * FROM "Me.other".items"#).unwrap();
+    let prepared = review(
+        &source.profile,
+        Operation::Dump(Scope::All),
+        Selection::Schemas(vec!["Me.*".into()]),
+    )
+    .unwrap();
+    assert!(prepared.summary.contains("other_items") && prepared.summary.contains("Me.other"));
+    let prepared = review(
+        &source.profile,
+        Operation::Dump(Scope::All),
+        Selection::Schemas(vec!["Me.*".into(), "Me.other".into()]),
+    )
+    .unwrap();
+    apply(&source.profile, prepared).unwrap();
+    let selected = review(
+        &target.profile,
+        import,
+        Selection::Tables {
+            schema: "Me.*".into(),
+            names: vec!["items".into()],
+        },
+    )
+    .unwrap();
+    assert!(selected.summary.contains("TABLE Me.* items"));
+    assert!(!selected.summary.contains("TABLE Me.other items"));
+    sql(r#"ALTER TABLE "Me.*".items RENAME TO was_items; CREATE TABLE "Me.*".items (n int)"#)
+        .unwrap();
+    assert!(
+        apply(&target.profile, selected)
+            .unwrap_err()
+            .contains("mudaram")
+    );
+    let selected = review(
+        &target.profile,
+        import,
+        Selection::Schemas(vec!["Me.*".into()]),
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&file)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, b"changed"))
+        .unwrap();
+    assert!(
+        apply(&target.profile, selected)
+            .unwrap_err()
+            .contains("arquivo mudou")
     );
 }

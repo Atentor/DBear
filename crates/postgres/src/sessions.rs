@@ -1,17 +1,40 @@
 use super::query::is_read_query;
-use database::{Event, SessionAction, SessionActivity, SessionTarget};
-use tokio_postgres::{Client, Error};
+use database::{Blocker, Event, SessionAction, SessionActivity, SessionDiagnostics, SessionTarget};
+use tokio_postgres::{
+    Client, Error, Transaction,
+    types::{FromSql, Type},
+};
 
 pub(super) async fn list(client: &Client) -> Result<Vec<SessionActivity>, Error> {
     client
         .query(
-            "SELECT pid, pid = pg_catalog.pg_backend_pid() AS is_current,
+            "WITH waits AS (
+                 SELECT l.pid AS waiter,
+                        min((pg_catalog.to_jsonb(l)->>'waitstart')::timestamptz) AS since,
+                        max(CASE WHEN c.oid IS NOT NULL THEN pg_catalog.format('%I.%I', n.nspname, c.relname)
+                                 WHEN l.transactionid IS NOT NULL THEN 'XID ' || l.transactionid::text
+                                 WHEN l.relation IS NOT NULL THEN 'OID ' || l.relation::text
+                                 ELSE l.locktype END) AS resource
+                   FROM pg_catalog.pg_locks l
+                   LEFT JOIN pg_catalog.pg_class c ON c.oid = l.relation AND
+                         l.database = (SELECT oid FROM pg_catalog.pg_database WHERE datname = pg_catalog.current_database())
+                   LEFT JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+                  WHERE NOT l.granted
+                  GROUP BY l.pid
+             )
+             SELECT pid, pid = pg_catalog.pg_backend_pid() AS is_current,
                     (usename = current_user AND datname = pg_catalog.current_database()) IS TRUE AS same_login,
                     usename, datname, application_name, state, query, backend_type,
                     pg_catalog.host(client_addr) AS client_addr, client_hostname, client_port,
                     backend_start::text, xact_start::text, query_start::text, state_change::text,
-                    wait_event_type, wait_event
+                    wait_event_type, wait_event,
+                    CASE WHEN waiter IS NOT NULL OR wait_event_type = 'Lock'
+                         THEN pg_catalog.pg_blocking_pids(pid) ELSE ARRAY[]::integer[] END AS blockers,
+                    (EXTRACT(epoch FROM (pg_catalog.statement_timestamp() - since))*1000)::bigint AS wait_ms,
+                    (EXTRACT(epoch FROM (pg_catalog.statement_timestamp() - xact_start))*1000)::bigint AS tx_ms,
+                    resource
                FROM pg_catalog.pg_stat_activity
+               LEFT JOIN waits ON waiter = pid
               ORDER BY CASE WHEN pid = pg_catalog.pg_backend_pid() THEN 1
                             WHEN backend_type = 'client backend' OR
                                  (backend_type IS NULL AND usename IS NOT NULL AND datname IS NOT NULL) THEN 0
@@ -25,7 +48,19 @@ pub(super) async fn list(client: &Client) -> Result<Vec<SessionActivity>, Error>
         .await?
         .iter()
         .map(|row| {
+            let mut blockers: Vec<i32> = row.try_get("blockers")?;
+            blockers.sort_unstable();
+            blockers.dedup();
+            let state: Option<String> = row.try_get("state")?;
             Ok(SessionActivity {
+                diagnostics: SessionDiagnostics {
+                    blockers: blockers.into_iter().map(|pid| Blocker { pid, instance: None }).collect(),
+                    object: row.try_get("resource")?,
+                    wait_ms: row.try_get("wait_ms")?,
+                    transaction_ms: row.try_get("tx_ms")?,
+                    previous_sql: state.as_deref().is_some_and(|v| v.starts_with("idle")),
+                    ..Default::default()
+                },
                 oracle: None,
                 pid: row.try_get("pid")?,
                 is_current: row.try_get("is_current")?,
@@ -33,7 +68,7 @@ pub(super) async fn list(client: &Client) -> Result<Vec<SessionActivity>, Error>
                 user: row.try_get("usename")?,
                 database: row.try_get("datname")?,
                 application: row.try_get("application_name")?,
-                state: row.try_get("state")?,
+                state,
                 query: row.try_get("query")?,
                 backend_type: row.try_get("backend_type")?,
                 client_addr: row.try_get("client_addr")?,
@@ -104,15 +139,64 @@ pub(super) async fn explain(client: &mut Client, target: SessionTarget) -> Resul
         ));
     }
     let sql: &str = source.try_get("query")?;
-    if !is_read_query(sql) {
+    read_plan(tx, sql, false).await
+}
+
+pub(super) async fn selection(
+    client: &mut Client,
+    sql: &str,
+    measure: bool,
+) -> Result<Event, Error> {
+    let tx = client.build_transaction().read_only(true).start().await?;
+    tx.batch_execute(if measure {
+        "SET LOCAL statement_timeout = '30s'"
+    } else {
+        "SET LOCAL statement_timeout = '5s'"
+    })
+    .await?;
+    read_plan(tx, sql, measure).await
+}
+
+// EXPLAIN returns json, whose binary wire representation is UTF-8. Decode
+// exactly this type and preserve the original document for copying/comparison.
+#[derive(Debug)]
+struct PlanJson(String);
+impl<'a> FromSql<'a> for PlanJson {
+    fn from_sql(_: &Type, raw: &'a [u8]) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        Ok(Self(std::str::from_utf8(raw)?.to_owned()))
+    }
+    fn accepts(ty: &Type) -> bool {
+        ty == &Type::JSON
+    }
+}
+
+async fn read_plan(tx: Transaction<'_>, sql: &str, measure: bool) -> Result<Event, Error> {
+    if sql.contains('\0') || !is_read_query(sql) {
         return Ok(Event::Error("O plano estimado exige um único SELECT suportado, sem escrita, bloqueio ou parâmetros.".into()));
     }
-    let statement = format!("EXPLAIN (ANALYZE FALSE, FORMAT TEXT) {sql}");
+    let mode = if measure {
+        "ANALYZE TRUE, BUFFERS TRUE"
+    } else {
+        "ANALYZE FALSE"
+    };
+    let version: i32 = tx
+        .query_one(
+            "SELECT pg_catalog.current_setting('server_version_num')::integer",
+            &[],
+        )
+        .await?
+        .get(0);
+    let settings = if version >= 120000 {
+        ", SETTINGS TRUE"
+    } else {
+        ""
+    };
+    let statement = format!("EXPLAIN ({mode}, FORMAT JSON{settings}) {sql}");
     let rows = tx.query_typed(&statement, &[]).await?;
     tx.rollback().await?;
     let lines = rows
         .iter()
-        .map(|row| row.try_get(0))
+        .map(|row| row.try_get::<_, PlanJson>(0).map(|json| json.0))
         .collect::<Result<_, _>>()?;
     Ok(Event::SessionPlan(lines))
 }

@@ -5,6 +5,7 @@ use database::{Catalog, CatalogScope, Profile};
 use serde::{Deserialize, Serialize};
 
 mod grid;
+mod impact;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum Key {
@@ -55,6 +56,7 @@ pub struct ObjectSpec {
     pub summary: Option<String>,
     pub sections: Vec<(&'static str, String)>,
     pub data: Option<String>,
+    pub data_keys: Vec<String>,
     pub diagram: Option<u32>,
     pub can_drop: bool,
 }
@@ -380,6 +382,7 @@ impl ObjectSpec {
             summary: None,
             sections: Vec::new(),
             data: None,
+            data_keys: Vec::new(),
             diagram: None,
             can_drop: false,
         }
@@ -440,6 +443,9 @@ impl ObjectSpec {
         };
         if dialect.engine == Engine::Oracle {
             oracle::populate(&mut spec, target);
+            if let Target::Object(schema, obj) = target {
+                spec.sections.push(("Impacto", impact::oracle(schema, obj)));
+            }
             return spec;
         }
         if let Target::Object(schema, obj) = target
@@ -447,7 +453,10 @@ impl ObjectSpec {
         {
             spec.summary = Some(relation::summary(schema, obj));
             spec.sections = relation::sections(schema, obj);
+            spec.sections
+                .push(("Impacto", impact::postgres(schema, obj, "pg_class")));
             spec.data = Some(select_relation(schema, obj, "*"));
+            spec.data_keys = primary_keys(obj);
             spec.diagram = Some(obj.oid);
             spec.can_drop = true;
             return spec;
@@ -543,6 +552,8 @@ WHERE i.indexrelid = {oid} ORDER BY k;"#
                 };
                 spec.sections.push(("Dependências",format!(r#"SELECT DISTINCT pg_catalog.pg_describe_object(refclassid, refobjid, refobjsubid) AS "Objeto"
 FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.{catalog}'::regclass AND objid = {oid} ORDER BY 1;"#)));
+                spec.sections
+                    .push(("Impacto", impact::postgres(schema, obj, catalog)));
             }
             Target::Column(schema, obj, col) => {
                 spec.data = Some(select(schema, obj, &quote(&col.name)));
@@ -559,6 +570,14 @@ FROM pg_catalog.pg_depend WHERE classid = 'pg_catalog.{catalog}'::regclass AND o
 
 pub(super) fn select(schema: &str, obj: &DbObject, projection: &str) -> String {
     format!("SELECT {projection}\nFROM {}", qualified(schema, &obj.name))
+}
+
+pub(super) fn primary_keys(obj: &DbObject) -> Vec<String> {
+    obj.columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.clone())
+        .collect()
 }
 
 pub(super) fn select_relation(schema: &str, obj: &DbObject, projection: &str) -> String {

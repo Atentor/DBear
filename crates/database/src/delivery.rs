@@ -13,6 +13,11 @@ pub struct FirstPage {
 
 pub struct PageDelivery {
     pub defer_lobs: bool,
+    /// The editor request must execute as a read-only query on its own transaction.
+    pub read_only: bool,
+    /// Transient positional input for a single interactive statement. These
+    /// values must not be copied into history, errors or workspace snapshots.
+    pub binds: Vec<Option<String>>,
     started: Instant,
     wake: Wake,
     sender: Mutex<Option<mpsc::Sender<FirstPage>>>,
@@ -27,6 +32,8 @@ impl PageDelivery {
                 sender: Mutex::new(Some(tx)),
                 wake,
                 defer_lobs,
+                read_only: false,
+                binds: Vec::new(),
             },
             rx,
         )
@@ -99,6 +106,17 @@ impl Command {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ping_is_never_an_editor_query() {
+        for engine in [Engine::PostgreSql, Engine::Oracle] {
+            assert!(matches!(
+                Command::Ping.into_request(engine),
+                (Command::Ping, None)
+            ));
+        }
+    }
+
     #[test]
     fn preview_is_bounded_and_single_use() {
         let set = ResultSet {

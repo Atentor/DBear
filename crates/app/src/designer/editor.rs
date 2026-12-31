@@ -259,6 +259,14 @@ impl App {
     }
 
     pub(crate) fn save_design(&mut self, explicit: bool) {
+        self.save_reviewed_design(explicit, None);
+    }
+
+    pub(crate) fn save_reviewed_design(
+        &mut self,
+        explicit: bool,
+        review: Option<(Id, database::SessionContext, String)>,
+    ) {
         let Some(tab) = self.tabs.iter_mut().find(|t| Some(t.id) == self.active) else {
             return;
         };
@@ -267,17 +275,28 @@ impl App {
         {
             return;
         }
-        let Some((live, autocommit)) = self
+        let Some((live, autocommit, production, read_only)) = self
             .connections
             .iter_mut()
             .find(|c| Some(c.id) == tab.connection)
-            .and_then(|c| Some((c.live.as_mut()?, c.profile.autocommit)))
+            .and_then(|c| {
+                Some((
+                    c.live.as_mut()?,
+                    c.profile.autocommit,
+                    c.profile.production,
+                    c.profile.read_only,
+                ))
+            })
         else {
             if let Some(id) = tab.connection {
                 self.connect(id);
             }
             return;
         };
+        if read_only {
+            form.error = Some(crate::model::admin::READ_ONLY.into());
+            return;
+        }
         if live.busy()
             || live.refreshing_design()
             || form.oracle_scope(&live.catalog).is_some()
@@ -300,6 +319,20 @@ impl App {
         }
         self.notice = None;
         match form.sql(&live.catalog) {
+            Ok(sql)
+                if review.as_ref().is_some_and(|(id, session, text)| {
+                    *id != tab.id || !session.same_session(&live.info.context) || text != &sql
+                }) =>
+            {
+                form.error = Some("A sessão ou o SQL mudou. Revise a operação novamente.".into());
+            }
+            Ok(sql) if production && review.is_none() => {
+                self.dialog = Some(crate::model::Dialog::ReviewDesign(
+                    tab.id,
+                    live.info.context.clone(),
+                    sql,
+                ));
+            }
             Ok(sql) => form.apply(live, tab.id, sql, autocommit),
             // The editor already displays validation errors and disables Save.
             Err(_) if form.preview || !form.name.is_empty() || form.source.is_some() => {}

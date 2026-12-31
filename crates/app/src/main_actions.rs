@@ -30,17 +30,6 @@ impl App {
             ) {
                 self.sidebar = !self.sidebar;
             }
-            if button(
-                ui,
-                Icon::DatabasePlus,
-                None,
-                &keys.tooltip(Action::NewConnection, "Nova conexão"),
-                true,
-                Kind::Plain,
-            ) {
-                self.login(None);
-            }
-            self.connection_action(ui);
             spacer(ui);
 
             let tab = self.tab();
@@ -280,6 +269,7 @@ impl App {
         let conn = tab.connection;
         let muted = palette(ui).muted;
         let mut reopen = None;
+        let mut history_tools = false;
         let label = "Histórico desta conexão";
         let response = action(ui, Icon::History, "", Kind::Plain)
             .on_hover_text(bindings(ui.ctx()).tooltip(Action::History, label));
@@ -290,6 +280,10 @@ impl App {
                 ui.set_width(350.);
                 ui.spacing_mut().item_spacing.y = 4.;
                 ui.label(RichText::new(label).strong());
+                if ui.button("Pesquisar, favoritos e retenção…").clicked() {
+                    history_tools = true;
+                    ui.close();
+                }
                 let mut entries = self
                     .history
                     .iter()
@@ -326,12 +320,14 @@ impl App {
                     }
                 });
             });
-        if let Some(sql) = reopen {
+        if history_tools {
+            self.open_history_tools();
+        } else if let Some(sql) = reopen {
             self.new_tab(None, sql, conn);
         }
     }
 
-    fn connection_action(&mut self, ui: &mut Ui) {
+    pub(super) fn explorer_connection_actions(&mut self, ui: &mut Ui) {
         let profile = self.connection(self.selected);
         let live = profile.and_then(|conn| conn.live.as_ref());
         let connecting = profile.is_some_and(|conn| conn.connecting.is_some());
@@ -349,6 +345,16 @@ impl App {
                 None => self.choose(ChooseAction::Connect),
             }
         }
+        if button(
+            ui,
+            Icon::DatabasePlus,
+            None,
+            &bindings(ui.ctx()).tooltip(Action::NewConnection, "Nova conexão"),
+            true,
+            Kind::Plain,
+        ) {
+            self.login(None);
+        }
     }
 
     fn transaction_actions(&mut self, ui: &mut Ui) {
@@ -361,6 +367,18 @@ impl App {
         };
         let Some(live) = &conn.live else { return };
         let state = live.activity.transaction;
+        let show_review = self.tab().is_some_and(Tab::sql_tab)
+            && state != Transaction::Idle
+            && ui.available_width() >= 610.;
+        if show_review
+            && ui
+                .button("Savepoints")
+                .on_hover_text("Transação, sessões e pontos de salvamento")
+                .clicked()
+        {
+            self.open_transaction_review();
+            return;
+        }
         if conn.profile.autocommit && state == Transaction::Idle {
             return;
         }

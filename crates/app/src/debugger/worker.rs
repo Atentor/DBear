@@ -108,6 +108,10 @@ impl Debugger {
                 return;
             }
             self.production = conn.profile.production;
+            if conn.profile.read_only {
+                self.fail(crate::model::admin::READ_ONLY.into());
+                return;
+            }
             self.destination = destination(&conn.profile);
             self.points = conn.points.clone();
             match Worker::open(conn, self.target.clone(), ctx) {
@@ -173,6 +177,13 @@ impl Tab {
 
 impl App {
     pub(crate) fn open_debugger(&mut self, id: Id, target: Target) {
+        if self
+            .connection(Some(id))
+            .is_some_and(|c| c.profile.read_only)
+        {
+            self.notice = Some(crate::model::admin::READ_ONLY.into());
+            return;
+        }
         if let Some(tab) = self.tabs.iter().find(|t| {
             t.connection == Some(id) && t.debugger.as_ref().is_some_and(|d| d.target == target)
         }) {

@@ -10,6 +10,8 @@ use ui::{Kind, action, bar, glyph, palette, tool};
 
 #[path = "object/script.rs"]
 mod script;
+#[path = "object/server.rs"]
+mod server;
 
 const BATCH: usize = 200;
 
@@ -27,6 +29,8 @@ pub(crate) struct ObjectBookmark {
     identity: explorer::ObjectIdentity,
     section: String,
     offset: usize,
+    #[serde(default, skip_serializing_if = "diagram::Positions::is_empty")]
+    positions: diagram::Positions,
 }
 
 pub(crate) struct ObjectState {
@@ -36,6 +40,7 @@ pub(crate) struct ObjectState {
     detail: usize,
     offset: usize,
     more: bool,
+    server: server::Server,
     next_offset: usize,
     pub(crate) fetching: bool,
     paused: bool,
@@ -43,16 +48,27 @@ pub(crate) struct ObjectState {
     diagram: diagram::Diagram,
     legacy_diagram: Option<ResultSet>,
     missing: bool,
+    pub(crate) rebind: bool,
     script_applied: bool,
 }
 
 impl ObjectState {
+    pub(crate) fn session_closed(&mut self) {
+        self.rebind = true;
+        self.server.invalidate_anchor();
+        self.more = false;
+        self.fetching = false;
+        self.legacy_diagram = None;
+        self.summary = None;
+    }
+
     pub(crate) fn needs_metadata(&self) -> bool {
         self.resume_section.is_some() && self.missing
     }
     pub(crate) fn bookmark(&self) -> ObjectBookmark {
         ObjectBookmark {
             identity: self.spec.identity(),
+            positions: self.diagram.offsets.clone(),
             section: self
                 .resume_section
                 .clone()
@@ -67,6 +83,7 @@ impl ObjectState {
 
     pub(crate) fn restore(bookmark: ObjectBookmark, profile: &database::Profile) -> Box<Self> {
         let mut state = Self::new(ObjectSpec::offline(bookmark.identity, profile));
+        state.diagram.offsets = bookmark.positions;
         state.missing = true;
         if bookmark.section == "Script" && state.spec.inline_script() {
             state.page = Page::Script;
@@ -102,6 +119,7 @@ impl ObjectState {
             detail: 0,
             offset: 0,
             more: false,
+            server: Default::default(),
             next_offset: 0,
             fetching: false,
             paused: false,
@@ -109,6 +127,7 @@ impl ObjectState {
             diagram: Default::default(),
             legacy_diagram: None,
             missing: false,
+            rebind: false,
             script_applied: false,
         }
     }
@@ -151,8 +170,8 @@ impl ObjectState {
                 }
             }
             Page::Data(offset) => self.batch_query(offset),
-            Page::All => self.spec.data_sql(None),
-            Page::Diagram => diagram::query_for(&self.spec),
+            Page::All => self.data_sql(None),
+            Page::Diagram => self.diagram.query(&self.spec),
             Page::Script => self
                 .spec
                 .editable_script_query()
@@ -162,13 +181,14 @@ impl ObjectState {
     }
 
     fn batch_query(&self, offset: usize) -> String {
-        self.spec.data_sql(Some((BATCH + 1, offset)))
+        self.data_sql(Some((BATCH + 1, offset)))
     }
 
     fn take_batch(&mut self, set: &mut ResultSet, offset: usize) {
         self.more = set.rows.len() > BATCH;
         set.rows.truncate(BATCH);
         self.next_offset = offset + set.rows.len();
+        self.server.capture(&self.spec, set, self.next_offset);
         self.paused = false;
     }
 
@@ -185,7 +205,10 @@ impl ObjectState {
             return Err("O servidor não retornou a seção solicitada.".into());
         };
         match self.page {
-            Page::Diagram => self.legacy_diagram = None,
+            Page::Diagram => {
+                self.legacy_diagram = None;
+                self.diagram.partial = result.truncated;
+            }
             Page::Data(offset) => {
                 self.take_batch(set, offset);
                 if result.truncated {
@@ -359,6 +382,7 @@ impl Tab {
         o.legacy_diagram = None;
         o.spec.resolve_index(catalog);
         o.missing = !o.spec.refresh(catalog);
+        o.rebind = false;
         if o.missing {
             o.summary = None;
             self.output = Output::Error(
@@ -498,6 +522,7 @@ impl App {
                 return;
             }
         }
+        tab.retrying = false;
         // poll() dispatches this once, even when another tab is still running.
         tab.output = Output::Waiting {
             sql: o.query(),
@@ -530,10 +555,11 @@ impl App {
             return;
         };
         let Some(o) = &mut tab.object else { return };
-        match live
-            .session
-            .send(Command::TableData(o.batch_query(o.next_offset)))
-        {
+        match live.session.send_scoped(
+            &live.info.context,
+            Command::TableData(o.batch_query(o.next_offset)),
+            None,
+        ) {
             Ok(()) => {
                 o.fetching = true;
                 live.running = Some(tab.id);
@@ -552,6 +578,7 @@ impl App {
             .find(|c| c.id == connection)
             .unwrap();
         let profile = &conn.profile;
+        let read_only = profile.read_only;
         let catalog = conn.live.as_ref().map(|l| &l.catalog);
         let path = format!(
             "{}  /  {}  /  {}",
@@ -625,7 +652,7 @@ impl App {
                     self.object_script_workspace(&mut body);
                     task
                 } else {
-                    tab.show_object(&mut body, &path, live, task)
+                    tab.show_object(&mut body, &path, live, task, read_only)
                 }
             })
             .inner;
@@ -677,7 +704,12 @@ impl Tab {
         );
         bar(ui, header_height, 6., p.surface, |ui| {
             let has_script = o.spec.has_script() && !o.spec.inline_script();
-            let narrow = ui.available_width() < if has_script { 535. } else { 395. };
+            let has_server_tools = o.data_page()
+                && matches!(&self.output, Output::Finished(result)
+                    if result.sets.first().is_some_and(|set| !set.columns.is_empty()));
+            let full_width = if has_script { 535. } else { 395. };
+            let narrow = ui.available_width()
+                < full_width + if has_server_tools { 185. } else { 0. };
             for (page, icon, title) in [
                 (Page::Properties(o.detail), Icon::ListTree, "Propriedades"),
                 (Page::Data(o.offset), Icon::Table2, "Dados"),
@@ -728,6 +760,9 @@ impl Tab {
                     task = Some(Task::Menu(explorer::Action::OpenScript(o.spec.clone())));
                 }
             }
+            if has_server_tools {
+                o.server.toggle(ui, narrow);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let object_catalog = catalog.filter(|_| !o.missing);
                 if let Some(catalog) = object_catalog {
@@ -766,7 +801,7 @@ impl Tab {
                     )
                 {
                     let sql = match o.page {
-                        Page::Data(offset) => o.spec.data_sql(Some((BATCH, offset))),
+                        Page::Data(offset) => o.data_sql(Some((BATCH, offset))),
                         Page::Properties(index) => o.spec.sections[index].1.clone(),
                         Page::Diagram | Page::All => o.query(),
                         Page::Script => unreachable!(),
@@ -793,6 +828,9 @@ impl Tab {
         ui::hline(ui, header.translate(vec2(0., -0.5)));
         if matches!(o.page, Page::Properties(_)) && o.spec.summary.is_some() {
             summary(ui, o.summary.as_ref());
+        }
+        if o.page_label() == "Impacto" {
+            ui.small("Dependentes visíveis até 5 níveis, no máximo 500 vínculos. SQL dinâmico, referências externas ou sem permissão podem faltar. Confira antes de alterar ou excluir.");
         }
         let mut area = ui.available_rect_before_wrap();
         ui.allocate_space(area.size());
@@ -839,6 +877,7 @@ impl Tab {
         path: &str,
         live: Option<&Live>,
         mut task: Option<Task>,
+        read_only: bool,
     ) -> Option<Task> {
         let p = palette(ui);
         let busy = self.running();
@@ -861,6 +900,7 @@ impl Tab {
             Output::Idle | Output::Error(_) => {
                 egui::Frame::NONE.inner_margin(14.).show(ui, |ui| {
                     if let Output::Error(err) = &self.output {
+                        if o.data_page() && o.server.active() && ui.button("Limpar consulta do servidor e recarregar").clicked(){o.server=Default::default();task=Some(Task::Load(Page::Data(0)));}
                         ui.colored_label(p.danger, err);
                         if o.spec.engine() == database::Engine::Oracle && o.page_label() == "DDL" {
                             if err.contains("ORA-39212") || err.contains("ORA-31605") {
@@ -881,6 +921,16 @@ impl Tab {
             }
             Output::Finished(result) => {
                 let set = &mut result.sets[0];
+                if o.data_page()
+                    && let Some(next) = o.server.controls(
+                        ui,
+                        &o.spec,
+                        set,
+                        !busy && !self.grid.dirty() && !o.fetching,
+                    )
+                {
+                    task = Some(next);
+                }
                 if result.truncated {
                     ui.colored_label(
                         p.warning,
@@ -905,6 +955,9 @@ impl Tab {
                     };
                     if let Some(oid) = o.diagram.show(ui, set) {
                         task = Some(Task::Relation(oid));
+                    }
+                    if std::mem::take(&mut o.diagram.reload) {
+                        task = Some(Task::Reload);
                     }
                 } else {
                     let ddl = (o.page_label() == "DDL")
@@ -1084,10 +1137,11 @@ impl Tab {
                     } else {
                         ui.push_id(o.page, |ui| {
                             if o.data_page() {
+                                let locked = read_only.then(|| Err(admin::READ_ONLY.into()));
                                 self.grid.interactive(
                                     ui,
                                     set,
-                                    result.grid.as_ref(),
+                                    locked.as_ref().or(result.grid.as_ref()),
                                     self.saving.is_some(),
                                     path,
                                     None,
@@ -1295,7 +1349,7 @@ mod tests {
     use super::*;
     use database::{DbObject, ObjectKind, Profile, Schema};
 
-    fn tables() -> Catalog {
+    pub(super) fn tables() -> Catalog {
         let mut catalog = Catalog::default();
         for (oid, schema) in [(10, "vendas"), (11, "financeiro")] {
             let table = DbObject {
@@ -1396,7 +1450,7 @@ mod tests {
                         ui.spacing_mut().item_spacing.y = 0.;
                         let path = "vendas / itens";
                         let (mut body, task) = tab.object_layout(ui, path, None);
-                        tab.show_object(&mut body, path, None, task);
+                        tab.show_object(&mut body, path, None, task, false);
                     },
                 );
                 assert!(frame.shapes.iter().any(|painted| matches!(

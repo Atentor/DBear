@@ -5,6 +5,7 @@ use database::{
 };
 
 use super::invocation::declaration;
+mod templates;
 
 pub(super) fn identifier(raw: &str) -> String {
     format!("\"{}\"", raw.replace('"', "\"\""))
@@ -98,6 +99,28 @@ pub(super) fn inspect(db: Dictionary<'_>, target: &Target) -> Result<Routine> {
         custom |= target.kind == Function && parameters.first().is_none_or(|p| p.mode != "RETURN");
     }
     let mut diagnostic = "Oracle · DBMS_DEBUG · sessão dedicada. COMMIT interno, transação autônoma ou DDL podem efetivar alterações mesmo com rollback.".to_owned();
+    let specification = if target.kind == PackageBody {
+        match db.unit_text(&target.schema, &target.name, "PACKAGE") {
+            Ok(text) => Some(text),
+            Err(_) => {
+                diagnostic.push_str(" Especificação indisponível.");
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let templates = if custom && target.kind != Trigger && db.major()? >= 11 {
+        match templates::load(db, target) {
+            Ok(items) => items,
+            Err(_) => {
+                diagnostic.push_str(" Assinaturas indisponíveis no catálogo.");
+                Vec::new()
+            }
+        }
+    } else {
+        Vec::new()
+    };
     let invocation = if custom {
         parameters.clear();
         diagnostic.push_str(" Informe um bloco PL/SQL que chame a rotina ou dispare o trigger.");
@@ -112,6 +135,8 @@ pub(super) fn inspect(db: Dictionary<'_>, target: &Target) -> Result<Routine> {
         String::new()
     };
     Ok(Routine {
+        specification,
+        templates,
         source,
         parameters,
         invocation: Some(invocation),

@@ -39,11 +39,7 @@ fn projection(sql: &str) -> &str {
     sql
 }
 
-pub(super) fn identify(
-    conn: &Connection,
-    sql: &str,
-    set: &mut ResultSet,
-) -> std::result::Result<GridTarget, String> {
+pub(super) fn identify(conn: &Connection, sql: &str, set: &mut ResultSet) -> Result<GridTarget> {
     grid::identify_in(Dictionary::Oci(conn), projection(sql), set)
 }
 pub(super) fn apply(conn: &Connection, batch: GridBatch, op: &Operation) -> Result<GridSaved> {

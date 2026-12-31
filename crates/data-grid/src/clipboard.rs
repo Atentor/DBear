@@ -1,15 +1,17 @@
 use database::ResultSet;
 use std::ops::RangeInclusive;
 
-pub(super) fn tsv(
+pub(super) fn shared_tsv(
+    grid: &super::DataGrid,
     set: &ResultSet,
     mut order: impl ExactSizeIterator<Item = usize>,
     cols: RangeInclusive<usize>,
     headers: bool,
 ) -> String {
     if !headers && order.len() == 1 && cols.start() == cols.end() {
-        return set.rows[order.next().unwrap()][*cols.start()]
-            .as_deref()
+        let col = *cols.start();
+        return grid
+            .shared(col, set.rows[order.next().unwrap()][col].as_deref())
             .unwrap_or("NULL")
             .to_owned();
     }
@@ -28,7 +30,10 @@ pub(super) fn tsv(
         }
         write_row(
             &mut text,
-            set.rows[row][cols.clone()].iter().map(Option::as_deref),
+            set.rows[row][cols.clone()]
+                .iter()
+                .enumerate()
+                .map(|(i, value)| grid.shared(*cols.start() + i, value.as_deref())),
             '\t',
         );
     }
@@ -122,6 +127,15 @@ pub(super) fn parse(text: &str) -> Result<Vec<Vec<String>>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tsv(
+        set: &ResultSet,
+        order: impl ExactSizeIterator<Item = usize>,
+        cols: RangeInclusive<usize>,
+        headers: bool,
+    ) -> String {
+        shared_tsv(&crate::DataGrid::default(), set, order, cols, headers)
+    }
 
     fn csv(set: &ResultSet, order: &[usize]) -> String {
         let grid = crate::DataGrid {

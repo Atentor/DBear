@@ -10,7 +10,7 @@ O modo opcional 10G usa [RustCrypto des 0.9.0](https://crates.io/crates/des/0.9.
 
 ## Conectividade OCI opcional
 
-Para o modo Oracle legado, o DBear incorpora [rust-oracle](https://github.com/kubo/rust-oracle), [odpic-sys](https://github.com/kubo/odpic-sys) e [ODPI-C](https://github.com/oracle/odpi) sob a [Universal Permissive License, versão 1.0](https://oss.oracle.com/licenses/upl). O usuário obtém o Oracle Instant Client separadamente.
+Para o modo Oracle legado, o DBear incorpora [rust-oracle](https://github.com/kubo/rust-oracle), [odpic-sys](https://github.com/kubo/odpic-sys) e [ODPI-C](https://github.com/oracle/odpi) sob a [Universal Permissive License, versão 1.0](https://oss.oracle.com/licenses/upl). Quando o usuário solicita o download do Instant Client, o DBear obtém o pacote diretamente da Oracle e preserva os [termos do pacote](https://www.oracle.com/downloads/licenses/oracle-free-license.html).
 
 Copyright (c) 2017-2023 Kubo Takehiro <kubo@jiubao.org>. All rights reserved.
 

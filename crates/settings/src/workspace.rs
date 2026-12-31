@@ -28,6 +28,23 @@ impl WorkspaceFile {
         Ok(Some(bytes))
     }
 
+    /// Bound the read even when a selected file grows after the user opens it.
+    #[cfg(windows)]
+    pub fn read_protected_limited(&self, limit: usize) -> io::Result<Vec<u8>> {
+        use io::Read;
+        let mut bytes = Vec::new();
+        let file = fs::File::open(&self.0)?;
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("Selecione um arquivo regular."));
+        }
+        file.take(limit.saturating_add(1) as u64)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(io::Error::other("Arquivo protegido acima do limite."));
+        }
+        dpapi(&bytes, Operation::Unprotect)
+    }
+
     pub fn write(&self, bytes: &[u8]) -> io::Result<()> {
         #[cfg(windows)]
         let bytes = &dpapi(bytes, Operation::Protect)?;
@@ -36,13 +53,13 @@ impl WorkspaceFile {
 }
 
 #[cfg(windows)]
-enum Operation {
+pub(super) enum Operation {
     Protect,
     Unprotect,
 }
 
 #[cfg(windows)]
-fn dpapi(bytes: &[u8], operation: Operation) -> io::Result<Vec<u8>> {
+pub(super) fn dpapi(bytes: &[u8], operation: Operation) -> io::Result<Vec<u8>> {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::{
         Foundation::LocalFree,

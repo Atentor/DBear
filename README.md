@@ -2,15 +2,27 @@
 
 IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultaneamente, explore esquemas, execute SQL, edite registros e inspecione objetos. Cada aba mantém o perfil de origem. O DBear continua compatível com o PostgreSQL 18 do RestGo e com servidores independentes.
 
-[Conectar ao Oracle](#conectar-ao-oracle) · [Conectar ao PostgreSQL](#conectar-ao-postgresql) · [Depurar rotinas](docs/depuracao.md) · [Testar os provedores](#verificação)
+[Central DBA e limites da implementação](docs/analise-dba.md#entrega-local-e-limites) · [Conectar ao Oracle](#conectar-ao-oracle) · [Conectar ao PostgreSQL](#conectar-ao-postgresql) · [Depurar rotinas](docs/depuracao.md) · [Testar os provedores](#verificação)
 
 ![Editor do DBear no Windows com dados fictícios de um PostgreSQL local](docs/consulta.png)
 
 [Tela inicial](docs/inicio.png) · [Tema escuro](docs/tema-escuro.png)
 
+## Ferramentas para administração
+
+- Abra **Consulta → Central DBA** para conferir saúde, sessões, Top SQL, esperas, parâmetros, permissões, armazenamento, replicação, jobs e recuperação. A consulta usa uma sessão auxiliar. **Ver SQL** abre a consulta no editor do perfil.
+- Em [Navegação e manutenção](docs/analise-dba.md#navegação-e-manutenção), veja como filtrar uma tabela, abrir os índices relacionados, inspecionar um objeto e preparar SQL para revisão.
+- Em **Consulta → Inventário de conexões**, confira respostas incertas e as últimas coletas. A opção **Túneis SSH** requer OpenSSH do Windows e a chave do bastion já cadastrada em `known_hosts`.
+- Use **Consulta → Comparar resultados e ambientes** para comparar capturas do mesmo motor por chave. Arquivos de captura ficam protegidos pelo usuário do Windows. A geração de SQL exige um destino conectado.
+- O **cadeado do Explorador** alterna o modo **Somente leitura na IDE** do perfil selecionado. Nesse modo, o editor aceita apenas consultas de leitura e as ferramentas de gravação ficam bloqueadas. No PostgreSQL, execute um `SELECT` por vez. A preferência fica salva no perfil. As permissões da conta e o acesso por outros aplicativos continuam sob controle do servidor.
+- Por padrão, as consultas de um perfil compartilham a transação. **Consulta → Nova aba em sessão própria** abre uma conexão temporária para trabalho independente. Confira os participantes em **Transação, sessões e savepoints**.
+- No diálogo de parâmetros, use **Sensível** ou **Não lembrar** para evitar guardar o conteúdo do campo. Os valores comuns e o histórico pessoal opcional usam proteção do usuário no Windows. Revise scripts com literais e resultados antes de compartilhar arquivos.
+
 ## Executar no Windows
 
-**Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abrir `DBear.exe`. O PostgreSQL e o modo **Oracle nativo** dispensam a instalação de drivers. O modo [Legado (OCI)](docs/oracle-legado.md) detecta o Oracle Client ou Instant Client de 64 bits instalado no Windows. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+**Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abrir `DBear.exe`. Os drivers PostgreSQL e **Oracle nativo** já vêm no executável. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+
+Em **Nova conexão → Oracle → Legado (OCI)**, o DBear procura um cliente Oracle x64. Se precisar do **Oracle Instant Client Basic 19.33**, clique em **Baixar Instant Client**. O DBear baixa o ZIP por HTTPS diretamente da Oracle, confere o SHA-256 e extrai o pacote na pasta do usuário sem exigir administrador nem alterar o `PATH` do sistema. Para selecionar outra versão compatível com o servidor ou obter o runtime do Visual C++ quando necessário, consulte o [guia do modo Legado (OCI)](docs/oracle-legado.md).
 
 ### Assistente de configuração
 
@@ -143,11 +155,13 @@ Com **Autocommit** ligado, o editor Oracle confirma DML e PL/SQL após concluir 
 
 ### Exportar e importar com Oracle Data Pump
 
-No menu do serviço, escolha **Exportar com Data Pump** ou **Importar com Data Pump**. Informe o nome de um objeto `DIRECTORY` autorizado para leitura e gravação e o nome do arquivo `.dmp`. Exemplo de diretório no servidor é `DATA_PUMP_DIR`. Confira o esquema e o serviço em **Revisar**. O DBear abre uma sessão exclusiva para a operação.
+No menu do serviço, escolha **Exportar schema com Data Pump** ou **Importar schema com Data Pump**. Informe um objeto `DIRECTORY` autorizado para leitura e gravação, como `DATA_PUMP_DIR`, e o arquivo `.dmp`. O DBear abre uma sessão exclusiva. Em **Revisar**, confira o login, o serviço, o contêiner e o **schema do workspace**. Um DBA pode ter selecionado o schema de outro usuário.
 
-O arquivo e o log ficam no servidor Oracle. O escopo é o esquema do usuário conectado. A exportação preserva arquivos existentes. A importação ignora tabelas existentes e pode criar objetos ou executar código. Use somente arquivos confiáveis e prefira um esquema vazio. Em caso de interrupção, consulte o log e **Operações do Data Pump** antes de tentar novamente. [Referência do DBMS_DATAPUMP](https://docs.oracle.com/en/database/oracle/oracle-database/26/arpls/DBMS_DATAPUMP.html).
+Deixe a lista de tabelas vazia para usar o schema inteiro ou informe até 24 nomes exatos, um por linha. Na importação, **Remapear schema ou tablespace** aceita o proprietário de origem do arquivo e um par de tablespaces. O proprietário de destino continua sendo o schema do workspace. Esses filtros aceitam nomes Oracle simples sem aspas. Confirme que a conta tem as permissões necessárias e que as referências internas dos objetos correspondem ao ambiente de destino.
 
-O DBear usa a [revisão local `26.0.0-beta.7+dbear.1`](vendor/oracledb/DBEAR.md) do [driver Oracle para Rust](https://github.com/oracle/rust-oracledb). Antes de distribuir, valide a versão de servidor, o serviço, os certificados, os privilégios e o volume de dados usados na sua instalação. A configuração de conexão exposta pelo DBear usa usuário, senha e Service Name ou SID. Autenticação externa e carteiras com certificado de cliente não estão disponíveis no formulário.
+O arquivo e o log ficam no servidor Oracle. A exportação preserva arquivos existentes. A importação ignora tabelas existentes e pode executar código. Use somente arquivos confiáveis e prefira um schema vazio. O relatório compara os objetos visíveis antes e depois da importação. Uma seleção sem novos objetos visíveis, com ausências ou com objetos novos inválidos exige conferência. Para detalhes completos, consulte o log do job. Em caso de interrupção, abra **Operações do Data Pump** e use **Acompanhar um trabalho DBear após reconectar** com o identificador `DBEAR_…` de um trabalho ativo do mesmo login. Sair desse monitor mantém o trabalho no servidor. [Referência do DBMS_DATAPUMP](https://docs.oracle.com/en/database/oracle/oracle-database/26/arpls/DBMS_DATAPUMP.html).
+
+O DBear usa a [revisão local `26.0.0-beta.7+dbear.1`](vendor/oracledb/DBEAR.md) do [driver Oracle para Rust](https://github.com/oracle/rust-oracledb). Antes de distribuir, valide a versão de servidor, o serviço, os certificados, os privilégios e o volume de dados usados na sua instalação. A configuração de conexão exposta pelo DBear usa usuário, senha e Service Name ou SID. No modo nativo com TCPS verificado, use **Pasta Oracle Wallet** para indicar uma pasta confiável com `ewallet.pem`. Ela substitui o campo de CA. O ensaio local usou confiança no certificado do servidor. A apresentação de certificado cliente com chave PKCS#8 sem senha exige validação no seu ambiente. O formulário também importa aliases TNS simples de um endereço. Autenticação integrada e carteiras com senha continuam fora deste fluxo.
 
 ## Conectar ao PostgreSQL
 
@@ -185,7 +199,7 @@ No PostgreSQL, **Aplicar** bloqueia o objeto e confere se a definição mudou de
 - Em tabelas, o script inclui colunas, valores padrão, identidade, colunas geradas, sequências próprias, restrições, chaves estrangeiras, índices, partições, triggers, regras, políticas de RLS, estatísticas estendidas, proprietário, comentários e permissões de tabela e coluna. Um índice criado por uma restrição aparece com a própria restrição.
 - Em views e views materializadas, o script preserva a consulta, as opções e os objetos associados. Uma view materializada criada com `WITH DATA` consulta os dados disponíveis no destino.
 - Também há definições individuais para índices, sequências, tipos, domínios, funções, procedures, agregados e componentes das tabelas. Para objetos herdados, confira a tabela de origem indicada no SQL.
-- A DDL de banco ou de esquema cria o próprio objeto. Para transferir todos os objetos e dependências do banco, use **Gerar backup → Só estrutura**.
+- A DDL de banco ou de esquema cria o próprio objeto. Para transferir a estrutura de um banco PostgreSQL, use **Gerar backup lógico → Assistente administrativo → Banco inteiro → Só estrutura**.
 
 Antes de executar, confira a conexão e os objetos externos que o script referencia, como esquemas, papéis, tipos, tabelas de destino de chaves estrangeiras, funções de trigger e servidores estrangeiros. A DDL não copia registros nem o valor corrente de sequências. Para `CREATE DATABASE` e `CREATE TABLESPACE`, execute a criação separadamente, fora de uma transação, antes dos comandos seguintes.
 
@@ -224,16 +238,20 @@ Clique com o botão direito no **banco** no Explorador e abra **Ferramentas**.
 **Reindexar**, **Analisar**, **Vacuum** e **Vacuum e análise** usam `VERBOSE` no banco e nos objetos compatíveis. **Vacuum** executa a limpeza sem chamar `ANALYZE`. **Analisar** atualiza as estatísticas sem executar vacuum. Ao concluir, a aba do objeto exibe as mensagens do PostgreSQL em um painel redimensionável com opção de copiar. No editor SQL, consulte **Mensagens**. O limite é de 1 MiB por execução.
 
 - **Reindexar** abre a aba do banco com `REINDEX DATABASE`. Confira o comando e clique em **Executar** fora de uma transação. A reconstrução pode bloquear gravações. Para limitar a operação a uma tabela ou índice, use o menu desse objeto.
-- **Gerar backup…** usa [pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html). Escolha o arquivo local e selecione **Estrutura e dados**, **Só estrutura** ou **Só dados**. O formato personalizado compactado inclui apenas alterações confirmadas. O DBear grava em um arquivo temporário na mesma pasta e só substitui o destino após a conclusão.
-- **Restaurar backup…** usa [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html). Selecione um arquivo confiável em formato personalizado (`.backup` ou `.dump`), clique em **Revisar restauração** e confira o banco de destino antes de confirmar. Scripts `.sql` não são aceitos. Um backup pode executar código no servidor.
+- **Gerar backup lógico…** usa [pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html). Escolha o **escopo** e depois o **conteúdo**. O padrão é somente o schema do workspace. **Estrutura e dados**, **Só estrutura** e **Só dados** aplicam-se ao escopo escolhido. O arquivo temporário só substitui o anterior após a conclusão e a leitura do inventário pelo `pg_restore`.
+- **Restaurar backup lógico…** usa [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html). Selecione um arquivo confiável em formato personalizado (`.backup` ou `.dump`). **Revisar restauração** lê o inventário filtrado, identifica objetos já presentes no destino e recusa seleção vazia. A prévia opcional mostra até 256 KiB do SQL de estrutura produzido localmente. Um backup pode executar código no servidor. A prévia e o inventário não certificam a origem.
 
-Para restaurar uma cópia completa em outro banco, crie um banco vazio, conecte um perfil a ele e abra **Restaurar backup…** nesse perfil. Por padrão, a operação usa o usuário conectado como proprietário dos objetos novos e ignora as permissões do arquivo. Marque **Restaurar proprietários e permissões** se os papéis já existirem no destino e seu usuário tiver os privilégios necessários.
+**Assistente administrativo** permite operar no banco inteiro, em vários schemas ou em tabelas do schema do workspace. Informe os nomes exatos sem aspas delimitadoras, um por linha. A revisão informa as versões dos utilitários e do servidor e mostra dependências externas visíveis de chaves estrangeiras e views no catálogo consultado. O filtro de tabelas do `pg_restore` pode omitir índices, constraints e dependências. Uma cópia lógica de banco não inclui definições globais de papéis e tablespaces, WAL ou arquivos físicos.
+
+Para ensaiar uma recuperação, crie um banco de teste vazio e conecte um perfil a ele. Para restaurar somente um schema, prepare no destino o namespace com o mesmo nome. Para recuperar todos os schemas, selecione **Banco inteiro** também na restauração. Por padrão, a operação usa o usuário conectado como proprietário dos objetos novos e ignora as permissões do arquivo. Marque **Restaurar proprietários e permissões** se os papéis já existirem no destino e seu usuário tiver os privilégios necessários.
+
+Após o processo, confira o relatório. A IDE busca tabelas, views, sequências, índices e constraints por nome, confere a validade de índices e constraints, compara proprietários quando solicitado e testa presença de dados em até dez tabelas com entradas de dados. A comparação usa os nomes do inventário textual e pode ser inconclusiva com identificadores ambíguos. Revise separadamente as permissões efetivas, as contagens, os valores críticos e o tempo de recuperação do ensaio.
 
 **Excluir antes de recriar os objetos do backup** começa desmarcado. Ativar essa opção pode apagar dados atuais dos objetos recriados. Para uma cópia só de dados, prepare as tabelas antes e considere que os registros serão acrescentados. O DBear usa uma única transação e interrompe a restauração no primeiro erro. Após o sucesso, atualiza o catálogo. Use **F5** nas abas abertas para recarregar os dados. Se cancelar a restauração ou perder a conexão, confira o banco antes de repetir.
 
 #### Configurar os utilitários
 
-No Windows x64, você pode copiar apenas `DBear.exe`. Ao abrir **Gerar backup** ou **Restaurar backup**, o DBear verifica a pasta escolhida anteriormente, `pgsql\bin` ao lado do executável, as instalações padrão do Windows e o `PATH`. Se faltar o utilitário solicitado, o DBear prepara automaticamente `pg_dump`, `pg_restore` e suas DLLs para a versão principal do servidor, do PostgreSQL 15 ao 19.
+No Windows x64, você pode copiar apenas `DBear.exe`. Ao abrir o assistente de backup lógico, o DBear verifica a pasta escolhida anteriormente, `pgsql\bin` ao lado do executável, as instalações padrão do Windows e o `PATH`. Se faltar o utilitário solicitado, o DBear prepara automaticamente `pg_dump`, `pg_restore` e suas DLLs para a versão principal do servidor, do PostgreSQL 15 ao 19. Para gerar e conferir uma cópia, mantenha os dois utilitários na mesma pasta.
 
 O download usa o Windows PowerShell em segundo plano e mostra o progresso na janela. O DBear tenta o GitHub Releases do projeto. Se o pacote estiver indisponível, baixa apenas os trechos necessários do [arquivo oficial da EDB](https://www.enterprisedb.com/download-postgresql-binaries). No PostgreSQL 18 são cerca de 4,6 MB de transferência. O DBear confere os hashes SHA-256 incorporados ao aplicativo e as assinaturas digitais da EnterpriseDB antes de executar os utilitários.
 
@@ -248,7 +266,7 @@ Para validar o download em pastas temporárias, execute `cargo test --locked -p 
 
 </details>
 
-Conecte o perfil antes de gerar ou restaurar um backup. O DBear usa a senha salva no Windows ou, se você conectou sem salvá-la, a senha do login atual, mantida em memória até a desconexão. Cada utilitário abre outra conexão com o usuário, banco e modo TLS do perfil. Finalize as transações pendentes antes de iniciar. O DBear usa um [arquivo de senha temporário](https://www.postgresql.org/docs/18/libpq-pgpass.html) no diretório local do usuário e o remove ao terminar. A senha fica fora da linha de comando e das configurações.
+Conecte o perfil antes de gerar ou restaurar um backup. O DBear usa a senha salva no Windows ou, se você conectou sem salvá-la, a senha do login atual, mantida em memória até a desconexão voluntária ou o fechamento do aplicativo. Cada utilitário abre outra conexão com o usuário, banco e modo TLS do perfil. Finalize as transações pendentes antes de iniciar. O DBear usa um [arquivo de senha temporário](https://www.postgresql.org/docs/18/libpq-pgpass.html) no diretório local do usuário e o remove ao terminar. A senha fica fora da linha de comando e das configurações.
 
 ### Criar e editar objetos
 
@@ -410,9 +428,17 @@ Em `UPDATE` e `DELETE`, uma linha em branco antes do `WHERE`, `AND` ou `OR` mant
 
 **Ctrl + Shift + Enter** executa todo o script da aba sem paginação, mesmo com um único `SELECT`. Para chamar uma função que grava dados para cada linha, revise a aba inteira e use essa opção. Com **Autocommit** ligado e sem transação aberta, a consulta paginada usa uma transação automática de leitura que o DBear reverte ao encerrar o cursor. No modo manual ou com uma transação explícita, a leitura por lotes pode avaliar apenas parte das chamadas e você continua responsável pelo `COMMIT` ou `ROLLBACK`.
 
-As abas SQL de um perfil compartilham uma sessão do PostgreSQL, incluindo transações, tabelas temporárias e parâmetros. Uma operação pode rodar por vez nessa sessão. Para executar consultas independentes em paralelo, abra perfis diferentes. O gerenciador de sessões abre uma conexão adicional enquanto sua aba estiver aberta, o que permite acompanhar uma consulta em andamento no editor. Confira o perfil no seletor antes de executar SQL.
+Por padrão, as abas SQL de um perfil compartilham uma sessão do PostgreSQL, incluindo transações, tabelas temporárias e parâmetros. Uma operação pode rodar por vez nessa sessão. Para executar consultas independentes em paralelo, use **Consulta → Nova aba em sessão própria** ou abra perfis diferentes. O gerenciador de sessões abre uma conexão adicional enquanto sua aba estiver aberta, o que permite acompanhar uma consulta em andamento no editor. Confira o perfil no seletor antes de executar SQL.
 
-Se você pedir uma execução enquanto o perfil está desconectado e a senha estiver salva, a consulta aguarda a conexão na aba de origem. É possível cancelar antes do envio. Se a conexão falhar, a IDE descarta o pedido de execução e mantém o texto no editor. Se a sessão cair após o envio, a IDE não repete o comando. Confira o estado do banco antes de reenviar SQL. A próxima ação que precisar do banco inicia uma nova sessão.
+### Reconexão sob demanda
+
+Se o servidor encerrar uma sessão ociosa, a barra de status mostra **Reconexão ao usar** assim que o DBear detectar a queda. Para voltar ao trabalho, execute a consulta na mesma aba ou clique em **Atualizar** na aba **Dados**, na **Central DBA** ou em **Sessões**. O DBear abre outra sessão e confere o usuário, o banco e o schema de origem. Em **Dados**, ele confirma a identidade da tabela antes de consultar novamente.
+
+Depois de cinco segundos sem resposta recente, o DBear verifica a conexão antes de enviar o próximo SQL do editor ou a leitura do inspetor. Não há verificação periódica para manter a sessão aberta. O DBear usa a senha salva no Windows ou mantém a senha do login manual somente em memória após uma queda. **Desconectar** ou fechar o aplicativo descarta essa senha temporária.
+
+Você pode cancelar uma consulta enquanto aguarda a conexão. Se o login falhar, o texto continua no editor e o pedido é descartado. Após uma queda, o DBear pode retomar uma vez um pedido ainda não enviado ou refazer uma leitura interna, como a atualização de **Dados**. SQL manual já enviado, comandos administrativos e gravações não são repetidos. Se a comunicação falhar durante uma alteração, confira o resultado no banco antes de tentar novamente.
+
+A nova sessão não recupera a transação, os cursores, as tabelas temporárias ou os parâmetros definidos por SQL na sessão anterior. Se havia uma transação aberta ou o estado era desconhecido, o DBear interrompe a execução pendente. Recarregue os dados antes de editar e confira as alterações antes de continuar.
 
 ## Editar dados na grade
 
@@ -447,11 +473,16 @@ LIMIT 200;
 | Incluir ou remover itens separados | Ctrl + clique em células, números ou cabeçalhos |
 | Selecionar tudo | Clique em # ou use Ctrl + A na grade. A seleção abrange as linhas carregadas que passam pelo filtro |
 | Preencher a seleção | F2 abre uma janela para aplicar o mesmo valor. Ctrl + V cola um valor ou um bloco de tamanho compatível |
-| Exportar só a seleção | Clique com o botão direito e escolha **Exportar seleção em CSV** |
+| Exportar só a seleção | Clique com o botão direito e escolha **Exportar seleção em CSV, TSV ou JSONL** |
+| [Ocultar valores na cópia e na exportação](docs/grades.md#mascarar-valores-antes-de-compartilhar) | No cabeçalho da coluna, clique com o botão direito e marque **Ocultar ao copiar e exportar** |
 | Copiar ou colar um bloco de planilha | Ctrl + C ou Ctrl + V. A colagem precisa caber nas células editáveis carregadas |
-| Buscar, filtrar e exportar | Ctrl + F, menu da célula e botão de download em CSV. Escolha as linhas visíveis ou a leitura integral quando disponível |
+| Buscar, filtrar e exportar | Ctrl + F, menu da célula e botão de download. Escolha as linhas visíveis ou a leitura integral quando disponível |
+| Importar ou transferir | Abra a grade editável de destino e escolha **Consulta → Importar ou transferir para a grade…** |
+| Inspecionar valores longos | **Ver conteúdo** permite buscar no valor inteiro, verificar JSON, XML e hexadecimal, comparar com arquivo e salvar o conteúdo carregado em blocos. |
 
 Em uma seleção descontínua, a cópia e a exportação mantêm as linhas e colunas selecionadas em ordem e deixam em branco as interseções fora da seleção. A colagem preserva essas células. Para duplicar ou excluir vários registros, selecione os números das linhas e use o menu do botão direito.
+
+Para importar um arquivo UTF-8, configure o separador do CSV, TSV ou JSONL. Também é possível escolher as linhas já carregadas em outra aba, inclusive de outro perfil. Confira o mapeamento das colunas e os motivos das rejeições em **Validar o lote**. **Adicionar à grade** prepara inserções locais. Revise as chaves e os tipos antes de salvar. Consulte [os limites e o procedimento de retomada](docs/grades.md#importar-e-transferir).
 
 **Salvar** ou **Ctrl + S** abre a confirmação da grade quando há alterações pendentes. Revise o destino e as quantidades antes de confirmar. A gravação inclui todas as alterações da grade, mesmo as ocultas por filtros. **Reverter** descarta as edições locais imediatamente, sem enviar comandos ao banco. Para trocar de página, mudar o perfil da aba ou executar outra consulta nela, salve ou reverta as alterações primeiro.
 
@@ -479,8 +510,8 @@ Se o Oracle recusar a interrupção, a interface informa a falha e aguarda o res
 - A grade retém por padrão até 64 MiB por consulta e 512 MiB no conjunto de resultados abertos. Ajuste `DBEAR_QUERY_LIMIT_MIB` e `DBEAR_RESULTS_LIMIT_MIB` em MiB inteiros positivos. A contagem cobre as linhas e células retidas. A memória total do processo inclui outras estruturas e buffers. Para conjuntos grandes, use a [exportação CSV em lotes](docs/grades.md). O destino é substituído somente após o término da gravação.
 - **Executar script**, escritas com `RETURNING`, consultas com bloqueio como `FOR UPDATE` e comandos que o editor não reconhece como uma consulta de leitura única usam uma execução sem cursor. O DBear recebe a resposta completa e guarda até 100 resultados e cerca de 16 MiB nesses casos. Um aviso identifica resultados parciais.
 - Para inspecionar o valor completo de uma célula sem editá-la, escolha **Ver conteúdo** no menu do botão direito.
-- O histórico guarda na memória até 40 envios de até 256 KiB cada, com sessão local, duração, estado e linhas retornadas ou afetadas. Consultas paginadas mostram o primeiro lote. O histórico e os resultados não são gravados no perfil. Scripts salvos pelo usuário contêm o texto digitado.
-- O editor envia SQL diretamente ao servidor. Metacomandos do `psql` e os fluxos interativos `COPY FROM STDIN` e `COPY TO STDOUT` não são suportados. Estes dois fluxos encerram a sessão se enviados.
+- O histórico guarda na memória até 40 envios de até 256 KiB cada, com sessão local, duração, estado e linhas retornadas ou afetadas. Consultas paginadas mostram o primeiro lote. Em **Consulta → Histórico e trechos SQL**, é possível habilitar a retenção protegida do histórico por 1, 7, 30 ou 90 dias. Favoritos são mantidos até a remoção. Literais digitados fazem parte do SQL salvo. Resultados só são persistidos quando solicitados, por exemplo na exportação ou em uma captura protegida.
+- O editor envia SQL diretamente ao servidor. Metacomandos do `psql` e os fluxos interativos `COPY FROM STDIN` e `COPY TO STDOUT` não são suportados. A IDE verifica os comandos do script e recusa o COPY interativo antes do envio ao PostgreSQL, preservando a sessão e a transação pendente.
 
 ## Organização do workspace
 
@@ -544,7 +575,7 @@ try {
 }
 ```
 
-Para testar reindexação, backup e restauração, dentro do bloco `try` acima, defina `$env:DBADMIN_PG_BIN = 'C:\Program Files\PostgreSQL\18\bin'` conforme a instalação local e execute `cargo test --locked -p restgo-postgres --test backup -- --ignored`. O teste cria dois bancos descartáveis e verifica os dados, os índices, o cancelamento, a preservação do arquivo anterior e a reversão de conflitos. O usuário precisa de permissão para criar bancos.
+Para testar reindexação, backup e restauração, dentro do bloco `try` acima, defina `$env:DBADMIN_PG_BIN = 'C:\Program Files\PostgreSQL\18\bin'` conforme a instalação local e execute `cargo test --locked -p restgo-postgres --test backup -- --ignored`. O teste cria dois bancos descartáveis e verifica os dados, os índices, o cancelamento, a perda de conexão do utilitário, a preservação do arquivo anterior, o inventário e a reversão de conflitos. O usuário precisa de permissão para criar bancos. O roteiro `scripts/test-oracle.ps1 -ReleaseChecks` executa esse teste e inclui a importação Oracle com remapeamento de proprietário. Informe `DBADMIN_PG_BIN` ou disponibilize utilitários compatíveis no `PATH`.
 
 O exemplo `smoke` abre a janela nativa, usa apenas loopback, executa comandos e testa o cancelamento. As capturas ficam em `target/smoke`. Para testar a interface em 800 × 550 ou com a janela maximizada, defina apenas `$env:DBADMIN_SMALL = '1'` ou `$env:DBADMIN_MAXIMIZED = '1'`, respectivamente. As imagens ficam em `target/smoke-small` ou `target/smoke-maximized`.
 

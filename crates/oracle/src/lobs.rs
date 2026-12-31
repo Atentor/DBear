@@ -151,6 +151,78 @@ impl Store {
         Some(handle)
     }
 
+    /// Copy one locator on its owning worker. Neither advance the grid cursor
+    /// nor materialize the rest of the result. Publish only a complete file.
+    pub(super) fn save(&mut self, req: database::LobExport, op: &Operation) -> Result<Event> {
+        use std::io::{Read, Seek, Write};
+        self.reap();
+        let pending = self
+            .pending
+            .as_mut()
+            .filter(|p| p.id == req.id)
+            .ok_or(CLOSED)?;
+        let (_, lob) = pending
+            .rows
+            .iter_mut()
+            .find(|r| r.index == req.row)
+            .and_then(|r| r.cells.iter_mut().find(|(c, _)| *c == req.column))
+            .ok_or("A célula selecionada não possui um LOB pendente.")?;
+        op.check()?;
+        let binary = lob.db_type() == DB_TYPE_BLOB;
+        let expected = lob.get_size()?;
+        let dir = req.path.parent().ok_or("Selecione um destino válido.")?;
+        let io_error = |e: std::io::Error| format!("Não foi possível salvar o LOB. {e}");
+        let mut file = tempfile::NamedTempFile::new_in(dir).map_err(io_error)?;
+        lob.rewind().map_err(io_error)?;
+        let copied = (|| -> Result<u64> {
+            let mut block = vec![0; 96 * 1024];
+            let mut units = 0;
+            let mut bytes = 0u64;
+            loop {
+                op.check()?;
+                if released(&mut pending.released) {
+                    return Err(CLOSED.into());
+                }
+                let n = lob.read(&mut block).map_err(|err| {
+                    match err.downcast::<oracledb::Error>() {
+                        Ok(e) => crate::Failure::Driver(e),
+                        Err(e) => crate::Failure::from(format!("Falha ao ler o LOB. {e}")),
+                    }
+                })?;
+                if n == 0 {
+                    break;
+                }
+                units += if binary {
+                    n
+                } else {
+                    std::str::from_utf8(&block[..n])
+                        .map_err(|_| "O CLOB contém um bloco UTF-8 inválido.")?
+                        .encode_utf16()
+                        .count()
+                };
+                file.write_all(&block[..n]).map_err(io_error)?;
+                bytes += n as u64;
+            }
+            if units != expected {
+                return Err(
+                    "O Oracle retornou um LOB incompleto. O arquivo anterior foi preservado."
+                        .into(),
+                );
+            }
+            file.as_file().sync_all().map_err(io_error)?;
+            Ok(bytes)
+        })();
+        lob.rewind().map_err(io_error)?;
+        pending.last_used = Instant::now();
+        let bytes = copied?;
+        op.check()?;
+        if released(&mut pending.released) {
+            return Err(CLOSED.into());
+        }
+        file.persist(req.path).map_err(|e| io_error(e.error))?;
+        Ok(Event::LobSaved { id: req.id, bytes })
+    }
+
     pub(super) fn load(
         &mut self,
         id: u64,

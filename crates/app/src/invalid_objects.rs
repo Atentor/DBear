@@ -138,6 +138,10 @@ impl InvalidObjects {
     }
 
     fn start(&mut self, conn: &Connection, request: Request, ctx: &egui::Context) {
+        if conn.profile.read_only && matches!(request, Request::Recompile(_)) {
+            self.error = Some(crate::model::admin::READ_ONLY.into());
+            return;
+        }
         if self.pending.is_some() {
             return;
         }
@@ -343,9 +347,10 @@ impl InvalidObjects {
                 request = Some(Request::List);
             }
             compile = ui
-                .add_enabled_ui(ready && !object_compiling && candidates > 0, |ui| {
-                    action(ui, Icon::Play, "Recompilar todos", Kind::Plain)
-                })
+                .add_enabled_ui(
+                    ready && !profile.read_only && !object_compiling && candidates > 0,
+                    |ui| action(ui, Icon::Play, "Recompilar todos", Kind::Plain),
+                )
                 .inner
                 .clicked();
             if self.rows.is_some() && ui.available_width() > 100. {

@@ -1,4 +1,5 @@
 //! Native PostgreSQL sessions and logical backups. All I/O runs off the UI thread.
+pub mod admin;
 pub mod backup;
 mod catalog;
 mod cursor;
@@ -13,6 +14,7 @@ mod tls;
 
 use cursor::Cursor;
 use database::{Command, Event, Profile, ServerInfo, TlsMode};
+pub use query::supports_binds;
 use std::cell::{Cell, RefCell};
 use std::error::Error as _;
 use std::sync::{Arc, mpsc};
@@ -20,12 +22,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc as channel;
 use tokio::time::timeout;
 use tokio_postgres::config::SslMode;
-use tokio_postgres::error::ErrorPosition;
+use tokio_postgres::error::{ErrorPosition, Severity};
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, Config, Error, NoTls, Socket};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(4);
+const PING_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -184,7 +187,7 @@ impl Session {
         autocommit: bool,
         expected: Option<database::SessionContext>,
     ) -> Result<(), String> {
-        if matches!(command, Command::LoadLobs(_)) {
+        if matches!(command, Command::LoadLobs(_) | Command::SaveLob(_)) {
             return Err("Operação exclusiva do Oracle nativo.".into());
         }
         match self.state.get() {
@@ -197,7 +200,10 @@ impl Session {
         if self.monitor
             != matches!(
                 command,
-                Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_)
+                Command::ListSessions
+                    | Command::ControlSession(..)
+                    | Command::ExplainSession(_)
+                    | Command::ExplainSelection { .. }
             )
         {
             return Err("Operação incompatível com o tipo de conexão.".into());
@@ -210,9 +216,11 @@ impl Session {
         | Command::GridQuery(sql)
         | Command::GridScript(sql)
         | Command::TableData(sql) = &command
-            && sql.contains('\0')
         {
-            return Err("O SQL contém um caractere nulo.".into());
+            if sql.contains('\0') {
+                return Err("O SQL contém um caractere nulo.".into());
+            }
+            database::postgres_sql::check_copy(sql)?;
         }
         let save = matches!(command, Command::SaveGrid(_)).then(Arc::default);
         self.requests
@@ -362,7 +370,7 @@ async fn serve<T: MakeTlsConnect<Socket> + Clone>(
     }
 }
 
-const SESSION_IDENTITY: &str = "SELECT pg_catalog.current_database()::text, session_user::text, pg_catalog.current_schema()::text, pg_catalog.current_setting('search_path')";
+const SESSION_IDENTITY: &str = "SELECT pg_catalog.current_database()::text, session_user::text, pg_catalog.current_schema()::text, pg_catalog.current_setting('search_path'), current_user::text";
 
 async fn workspace_context(
     client: &Client,
@@ -391,6 +399,8 @@ async fn workspace_context(
         row.get::<_, Option<String>>(2).unwrap_or_default(),
     );
     context.search_path = Some(row.get(3));
+    let role: String = row.get(4);
+    context.effective_role = (role != context.user).then_some(role);
     profile.verify_workspace(&context)?;
     if !requested.is_empty() {
         context.check_owner(requested)?;
@@ -449,8 +459,21 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
             emit(Event::Error(error));
             continue;
         }
+        // Protocol Sync also works in an aborted transaction. Leave the cursor,
+        // notices and last confirmed transaction state for the next real command.
+        if matches!(command, Command::Ping) {
+            timeout(PING_TIMEOUT, client.check_connection())
+                .await
+                .map_err(|_| "Tempo esgotado ao verificar a conexão PostgreSQL.".to_owned())?
+                .map_err(describe)?;
+            emit(Event::Pong);
+            continue;
+        }
         let (command, delivery) = command.into_request(database::Engine::PostgreSql);
-        if let Command::FetchRows(handle) | Command::FetchBulkBatch(handle) = &command {
+        if let Command::FetchRows(handle)
+        | Command::FetchBulkBatch(handle)
+        | Command::FetchExportBatch(handle) = &command
+        {
             if handle.lease.is_closed() || active.as_ref().is_none_or(|c| c.id != handle.id) {
                 emit(Event::Error(
                     "Cursor encerrado. Execute a consulta novamente.".into(),
@@ -483,6 +506,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
         );
         let table = matches!(command, Command::TableData(_));
         let script = matches!(command, Command::GridScript(_));
+        let read_only = delivery.as_ref().is_some_and(|request| request.read_only);
         // No other command can run on this socket between requests. Consume
         // the observation once, since any SQL can change the session state.
         let previous_transaction = confirmed_transaction.take();
@@ -501,6 +525,20 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                     )
                 {
                     let current = client.query_one(SESSION_IDENTITY, &[]).await?;
+                    // The IDE supplies an explicit session context for its generated
+                    // work. Direct clients can intentionally operate under SET ROLE.
+                    if expected.is_some()
+                        && current.get::<_, &str>(4)
+                            != workspace
+                                .effective_role
+                                .as_deref()
+                                .unwrap_or(&workspace.user)
+                    {
+                        return Ok(Event::Error(format!(
+                            "Papel efetivo alterado para {}. Restaure o papel original antes de usar esta ferramenta.",
+                            current.get::<_, &str>(4)
+                        )));
+                    }
                     if current.get::<_, &str>(0) != workspace.database
                         || current.get::<_, &str>(1) != workspace.user
                         || current.get::<_, Option<&str>>(2).unwrap_or_default() != workspace.schema
@@ -509,8 +547,9 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         return Ok(Event::Error("O usuário, schema ou search_path da sessão mudou. Restaure o contexto do workspace antes de usar esta ferramenta.".into()));
                     }
                 }
-                let manual =
-                    !autocommit && query::needs_transaction(&command, &mut notices.borrow_mut());
+                let manual = !read_only
+                    && !autocommit
+                    && query::needs_transaction(&command, &mut notices.borrow_mut());
                 let transaction_open = || async {
                     match previous_transaction {
                         Some(open) => Ok(open),
@@ -521,7 +560,10 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                     client.batch_execute("BEGIN").await?;
                 }
                 match command {
-                    Command::Interactive { .. } | Command::LoadLobs(_) => unreachable!(),
+                    Command::Ping
+                    | Command::Interactive { .. }
+                    | Command::LoadLobs(_)
+                    | Command::SaveLob(_) => unreachable!(),
                     Command::CheckTransaction => match &active {
                         Some(cursor) => Ok(Event::TransactionOpen(!cursor.owned())),
                         None => match cursor::transaction_open(client).await {
@@ -558,6 +600,9 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                         sessions::control(client, target, action).await
                     }
                     Command::ExplainSession(target) => sessions::explain(client, target).await,
+                    Command::ExplainSelection { sql, measure } => {
+                        sessions::selection(client, &sql, measure).await
+                    }
                     Command::Execute(sql) | Command::ApplyDdl(sql) => {
                         query::run(client, &sql, query::Mode::Limited)
                             .await
@@ -588,7 +633,7 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                             .await
                             .map(Event::Finished)
                     }
-                    Command::FetchBulkBatch(handle) => {
+                    Command::FetchBulkBatch(handle) | Command::FetchExportBatch(handle) => {
                         Cursor::fetch(client, &mut active, handle, database::MAX_ROWS)
                             .await
                             .map(Event::Finished)
@@ -597,11 +642,37 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                     | Command::GridScript(sql)
                     | Command::TableData(sql) => {
                         let parsed = query::single_query(&sql);
-                        let read_query = parsed.as_deref().is_some_and(query::is_read_select);
-                        let mut result = if !table && !script && read_query {
+                        let binds = delivery.as_ref().map_or(&[][..], |d| d.binds.as_slice());
+                        let read_query = parsed
+                            .as_deref()
+                            .is_some_and(|q| query::read_select(q, !binds.is_empty()));
+                        let mut result = if read_only {
+                            if !read_query {
+                                return Ok(Event::Error(
+                                    "Modo somente leitura. Execute uma consulta SELECT por vez."
+                                        .into(),
+                                ));
+                            }
+                            if transaction_open().await? {
+                                return Ok(Event::Error(
+                                    "Finalize a transação em andamento antes de executar em modo somente leitura.".into(),
+                                ));
+                            }
+                            Cursor::open(client, &sql, &mut active, true, delivery.as_ref()).await?
+                        } else if !table && !script && read_query {
                             let owned = !manual && !transaction_open().await?;
                             Cursor::open(client, &sql, &mut active, owned, delivery.as_ref())
                                 .await?
+                        } else if !binds.is_empty() {
+                            if !supports_binds(&sql, script) {
+                                return Ok(Event::Error(
+                                    "Comando incompatível com parâmetros vinculados.".into(),
+                                ));
+                            }
+                            database::QueryResult {
+                                affected: query::execute_bound(client, &sql, binds).await?,
+                                ..Default::default()
+                            }
                         } else {
                             let mode = if table {
                                 query::Mode::Batch
@@ -618,11 +689,21 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                             result
                         };
                         result.read_query = read_query;
-                        result.grid = Some(match result.sets.as_mut_slice() {
-                            [set] => {
-                                grid_source::identify(client, &sql, parsed.as_deref(), set).await
+                        result.grid = Some(match (read_only, result.sets.as_mut_slice()) {
+                            (true, _) => Err("Modo somente leitura.".into()),
+                            (false, [set]) => {
+                                grid_source::identify(
+                                    client,
+                                    &sql,
+                                    parsed.as_deref(),
+                                    set,
+                                    binds.len(),
+                                )
+                                .await
                             }
-                            _ => Err("A edição requer um único resultado de uma tabela.".into()),
+                            (false, _) => {
+                                Err("A edição requer um único resultado de uma tabela.".into())
+                            }
                         });
                         if let Some(delivery) = &delivery {
                             result.elapsed = delivery.elapsed();
@@ -672,7 +753,9 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                 }
             }
         };
-        let automatic_cursor = active.as_ref().is_some_and(Cursor::owned);
+        let automatic_cursor = active
+            .as_ref()
+            .is_some_and(|cursor| cursor.owned() && !cursor.editor_read_only());
         if outcome.is_err()
             && let Some(cursor) = active.take()
         {
@@ -703,6 +786,18 @@ async fn process<T: MakeTlsConnect<Socket> + Clone>(
                     "{}\nA consulta paginada usa somente leitura. Para gravar, revise o conteúdo da aba e use Executar script (Ctrl+Shift+Enter).",
                     describe(error)
                 )));
+            }
+            // A server-initiated shutdown may reach the active query before
+            // the connection future notices EOF. Publish one terminal event.
+            Err(error)
+                if error.as_db_error().is_some_and(|db| {
+                    matches!(
+                        db.parsed_severity(),
+                        Some(Severity::Fatal | Severity::Panic)
+                    )
+                }) =>
+            {
+                return Err(describe(error));
             }
             Err(error) if error.as_db_error().is_some() => emit(Event::Error(describe(error))),
             // The simple-query stream reports CopyIn/CopyOut as an unexpected

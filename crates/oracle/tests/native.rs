@@ -13,6 +13,93 @@ struct Db {
     wake: mpsc::Receiver<()>,
 }
 
+#[test]
+#[ignore = "Requires disposable Oracle"]
+fn read_only_editor_guards_sql_and_releases_its_transaction() {
+    let db = Db::connect();
+    let guarded = |sql: &str| {
+        let (mut delivery, _) = database::PageDelivery::new(Box::new(|| {}), true);
+        delivery.read_only = true;
+        db.run(Command::Interactive {
+            sql: sql.into(),
+            script: true,
+            delivery,
+        })
+    };
+    db.sql("CREATE TABLE DBEAR_RO_EDITOR (ID NUMBER)");
+    for sql in [
+        "INSERT INTO DBEAR_RO_EDITOR VALUES (1)",
+        "SELECT 1 FROM dual; DROP TABLE DBEAR_RO_EDITOR",
+        "SELECT id FROM DBEAR_RO_EDITOR FOR /* lock */ UPDATE",
+        "BEGIN NULL; END;",
+    ] {
+        assert!(
+            matches!(guarded(sql), Event::Error(e) if e.contains("somente leitura")),
+            "{sql}"
+        );
+    }
+    let page = guarded(
+        "WITH numbers AS (SELECT level AS n FROM dual CONNECT BY level <= 250) SELECT n FROM numbers",
+    );
+    let Event::Finished(mut page) = page else {
+        panic!("{page:?}")
+    };
+    assert!(matches!(
+        db.run(Command::CheckTransaction),
+        Event::TransactionOpen(false)
+    ));
+    let Some(handle) = page.cursor.take() else {
+        panic!("expected cursor")
+    };
+    assert!(
+        matches!(db.run(Command::FetchRows(handle)), Event::Finished(next) if !next.sets[0].rows.is_empty())
+    );
+    db.sql("INSERT INTO DBEAR_RO_EDITOR VALUES (2)");
+    assert!(matches!(guarded("SELECT 1 FROM dual"), Event::Error(e) if e.contains("ORA-01453")));
+    assert!(matches!(
+        db.run(Command::CheckTransaction),
+        Event::TransactionOpen(true)
+    ));
+    db.sql("ROLLBACK");
+    let Event::Finished(lob_page) = guarded("SELECT TO_CLOB('consulta') FROM dual") else {
+        panic!("expected a LOB result")
+    };
+    let lob = lob_page.pending_lobs.unwrap();
+    assert!(
+        matches!(db.run(Command::LoadLobs(lob.id)), Event::LobsLoaded { cells, .. }
+        if cells[0].value == "consulta")
+    );
+    assert!(
+        matches!(guarded("SELECT id FROM DBEAR_RO_EDITOR"), Event::Finished(r) if r.sets[0].rows.is_empty())
+    );
+    db.sql("DROP TABLE DBEAR_RO_EDITOR PURGE");
+}
+
+#[test]
+#[ignore = "Requires disposable Oracle"]
+fn export_cursor_larger_than_grid_budget() {
+    let db = Db::connect();
+    let mut page = db.sql("SELECT level, rpad('x',3800,'x') FROM dual CONNECT BY level<=20000");
+    let mut count = 0;
+    loop {
+        assert!(!page.truncated);
+        for row in &page.sets[0].rows {
+            count += 1;
+            assert_eq!(row[0].as_ref().unwrap(), &count.to_string());
+            assert_eq!(row[1].as_ref().unwrap().len(), 3800);
+        }
+        let Some(cursor) = page.cursor.take() else {
+            break;
+        };
+        let event = db.run(Command::FetchExportBatch(cursor));
+        let Event::Finished(next) = event else {
+            panic!("{event:?}")
+        };
+        page = next;
+    }
+    assert_eq!(count, 20000);
+}
+
 impl Db {
     fn connect() -> Self {
         Self::login(env::var("ORACLE_USER").unwrap())
@@ -379,6 +466,24 @@ fn deferred_lobs_distinguish_null_and_empty_and_require_a_live_lease() {
     assert_eq!(row[3].as_deref(), Some(""));
     assert_eq!(row[4].as_deref(), Some(""));
     assert_eq!(row[5], None);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lob.value");
+    for (column, expected) in ["ação 🐻".as_bytes(), "界🐻".as_bytes(), &[0, 0xab, 0xcd]]
+        .into_iter()
+        .enumerate()
+    {
+        let event = db.run(Command::SaveLob(database::LobExport {
+            id: lease.id,
+            row: 0,
+            column,
+            path: path.clone(),
+        }));
+        assert!(
+            matches!(event,Event::LobSaved { bytes,.. } if bytes==expected.len() as u64),
+            "{event:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
+    }
     assert!(matches!(db.run(Command::LoadLobs(0)), Event::Error(_)));
     assert!(!lease.lease.is_closed());
     let Event::LobsLoaded { id, cells } = db.run(Command::LoadLobs(lease.id)) else {
@@ -418,6 +523,7 @@ fn deferred_lobs_share_one_lease_and_use_global_row_offsets() {
     let lease = first.pending_lobs.unwrap();
     let cursor = first.cursor.unwrap();
     assert_ne!(lease.id, cursor.id);
+    assert!(matches!(db.run(Command::Ping), Event::Pong));
     let Event::Finished(second) = db.run(Command::FetchRows(cursor)) else {
         panic!("second page");
     };
@@ -765,6 +871,34 @@ fn very_large_lob_is_rejected_before_loading_it() {
     }
     let first = db.interactive(&format!("SELECT * FROM {t}"), true);
     let pending = first.pending_lobs.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("export.bin");
+    std::fs::write(&path, "prior").unwrap();
+    let save = |id| {
+        db.run(Command::SaveLob(database::LobExport {
+            id,
+            row: 0,
+            column: first.sets[0].columns.len() - 1,
+            path: path.clone(),
+        }))
+    };
+    assert!(matches!(save(0), Event::Error(_)));
+    assert_eq!(std::fs::read(&path).unwrap(), b"prior");
+    let event = save(pending.id);
+    assert!(
+        matches!(
+            event,
+            Event::LobSaved {
+                bytes: 5_000_000,
+                ..
+            }
+        ),
+        "{event:?}"
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(bytes.len(), 5_000_000);
+    assert!(bytes[..4_999_999].iter().all(|&b| b == 0));
+    assert_eq!(bytes.last(), Some(&0xab));
     let result = db.run(Command::LoadLobs(pending.id));
     assert!(
         matches!(result, Event::Error(ref e) if e.contains("8 MiB")),

@@ -66,6 +66,93 @@ fn session_controls() {
         worker
     };
     let observer = connect(true);
+    for measure in [false, true] {
+        let plan = observer.request(Command::ExplainSelection {
+            sql: "SELECT 42".into(),
+            measure,
+        });
+        assert!(
+            matches!(&plan,Event::SessionPlan(lines) if lines[0].contains("Node Type") && lines[0].contains("Actual Rows")==measure),
+            "{plan:?}"
+        );
+    }
+    assert!(matches!(
+        observer.request(Command::ExplainSelection {
+            sql: "SELECT 1; SELECT 2".into(),
+            measure: true
+        }),
+        Event::Error(_)
+    ));
+    {
+        let a = connect(false);
+        let b = connect(false);
+        let c = connect(false);
+        let table = format!("dbear_session_chain_{}", std::process::id());
+        let exec = |w: &Worker, sql: &str| {
+            let event = w.request(Command::Execute(sql.into()));
+            let Event::Finished(result) = event else {
+                panic!("{event:?}")
+            };
+            result
+        };
+        let pid = |w: &Worker| {
+            exec(w, "SELECT pg_backend_pid()").sets[0].rows[0][0]
+                .as_ref()
+                .unwrap()
+                .parse::<i32>()
+                .unwrap()
+        };
+        let (aid, bid, cid) = (pid(&a), pid(&b), pid(&c));
+        exec(
+            &a,
+            &format!(
+                "CREATE TABLE {table} (id integer primary key); INSERT INTO {table} VALUES(1),(2)"
+            ),
+        );
+        for (w, id) in [(&a, 1), (&b, 2)] {
+            exec(
+                w,
+                &format!("BEGIN;SELECT * FROM {table} WHERE id={id} FOR UPDATE"),
+            );
+        }
+        for (w, id) in [(&b, 1), (&c, 2)] {
+            w.session
+                .send(Command::Execute(format!(
+                    "SELECT * FROM {table} WHERE id={id} FOR UPDATE"
+                )))
+                .unwrap();
+        }
+        let until = Instant::now() + Duration::from_secs(4);
+        loop {
+            let rows = observer.sessions();
+            let waits = |pid, parent| {
+                rows.iter().any(|r| {
+                    r.pid == pid
+                        && r.diagnostics.blockers.iter().any(|p| p.pid == parent)
+                        && r.diagnostics.transaction_ms.is_some()
+                        && r.diagnostics.wait_ms.is_some()
+                })
+            };
+            if waits(bid, aid) && waits(cid, bid) {
+                break;
+            }
+            assert!(Instant::now() < until, "cadeia incompleta");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        exec(&a, "ROLLBACK");
+        assert!(matches!(b.next(), Event::Finished(_)));
+        exec(&b, "ROLLBACK");
+        assert!(matches!(c.next(), Event::Finished(_)));
+        exec(&c, "ROLLBACK");
+        assert!(
+            observer
+                .sessions()
+                .iter()
+                .filter(|r| [aid, bid, cid].contains(&r.pid))
+                .all(|r| r.diagnostics.blockers.is_empty())
+        );
+        exec(&a, &format!("DROP TABLE {table}"));
+    }
     let client = connect(false);
     let Event::Finished(result) =
         client.request(Command::Execute("SELECT pg_backend_pid()".into()))

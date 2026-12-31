@@ -16,6 +16,10 @@ use std::{
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
+mod inventory;
+use inventory::{Plan, check_cancelled};
+pub use inventory::{Review, ReviewJob, Selection};
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Scope {
     All,
@@ -97,13 +101,33 @@ impl Job {
         file: PathBuf,
         operation: Operation,
     ) -> Result<Self, String> {
+        let selection = Selection::from_schema(&profile.schema);
+        let plan = Plan::new(profile, bin_dir, file, operation, selection);
+        Self::spawn(plan, password, None)
+    }
+
+    pub fn start_reviewed(
+        profile: Profile,
+        password: impl FnOnce() -> Result<Zeroizing<String>, String> + Send + 'static,
+        review: Review,
+    ) -> Result<Self, String> {
+        if review.plan.profile != profile {
+            return Err("O destino mudou. Revise a operação novamente.".into());
+        }
+        Self::spawn(review.plan.clone(), password, Some(review))
+    }
+
+    fn spawn(
+        plan: Plan,
+        password: impl FnOnce() -> Result<Zeroizing<String>, String> + Send + 'static,
+        review: Option<Review>,
+    ) -> Result<Self, String> {
         let (stop, cancel) = mpsc::channel();
         let (send, result) = mpsc::channel();
         thread::Builder::new()
-            .name(operation.tool().into())
+            .name(plan.operation.tool().into())
             .spawn(move || {
-                let outcome = password()
-                    .and_then(|pw| run(&profile, &pw, &bin_dir, &file, operation, cancel));
+                let outcome = password().and_then(|pw| run(&plan, &pw, review, cancel));
                 let _ = send.send(outcome);
             })
             .map_err(|e| format!("Falha ao iniciar a operação. {e}"))?;
@@ -181,19 +205,7 @@ fn ca_bundle(profile: &Profile) -> Result<NamedTempFile, String> {
     Ok(file)
 }
 
-fn command(profile: &Profile, dir: &Path, operation: Operation) -> Result<Command, String> {
-    if profile.engine != database::Engine::PostgreSql {
-        return Err("Os utilitários PostgreSQL exigem um perfil PostgreSQL.".into());
-    }
-    let host = profile.host.trim();
-    if host.is_empty()
-        || host.contains([',', '/', '\\'])
-        || profile.port == 0
-        || profile.user.trim().is_empty()
-        || profile.database.trim().is_empty()
-    {
-        return Err("Confira o host, a porta, o banco e o usuário do perfil.".into());
-    }
+fn tool(dir: &Path, operation: Operation) -> Result<Command, String> {
     if !dir.is_absolute() || !operation.executable(dir).is_file() {
         return Err(format!(
             "Selecione a pasta bin do PostgreSQL que contém {}.",
@@ -204,9 +216,8 @@ fn command(profile: &Profile, dir: &Path, operation: Operation) -> Result<Comman
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        cmd.creation_flags(0x08000000);
     }
-    // PGHOSTADDR, PGSERVICE, PGOPTIONS, etc. must not override this profile.
     for (name, _) in env::vars_os() {
         if name
             .to_string_lossy()
@@ -216,6 +227,34 @@ fn command(profile: &Profile, dir: &Path, operation: Operation) -> Result<Comman
             cmd.env_remove(name);
         }
     }
+    cmd.env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    Ok(cmd)
+}
+
+fn command(
+    profile: &Profile,
+    dir: &Path,
+    operation: Operation,
+    selection: &Selection,
+) -> Result<Command, String> {
+    if profile.engine != database::Engine::PostgreSql {
+        return Err("Os utilitários PostgreSQL exigem um perfil PostgreSQL.".into());
+    }
+    if profile.read_only && matches!(operation, Operation::Restore { .. }) {
+        return Err("Perfil de consulta. A restauração está desativada.".into());
+    }
+    let host = profile.host.trim();
+    if host.is_empty()
+        || host.contains([',', '/', '\\'])
+        || profile.port == 0
+        || profile.user.trim().is_empty()
+        || profile.database.trim().is_empty()
+    {
+        return Err("Confira o host, a porta, o banco e o usuário do perfil.".into());
+    }
+    let mut cmd = tool(dir, operation)?;
     let mode = match profile.tls {
         TlsMode::VerifyFull => "verify-full",
         TlsMode::Require => "require",
@@ -239,14 +278,7 @@ fn command(profile: &Profile, dir: &Path, operation: Operation) -> Result<Comman
         .args(["--no-password", "--format=custom"])
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    if !profile.schema.is_empty() {
-        // pg_dump takes a SQL identifier pattern, pg_restore compares a literal namespace.
-        let schema = match operation {
-            Operation::Dump(_) => format!("\"{}\"", profile.schema.replace('"', "\"\"")),
-            Operation::Restore { .. } => profile.schema.clone(),
-        };
-        cmd.arg(format!("--schema={schema}"));
-    }
+    selection.apply(&mut cmd, operation)?;
     match operation {
         Operation::Dump(Scope::Schema) => {
             cmd.arg("--schema-only");
@@ -278,14 +310,17 @@ fn check_archive(file: &mut File) -> Result<(), String> {
 }
 
 fn run(
-    profile: &Profile,
+    plan: &Plan,
     password: &str,
-    bin: &Path,
-    path: &Path,
-    operation: Operation,
+    review: Option<Review>,
     cancel: Receiver<()>,
 ) -> Result<String, String> {
-    let mut cmd = command(profile, bin, operation)?;
+    let profile = &plan.profile;
+    let path = &plan.file;
+    let operation = plan.operation;
+    let mut cmd = command(profile, &plan.bin, operation, &plan.selection)?;
+    check_cancelled(&cancel)?;
+    let archive = plan.validate(password, review, &cancel)?;
     // Use file handles for both directions. No shell, path encoding in the
     // utility or full backup in memory. Never truncate the previous backup.
     let staged = match operation {
@@ -296,9 +331,8 @@ fn run(
             Some(tmp)
         }
         Operation::Restore { .. } => {
-            let mut file = File::open(path).map_err(file_error)?;
-            check_archive(&mut file)?;
-            cmd.stdin(file);
+            let file = &archive.as_ref().ok_or("Inventário indisponível.")?.file;
+            cmd.stdin(file.try_clone().map_err(file_error)?);
             None
         }
     };
@@ -310,14 +344,45 @@ fn run(
     if let Some(ca) = &ca {
         cmd.env("PGSSLROOTCERT", ca.path());
     }
+    let start = std::time::Instant::now();
+    let detail = execute(cmd, &cancel, operation.tool(), staged.is_none())?;
+    drop(pass);
+    let amount = if let Some(mut tmp) = staged {
+        check_archive(tmp.as_file_mut())?;
+        let entries = plan.inspect(tmp.as_file_mut(), &cancel)?;
+        tmp.as_file().sync_all().map_err(file_error)?;
+        check_cancelled(&cancel)?;
+        tmp.persist(path).map_err(|e| file_error(e.error))?;
+        format!(
+            "Arquivo gerado e inventário lido · {} entradas. A recuperação ainda requer um ensaio.",
+            entries.len()
+        )
+    } else {
+        let entries = archive
+            .ok_or("Resultado desconhecido. Confira o destino.")?
+            .entries;
+        plan.verify(password, &entries, &cancel)
+            .unwrap_or_else(|e| format!("Processo concluído. Conferência incompleta. {e}"))
+    };
+    Ok(format!(
+        "{} · {:.1} s\n{amount}\n{detail}",
+        plan.selection.label(),
+        start.elapsed().as_secs_f32()
+    ))
+}
+
+fn execute(
+    mut cmd: Command,
+    cancel: &Receiver<()>,
+    operation: &str,
+    writing: bool,
+) -> Result<String, String> {
     let mut log = tempfile::tempfile().map_err(file_error)?;
     cmd.stderr(log.try_clone().map_err(file_error)?);
-    if !matches!(cancel.try_recv(), Err(mpsc::TryRecvError::Empty)) {
-        return Err("Operação cancelada antes de iniciar.".into());
-    }
+    check_cancelled(cancel)?;
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Não foi possível executar {}. {e}", operation.tool()))?;
+        .map_err(|e| format!("Não foi possível executar {operation}. {e}"))?;
     drop(cmd);
     let status = loop {
         match child.try_wait() {
@@ -327,8 +392,7 @@ fn run(
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(format!(
-                    "Falha ao acompanhar {}. Confira o resultado. {e}",
-                    operation.tool()
+                    "Falha ao acompanhar {operation}. Confira o resultado. {e}"
                 ));
             }
         }
@@ -338,15 +402,14 @@ fn run(
         ) && child.kill().is_ok()
         {
             let _ = child.wait();
-            return Err(if staged.is_some() {
+            return Err(if !writing {
                 "Backup cancelado. O destino foi preservado."
             } else {
-                "Restauração interrompida. Confira o banco antes de tentar novamente."
+                "Restauração interrompida. Resultado desconhecido. Confira o banco antes de tentar novamente."
             }
             .into());
         }
     };
-    drop(pass);
     log.rewind().map_err(file_error)?;
     let mut bytes = Vec::new();
     log.take(16 * 1024)
@@ -354,15 +417,14 @@ fn run(
         .map_err(file_error)?;
     let detail = String::from_utf8_lossy(&bytes).trim().to_owned();
     if !status.success() {
+        let warning = if writing {
+            " Confira o destino antes de repetir."
+        } else {
+            ""
+        };
         return Err(format!(
-            "Falha no {} ({status}).\n{detail}",
-            operation.tool()
+            "Falha no {operation} ({status}).{warning}\n{detail}"
         ));
-    }
-    if let Some(mut tmp) = staged {
-        check_archive(tmp.as_file_mut())?;
-        tmp.as_file().sync_all().map_err(file_error)?;
-        tmp.persist(path).map_err(|e| file_error(e.error))?;
     }
     Ok(detail)
 }
@@ -385,7 +447,7 @@ mod tests {
             ownership: false,
         };
         File::create(restore.executable(dir.path())).unwrap();
-        let cmd = command(&profile, dir.path(), restore).unwrap();
+        let cmd = command(&profile, dir.path(), restore, &Selection::Database).unwrap();
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
         assert!(args.contains(
             &"--dbname=postgresql:///b%3Fsslmode%3Ddisable?user=jo%C3%A3o&host=localhost&port=5432"

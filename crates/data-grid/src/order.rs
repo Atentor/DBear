@@ -63,18 +63,24 @@ impl RowOrder {
 struct Filter {
     needle: String,
     scratch: String,
+    report: Option<super::report::Criterion>,
 }
 
 impl Filter {
-    fn new(search: &str) -> Self {
+    fn new(search: &str, report: Option<&super::report::FilterBar>) -> Self {
         Self {
             needle: search.trim().to_lowercase(),
+            report: report.and_then(|bar| bar.criterion.clone()),
             ..Self::default()
         }
     }
 
     fn matches(&mut self, row: &[Option<String>], exact: &Option<(usize, Option<String>)>) -> bool {
         exact.as_ref().is_none_or(|(c, value)| row[*c] == *value)
+            && self
+                .report
+                .as_ref()
+                .is_none_or(|rule| rule.matches(row, &mut self.scratch))
             && (self.needle.is_empty()
                 || row.iter().any(|cell| {
                     let text = cell.as_deref().unwrap_or("NULL");
@@ -265,6 +271,12 @@ impl DataGrid {
     }
 
     pub(super) fn reorder(&mut self, set: &ResultSet) {
+        self.save_report_selection();
+        self.reorder_inner(set);
+        self.restore_report_selection();
+    }
+
+    fn reorder_inner(&mut self, set: &ResultSet) {
         if self.editor.is_some() {
             self.deferred_order = Some(DeferredOrder::Rebuild);
             return;
@@ -273,15 +285,25 @@ impl DataGrid {
         self.view_dirty = false;
         self.clear_selection();
         self.ordering = None;
-        let mut filter = Filter::new(&self.search);
+        let mut filter = Filter::new(&self.search, self.report.as_deref());
         let n = set.rows.len();
-        if self.sorting.is_none() && self.exact.is_none() && filter.needle.is_empty() {
+        if self.sorting.is_none()
+            && self.exact.is_none()
+            && filter.needle.is_empty()
+            && filter.report.is_none()
+        {
             self.order = RowOrder::Natural(n);
             return;
         }
         if n > DIRECT_ROWS
-            || (!filter.needle.is_empty() && n.saturating_mul(set.columns.len()) > DIRECT_CELLS)
+            || ((!filter.needle.is_empty() || filter.report.is_some())
+                && n.saturating_mul(set.columns.len()) > DIRECT_CELLS)
         {
+            if filter.report.is_some() {
+                // Never display an unfiltered projection while a link or
+                // restored bookmark is still being evaluated.
+                self.order = RowOrder::Indexed(Vec::new());
+            }
             self.ordering = Some(Task::Scan(Scan::new(filter, None)));
             return;
         }
@@ -300,6 +322,23 @@ impl DataGrid {
     }
 
     pub(super) fn advance_order(&mut self, ctx: &Context, set: &ResultSet) {
+        let updating_report = self.report.is_some() && self.ordering.is_some();
+        self.advance_order_inner(ctx, set);
+        self.restore_report_selection();
+        if updating_report && self.ordering.is_none() {
+            if let Some(row) = self
+                .report
+                .as_mut()
+                .and_then(|bar| bar.select_after_scan.take())
+            {
+                self.select_report_row(row);
+            }
+            // The report counter was painted before this batch completed.
+            ctx.request_repaint();
+        }
+    }
+
+    fn advance_order_inner(&mut self, ctx: &Context, set: &ResultSet) {
         let Some(task) = self.ordering.take() else {
             return;
         };
@@ -425,13 +464,14 @@ impl DataGrid {
         if self.view_dirty
             || incoming_rows > DIRECT_ROWS
             || (self.sorting.is_some() && incoming_rows > 1024 && rows.len() > DIRECT_ROWS)
-            || (!self.search.is_empty()
+            || ((!self.search.is_empty()
+                || self.report.as_ref().is_some_and(|r| r.criterion.is_some()))
                 && incoming_rows.saturating_mul(set.columns.len()) > DIRECT_CELLS)
         {
             if !self.view_dirty && self.sorting.is_none() {
                 // A wide cursor page may itself need several frames. Previously
                 // filtered rows are still valid and selection indices are stable.
-                let filter = Filter::new(&self.search);
+                let filter = Filter::new(&self.search, self.report.as_deref());
                 self.ordering = Some(Task::Scan(Scan::new(filter, Some(start))));
             } else {
                 self.reorder(set);
@@ -439,7 +479,7 @@ impl DataGrid {
             return;
         }
         if self.sorting.is_none() {
-            let mut filter = Filter::new(&self.search);
+            let mut filter = Filter::new(&self.search, self.report.as_deref());
             rows.extend(
                 (start..set.rows.len()).filter(|&r| filter.matches(&set.rows[r], &self.exact)),
             );
@@ -480,7 +520,7 @@ impl DataGrid {
         };
         let value = |i: usize| set.rows[i][col].as_deref();
         if merge.incoming.is_none() {
-            let mut filter = Filter::new(&self.search);
+            let mut filter = Filter::new(&self.search, self.report.as_deref());
             let mut incoming: Vec<_> = (merge.from..merge.through)
                 .filter(|&r| filter.matches(&set.rows[r], &self.exact))
                 .collect();

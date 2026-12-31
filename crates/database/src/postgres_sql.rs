@@ -3,6 +3,61 @@
 
 pub use crate::oracle_sql::Kind;
 
+/// Reject unsupported interactive COPY streams before any earlier statement
+/// from the same script is sent. The lexer already hides quoted bodies, nested
+/// comments and strings. A parenthesized query can have its own FROM clause.
+pub fn check_copy(sql: &str) -> Result<(), String> {
+    let mut start = true;
+    let mut copy = None;
+    let mut offset = 0;
+    let mut previous = "";
+    let mut depth = 0usize;
+    let mut block = 0usize;
+    for (kind, token) in tokens(sql) {
+        let at = offset;
+        offset += token.len();
+        if matches!(kind, Kind::Space | Kind::Comment) {
+            continue;
+        }
+        if (previous.eq_ignore_ascii_case("BEGIN") && token.eq_ignore_ascii_case("ATOMIC"))
+            || (block > 0 && token.eq_ignore_ascii_case("CASE"))
+        {
+            block += 1;
+        } else if token.eq_ignore_ascii_case("END") {
+            block = block.saturating_sub(1);
+        }
+        if let Some(begin) = copy
+            && depth == 0
+            && (previous.eq_ignore_ascii_case("FROM") && token.eq_ignore_ascii_case("STDIN")
+                || previous.eq_ignore_ascii_case("TO") && token.eq_ignore_ascii_case("STDOUT"))
+        {
+            let before = &sql[..begin];
+            let line = 1 + before.matches('\n').count() + before.matches('\r').count()
+                - before.matches("\r\n").count();
+            return Err(format!(
+                "Linha {line} do trecho selecionado para execução. COPY FROM STDIN e COPY TO STDOUT exigem transferência de dados. Nenhum comando foi enviado. Use Importar ou transferir para a grade ou execute o SELECT e use a exportação da grade."
+            ));
+        }
+        match token {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            ";" if block == 0 && depth == 0 => {
+                copy = None;
+                start = true;
+            }
+            _ if start => {
+                start = false;
+                if token.eq_ignore_ascii_case("COPY") {
+                    copy = Some(at);
+                }
+            }
+            _ => {}
+        }
+        previous = token;
+    }
+    Ok(())
+}
+
 /// Return the end of a string or quoted identifier, including doubled quotes.
 /// An unclosed delimiter must consume the rest of the buffer.
 fn quoted(s: &str, quote: u8, escapes: bool) -> usize {
@@ -112,4 +167,31 @@ pub fn tokens(mut sql: &str) -> impl Iterator<Item = (Kind, &str)> {
         }
         Some((kind, token))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn copy_preflight_prevents_partial_execution_but_allows_server_files() {
+        for sql in [
+            "UPDATE t SET x=1;\r\n/* inicio */ coPY t (a, b) FRom /* ... */ STdIN;",
+            "select 1;\n COPY (SELECT * FROM t WHERE id IN (1,2)) TO -- saida\n STDOUT",
+            "SELECT 1;\rCOPY binary t TO STDOUT WITH CSV HEADER",
+            "CREATE FUNCTION f() RETURNS int LANGUAGE SQL BEGIN ATOMIC SELECT CASE WHEN true THEN 1 END; END;\nCOPY t FROM STDIN;",
+        ] {
+            assert!(check_copy(sql).unwrap_err().starts_with("Linha 2"), "{sql}");
+        }
+        for sql in [
+            "SELECT 'COPY t TO STDOUT', $$COPY t FROM STDIN$$, \"copy\"",
+            "/* /* COPY */ COPY t TO STDOUT */ SELECT 1 -- COPY t FROM STDIN",
+            "COPY (SELECT * FROM stdin) TO '/tmp/a.csv'",
+            "COPY t FROM PROGRAM 'STDIN'",
+            "DO $p$ BEGIN EXECUTE 'COPY t TO STDOUT'; END $p$",
+            "SELECT copy FROM stdin",
+        ] {
+            check_copy(sql).unwrap();
+        }
+    }
 }

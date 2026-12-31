@@ -102,7 +102,9 @@ fn scroll_dragged_tabs(ui: &Ui, content: Rect, pointer: egui::Pos2) {
 }
 
 fn tab_icon(tab: &Tab) -> Icon {
-    if tab.invalid_objects.is_some() {
+    if tab.admin.is_some() {
+        Icon::ChartColumn
+    } else if tab.invalid_objects.is_some() {
         Icon::TriangleAlert
     } else if tab.debugger.is_some() {
         Icon::Bug
@@ -646,6 +648,10 @@ impl App {
     }
 
     pub fn workspace(&mut self, ui: &mut Ui) {
+        if self.tab().is_some_and(|tab| tab.admin.is_some()) {
+            self.admin_workspace(ui);
+            return;
+        }
         if self.tab().is_some_and(|tab| tab.invalid_objects.is_some()) {
             self.invalid_objects_workspace(ui);
             return;
@@ -739,9 +745,7 @@ impl App {
         let h = ui.available_height();
         let mut gutter_width = 0.0;
         if tab.oracle_editor.is_none() {
-            let destination = profile.map_or_else(String::new, |c| {
-                format!("{}  /  {}", c.profile.name, c.context_label())
-            });
+            let destination = profile.map_or_else(String::new, |c| c.write_label());
             let collapsed = tab.collapsed;
             let panel = Panel::bottom(if collapsed {
                 "results-collapsed"
@@ -771,6 +775,7 @@ impl App {
                             ui,
                             &destination,
                             engine == database::Engine::Oracle && !legacy,
+                            profile.is_some_and(|c| c.profile.read_only),
                         )
                     })
                     .inner;
@@ -866,7 +871,13 @@ impl Tab {
         }
     }
 
-    fn results(&mut self, ui: &mut Ui, destination: &str, native_oracle: bool) -> Option<f32> {
+    fn results(
+        &mut self,
+        ui: &mut Ui,
+        destination: &str,
+        native_oracle: bool,
+        read_only: bool,
+    ) -> Option<f32> {
         let p = palette(ui);
         let progress = self.query_progress.as_deref();
         let verifying_columns = matches!(self.output, Output::Running(_))
@@ -952,7 +963,19 @@ impl Tab {
                                     })
                                     .inner
                                 {
+                                    self.lob_export=None;
                                     self.fetch = Some(Fetch::Lobs);
+                                    ui.ctx().request_repaint();
+                                }
+                                if self.fetch.is_none() && !handle.lease.is_closed() &&
+                                    self.grid.masked_count()==0 && !self.private_query &&
+                                    let Some(set)=result.sets.get(self.set) &&
+                                    let Some((row,column))=self.grid.selected_lob(set) &&
+                                    ui.button("Salvar LOB…").on_hover_text("Salvar somente a célula selecionada em blocos, sem carregar os outros LOBs. BLOB em binário e texto em UTF-8.").clicked() &&
+                                    let Some(path)=rfd::FileDialog::new().set_file_name(if set.rows[row][column].as_deref().is_some_and(|v|v.starts_with("[BLOB")){"valor.bin"}else{"valor.txt"}).save_file()
+                                {
+                                    self.lob_export=Some(database::LobExport{id:handle.id,row,column,path});
+                                    self.fetch=Some(Fetch::Lobs);
                                     ui.ctx().request_repaint();
                                 }
                             }
@@ -1077,10 +1100,11 @@ impl Tab {
                         } else {
                             let rows = set.rows.len();
                             let more = result.cursor.is_some() || self.fetch.is_some();
+                            let locked = read_only.then(|| Err(admin::READ_ONLY.into()));
                             self.grid.interactive(
                                 ui,
                                 set,
-                                result.grid.as_ref(),
+                                locked.as_ref().or(result.grid.as_ref()),
                                 self.saving.is_some(),
                                 destination,
                                 Some(data_grid::GridFooter {
@@ -1509,7 +1533,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    tab.results(ui, "", true);
+                    tab.results(ui, "", true, false);
                 },
             );
             let filters: Vec<_> = frame
@@ -1602,13 +1626,13 @@ mod tests {
                             ..Default::default()
                         },
                         |ui| {
-                            tab.results(ui, "", true);
+                            tab.results(ui, "", true, false);
                         },
                     )
                     .drop_without_applying_deltas();
                 }
                 let popup = ctx.run_ui(RawInput::default(), |ui| {
-                    tab.results(ui, "", true);
+                    tab.results(ui, "", true, false);
                 });
                 assert!(popup.shapes.iter().any(|painted| {
                     matches!(&painted.shape, Shape::Text(text) if text.galley.text() == "Aviso do servidor")

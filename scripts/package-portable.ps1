@@ -1,6 +1,10 @@
 # Build and verify the portable Windows package locally. Nothing is uploaded.
 [CmdletBinding()]
-param([string]$SignedBinary)
+param(
+    [string]$SignedBinary,
+    [ValidatePattern('^DBear-[a-zA-Z0-9_-]+\.zip$')]
+    [string]$ArchiveName = 'DBear-portable.zip'
+)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
@@ -34,7 +38,7 @@ try {
         "$root\docs\oracle-legado.md", "$root\docs\oracle-autenticacao.md",
         "$root\THIRD_PARTY_NOTICES.md", "$root\vendor\oracledb\LICENSE-DES.txt"
     )
-    $zip = Join-Path (Split-Path -Parent $binary) 'DBear-portable.zip'
+    $zip = Join-Path (Split-Path -Parent $binary) $ArchiveName
     Compress-Archive -LiteralPath $files -DestinationPath $zip -CompressionLevel Optimal -Force
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $package = [IO.Compression.ZipFile]::OpenRead($zip)

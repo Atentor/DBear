@@ -14,7 +14,7 @@ egui.workspace = true
 theme.workspace = true
 database.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 
 ui.workspace = true
 settings.workspace = true
@@ -31,7 +31,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
-egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard"] }
+egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard", "links"] }
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]

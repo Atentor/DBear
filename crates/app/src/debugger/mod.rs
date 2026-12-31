@@ -169,8 +169,12 @@ impl Debugger {
             r.parameters != routine.parameters
                 || r.source != routine.source
                 || r.invocation != routine.invocation
+                || r.templates != routine.templates
+                || r.specification != routine.specification
         });
         if reset_inputs {
+            self.view.template = None;
+            self.view.specification = false;
             self.invocation.zeroize();
             self.invocation = routine.invocation.clone().unwrap_or_default();
             self.arguments = routine
@@ -427,6 +431,7 @@ impl Debugger {
             Event::Ready(metadata) => self.prepare(metadata),
             Event::Message(message) => self.message(message),
             Event::Paused(pause) => {
+                self.view.specification = false;
                 self.reveal = self.state != State::Busy
                     || self.source.oid != pause.source.oid
                     || self

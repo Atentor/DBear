@@ -11,15 +11,17 @@ O driver **Legado (OCI)** usa o Oracle Client ou Instant Client instalado no com
 | 11g R1 (11.1) | Instant Client 11.2 | Falta teste em servidor 11.1 |
 | 11g R2 (11.2) | Instant Client compatível com a atualização do servidor | XE 11.2.0.2 testado com Instant Client 19.33, SID e Service Name |
 
-Confira a [compatibilidade cliente-servidor da Oracle](https://python-oracledb.readthedocs.io/en/v3.1.1/user_guide/installation.html) antes de escolher a versão. Um cliente recente pode não conseguir conectar a um banco antigo. Teste as versões e atualizações específicas de seu ambiente em homologação.
+Para o cliente 19c no Windows, a Oracle documenta o Oracle Database 11.2.0.4 como versão mínima do servidor. Teste as versões e atualizações específicas de seu ambiente em homologação. [Requisitos do cliente Oracle 19c](https://docs.oracle.com/en/database/oracle/oracle-database/19/ntcli/software-requirements.html).
 
 ## Configurar a conexão
 
-1. Se você já tem um cliente Oracle de 64 bits, passe ao próximo passo. Para uma primeira instalação, obtenha o **Oracle Instant Client Basic para Windows x64** da Oracle ou do administrador da empresa. Extraia o pacote completo em uma pasta local confiável e instale a versão do Visual C++ indicada pela Oracle. Consulte os [pacotes e requisitos para Windows](https://www.oracle.com/database/technologies/instant-client/winx64-64-downloads.html).
-2. Abra **Nova conexão → Oracle**, escolha **Legado (OCI)** e deixe a pasta em branco. No Windows, o DBear procura um cliente x64 em `ORACLE_HOME`, no `PATH`, no Registro e nas instalações em `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\oracle\instantclient_*`. Se a instalação estiver em outra pasta, selecione a pasta principal do Oracle Client ou a que contém `oci.dll`. O DBear prepara o ambiente do próprio processo, inclusive `ORACLE_HOME` para o cliente completo.
+1. Abra **Nova conexão → Oracle**, escolha **Legado (OCI)** e deixe a pasta em branco. No Windows, o DBear procura um cliente x64 em `ORACLE_HOME`, no `PATH`, no Registro e nas instalações em `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\oracle\instantclient_*`. O DBear prepara o ambiente do próprio processo, inclusive `ORACLE_HOME` para o cliente completo.
+2. Se precisar do **Oracle Instant Client Basic 19.33 para Windows x64**, clique em **Baixar Instant Client**. O DBear baixa o ZIP por HTTPS diretamente da Oracle, confere o SHA-256 e extrai o pacote em `%LOCALAPPDATA%\Atentor\RestGO DBAdmin\oracle\instantclient_19_33_dbear`, sem exigir administrador nem alterar o `PATH` do sistema. Para usar outra versão compatível com seu servidor, selecione a pasta principal do Oracle Client x64 ou a que contém `oci.dll`. Para Oracle 10g e 11g R1, confira a tabela acima e obtenha o cliente compatível com o administrador. [Pacotes e requisitos para Windows](https://www.oracle.com/br/database/technologies/instant-client/winx64-64-downloads.html) · [Termos do pacote 19.33](https://www.oracle.com/downloads/licenses/oracle-free-license.html).
 3. Selecione **Service Name** ou **SID** conforme a informação do administrador. Por exemplo, uma instância local pode usar o SID `XE`, host `127.0.0.1` e porta `1521`. Informe usuário e senha.
 4. O modo legado conecta por TCP. Marque **Conectar por TCP sem TCPS** apenas em uma rede protegida e se a política do servidor permitir. O DBear não muda para TCP após uma falha de certificado. Para um serviço que exige TCPS, use o driver nativo com uma versão de servidor compatível.
 5. Clique em **Testar** e depois em **Conectar**. Para verificar o servidor conectado, execute `SELECT banner FROM v$version`. A primeira conexão OCI define a instalação do Instant Client usada pelo processo. Para selecionar outra pasta de cliente, reinicie o DBear.
+
+O Instant Client 19.33 requer o runtime do Visual C++ x64 de 2017 ou posterior. Se esse pré-requisito estiver ausente, instale-o antes de testar a conexão. [Redistribuível do Visual C++ da Microsoft](https://learn.microsoft.com/pt-br/cpp/windows/latest-supported-vc-redist).
 
 ## Recursos e limites
 

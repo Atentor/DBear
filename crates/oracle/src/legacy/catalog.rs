@@ -22,7 +22,7 @@ pub(super) fn load(
     reader.user = &user;
     let mut catalog = Catalog {
         engine: Engine::Oracle,
-        oracle_legacy: true,
+        oracle_legacy: version.major() < 12,
         default_schema: active_schema.into(),
         oracle_delegated_schema: active_schema != user,
         server_version_num: (version.major() * 10000 + version.minor() * 100 + version.update())

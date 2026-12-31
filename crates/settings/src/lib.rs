@@ -1,5 +1,10 @@
 pub mod credentials;
+mod operations;
+mod protected;
 mod workspace;
+pub use operations::{
+    OperationHistory, OperationKind, OperationRecord, OperationResult, OperationTarget,
+};
 pub use workspace::WorkspaceFile;
 
 use database::Profile;
@@ -12,7 +17,53 @@ use std::{
 };
 
 pub type ParameterValues =
-    std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
+    std::collections::BTreeMap<String, std::collections::BTreeMap<String, ParameterValue>>;
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum SqlType {
+    #[default]
+    Auto,
+    Text,
+    Number,
+    Date,
+    Null,
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum Retention {
+    #[default]
+    Remember,
+    Forget,
+    Sensitive,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ParameterValue {
+    Legacy(String),
+    Input {
+        kind: SqlType,
+        retention: Retention,
+        value: Option<String>,
+    },
+}
+
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct SqlLibrary {
+    pub days: u16,
+    pub entries: Vec<SavedSql>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedSql {
+    pub sql: String,
+    pub timestamp: u64,
+    pub duration_ms: u64,
+    pub summary: String,
+    pub favorite: bool,
+}
+
+pub type SqlLibraries = std::collections::BTreeMap<String, SqlLibrary>;
 
 pub type Shortcuts = std::collections::BTreeMap<String, Vec<String>>;
 
@@ -122,8 +173,21 @@ pub struct Settings {
         skip_serializing_if = "Shortcuts::is_empty"
     )]
     pub shortcuts: Shortcuts,
-    #[serde(skip_serializing_if = "ParameterValues::is_empty")]
+    #[serde(
+        rename = "protected_parameters",
+        alias = "parameter_values",
+        skip_serializing_if = "ParameterValues::is_empty",
+        with = "protected"
+    )]
     pub parameter_values: ParameterValues,
+    #[serde(skip_serializing_if = "SqlLibraries::is_empty", with = "protected")]
+    pub sql_libraries: SqlLibraries,
+    #[serde(
+        skip_serializing_if = "OperationHistory::is_empty",
+        serialize_with = "protected::serialize",
+        deserialize_with = "protected::deserialize_private"
+    )]
+    pub operation_history: OperationHistory,
     pub dark: bool,
     pub fonts: FontPreferences,
     pub profiles: Vec<Profile>,
@@ -144,7 +208,17 @@ impl Settings {
 
     fn read(path: &Path) -> io::Result<Self> {
         match fs::read(path) {
-            Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+            Ok(bytes) => {
+                let data: serde_json::Value = serde_json::from_slice(&bytes)?;
+                let migrate = data.get("parameter_values").is_some();
+                let settings: Self = serde_json::from_value(data)?;
+                if migrate {
+                    settings.write(path).map_err(|err| {
+                        io::Error::other(format!("Não foi possível proteger os parâmetros antigos. A configuração original foi preservada. {err}"))
+                    })?;
+                }
+                Ok(settings)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -175,6 +249,48 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn migrates_private_sql_and_rejects_corruption_without_replacing_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(
+            &path,
+            r#"{"dark":true,"parameter_values":{"mydb":{":A":"sensitive01"}}}"#,
+        )
+        .unwrap();
+        let mut settings = Settings::read(&path).unwrap();
+        let json = fs::read_to_string(&path).unwrap();
+        assert!(!json.contains("sensitive01") && !json.contains("parameter_values"));
+        assert!(settings.dark);
+        assert!(
+            matches!(&settings.parameter_values["mydb"][":A"], ParameterValue::Legacy(value) if value == "sensitive01")
+        );
+        settings.sql_libraries.insert(
+            "mydb".into(),
+            SqlLibrary {
+                days: 1,
+                entries: vec![SavedSql {
+                    sql: "select 'sensitive02'".into(),
+                    timestamp: 5,
+                    duration_ms: 6,
+                    summary: "OK".into(),
+                    favorite: false,
+                }],
+            },
+        );
+        settings.write(&path).unwrap();
+        assert_eq!(
+            Settings::read(&path).unwrap().sql_libraries["mydb"].entries[0].sql,
+            "select 'sensitive02'"
+        );
+        assert!(!fs::read_to_string(&path).unwrap().contains("sensitive02"));
+        let broken = r#"{"protected_parameters":"00"}"#;
+        fs::write(&path, broken).unwrap();
+        assert!(Settings::read(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+    }
 
     #[test]
     fn setup_completion_defaults_to_pending_and_persists_without_a_profile() {

@@ -29,6 +29,95 @@ impl Selection {
     }
 }
 
+/// Report filters may move the current row. Keep a selection only if every
+/// selected physical row remains visible. Re-map disjoint cell masks too.
+pub(super) struct SavedSelection {
+    selected: Cell,
+    selection: Selection,
+    physical: Vec<usize>,
+}
+
+impl DataGrid {
+    pub(super) fn save_report_selection(&mut self) {
+        let (Some(bar), Some(selected)) = (self.report.as_mut(), self.selected) else {
+            return;
+        };
+        if self
+            .selection
+            .rows
+            .last()
+            .is_some_and(|&r| r >= self.order.len())
+        {
+            return;
+        }
+        let physical = self
+            .selection
+            .rows
+            .iter()
+            .map(|&r| self.order.row(r))
+            .collect();
+        bar.saved = Some(SavedSelection {
+            selected,
+            selection: std::mem::take(&mut self.selection),
+            physical,
+        });
+        self.selected = None;
+    }
+
+    pub(super) fn restore_report_selection(&mut self) {
+        if self.ordering.is_some() {
+            return;
+        }
+        let Some(SavedSelection {
+            selected,
+            mut selection,
+            physical,
+        }) = self.report.as_mut().and_then(|r| r.saved.take())
+        else {
+            return;
+        };
+        let mut display = vec![usize::MAX; self.row_count];
+        for (i, row) in self.order.iter().enumerate() {
+            display[row] = i;
+        }
+        if physical
+            .iter()
+            .any(|&p| display.get(p).is_none_or(|&n| n == usize::MAX))
+        {
+            return;
+        }
+        let map = |(r, c): Cell| {
+            selection
+                .rows
+                .binary_search(&r)
+                .ok()
+                .map(|j| (display[physical[j]], c))
+        };
+        let Some(selected) = map(selected) else {
+            return;
+        };
+        selection.anchor = selection.anchor.and_then(map).or(Some(selected));
+        let width = self.widths.len();
+        for cells in [&mut selection.mask, &mut selection.base] {
+            if !cells.is_empty() {
+                let mut remapped = vec![false; self.order.len() * width];
+                for (&old, &p) in selection.rows.iter().zip(&physical) {
+                    let new = display[p];
+                    remapped[new * width..(new + 1) * width]
+                        .copy_from_slice(&cells[old * width..(old + 1) * width]);
+                }
+                *cells = remapped;
+            }
+        }
+        for (r, p) in selection.rows.iter_mut().zip(physical) {
+            *r = display[p];
+        }
+        selection.rows.sort_unstable();
+        self.selection = selection;
+        self.selected = Some(selected);
+    }
+}
+
 impl DataGrid {
     pub(super) fn in_range(&self, r: usize, c: usize) -> bool {
         let s = &self.selection;
@@ -235,7 +324,10 @@ impl DataGrid {
             && !headers
             && let Some((r, c)) = self.cell()
         {
-            return set.rows[r][c].as_deref().unwrap_or("NULL").into();
+            return self
+                .shared(c, set.rows[r][c].as_deref())
+                .unwrap_or("NULL")
+                .into();
         }
         let mut text = String::new();
         let newline = if sep == ',' { "\r\n" } else { "\n" };
@@ -254,7 +346,7 @@ impl DataGrid {
                 &mut text,
                 s.cols.iter().map(|&c| {
                     if self.in_range(r, c) {
-                        set.rows[self.order.row(r)][c].as_deref()
+                        self.shared(c, set.rows[self.order.row(r)][c].as_deref())
                     } else {
                         Some("")
                     }

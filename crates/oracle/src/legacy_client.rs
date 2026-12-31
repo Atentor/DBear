@@ -9,6 +9,9 @@ use std::{
 
 static ACTIVE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
+pub const ORACLE_CLIENT_LOAD_ERROR_PREFIX: &str =
+    "Não foi possível carregar o Oracle Instant Client de ";
+
 #[cfg(windows)]
 const LIBRARY: &str = "oci.dll";
 #[cfg(target_os = "macos")]
@@ -78,8 +81,23 @@ fn locate(explicit: &str) -> Result<PathBuf, String> {
 }
 
 fn first_client(mut candidates: impl Iterator<Item = PathBuf>) -> Result<PathBuf, String> {
-    candidates.find_map(|dir| library_dir(&dir).ok())
-        .ok_or_else(|| "O DBear não encontrou um Oracle Client de 64 bits. Se já estiver instalado, selecione a pasta do cliente. Caso contrário, instale o Instant Client Basic de 64 bits.".into())
+    candidates.find_map(|dir| library_dir(&dir).ok()).ok_or_else(|| {
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            "O DBear não encontrou um Oracle Client de 64 bits. Use Baixar Instant Client na janela de conexão ou selecione a pasta de um cliente já instalado.".into()
+        } else {
+            "O DBear não encontrou um Oracle Client de 64 bits. Instale o Instant Client Basic de 64 bits ou selecione a pasta de um cliente já instalado.".into()
+        }
+    })
+}
+
+#[cfg(windows)]
+/// Per-user location scanned for private Instant Client installations on Windows.
+pub fn instant_client_install_root() -> Result<PathBuf, String> {
+    env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|path| local_dir(path))
+        .map(|path| path.join(r"Atentor\RestGO DBAdmin\oracle"))
+        .ok_or_else(|| "A pasta de aplicativos local do Windows está indisponível.".into())
 }
 
 #[cfg(windows)]
@@ -97,10 +115,8 @@ fn registered_and_private_clients() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(local) = env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .filter(|p| local_dir(p))
-        && let Ok(entries) = local.join(r"Atentor\RestGO DBAdmin\oracle").read_dir()
+    if let Ok(root) = instant_client_install_root()
+        && let Ok(entries) = root.read_dir()
     {
         let mut private: Vec<_> = entries
             .flatten()
@@ -135,21 +151,39 @@ fn check_dll(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn resolve(explicit: &str, active: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(current) = active
+        && explicit.trim().is_empty()
+    {
+        return Ok(current.to_owned());
+    }
+    let dir = locate(explicit)?;
+    if let Some(current) = active
+        && current != dir
+    {
+        return Err(format!(
+            "O DBear já está usando o Oracle Instant Client em {}. Para trocar de cliente, feche e abra novamente o DBear.",
+            current.display()
+        ));
+    }
+    Ok(dir)
+}
+
+/// Finds the same library as a legacy login without loading OCI or changing its environment.
+pub fn instant_client_directory(explicit: &str) -> Result<PathBuf, String> {
+    let active = ACTIVE
+        .lock()
+        .map_err(|_| "Falha ao localizar o Oracle Instant Client.")?
+        .clone();
+    resolve(explicit, active.as_deref())
+}
+
 pub(super) fn initialize(profile: &Profile) -> Result<(), String> {
     let mut active = ACTIVE
         .lock()
         .map_err(|_| "Falha ao iniciar o Oracle Instant Client.")?;
-    if active.is_some() && profile.oracle_client_dir.trim().is_empty() {
-        return Ok(());
-    }
-    let dir = locate(&profile.oracle_client_dir)?;
-    if let Some(current) = active.as_ref() {
-        if *current != dir {
-            return Err(format!(
-                "O DBear já está usando o Oracle Instant Client em {}. Para trocar de cliente, feche e abra novamente o DBear.",
-                current.display()
-            ));
-        }
+    let dir = resolve(&profile.oracle_client_dir, active.as_deref())?;
+    if active.is_some() {
         return Ok(());
     }
     let mut init = oracle::InitParams::new();
@@ -159,7 +193,7 @@ pub(super) fn initialize(profile: &Profile) -> Result<(), String> {
     let mut environment = ClientEnvironment::prepare(&dir)?;
     let initialized = init.init().map_err(|err| {
         format!(
-            "Não foi possível carregar o Oracle Instant Client de {}. Confira a versão de 64 bits, \
+            "{ORACLE_CLIENT_LOAD_ERROR_PREFIX}{}. Confira a versão de 64 bits, \
              as dependências do Visual C++ e se o pacote Basic está completo. {err}",
             dir.display()
         )
@@ -312,6 +346,26 @@ mod tests {
         assert_eq!(
             first_client(candidates()).unwrap(),
             library_dir(client.path()).unwrap()
+        );
+
+        // The UI probe accepts an existing client, and automatic profiles keep
+        // using the active client even when a new installation is available.
+        let existing = instant_client_directory(client.path().to_str().unwrap()).unwrap();
+        assert_eq!(resolve(" ", Some(&existing)).unwrap(), existing);
+        assert_eq!(
+            resolve(client.path().to_str().unwrap(), Some(&existing)).unwrap(),
+            existing
+        );
+        let replacement = tempfile::tempdir().unwrap();
+        std::fs::copy(
+            client.path().join(LIBRARY),
+            replacement.path().join(LIBRARY),
+        )
+        .unwrap();
+        assert!(
+            resolve(replacement.path().to_str().unwrap(), Some(&existing))
+                .unwrap_err()
+                .contains("feche e abra novamente")
         );
     }
 }

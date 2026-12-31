@@ -187,6 +187,50 @@ fn restart_preserves_layout_order_dirty_buffers_selection_and_targets_without_lo
 }
 
 #[test]
+fn restart_restores_the_active_dba_center_offline_on_its_original_profile() {
+    use crate::model::admin::Center;
+    use database::admin::Report;
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
+    let mut app = launch(&file, profiles());
+    app.new_tab(None, "SELECT 1".into(), Some(0));
+    let tab = app.push_tab("Central DBA · Compras".into(), String::new(), Some(1), None);
+    tab.admin = Some(Box::new(Center::reopen(Report::Tables)));
+    let id = tab.id;
+    app.focus_tab(Some(id));
+    app.flush_workspace().unwrap();
+    drop(app);
+
+    let mut reordered = profiles();
+    reordered.reverse();
+    let mut restored = launch(&file, reordered.clone());
+    frame(&mut restored);
+    assert_eq!(restored.tabs.len(), 2);
+    let tab = restored.tab().unwrap();
+    assert_eq!(tab.id, restored.tabs[1].id);
+    assert_eq!(tab.name, "Central DBA · Compras");
+    assert_eq!(tab.connection, Some(0));
+    let center = tab.admin.as_ref().unwrap();
+    assert_eq!(center.report(), Report::Tables);
+    assert!(!center.has_reader());
+    assert!(restored.dialog.is_none());
+    assert!(
+        restored
+            .connections
+            .iter()
+            .all(|c| c.connecting.is_none() && c.live.is_none())
+    );
+    restored.flush_workspace().unwrap();
+    drop(restored);
+
+    reordered[0].database = "outro".into();
+    let changed = launch(&file, reordered);
+    assert_eq!(changed.tabs.len(), 1);
+    assert!(changed.tabs[0].admin.is_none());
+}
+
+#[test]
 fn reopening_a_file_keeps_the_draft_without_overwriting_external_edits() {
     let dir = tempfile::tempdir().unwrap();
     let file = WorkspaceFile::at(dir.path().join("workspace.dat"));

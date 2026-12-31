@@ -14,16 +14,19 @@ mod metadata;
 mod navigation;
 mod popup;
 mod relations;
+mod script;
 mod search;
 mod sql;
 mod syntax;
 mod tools;
 mod undo;
 
+pub use completion::join::{JoinSite, JoinSource};
 pub use diagnostics::CompilerDiagnostic;
 pub use layout::ReadOnlyLayout;
 pub use metadata::CatalogRequest;
 pub use navigation::ObjectLink;
+pub use script::{ProjectSearch, format_sql, script_parts};
 pub use sql::{execution_warning, has_unfiltered_write, tokens};
 pub use syntax::{highlight, highlight_for, highlight_with_font};
 
@@ -219,6 +222,21 @@ impl SqlEditor {
             return self.selection.slice_str(&self.text).trim_ascii().to_owned();
         }
         sql::statement_for(self.engine, &self.text, self.cursor_byte()).to_owned()
+    }
+
+    pub fn insert_snippet(&mut self, text: &str) {
+        let [a, b] = self.selection_indices();
+        let to_byte = |offset| {
+            self.text
+                .char_indices()
+                .nth(offset)
+                .map_or(self.text.len(), |(idx, _)| idx)
+        };
+        let range = to_byte(a.min(b))..to_byte(a.max(b));
+        self.text.replace_range(range, text);
+        let end = a.min(b) + text.chars().count();
+        self.restore_selection([end, end]);
+        self.request_focus();
     }
 
     fn cursor_byte(&self) -> usize {

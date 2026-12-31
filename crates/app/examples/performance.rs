@@ -20,6 +20,9 @@ mod model;
 mod native;
 #[path = "../src/object.rs"]
 mod object;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "../src/oracle_client.rs"]
+mod oracle_client;
 #[path = "../src/oracle_object_editor.rs"]
 mod oracle_object_editor;
 #[path = "../src/provider.rs"]

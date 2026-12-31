@@ -13,7 +13,12 @@ impl App {
         }) {
             return false;
         }
-        let group = if self.tab().is_some_and(|tab| tab.grid.has_focus(ctx)) {
+        let group = if self.tab().is_some_and(|tab| {
+            tab.admin.as_ref().map_or_else(
+                || tab.grid.has_focus(ctx),
+                |center| center.grid_has_focus(ctx),
+            )
+        }) {
             Group::Grid
         } else if self.sidebar && self.connections.iter().any(|c| c.tree.has_focus(ctx)) {
             Group::Explorer

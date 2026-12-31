@@ -109,6 +109,12 @@ fn native_menu_sql() {
             };
             for (title, sql) in &spec.sections {
                 let result = single_set(sql);
+                if *title == "Impacto"
+                    && matches!(target, Target::Object(_, obj) if obj.name == "origem")
+                {
+                    assert!(result.rows.iter().any(|row| row[0].as_deref() == Some("2")
+                        && row[3].as_deref().is_some_and(|s| s.ends_with(".cadeia"))));
+                }
                 if expected == Some(*title) {
                     assert!(!result.rows.is_empty(), "{sql}");
                     expected = None;
@@ -242,6 +248,7 @@ fn native_menu_sql() {
         r#"CREATE TABLE {ns}.destino ("ID'""chave" int PRIMARY KEY);
            CREATE TABLE {ns}.origem (id int CONSTRAINT "FK'""destino" REFERENCES {ns}.destino);
            CREATE VIEW {ns}.vista_origem AS SELECT id FROM {ns}.origem;
+           CREATE VIEW {ns}.cadeia AS SELECT id FROM {ns}.vista_origem;
            CREATE TABLE {ns}.historico (id int, "Valor '"" total" text DEFAULT 'Teste') PARTITION BY RANGE (id);
            CREATE TABLE {ns}.historico_1 PARTITION OF {ns}.historico FOR VALUES FROM (0) TO (10);
            INSERT INTO {ns}.historico VALUES (1);"#

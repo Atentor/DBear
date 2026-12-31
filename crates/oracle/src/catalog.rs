@@ -315,6 +315,13 @@ impl CatalogReader<'_> {
     }
 }
 
+fn compatibility(version: &str) -> Option<u32> {
+    let mut parts = version.split('.');
+    let major = parts.next()?.parse::<u16>().ok()?;
+    let minor = parts.next()?.parse::<u8>().ok()?;
+    Some(u32::from(major) * 10000 + u32::from(minor) * 100)
+}
+
 pub(crate) fn populate(
     reader: CatalogReader<'_>,
     catalog: &mut Catalog,
@@ -324,6 +331,25 @@ pub(crate) fn populate(
         return search::populate(reader, catalog, owners, needle);
     }
     let major = (catalog.server_version_num / 10_000) as i32;
+    // Only the full designer needs to check the extended identifier limit.
+    // A restricted account must keep its normal catalog access.
+    if matches!(scope, CatalogScope::Full) && major >= 12 {
+        let result = reader.query(
+            "V$PARAMETER · COMPATIBLE",
+            "SELECT value FROM sys.v_$parameter WHERE name='compatible'",
+            &[],
+        );
+        match result {
+            Ok(mut rows) => {
+                if let Some(row) = rows.next() {
+                    catalog.oracle_compatible = compatibility(&row?.get::<String>(0)?);
+                }
+            }
+            Err(Failure::Oci(e)) if matches!(e.oci_code(), Some(942 | 1031)) => {}
+            Err(Failure::Driver(e)) if matches!(e.db_error_code(), Some(942 | 1031)) => {}
+            Err(e) => return Err(e),
+        }
+    }
     if matches!(
         scope,
         CatalogScope::Roots | CatalogScope::Names | CatalogScope::Full

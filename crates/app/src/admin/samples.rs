@@ -1,0 +1,343 @@
+use super::Report;
+use database::ResultSet;
+use std::{
+    collections::{HashMap, VecDeque},
+    time::Instant,
+};
+type Row = Vec<Option<String>>;
+fn num(r: &Row, col: usize) -> Option<f64> {
+    r.get(col)?.as_ref()?.replace(',', ".").parse().ok()
+}
+
+#[derive(Default)]
+pub(super) struct Samples {
+    top: HashMap<Vec<Option<String>>, [f64; 4]>,
+    previous: Option<(Instant, Row)>,
+    series: VecDeque<f64>,
+    rates: [Option<f64>; 2],
+    bytes: HashMap<String, f64>,
+}
+impl Samples {
+    pub(super) fn update(&mut self, report: Report, set: &mut ResultSet) {
+        match report {
+            Report::Health => {
+                let Some(r) = set.rows.first() else { return };
+                self.rates = [None, None];
+                if let Some((when, old)) = self.previous.replace((Instant::now(), r.clone())) {
+                    let secs = when.elapsed().as_secs_f64();
+                    let same = r.get(1) == old.get(1) && r.get(10) == old.get(10);
+                    if same && secs > 0.01 {
+                        for (i, rate) in self.rates.iter_mut().enumerate() {
+                            if let (Some(x), Some(y)) = (num(r, i + 6), num(&old, i + 6))
+                                && x >= y
+                            {
+                                *rate = Some((x - y) / secs);
+                            }
+                        }
+                    }
+                    if self.rates[0].is_none() {
+                        self.series.clear();
+                    }
+                    if let Some(rate) = self.rates[0] {
+                        if self.series.len() == 90 {
+                            self.series.pop_front();
+                        }
+                        self.series.push_back(rate);
+                    }
+                }
+            }
+            Report::Top => {
+                let mut now = HashMap::new();
+                if set.column_types.len() == set.columns.len() {
+                    set.column_types
+                        .splice(3..3, std::iter::repeat_n("numeric".to_string(), 5));
+                }
+                set.columns.splice(
+                    3..3,
+                    [
+                        "Δ tempo (ms)",
+                        "Δ chamadas",
+                        "Média (ms)",
+                        "Δ leituras",
+                        "Δ linhas",
+                    ]
+                    .map(String::from),
+                );
+                for row in &mut set.rows {
+                    if row.len() < 10 {
+                        continue;
+                    }
+                    let key = [0, 1, 2, 8, 9].map(|i| row[i].clone()).to_vec();
+                    let mut delta = [None, None, None, None, None];
+                    if let [Some(c), Some(t), Some(b), Some(l)] = [3, 4, 5, 6].map(|i| num(row, i))
+                    {
+                        let counts = [c, t, b, l];
+                        if let Some(prior) = self.top.get(&key)
+                            && counts.iter().zip(prior).all(|(x, y)| x >= y)
+                        {
+                            let calls = c - prior[0];
+                            let time = t - prior[1];
+                            delta = [
+                                Some(format!("{time:.3}")),
+                                Some(calls.to_string()),
+                                (calls > 0.).then(|| format!("{:.3}", time / calls)),
+                                Some((b - prior[2]).to_string()),
+                                Some((l - prior[3]).to_string()),
+                            ];
+                        }
+                        now.insert(key, counts);
+                    }
+                    row.splice(3..3, delta);
+                }
+                if !self.top.is_empty() {
+                    set.rows.sort_by(|a, b| {
+                        num(b, 3)
+                            .unwrap_or(-1.)
+                            .total_cmp(&num(a, 3).unwrap_or(-1.))
+                    });
+                }
+                self.top = now;
+            }
+            Report::Tables if set.columns.get(2).is_some_and(|s| s == "Bytes") => {
+                let mut next = HashMap::new();
+                if set.column_types.len() == set.columns.len() {
+                    set.column_types.insert(3, "numeric".into());
+                }
+                set.columns.insert(3, "Δ bytes".into());
+                for r in &mut set.rows {
+                    let key = r[1].clone().unwrap_or_default();
+                    let change = num(r, 2).and_then(|n| {
+                        next.insert(key.clone(), n);
+                        self.bytes.get(&key).map(|old| (n - old).to_string())
+                    });
+                    r.insert(3, change);
+                }
+                self.bytes = next;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn last_health(&self) -> Option<(u64, u64, u64)> {
+        let (when, row) = self.previous.as_ref()?;
+        Some((
+            when.elapsed().as_secs(),
+            num(row, 2)? as u64,
+            num(row, 4)? as u64,
+        ))
+    }
+    pub(super) fn details(set: &mut ResultSet, pg: bool) {
+        let Some(values) = set.rows.pop() else { return };
+        let names = std::mem::take(&mut set.columns);
+        set.columns = ["Indicador", "Valor", "Fonte"].map(String::from).to_vec();
+        set.column_types.clear();
+        set.column_keys.clear();
+        set.rows = names
+            .into_iter()
+            .zip(values)
+            .enumerate()
+            .map(|(i, (name, value))| {
+                let source = if pg {
+                    match i {
+                        0 => "now()",
+                        1 => "pg_postmaster_start_time()",
+                        2..=4 => "pg_stat_activity",
+                        11 => "max_connections",
+                        _ => "pg_stat_database",
+                    }
+                } else {
+                    match i {
+                        0 => "SYSDATE",
+                        1 | 10 => "V$INSTANCE",
+                        2..=5 => "V$SESSION",
+                        _ => "V$SYSSTAT",
+                    }
+                };
+                vec![Some(name), value, Some(source.to_string())]
+            })
+            .collect();
+    }
+    pub(super) fn health(&self, ui: &mut egui::Ui) -> Option<super::Intent> {
+        use super::Intent;
+        use egui::{pos2, vec2};
+        use theme::Icon;
+        let (_, row) = self.previous.as_ref()?;
+        let p = ui::palette(ui);
+        let width = ui.available_width();
+        let count = if width >= 676. {
+            6
+        } else if width >= 350. {
+            3
+        } else {
+            2
+        };
+        let compact = width < 540.;
+        let mut choice = None;
+        let metrics = [
+            ("Ativas", Icon::Activity, "Abrir monitor de sessões"),
+            (
+                "Ociosas em TX",
+                Icon::Clock,
+                "Investigar transações abertas",
+            ),
+            (
+                "Bloqueadas",
+                Icon::Lock,
+                "Analisar bloqueios no monitor de sessões",
+            ),
+            ("Sessões", Icon::Users, "Abrir monitor de sessões"),
+            ("Transações/s", Icon::ChartColumn, "Investigar o Top SQL"),
+            ("Leituras/s", Icon::HardDrive, "Ver leituras no Top SQL"),
+        ];
+        let gap = 6.;
+        let w = ((width - gap * (count - 1) as f32) / count as f32)
+            .floor()
+            .max(60.);
+        for (group, items) in metrics.chunks(count).enumerate() {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                for (offset, &(name, icon, hint)) in items.iter().enumerate() {
+                    let i = group * count + offset;
+                    let value = if i < 4 {
+                        row.get(i + 2).cloned().flatten()
+                    } else {
+                        self.rates[i - 4].map(|r| format!("{r:.1}"))
+                    };
+                    let text = value.as_deref().unwrap_or("—");
+                    let (rect, button) = ui.allocate_exact_size(
+                        vec2(w, if compact { 48. } else { 58. }),
+                        egui::Sense::click(),
+                    );
+                    button.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::Role::Button,
+                            true,
+                            format!("{name} {text}"),
+                        )
+                    });
+                    let hover = button.hovered() || button.has_focus();
+                    let color = if i == 2 && num(row, 4).is_some_and(|n| n > 0.) {
+                        p.danger
+                    } else if i == 1 && num(row, 3).is_some_and(|n| n > 0.) {
+                        p.warning
+                    } else {
+                        p.accent
+                    };
+                    let painter = ui.painter();
+                    painter.rect_filled(rect, 5., if hover { p.tint } else { p.subtle });
+                    if hover {
+                        painter.rect_stroke(
+                            rect,
+                            5.,
+                            egui::Stroke::new(1., p.accent),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let at = |x: f32, y: f32| pos2(rect.left() + x, rect.top() + y);
+                    let clipped = painter.with_clip_rect(rect.shrink(2.).intersect(ui.clip_rect()));
+                    clipped.text(
+                        at(9., if compact { 12. } else { 15. }),
+                        egui::Align2::LEFT_CENTER,
+                        name,
+                        egui::FontId::proportional(12.),
+                        p.muted,
+                    );
+                    clipped.text(
+                        at(9., if compact { 33. } else { 39. }),
+                        egui::Align2::LEFT_CENTER,
+                        text,
+                        theme::bold(if compact { 17. } else { 20. }),
+                        color,
+                    );
+                    if w > 88. && text.len() < 8 {
+                        ui::glyph(
+                            ui,
+                            at(w - 15., if compact { 33. } else { 39. }),
+                            if hover { Icon::ArrowUpRight } else { icon },
+                            15.,
+                            if hover { color } else { p.muted },
+                        );
+                    }
+                    if button
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text(format!("{name} · {text}\n{hint}"))
+                        .clicked()
+                    {
+                        choice = Some(match i {
+                            1 => Intent::Visit(Report::Tx, None),
+                            4 | 5 => Intent::Visit(Report::Top, None),
+                            _ => Intent::Sessions(None),
+                        });
+                    }
+                }
+            });
+        }
+        if self.series.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.small("Transações/s");
+                let (rect, response) = ui.allocate_exact_size(
+                    vec2(ui.available_width(), if compact { 24. } else { 36. }),
+                    egui::Sense::hover(),
+                );
+                let rect = rect.shrink2(vec2(1., 3.));
+                let max = self.series.iter().copied().fold(1_f64, f64::max);
+                let points = self
+                    .series
+                    .iter()
+                    .enumerate()
+                    .map(|(i, v)| {
+                        pos2(
+                            rect.left() + rect.width() * i as f32 / (self.series.len() - 1) as f32,
+                            rect.bottom() - rect.height() * (v / max) as f32,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                ui::rule(ui, rect.left_bottom(), rect.right_bottom());
+                if let Some(pos) = response.hover_pos() {
+                    let i = (((pos.x - rect.left()) / rect.width()).clamp(0., 1.)
+                        * (points.len() - 1) as f32)
+                        .round() as usize;
+                    ui.painter().circle_filled(points[i], 3., p.accent);
+                    response.on_hover_text(format!(
+                        "Coleta {} de {} · {:.2} transações/s",
+                        i + 1,
+                        points.len(),
+                        self.series[i]
+                    ));
+                }
+                ui.painter()
+                    .add(egui::Shape::line(points, egui::Stroke::new(1.7, p.accent)));
+            });
+        } else if self.rates[0].is_none() {
+            ui.label(
+                egui::RichText::new(
+                    "Atualize novamente ou escolha um intervalo para calcular as taxas.",
+                )
+                .color(p.muted)
+                .size(12.),
+            );
+        }
+        choice
+    }
+}
+#[test]
+fn period_average_requires_matching_key_and_continuity() {
+    let mut samples = Samples::default();
+    let mut update = |calls: &str, ms: &str, start: &str| {
+        let mut set = ResultSet {
+            columns: vec![String::new(); 10],
+            rows: vec![
+                ["a", "b", "q", calls, ms, "40", "15", "select", "1", start]
+                    .map(|v| Some(v.to_owned()))
+                    .to_vec(),
+            ],
+            ..Default::default()
+        };
+        samples.update(Report::Top, &mut set);
+        set.rows.remove(0)
+    };
+    assert_eq!(update("12", "100", "one")[5], None);
+    assert_eq!(update("14", "116", "one")[5].as_deref(), Some("8.000"));
+    assert_eq!(update("1", "2", "one")[5], None);
+    assert_eq!(update("5", "32", "two")[5], None);
+}

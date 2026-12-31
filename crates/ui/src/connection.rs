@@ -4,6 +4,10 @@ use egui::{RichText, TextEdit, Ui, vec2};
 use std::collections::HashMap;
 use theme::{Icon, bold};
 use zeroize::{Zeroize, Zeroizing};
+mod oracle_client;
+mod tns;
+
+pub use oracle_client::{OracleClientDownload, OracleClientProgress, OracleClientSetup};
 
 pub enum ConnectAction {
     Cancel,
@@ -12,6 +16,9 @@ pub enum ConnectAction {
     Connect(Profile),
     PickCa,
     PickOracleClient,
+    DownloadOracleClient,
+    PickOracleWallet,
+    PickOracleTns,
 }
 
 pub struct ConnectionForm {
@@ -24,6 +31,7 @@ pub struct ConnectionForm {
     pub available_databases: Option<Vec<String>>,
     // Keep the original binding separate from the editable connection parameters.
     saved_profile: Option<Profile>,
+    aliases: Vec<tns::Alias>,
     // Switching to OCI must never weaken the native driver's TLS policy.
     native_oracle_tls: TlsMode,
     drafts: HashMap<Engine, ProviderDraft>,
@@ -78,6 +86,7 @@ impl ConnectionForm {
             },
             remember_password: cfg!(windows) && remember && saved_profile.is_some(),
             saved_profile,
+            aliases: Vec::new(),
             profile,
             password: String::new(),
             remember,
@@ -95,6 +104,7 @@ impl ConnectionForm {
         let draft = &self.profile;
         if saved.engine == draft.engine
             && saved.oracle_allow_10g == draft.oracle_allow_10g
+            && saved.oracle_wallet_dir == draft.oracle_wallet_dir.trim()
             && (draft.engine != Engine::Oracle
                 || (saved.oracle_sid == draft.oracle_sid
                     && saved.oracle_legacy == draft.oracle_legacy
@@ -149,6 +159,7 @@ impl ConnectionForm {
         next.profile.name = std::mem::take(&mut self.profile.name);
         next.profile.accent = self.profile.accent;
         next.profile.production = self.profile.production;
+        next.profile.read_only = self.profile.read_only;
         next.profile.autocommit = self.profile.autocommit;
         std::mem::swap(&mut next.profile, &mut self.profile);
         std::mem::swap(&mut next.port, &mut self.port);
@@ -156,6 +167,7 @@ impl ConnectionForm {
         std::mem::swap(&mut next.remember_password, &mut self.remember_password);
         std::mem::swap(&mut next.native_oracle_tls, &mut self.native_oracle_tls);
         self.drafts.insert(next.profile.engine, next);
+        self.aliases.clear();
         self.show_password = false;
         self.status = None;
         self.available_databases = None;
@@ -204,6 +216,13 @@ impl ConnectionForm {
         }
     }
 
+    pub fn set_oracle_wallet_dir(&mut self, dir: String) {
+        if self.profile.oracle_wallet_dir != dir {
+            self.profile.oracle_wallet_dir = dir;
+            self.clear_destination();
+        }
+    }
+
     pub fn set_ca_file(&mut self, path: String) {
         if self.profile.ca_file != path {
             self.profile.ca_file = path;
@@ -236,6 +255,11 @@ impl ConnectionForm {
             .filter(|port| *port > 0)
             .ok_or("Informe uma porta de 1 a 65535.")?;
         p.host = p.host.trim().to_string();
+        p.oracle_wallet_dir = p.oracle_wallet_dir.trim().to_owned();
+        if p.oracle_legacy || p.tls != TlsMode::VerifyFull || p.engine != Engine::Oracle {
+            p.oracle_wallet_dir.clear();
+        }
+        p.check_oracle_wallet()?;
         if p.oracle_allow_10g && !p.can_allow_oracle_10g() {
             return Err("O verificador 10G exige o driver Oracle nativo e TCPS com verificação de certificado e host.".into());
         }
@@ -305,7 +329,12 @@ impl ConnectionForm {
         Ok(p)
     }
 
-    fn oracle_fields(&mut self, ui: &mut Ui, act: &mut Option<ConnectAction>) {
+    fn oracle_fields(
+        &mut self,
+        ui: &mut Ui,
+        act: &mut Option<ConnectAction>,
+        client: &OracleClientSetup<'_>,
+    ) {
         let mut legacy = self.profile.oracle_legacy;
         let mut sid = self.profile.oracle_sid;
         ui.horizontal(|ui| {
@@ -336,27 +365,11 @@ impl ConnectionForm {
             });
         });
         self.oracle_options(legacy, sid);
+        if !self.aliases.is_empty() {
+            self.tns_fields(ui, act);
+        }
         if legacy {
-            let (dir, browse) = labeled_input(
-                ui,
-                "Pasta do cliente Oracle (opcional)",
-                TextEdit::singleline(&mut self.profile.oracle_client_dir)
-                    .hint_text("Detectar automaticamente"),
-                Some((Icon::FolderOpen, "Selecionar pasta com oci.dll")),
-            );
-            if dir.changed() {
-                self.clear_destination();
-            }
-            if !self.profile.oracle_client_dir.trim().is_empty() {
-                dir.on_hover_text(&self.profile.oracle_client_dir);
-            }
-            if browse {
-                *act = Some(ConnectAction::PickOracleClient);
-            }
-            ui.colored_label(
-                palette(ui).muted,
-                "Deixe em branco para usar um cliente Oracle de 64 bits instalado. Se precisar escolher outro, selecione a pasta da instalação.",
-            );
+            self.oracle_client_fields(ui, act, client);
             ui.horizontal_wrapped(|ui| {
                 let mut tcp = self.profile.tls == TlsMode::Disable;
                 if ui.checkbox(&mut tcp, "Conectar por TCP sem TCPS").changed() {
@@ -379,15 +392,15 @@ impl ConnectionForm {
         let oracle = self.profile.engine == Engine::Oracle;
         let mut tls = self.profile.tls;
         ui.separator();
-        ui.label(
-            RichText::new(if oracle {
-                "Segurança da conexão (TCPS)"
-            } else {
-                "Segurança da conexão (TLS)"
-            })
-            .font(bold(15.)),
-        );
         ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(if oracle {
+                    "Segurança da conexão (TCPS)"
+                } else {
+                    "Segurança da conexão (TLS)"
+                })
+                .font(bold(15.)),
+            );
             ui.radio_value(
                 &mut tls,
                 TlsMode::VerifyFull,
@@ -403,25 +416,21 @@ impl ConnectionForm {
         });
         self.set_tls(tls);
         if self.profile.tls == TlsMode::VerifyFull {
-            let (resp, browse) = labeled_input(
-                ui,
-                "Certificado CA opcional",
-                TextEdit::singleline(&mut self.profile.ca_file).hint_text(if oracle {
-                    "Usar autoridades públicas do driver"
+            if oracle {
+                if ui.available_width() >= 540. {
+                    ui.columns_const(|[ca, wallet]| {
+                        self.ca_field(ca, act);
+                        self.wallet_field(wallet, act);
+                    });
                 } else {
-                    "Usar certificados do sistema"
-                }),
-                Some((Icon::FolderOpen, "Selecionar arquivo PEM")),
-            );
-            if resp.changed() && oracle {
-                self.clear_destination();
-            }
-            if resp.changed() {
-                self.status = None;
-                self.available_databases = None;
-            }
-            if browse {
-                *act = Some(ConnectAction::PickCa);
+                    self.ca_field(ui, act);
+                    self.wallet_field(ui, act);
+                }
+                if !self.profile.oracle_wallet_dir.is_empty() {
+                    ui.small("Use uma pasta local confiável com certificados PEM e, para mTLS, chave PKCS#8 sem senha. A Wallet substitui o campo de CA. O driver pode apresentar seu certificado ao servidor.");
+                }
+            } else {
+                self.ca_field(ui, act);
             }
             if self.profile.can_allow_oracle_10g() {
                 let mut allow = self.profile.oracle_allow_10g;
@@ -450,11 +459,345 @@ impl ConnectionForm {
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, busy: bool) -> Option<ConnectAction> {
+    fn ca_field(&mut self, ui: &mut Ui, act: &mut Option<ConnectAction>) {
+        let oracle = self.profile.engine == Engine::Oracle;
+        let (resp, browse) = labeled_input(
+            ui,
+            "Certificado CA opcional",
+            TextEdit::singleline(&mut self.profile.ca_file).hint_text(if oracle {
+                "Usar autoridades públicas do driver"
+            } else {
+                "Usar certificados do sistema"
+            }),
+            Some((Icon::FolderOpen, "Selecionar arquivo PEM")),
+        );
+        if resp.changed() {
+            if oracle {
+                self.clear_destination();
+            }
+            self.status = None;
+            self.available_databases = None;
+        }
+        if browse {
+            *act = Some(ConnectAction::PickCa);
+        }
+    }
+
+    fn wallet_field(&mut self, ui: &mut Ui, act: &mut Option<ConnectAction>) {
+        let (dir, browse) = labeled_input(
+            ui,
+            "Pasta Oracle Wallet (opcional)",
+            TextEdit::singleline(&mut self.profile.oracle_wallet_dir)
+                .hint_text("ewallet.pem na pasta selecionada"),
+            Some((Icon::FolderOpen, "Selecionar pasta com ewallet.pem")),
+        );
+        if dir.changed() {
+            self.clear_destination();
+        }
+        if browse {
+            *act = Some(ConnectAction::PickOracleWallet);
+        }
+    }
+
+    fn form_fields(
+        &mut self,
+        ui: &mut Ui,
+        act: &mut Option<ConnectAction>,
+        client: &OracleClientSetup<'_>,
+    ) {
+        ui.spacing_mut().item_spacing.y = 8.;
+        let focus = std::mem::take(&mut self.focus);
+        let edit = !self.profile.host.is_empty();
+        if ui.available_width() >= 670. {
+            ui.columns_const(|[server, access]| {
+                let changed = self.server_fields(server, act, client, focus && !edit);
+                self.access_fields(access, act, changed, focus && edit);
+            });
+        } else {
+            let changed = self.server_fields(ui, act, client, focus && !edit);
+            ui.separator();
+            self.access_fields(ui, act, changed, focus && edit);
+        }
+        if self.profile.engine != Engine::Oracle || !self.profile.oracle_legacy {
+            self.tls_fields(ui, act);
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.checkbox(&mut self.remember, "Salvar perfil");
+            #[cfg(windows)]
+            ui.add_enabled(
+                self.remember,
+                egui::Checkbox::new(&mut self.remember_password, "Salvar senha"),
+            )
+            .on_hover_text("Guarda a senha no Gerenciador de Credenciais do Windows após conectar. Testar não salva alterações.");
+            ui.checkbox(&mut self.profile.production, "Produção")
+                .on_hover_text("Destaca o perfil e pede confirmação antes de enviar SQL do editor.");
+            ui.checkbox(&mut self.profile.autocommit, "Autocommit")
+                .on_hover_text("Confirma alterações automaticamente. Desmarque para controlar a transação com Commit e Rollback.");
+            ui.checkbox(&mut self.profile.read_only, "Somente leitura na IDE")
+                .on_hover_text("Permite consultar dados e bloqueia comandos de escrita nesta IDE. O mesmo controle fica no cadeado do Explorador.");
+        });
+        if cfg!(windows) && self.saved_profile.is_some() && !self.remember_password {
+            ui.colored_label(
+                palette(ui).muted,
+                "Ao conectar, a senha salva será removida.",
+            );
+        } else if self.saved_profile.is_some()
+            && self.saved_reference().is_none()
+            && self.password.is_empty()
+        {
+            ui.colored_label(
+                palette(ui).muted,
+                "Os dados de conexão mudaram. Digite a senha para este destino.",
+            );
+        }
+    }
+
+    fn server_fields(
+        &mut self,
+        ui: &mut Ui,
+        act: &mut Option<ConnectAction>,
+        client: &OracleClientSetup<'_>,
+        focus: bool,
+    ) -> bool {
+        let oracle = self.profile.engine == Engine::Oracle;
+        let title = RichText::new("Servidor").font(bold(15.));
+        if oracle && self.aliases.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(title);
+                self.tns_fields(ui, act);
+            });
+        } else {
+            ui.label(title);
+        }
+        let mut changed = false;
+        let a = field(
+            ui,
+            "Nome da conexão",
+            &mut self.profile.name,
+            "Ex. Produção",
+        );
+        if focus {
+            a.request_focus();
+        }
+        if a.changed() {
+            self.status = None;
+        }
+        if oracle {
+            self.oracle_fields(ui, act, client);
+        }
+        ui.horizontal(|ui| {
+            let width = ui.available_width() - ui.spacing().item_spacing.x;
+            let port_width = 76.;
+            ui.vertical(|ui| {
+                ui.set_width(width - port_width);
+                changed |= field(
+                    ui,
+                    "Host",
+                    &mut self.profile.host,
+                    "Servidor ou endereço IP",
+                )
+                .changed();
+            });
+            ui.vertical(|ui| {
+                ui.set_width(port_width);
+                changed |= field(
+                    ui,
+                    "Porta",
+                    &mut self.port,
+                    if oracle { "1521" } else { "5432" },
+                )
+                .changed();
+            });
+        });
+        changed
+    }
+
+    fn access_fields(
+        &mut self,
+        ui: &mut Ui,
+        act: &mut Option<ConnectAction>,
+        mut changed: bool,
+        focus: bool,
+    ) {
+        let oracle = self.profile.engine == Engine::Oracle;
+        let title = RichText::new("Acesso ao banco").font(bold(15.));
+        if oracle && self.aliases.is_empty() {
+            ui.horizontal(|ui| {
+                ui.set_min_height(ui.spacing().interact_size.y);
+                ui.label(title);
+            });
+        } else {
+            ui.label(title);
+        }
+        ui.horizontal(|ui| {
+            let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                changed |= field(
+                    ui,
+                    if oracle && self.profile.oracle_sid {
+                        "SID da instância"
+                    } else if oracle {
+                        "Serviço (Service Name)"
+                    } else {
+                        "Banco de dados"
+                    },
+                    &mut self.profile.database,
+                    if oracle && self.profile.oracle_sid {
+                        "Ex. ORCL"
+                    } else if oracle {
+                        "Ex. FREEPDB1"
+                    } else if self.profile.show_all_databases {
+                        "Padrão: postgres"
+                    } else {
+                        "Nome do banco"
+                    },
+                )
+                .changed();
+            });
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                changed |= field(
+                    ui,
+                    "Usuário",
+                    &mut self.profile.user,
+                    if oracle {
+                        "Usuário Oracle"
+                    } else {
+                        "Usuário PostgreSQL"
+                    },
+                )
+                .changed();
+            });
+        });
+        if oracle && changed {
+            self.profile.oracle_wallet_dir.clear();
+        }
+        let schema_hint = if oracle {
+            "Padrão: usuário autenticado"
+        } else {
+            "Padrão: primeiro schema do search_path"
+        };
+        changed |= field(ui, "Schema do workspace", &mut self.profile.schema, schema_hint)
+            .on_hover_text("Informe o nome exato do schema. Para trabalhar em dois schemas, crie um perfil para cada um.")
+            .changed();
+        if self.profile.engine.capabilities().list_databases {
+            self.database_fields(ui, act);
+        }
+        if oracle && changed {
+            self.clear_destination();
+        }
+        let saved = self.using_saved_password();
+        if saved {
+            self.show_password = false;
+        }
+        let eye = if self.show_password {
+            Icon::EyeOff
+        } else {
+            Icon::Eye
+        };
+        // The mask is only visual. It is never sent to a server or written to the vault.
+        let hint = if saved {
+            RichText::new("••••••••••••").color(palette(ui).text)
+        } else {
+            RichText::new("Senha do banco")
+        };
+        let (resp, toggle) = labeled_input(
+            ui,
+            if saved {
+                "Senha · salva no Windows"
+            } else {
+                "Senha"
+            },
+            TextEdit::singleline(&mut self.password)
+                .password(!self.show_password)
+                .hint_text(hint),
+            (!saved).then_some((eye, "Mostrar ou ocultar senha")),
+        );
+        // Do not retain a previous dialog's password in egui's undo history.
+        if let Some(mut state) = TextEdit::load_state(ui.ctx(), resp.id) {
+            state.clear_undoer();
+            state.store(ui.ctx(), resp.id);
+        }
+        if focus {
+            resp.request_focus();
+        }
+        if resp.changed() || changed {
+            self.status = None;
+            self.available_databases = None;
+        }
+        if saved {
+            resp.on_hover_text("A senha salva será usada automaticamente. Digite uma nova para substituí-la ao conectar.");
+        }
+        if toggle {
+            self.show_password = !self.show_password;
+        }
+    }
+
+    fn database_fields(&mut self, ui: &mut Ui, act: &mut Option<ConnectAction>) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .checkbox(
+                    &mut self.profile.show_all_databases,
+                    "Exibir todos os bancos de dados",
+                )
+                .changed()
+            {
+                self.status = None;
+                self.available_databases = None;
+            }
+            if self.profile.show_all_databases
+                && action(ui, Icon::List, "Listar bancos", Kind::Plain)
+                    .on_hover_text(
+                        "Consultar os bancos disponíveis com o usuário e a senha informados.",
+                    )
+                    .clicked()
+            {
+                match self.validated() {
+                    Ok(profile) => *act = Some(ConnectAction::ListDatabases(profile)),
+                    Err(error) => self.status = Some(Err(error)),
+                }
+            }
+        });
+        if let Some(names) = &self.available_databases {
+            if names.is_empty() {
+                ui.label("Nenhum banco disponível para este usuário.");
+            } else {
+                egui::ComboBox::from_id_salt("available-databases")
+                    .selected_text("Selecionar banco de dados…")
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        theme::color_profile(ui, self.profile.accent);
+                        for name in names {
+                            if ui
+                                .selectable_value(&mut self.profile.database, name.clone(), name)
+                                .clicked()
+                            {
+                                self.status = None;
+                            }
+                        }
+                    });
+            }
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        busy: bool,
+        client: OracleClientSetup<'_>,
+    ) -> Option<ConnectAction> {
         let mut act = None;
+        let installing = |profile: &Profile| {
+            profile.engine == Engine::Oracle
+                && profile.oracle_legacy
+                && profile.oracle_client_dir.trim().is_empty()
+                && client.installing()
+        };
         let short_window = ctx.content_rect().height() < 600.;
         let id = egui::Id::unique("connect");
-        let modal = dialog(ctx, id, 560., |ui| {
+        let modal = dialog(ctx, id, 960., |ui| {
             theme::color_profile(ui, self.profile.accent);
             let p = palette(ui);
             ui.horizontal(|ui| {
@@ -489,199 +832,45 @@ impl ConnectionForm {
                         120.
                     }
                 }
-                _ if self.status.is_some() || busy => 32.,
+                _ if self.status.is_some() || busy || installing(&self.profile) => 32.,
                 _ => 0.,
             };
             let mut body_height = dialog_body_height(ctx);
             if feedback_height > 0. {
                 body_height -= feedback_height + ui.spacing().item_spacing.y;
             }
-            egui::ScrollArea::vertical()
-                    .max_height(body_height.max(1.))
+            ui.scope(|ui| {
+                // Size the scroll area from the viewport budget, even when the
+                // modal was shorter in the previous frame.
+                ui.set_max_height(body_height.max(1.));
+                egui::ScrollArea::vertical()
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.add_enabled_ui(!busy, |ui| {
-                            let oracle = self.profile.engine == Engine::Oracle;
-                            let mut changed = false;
-                            let focus = std::mem::take(&mut self.focus);
-                            let edit = !self.profile.host.is_empty();
-                            let a = field(
-                                ui,
-                                "Nome da conexão",
-                                &mut self.profile.name,
-                                "Ex. Produção",
-                            );
-                            if focus && !edit {
-                                a.request_focus();
-                            }
-                            if a.changed() {
-                                self.status = None;
-                            }
-                            if oracle {
-                                self.oracle_fields(ui, &mut act);
-                            }
-                            ui.horizontal(|ui| {
-                                let width = ui.available_width() - ui.spacing().item_spacing.x;
-                                let port_width = 96.;
-                                ui.vertical(|ui| {
-                                    ui.set_width(width - port_width);
-                                    changed |= field(
-                                        ui,
-                                        "Host",
-                                        &mut self.profile.host,
-                                        "Servidor ou endereço IP",
-                                    )
-                                    .changed();
-                                });
-                                ui.vertical(|ui| {
-                                    ui.set_width(port_width);
-                                    changed |=
-                                        field(ui, "Porta", &mut self.port, if oracle { "1521" } else { "5432" }).changed();
-                                });
-                            });
-                            ui.separator();
-                            ui.label(RichText::new("Acesso ao banco").font(bold(15.)));
-                            ui.horizontal(|ui| {
-                                let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
-                                ui.vertical(|ui| {
-                                    ui.set_width(width);
-                                    changed |= field(
-                                        ui,
-                                        if oracle && self.profile.oracle_sid { "SID da instância" } else if oracle { "Serviço (Service Name)" } else { "Banco de dados" },
-                                        &mut self.profile.database,
-                                        if oracle && self.profile.oracle_sid { "Ex. ORCL" } else if oracle { "Ex. FREEPDB1" } else if self.profile.show_all_databases { "Padrão: postgres" } else { "Nome do banco" },
-                                    )
-                                    .changed();
-                                });
-                                ui.vertical(|ui| {
-                                    ui.set_width(width);
-                                    changed |= field(
-                                        ui,
-                                        "Usuário",
-                                        &mut self.profile.user,
-                                        if oracle { "Usuário Oracle" } else { "Usuário PostgreSQL" },
-                                    )
-                                    .changed();
-                                });
-                            });
-                            changed |= field(ui, "Schema do workspace", &mut self.profile.schema,
-                                if oracle { "Padrão: usuário autenticado" } else { "Padrão: primeiro schema do search_path" })
-                                .on_hover_text("Informe o nome exato do schema. Para trabalhar em dois schemas, crie um perfil para cada um.")
-                                .changed();
-                            if self.profile.engine.capabilities().list_databases {
-                            ui.horizontal_wrapped(|ui| {
-                                if ui.checkbox(&mut self.profile.show_all_databases, "Exibir todos os bancos de dados").changed() {
-                                    self.status = None;
-                                    self.available_databases = None;
-                                }
-                                if self.profile.show_all_databases
-                                    && action(ui, Icon::List, "Listar bancos", Kind::Plain)
-                                        .on_hover_text("Consultar os bancos disponíveis com o usuário e a senha informados.")
-                                        .clicked()
-                                {
-                                    match self.validated() {
-                                        Ok(profile) => act = Some(ConnectAction::ListDatabases(profile)),
-                                        Err(error) => self.status = Some(Err(error)),
-                                    }
-                                }
-                            });
-                            if let Some(names) = &self.available_databases {
-                                if names.is_empty() {
-                                    ui.label("Nenhum banco disponível para este usuário.");
-                                } else {
-                                    egui::ComboBox::from_id_salt("available-databases")
-                                        .selected_text("Selecionar banco de dados…")
-                                        .width(ui.available_width())
-                                        .show_ui(ui, |ui| {
-                                            theme::color_profile(ui, self.profile.accent);
-                                            for name in names {
-                                                if ui.selectable_value(&mut self.profile.database, name.clone(), name).clicked() {
-                                                    self.status = None;
-                                                }
-                                            }
-                                        });
-                                }
-                            }
-                            }
-                            if oracle && changed {
-                                self.clear_destination();
-                            }
-                            let saved = self.using_saved_password();
-                            if saved {
-                                self.show_password = false;
-                            }
-                            let eye = if self.show_password { Icon::EyeOff } else { Icon::Eye };
-                            // The mask is only visual. It is never sent to a server or written to the vault.
-                            let hint = if saved {
-                                RichText::new("••••••••••••").color(p.text)
-                            } else {
-                                RichText::new("Senha do banco")
-                            };
-                            let (resp, toggle) = labeled_input(
-                                ui,
-                                if saved { "Senha · salva no Windows" } else { "Senha" },
-                                TextEdit::singleline(&mut self.password)
-                                    .password(!self.show_password)
-                                    .hint_text(hint),
-                                (!saved).then_some((eye, "Mostrar ou ocultar senha")),
-                            );
-                            // Do not retain a previous dialog's password in egui's undo history.
-                            if let Some(mut state) = TextEdit::load_state(ui.ctx(), resp.id) {
-                                state.clear_undoer();
-                                state.store(ui.ctx(), resp.id);
-                            }
-                            if focus && edit {
-                                resp.request_focus();
-                            }
-                            if resp.changed() {
-                                self.status = None;
-                                self.available_databases = None;
-                            }
-                            if saved {
-                                resp.on_hover_text("A senha salva será usada automaticamente. Digite uma nova para substituí-la ao conectar.");
-                            }
-                            if toggle {
-                                self.show_password = !self.show_password;
-                            }
-                            if !oracle || !self.profile.oracle_legacy {
-                                self.tls_fields(ui, &mut act);
-                            }
-                            if changed {
-                                self.status = None;
-                                self.available_databases = None;
-                            }
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.checkbox(&mut self.remember, "Salvar perfil");
-                                #[cfg(windows)]
-                                ui.add_enabled(
-                                    self.remember,
-                                    egui::Checkbox::new(&mut self.remember_password, "Salvar senha"),
-                                )
-                                .on_hover_text("Guarda a senha no Gerenciador de Credenciais do Windows após conectar. Testar não salva alterações.");
-                                ui.checkbox(&mut self.profile.production, "Produção")
-                                    .on_hover_text("Destaca o perfil e pede confirmação antes de enviar SQL do editor.");
-                                ui.checkbox(&mut self.profile.autocommit, "Autocommit")
-                                    .on_hover_text("Confirma alterações automaticamente. Desmarque para controlar a transação com Commit e Rollback.");
-                            });
-                            if cfg!(windows) && self.saved_profile.is_some() && !self.remember_password {
-                                ui.colored_label(p.muted,"Ao conectar, a senha salva será removida.");
-                            } else if self.saved_profile.is_some() && self.saved_reference().is_none() && self.password.is_empty() {
-                                ui.colored_label(p.muted,"Os dados de conexão mudaram. Digite a senha para este destino.");
-                            }
+                            self.form_fields(ui, &mut act, &client);
                         });
                     });
+            });
+            let installing = installing(&self.profile);
             if busy {
                 ui.horizontal(|ui| {
                     crate::busy(ui);
                     ui.label(format!("Conectando ao {}…", self.profile.engine));
                 });
+            } else if installing {
+                client.show_progress(ui);
             } else if let Some(status) = &self.status {
                 let enable_tls = egui::ScrollArea::vertical()
                     .id_salt("connection-status")
                     .max_height(feedback_height)
                     .auto_shrink([false, true])
-                    .show(ui, |ui| feedback(ui, status, self.profile.tls))
+                    .show(ui, |ui| {
+                        let enable_tls = feedback(ui, status, self.profile.tls);
+                        if let Some(url) = client.visual_cpp_url {
+                            ui.hyperlink_to("Baixar Microsoft Visual C++ Redistributable x64", url);
+                        }
+                        enable_tls
+                    })
                     .inner;
                 if enable_tls {
                     self.set_tls(TlsMode::VerifyFull);
@@ -689,7 +878,7 @@ impl ConnectionForm {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                ui.add_enabled_ui(!busy, |ui| {
+                ui.add_enabled_ui(!busy && !installing, |ui| {
                     if action(ui, Icon::Cable, "Testar", Kind::Plain).clicked() {
                         match self.validated() {
                             Ok(p) => act = Some(ConnectAction::Test(p)),
@@ -698,9 +887,10 @@ impl ConnectionForm {
                     }
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.add_enabled_ui(!busy, |ui| {
+                    ui.add_enabled_ui(!busy && !installing, |ui| {
                         if action(ui, Icon::Plug, "Conectar", Kind::Primary).clicked()
                             || (!busy
+                                && !installing
                                 && act.is_none()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
@@ -1027,6 +1217,59 @@ mod tests {
     }
 
     #[test]
+    fn oracle_connection_fits_in_two_columns_without_scrolling() {
+        use egui::{Pos2, RawInput, Rect, Shape};
+
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1280., 660.));
+        let mut form = ConnectionForm::new(
+            Profile {
+                engine: Engine::Oracle,
+                port: Engine::Oracle.default_port(),
+                ..Default::default()
+            },
+            true,
+        );
+        let mut render = || {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    form.show(ui.ctx(), false, OracleClientSetup::default());
+                },
+            )
+        };
+        render().drop_without_applying_deltas();
+        let mut frame = render();
+        frame.textures_delta.clear();
+        let position = |label: &str| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| {
+                    let Shape::Text(text) = &s.shape else {
+                        return None;
+                    };
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    (text.galley.text() == label
+                        && s.clip_rect.intersect(screen).contains_rect(rect))
+                    .then_some(rect.min)
+                })
+                .unwrap_or_else(|| panic!("campo fora da área visível: {label}"))
+        };
+        let name = position("Nome da conexão");
+        let service = position("Serviço (Service Name)");
+        let ca = position("Certificado CA opcional");
+        let wallet = position("Pasta Oracle Wallet (opcional)");
+        assert!(name.x < service.x && (name.y - service.y).abs() < 2.);
+        assert!(ca.x < wallet.x && (ca.y - wallet.y).abs() < 2.);
+        assert!(position("Somente leitura na IDE").y < position("Conectar").y);
+    }
+
+    #[test]
     fn small_window_keeps_oracle_legacy_controls_and_actions_reachable() {
         use egui::{Pos2, RawInput, Rect, Shape};
         let ctx = egui::Context::default();
@@ -1042,7 +1285,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    form.show(ui.ctx(), false);
+                    form.show(ui.ctx(), false, OracleClientSetup::default());
                 },
             )
         };
@@ -1092,7 +1335,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    form.show(ui.ctx(), false);
+                    form.show(ui.ctx(), false, OracleClientSetup::default());
                 },
             )
         };

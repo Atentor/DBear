@@ -200,7 +200,7 @@ impl DataGrid {
                     Icon::Download,
                     &keys.tooltip(
                         Action::GridExport,
-                        "Exportar CSV. Escolha as linhas carregadas ou leia em lotes.",
+                        "Exportar CSV, TSV ou JSONL. Escolha as linhas carregadas ou leia em lotes.",
                     ),
                 ) {
                     self.request = Some(GridRequest::Export(CsvScope::Visible));
@@ -210,7 +210,8 @@ impl DataGrid {
                     && tool(ui, Icon::Copy, "Copiar grade com cabeçalhos")
                     && !set.columns.is_empty()
                 {
-                    ui.ctx().copy_text(clipboard::tsv(
+                    ui.ctx().copy_text(clipboard::shared_tsv(
+                        self,
                         set,
                         self.order.iter(),
                         0..=set.columns.len() - 1,
@@ -239,7 +240,7 @@ impl DataGrid {
                             ui.label(format!(
                                 "{} = {}",
                                 set.columns[*col],
-                                value.as_deref().unwrap_or("NULL")
+                                self.shared(*col, value.as_deref()).unwrap_or("NULL")
                             ));
                         });
                 }
@@ -386,7 +387,12 @@ impl DataGrid {
         ) {
             self.copy_selection(ui, set, true);
         }
-        if item(ui, Icon::Download, "Exportar seleção em CSV", "") {
+        if item(
+            ui,
+            Icon::Download,
+            "Exportar seleção em CSV, TSV ou JSONL",
+            "",
+        ) {
             self.request = Some(GridRequest::Export(CsvScope::Selection));
         }
         if item(
@@ -410,15 +416,17 @@ impl DataGrid {
             }
             ui.separator();
         }
-        if item(
-            ui,
-            Icon::ListFilter,
-            "Filtrar por este valor",
-            keys.hint(Action::GridMatch),
-        ) {
+        if !self.is_masked(c)
+            && item(
+                ui,
+                Icon::ListFilter,
+                "Filtrar por este valor",
+                keys.hint(Action::GridMatch),
+            )
+        {
             self.intent = Some(Intent::Match);
         }
-        if (self.exact.is_some() || !self.search.is_empty())
+        if (self.exact.is_some() || !self.search.is_empty() || self.has_report_filter())
             && item(
                 ui,
                 Icon::X,
@@ -467,8 +475,13 @@ impl DataGrid {
 
     fn copy_rows(&self, ui: &Ui, set: &ResultSet) {
         let rows = self.selection.rows.iter().map(|&i| self.order.row(i));
-        ui.ctx()
-            .copy_text(clipboard::tsv(set, rows, 0..=set.columns.len() - 1, false));
+        ui.ctx().copy_text(clipboard::shared_tsv(
+            self,
+            set,
+            rows,
+            0..=set.columns.len() - 1,
+            false,
+        ));
     }
 
     pub(super) fn shortcuts(
@@ -476,7 +489,7 @@ impl DataGrid {
         ui: &Ui,
         set: &ResultSet,
         target: Option<&GridTarget>,
-        row_action: &mut dyn FnMut(usize, RowAction) -> bool,
+        row_action: &mut dyn FnMut(usize, usize, RowAction) -> bool,
     ) -> bool {
         use Action::*;
         let keys = shortcuts::bindings(ui.ctx());
@@ -485,12 +498,16 @@ impl DataGrid {
             Some(GridSelectAll) => self.select_all(),
             Some(GridExport) => self.request = Some(GridRequest::Export(CsvScope::Visible)),
             Some(GridInsert) if target.is_some() => self.intent = Some(Intent::Add(false)),
-            Some(GridClearFilter) if self.exact.is_some() || !self.search.is_empty() => {
+            Some(GridClearFilter)
+                if self.exact.is_some() || !self.search.is_empty() || self.has_report_filter() =>
+            {
                 self.intent = Some(Intent::Clear)
             }
             Some(GridView) if self.cell().is_some() => self.detail_page = Some(0),
             Some(GridCopyRows) if self.cell().is_some() => self.copy_rows(ui, set),
-            Some(GridMatch) if self.cell().is_some() => self.intent = Some(Intent::Match),
+            Some(GridMatch) if self.cell().is_some_and(|(_, col)| !self.is_masked(col)) => {
+                self.intent = Some(Intent::Match)
+            }
             _ => return self.cell_shortcut(ui, set, target, command, row_action),
         }
         true
@@ -502,7 +519,7 @@ impl DataGrid {
         set: &ResultSet,
         target: Option<&GridTarget>,
         command: Option<Action>,
-        row_action: &mut dyn FnMut(usize, RowAction) -> bool,
+        row_action: &mut dyn FnMut(usize, usize, RowAction) -> bool,
     ) -> bool {
         use Action::*;
         let Some((row, col)) = self.cell() else {
@@ -515,10 +532,12 @@ impl DataGrid {
             let inspector = match command {
                 Some(GridEdit) => Some(RowAction::Rename),
                 Some(GridDelete) => Some(RowAction::Delete),
-                _ if enter && col == 0 => Some(RowAction::Open),
+                _ if enter && self.opens_column(col, set.rows[row][col].as_deref()) => {
+                    Some(RowAction::Open)
+                }
                 _ => None,
             };
-            if inspector.is_some_and(|action| row_action(row, action)) {
+            if inspector.is_some_and(|action| row_action(row, col, action)) {
                 return true;
             }
         }

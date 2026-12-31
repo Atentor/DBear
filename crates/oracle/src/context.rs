@@ -61,7 +61,7 @@ impl Changes {
     pub fn capture(&self, conn: Dictionary<'_>, op: &Operation) {
         if self.inspect.get().is_some() {
             self.context
-                .get_or_init(|| read_context(conn, op).map_err(|e| e.to_string()));
+                .get_or_init(|| read_context(conn, op).map_err(|e| op.auxiliary_error(e)));
         }
     }
 

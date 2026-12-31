@@ -34,6 +34,82 @@ impl Changes {
         counts
     }
 
+    // Format only visible rows. Include edits hidden by local filters and use the
+    // original key when the edit itself changes the identity.
+    pub fn preview(
+        &self,
+        set: &ResultSet,
+        target: &GridTarget,
+        range: std::ops::Range<usize>,
+    ) -> Vec<(usize, String)> {
+        fn render(v: &Option<String>) -> String {
+            v.as_ref().map_or_else(
+                || "NULL".to_string(),
+                |s| {
+                    let mut it = s.chars();
+                    let prefix: String = it.by_ref().take(100).collect();
+                    format!("{prefix:?}{}", if it.next().is_some() { "…" } else { "" })
+                },
+            )
+        }
+        self.0
+            .iter()
+            .skip(range.start)
+            .take(range.len())
+            .map(|(&i, edit)| {
+                let row = &set.rows[i];
+                let mut parts = Vec::new();
+                match edit {
+                    Edit::Insert { assigned } => {
+                        parts.push(format!("Inserir #{}", i + 1));
+                        for &col in assigned {
+                            parts.push(format!("{} = {}", set.columns[col], render(&row[col])))
+                        }
+                        if assigned.is_empty() {
+                            parts.push("DEFAULT".into());
+                        }
+                    }
+                    Edit::Existing { original, deleted } => {
+                        parts.push(format!(
+                            "{} #{}",
+                            if *deleted { "Excluir" } else { "Alterar" },
+                            i + 1
+                        ));
+                        for (col, c) in target.columns.iter().enumerate().filter(|(_, c)| c.key) {
+                            let v = original
+                                .iter()
+                                .find(|p| p.0 == col)
+                                .map_or(&row[col], |p| &p.1);
+                            parts.push(format!("{} = {}", c.name, render(v)));
+                        }
+                        if !deleted {
+                            for (col, v) in original {
+                                parts.push(format!(
+                                    "{}  {} → {}",
+                                    set.columns[*col],
+                                    render(v),
+                                    render(&row[*col])
+                                ))
+                            }
+                        }
+                    }
+                }
+                (i, parts.join("  ·  "))
+            })
+            .collect()
+    }
+
+    pub fn before(&self, set: &ResultSet, row: usize) -> Option<(Vec<Option<String>>, bool)> {
+        let Edit::Existing { original, deleted } = self.0.get(&row)? else {
+            return None;
+        };
+        let mut values = set.rows.get(row)?.clone();
+        for (i, v) in original {
+            values[*i].clone_from(v);
+        }
+        Some((values, *deleted))
+    }
+
     pub fn added(&self, row: usize) -> bool {
         matches!(self.0.get(&row), Some(Edit::Insert { .. }))
     }

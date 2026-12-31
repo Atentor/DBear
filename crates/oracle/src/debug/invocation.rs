@@ -38,6 +38,22 @@ pub(super) struct Call {
     pub columns: Vec<String>,
 }
 
+pub(super) fn cursor_output(sql: &str) -> Result<bool> {
+    let mut cursor = false;
+    for (kind, part) in oracle_sql::tokens(sql) {
+        if kind != Kind::Parameter {
+            continue;
+        }
+        if cursor || !part.eq_ignore_ascii_case(":dbear_cursor") {
+            return Err(
+                "O bloco personalizado aceita somente um bind de saída :dbear_cursor.".into(),
+            );
+        }
+        cursor = true;
+    }
+    Ok(cursor)
+}
+
 // Enclose one authored scalar PL/SQL expression in parentheses. Check the
 // closing delimiter as part of the input so an unfinished quoted token cannot
 // consume the generated declarations or a subsequent argument.

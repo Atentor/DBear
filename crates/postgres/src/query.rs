@@ -47,6 +47,13 @@ pub(super) fn needs_transaction(command: &Command, notices: &mut String) -> bool
 }
 
 pub(super) fn single_query(sql: &str) -> Option<Box<Query>> {
+    match single_statement(sql)? {
+        Statement::Query(query) => Some(query),
+        _ => None,
+    }
+}
+
+fn single_statement(sql: &str) -> Option<Statement> {
     // Bound the work on the session thread, including long left-associative
     // expressions whose resulting tree can be deeper than the parser stack.
     if sql.len() > 128 * 1024 {
@@ -64,7 +71,7 @@ pub(super) fn single_query(sql: &str) -> Option<Box<Query>> {
         .ok()?
         .into_iter();
     match (statements.next(), statements.next()) {
-        (Some(Statement::Query(query)), None) => Some(query),
+        (Some(statement), None) => Some(statement),
         _ => None,
     }
 }
@@ -76,13 +83,47 @@ pub(super) fn is_read_query(sql: &str) -> bool {
 // This is a syntactic classification only. A SELECT can invoke a function
 // with side effects, so the server must still enforce READ ONLY for paging.
 pub(super) fn is_read_select(query: &Query) -> bool {
+    read_select(query, false)
+}
+
+pub(super) fn read_select(query: &Query, binds: bool) -> bool {
     matches!(
         query.body.as_ref(),
         SetExpr::Select(_) | SetExpr::SetOperation { .. } | SetExpr::Query(_)
-    ) && query.visit(&mut ReadOnlySelect).is_continue()
+    ) && query.visit(&mut ReadOnlySelect { binds }).is_continue()
 }
 
-struct ReadOnlySelect;
+/// The editor only sends bound parameters where the driver has a native path
+/// that also preserves result delivery and the existing transaction rules.
+pub fn supports_binds(sql: &str, script: bool) -> bool {
+    match single_statement(sql) {
+        Some(Statement::Query(query)) => !script && read_select(&query, true),
+        Some(Statement::Insert(i)) => i.returning.is_none(),
+        Some(Statement::Update(u)) => u.returning.is_none(),
+        Some(Statement::Delete(d)) => d.returning.is_none(),
+        _ => false,
+    }
+}
+
+pub(super) async fn execute_bound(
+    client: &Client,
+    sql: &str,
+    binds: &[Option<String>],
+) -> Result<u64, Error> {
+    let params: Vec<_> = binds
+        .iter()
+        .map(|v| super::grid_save::Param(v.as_deref()))
+        .collect();
+    let refs: Vec<_> = params
+        .iter()
+        .map(|v| v as &(dyn tokio_postgres::types::ToSql + Sync))
+        .collect();
+    client.execute(sql, &refs).await
+}
+
+struct ReadOnlySelect {
+    binds: bool,
+}
 
 impl Visitor for ReadOnlySelect {
     type Break = ();
@@ -102,7 +143,8 @@ impl Visitor for ReadOnlySelect {
     }
 
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
-        if matches!(expr, Expr::Value(v) if matches!(v.value, Value::Placeholder(_))) {
+        if !self.binds && matches!(expr, Expr::Value(v) if matches!(v.value, Value::Placeholder(_)))
+        {
             return ControlFlow::Break(());
         }
         ControlFlow::Continue(())
@@ -232,6 +274,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bind_paths_distinguish_scripts_locks_and_returning() {
+        assert!(supports_binds(
+            "SELECT * FROM t WHERE id = $1::integer",
+            false
+        ));
+        assert!(!is_read_query("SELECT * FROM t WHERE id = $1::integer"));
+        assert!(!supports_binds("SELECT $1", true));
+        assert!(supports_binds("INSERT INTO t VALUES ($1)", true));
+        assert!(supports_binds("UPDATE t SET id=$1 WHERE id=$2", false));
+        assert!(!supports_binds(
+            "DELETE FROM t WHERE id=$1 RETURNING *",
+            false
+        ));
+        assert!(!supports_binds(
+            "SELECT * FROM t WHERE id=$1 FOR UPDATE",
+            false
+        ));
+        assert!(!supports_binds("SELECT $1; DELETE FROM t", false));
+    }
+
+    #[test]
     fn manual_mode_leaves_explicit_controls_and_utility_commands_alone() {
         let mut notices = String::new();
         for sql in [
@@ -264,6 +327,7 @@ mod tests {
         }
         for command in [
             Command::TableData("SELECT 1".into()),
+            Command::Ping,
             Command::CheckTransaction,
             Command::LoadCatalog,
         ] {

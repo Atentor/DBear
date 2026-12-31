@@ -2,7 +2,7 @@
 //! to the writer while the progress dialog is open and fetch one page at a time.
 //! A SQL editor statement is never executed again to complete an export.
 use super::*;
-use data_grid::CsvScope;
+use data_grid::{CsvScope, TransferFormat};
 use std::{
     io::{self, BufWriter, Write},
     path::Path,
@@ -37,11 +37,58 @@ struct Source {
     grid: DataGrid,
     result: QueryResult,
     set: usize,
+    report_at: Option<Instant>,
+}
+
+impl Source {
+    fn take(tab: &mut Tab) -> Self {
+        if let Some(center) = &mut tab.admin {
+            // Move exactly the displayed collection. A report has no cursor to resume.
+            return Self {
+                grid: std::mem::take(&mut center.grid),
+                result: QueryResult {
+                    sets: vec![center.data.take().unwrap()],
+                    ..Default::default()
+                },
+                set: 0,
+                report_at: center.updated,
+            };
+        }
+        let Output::Finished(result) =
+            std::mem::replace(&mut tab.output, Output::Running(Instant::now()))
+        else {
+            unreachable!()
+        };
+        Self {
+            result,
+            grid: std::mem::take(&mut tab.grid),
+            set: tab.set,
+            report_at: None,
+        }
+    }
+
+    fn restore(mut self, tab: &mut Tab) -> Option<&mut DataGrid> {
+        if let Some(at) = self.report_at {
+            let center = tab.admin.as_mut()?;
+            // A reconnect or a different report invalidates the previous collection.
+            if center.updated != Some(at) || center.data.is_some() {
+                return None;
+            }
+            center.data = self.result.sets.pop();
+            center.grid = self.grid;
+            return Some(&mut center.grid);
+        }
+        tab.output = Output::Finished(self.result);
+        tab.grid = self.grid;
+        Some(&mut tab.grid)
+    }
 }
 
 type Page = Result<QueryResult, String>;
 
 struct Writer {
+    format: TransferFormat,
+    header: bool,
     ctx: egui::Context,
     scope: CsvScope,
     table_sql: Option<String>,
@@ -88,14 +135,14 @@ impl Writer {
             self.progress.rows.fetch_add(1, Ordering::Relaxed);
             self.progress.check()
         };
-        let mut header = true;
+        let mut header = self.header;
         let set = &source.result.sets[source.set];
         let mut command = if let Some(sql) = self.table_sql.take() {
             Some(Command::GridQuery(sql))
         } else {
             source
                 .grid
-                .write_csv(set, self.scope, header, &mut out, progress)?;
+                .write_rows(set, self.scope, self.format, header, &mut out, progress)?;
             header = false;
             if self.scope == CsvScope::All {
                 let cursor = source.result.cursor.take().ok_or_else(|| {
@@ -103,7 +150,7 @@ impl Writer {
                 })?;
                 source.result.truncated = true;
                 source.result.notices.push_str("\nO restante do cursor foi destinado à exportação. Execute a consulta novamente para voltar a paginar.");
-                Some(Command::FetchBulkBatch(cursor))
+                Some(Command::FetchExportBatch(cursor))
             } else {
                 None
             }
@@ -118,9 +165,9 @@ impl Writer {
             }
             source
                 .grid
-                .write_csv(rows, CsvScope::All, header, &mut out, progress)?;
+                .write_rows(rows, CsvScope::All, self.format, header, &mut out, progress)?;
             header = false;
-            command = page.cursor.map(Command::FetchBulkBatch);
+            command = page.cursor.map(Command::FetchExportBatch);
         }
         out.flush()?;
         drop(out);
@@ -143,15 +190,24 @@ pub struct Export {
     tab: Id,
     scope: CsvScope,
     job: Option<Job>,
+    format: TransferFormat,
+    header: bool,
 }
 
 impl Export {
+    pub(super) fn for_tab(&self, id: Id) -> bool {
+        self.tab == id
+    }
     pub fn running(&self) -> bool {
         self.job.is_some()
     }
 
     fn start(&mut self, tab: &mut Tab, path: PathBuf, ctx: &egui::Context) -> Result<(), String> {
-        if tab.id != self.tab || tab.running() || !matches!(tab.output, Output::Finished(_)) {
+        let ready = match &tab.admin {
+            Some(c) => self.scope != CsvScope::All && c.can_export(),
+            None => matches!(tab.output, Output::Finished(_)),
+        };
+        if tab.id != self.tab || tab.running() || !ready {
             return Err("Aguarde a consulta terminar e tente novamente.".into());
         }
         let (request, incoming) = mpsc::sync_channel(1);
@@ -160,13 +216,15 @@ impl Export {
         let (done, finished) = mpsc::channel();
         let progress = Arc::new(Progress::default());
         let mut writer = Writer {
+            format: self.format,
+            header: self.header,
             ctx: ctx.clone(),
             scope: self.scope,
             table_sql: tab
                 .object
                 .as_ref()
                 .filter(|o| self.scope == CsvScope::All && o.data_page())
-                .map(|o| o.spec.data_sql(None)),
+                .map(|o| o.data_sql(None)),
             progress: progress.clone(),
             request,
             response: pages,
@@ -184,19 +242,8 @@ impl Export {
             })
             .map_err(|e| format!("Falha ao iniciar a exportação. {e}"))?;
 
-        let Output::Finished(result) =
-            std::mem::replace(&mut tab.output, Output::Running(Instant::now()))
-        else {
-            unreachable!()
-        };
-        let state = Source {
-            result,
-            grid: std::mem::take(&mut tab.grid),
-            set: tab.set,
-        };
-        if let Err(e) = input.send(state) {
-            tab.output = Output::Finished(e.0.result);
-            tab.grid = e.0.grid;
+        if let Err(e) = input.send(Source::take(tab)) {
+            e.0.restore(tab);
             return Err("Falha ao iniciar a exportação.".into());
         }
         self.job = Some(Job {
@@ -266,16 +313,20 @@ impl Export {
         }
         match job.finished.try_recv() {
             Ok((state, result)) => {
-                tab.output = Output::Finished(state.result);
-                tab.grid = state.grid;
-                match result {
-                    Ok(()) => tab.grid.exported(job.progress.rows.load(Ordering::Relaxed)),
-                    Err(err) => tab.grid.failed(format!("CSV não salvo. {err}"), false),
+                if let Some(grid) = state.restore(tab) {
+                    match result {
+                        Ok(()) => grid.exported(job.progress.rows.load(Ordering::Relaxed)),
+                        Err(err) => grid.failed(format!("Arquivo não salvo. {err}"), false),
+                    }
                 }
                 true
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                tab.output = Output::Error("Falha interna ao exportar CSV.".into());
+                if let Some(center) = &mut tab.admin {
+                    center.request();
+                } else {
+                    tab.output = Output::Error("Falha interna ao exportar o arquivo.".into());
+                }
                 true
             }
             Err(mpsc::TryRecvError::Empty) => false,
@@ -286,12 +337,21 @@ impl Export {
 impl App {
     pub(super) fn begin_export(&mut self, scope: CsvScope) {
         let Some(tab) = self.tab() else { return };
-        if matches!(&tab.output, Output::Finished(result) if result.pending_lobs.is_some()) {
+        if tab
+            .admin
+            .as_ref()
+            .is_some_and(|c| !c.can_export() || scope == CsvScope::All)
+        {
+            self.notice =
+                Some("Exportação indisponível para este relatório ou coleta em andamento.".into());
+        } else if matches!(&tab.output, Output::Finished(result) if result.pending_lobs.is_some()) {
             self.notice = Some("Carregue os LOBs antes de exportar a grade.".into());
         } else if tab.running() {
             self.notice = Some("Aguarde a leitura terminar antes de exportar a grade.".into());
         } else {
             self.dialog = Some(Dialog::Export(Box::new(Export {
+                format: TransferFormat::Csv,
+                header: true,
                 tab: tab.id,
                 scope,
                 job: None,
@@ -320,7 +380,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui::busy(ui);
                     ui.label(format!(
-                        "Exportando CSV · {} linhas",
+                        "Exportando · {} linhas",
                         job.progress.rows.load(Ordering::Relaxed)
                     ));
                     if job.progress.cancelled.load(Ordering::Relaxed) {
@@ -340,23 +400,46 @@ impl App {
                 ctx.request_repaint_after(Duration::from_millis(200));
             }
         } else {
-            let Output::Finished(result) = &tab.output else {
-                return;
-            };
             let table = tab.object.as_ref().is_some_and(|o| o.data_page());
-            let all = live.as_ref().is_some_and(|l| !l.busy())
-                && (table
-                    || result.cursor.as_ref().is_some_and(|c| !c.lease.is_closed())
-                        && !result.truncated)
-                && !tab.grid.dirty();
+            let (grid, set, all) = if let Some(center) = &mut tab.admin {
+                if !center.can_export() {
+                    return;
+                }
+                (&mut center.grid, center.data.as_ref().unwrap(), false)
+            } else {
+                let Output::Finished(result) = &tab.output else {
+                    return;
+                };
+                let all = live.as_ref().is_some_and(|l| !l.busy())
+                    && (table
+                        || result.cursor.as_ref().is_some_and(|c| !c.lease.is_closed())
+                            && !result.truncated)
+                    && !tab.grid.dirty();
+                (&mut tab.grid, &result.sets[tab.set], all)
+            };
             let mut save = false;
             let modal = ui::dialog(ctx, id, 460., |ui| {
                 theme::color_profile(ui, accent);
-                ui.label(egui::RichText::new("Exportar CSV").font(bold(19.)));
+                ui.label(egui::RichText::new("Exportar dados").font(bold(19.)));
+                export.format.picker(ui);
+                ui.collapsing(format!("Colunas mascaradas neste resultado ({})", grid.masked_count()), |ui| {
+                    ui.label("Substitui valores por **** na cópia e na exportação. NULL é preservado. Os dados da grade continuam visíveis.");
+                    egui::ScrollArea::vertical().max_height(120.).show(ui, |ui| {
+                        for (i, name) in set.columns.iter().enumerate() {
+                            grid.mask_checkbox(ui, i, &format!("{} · {name}", i + 1));
+                        }
+                    });
+                });
+                if export.format == TransferFormat::JsonLines {
+                    ui.label("Um objeto JSON por linha. Os valores seguem como texto ou null para preservar a precisão.");
+                } else {
+                    ui.checkbox(&mut export.header, "Incluir cabeçalho");
+                    ui.label("UTF-8 · campo vazio para NULL e aspas duplas para texto vazio.");
+                }
                 if export.scope == CsvScope::Selection {
                     ui.label(format!(
                         "Seleção da grade · {} linhas",
-                        tab.grid.csv_count(CsvScope::Selection)
+                        grid.csv_count(CsvScope::Selection)
                     ));
                 } else {
                     ui.radio_value(
@@ -364,12 +447,12 @@ impl App {
                         CsvScope::Visible,
                         format!(
                             "Linhas visíveis no filtro atual ({})",
-                            tab.grid.csv_count(CsvScope::Visible)
+                            grid.csv_count(CsvScope::Visible)
                         ),
                     );
                     if all {
                         let label = if table {
-                            "Toda a tabela ou visão, desde o início"
+                            "Resultado do objeto desde o início, com filtros do servidor"
                         } else {
                             "Toda a consulta, incluindo os próximos lotes"
                         };
@@ -379,7 +462,7 @@ impl App {
                     }
                     if export.scope == CsvScope::All {
                         ui.label(if table {
-                            "Um novo SELECT lerá o objeto na sessão atual, sem aplicar filtro ou ordem locais. Isso encerra outros cursores de leitura da sessão."
+                            "Um novo SELECT lerá o objeto com os critérios do servidor, sem aplicar filtros e ordem locais. Isso encerra outros cursores de leitura da sessão."
                         } else {
                             "O arquivo seguirá a ordem do servidor, sem filtro local. O cursor será consumido e a grade manterá as linhas já carregadas."
                         });
@@ -387,9 +470,9 @@ impl App {
                         ui.label("Somente as linhas carregadas, na ordem exibida. A rolagem da grade não altera o escopo.");
                     }
                 }
-                if tab.grid.dirty() {
+                if grid.dirty() {
                     ui.label(
-                        "A grade contém alterações pendentes. O CSV usará os valores exibidos.",
+                        "A grade contém alterações pendentes. O arquivo usará os valores exibidos.",
                     );
                 }
                 ui.separator();
@@ -405,8 +488,8 @@ impl App {
             }
             if save
                 && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("CSV", &["csv"])
-                    .set_file_name("resultado.csv")
+                    .add_filter("Dados", &[export.format.extension()])
+                    .set_file_name(format!("resultado.{}", export.format.extension()))
                     .save_file()
             {
                 if let Err(err) = export.start(tab, path, ctx) {
@@ -436,6 +519,8 @@ mod tests {
         let (request, incoming) = mpsc::sync_channel(1);
         let (reply, response) = mpsc::channel();
         let writer = Writer {
+            format: TransferFormat::Csv,
+            header: true,
             ctx,
             scope: CsvScope::All,
             table_sql: None,
@@ -473,6 +558,8 @@ mod tests {
         });
         let mut export = Export {
             tab: tab.id,
+            format: TransferFormat::Csv,
+            header: true,
             scope: CsvScope::Visible,
             job: None,
         };
@@ -490,6 +577,55 @@ mod tests {
         assert!(export.step(tab, None, false));
         assert_eq!(result(tab).sets[0].rows[0][0].as_deref(), Some("Café"));
         assert_eq!(fs::read_to_string(path).unwrap(), "nome\r\nCafé\r\n");
+    }
+
+    #[test]
+    fn report_export_uses_the_grid_and_restores_only_the_original_collection() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(&ctx, Ok(Settings::default()));
+        app.new_tab(None, String::new(), None);
+        let tab = app.tab_mut().unwrap();
+        tab.admin = Some(Box::default());
+        let c = tab.admin.as_mut().unwrap();
+        c.updated = Some(Instant::now());
+        c.data = Some(database::ResultSet {
+            columns: vec!["Tabela".into()],
+            rows: ["itens_pedido", "pedidos", "clientes"]
+                .map(|s| vec![Some(s.into())])
+                .to_vec(),
+            ..Default::default()
+        });
+        c.grid.set_report_filter(Some(0), "pedidos", true);
+        ctx.run_ui(Default::default(), |ui| {
+            c.grid.report_filter(ui, c.data.as_ref().unwrap());
+        })
+        .drop_without_applying_deltas();
+        assert_eq!(c.grid.visible_count(), 1);
+        assert!(c.grid.select_report_row(1));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pedidos.csv");
+        for scope in [CsvScope::Visible, CsvScope::Selection] {
+            app.begin_export(scope);
+            let Some(Dialog::Export(mut export)) = app.dialog.take() else {
+                panic!("expected export")
+            };
+            let tab = app.tab_mut().unwrap();
+            export.start(tab, path.clone(), &ctx).unwrap();
+            let start = Instant::now();
+            while !export.step(tab, None, false) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                std::thread::yield_now();
+            }
+            let center = tab.admin.as_ref().unwrap();
+            assert_eq!(center.grid.selected_row(), Some(1));
+            assert_eq!(center.data.as_ref().unwrap().rows.len(), 3);
+            assert_eq!(fs::read_to_string(&path).unwrap(), "Tabela\r\npedidos\r\n");
+        }
+        let tab = app.tab_mut().unwrap();
+        let source = Source::take(tab);
+        tab.admin = Some(Box::default());
+        assert!(source.restore(tab).is_none());
+        assert!(tab.admin.as_ref().unwrap().data.is_none());
     }
 
     fn result(tab: &Tab) -> &QueryResult {
@@ -518,6 +654,8 @@ mod tests {
     fn export(app: &mut App, path: &Path, cancel: bool) -> usize {
         let mut export = Export {
             tab: app.tab().unwrap().id,
+            format: TransferFormat::Csv,
+            header: true,
             scope: CsvScope::All,
             job: None,
         };
@@ -571,7 +709,7 @@ mod tests {
         wait(&mut app);
         let name = format!("dbear_volume_{}", std::process::id());
         let sql = format!("SELECT * FROM public.{name} ORDER BY id");
-        app.new_tab(None,format!("BEGIN; CREATE TABLE public.{name} AS SELECT n AS id, repeat('x',512) AS note, n::numeric(10,2) AS amount FROM generate_series(1,100000) n"),Some(0));
+        app.new_tab(None,format!("BEGIN; CREATE TABLE public.{name} AS SELECT n AS id, repeat('x',768) AS note, n::numeric(10,2) AS amount FROM generate_series(1,100000) n"),Some(0));
         app.tab_mut().unwrap().refresh_after_success = true;
         app.execute(true);
         wait(&mut app);
@@ -606,6 +744,25 @@ mod tests {
                 .count()
         };
         assert_eq!(lines(), 100001);
+        assert!(fs::metadata(&csv).unwrap().len() > 64 * 1024 * 1024);
+        let verify_rows = |ordered: bool| {
+            let mut records = io::BufReader::new(fs::File::open(&csv).unwrap()).lines();
+            assert_eq!(records.next().unwrap().unwrap(), "id,note,amount");
+            let payload = "x".repeat(768);
+            let mut seen = vec![false; 100001];
+            for position in 1..=100_000 {
+                let record = records.next().unwrap().unwrap();
+                let id: usize = record.split_once(',').unwrap().0.parse().unwrap();
+                assert!((1..=100_000).contains(&id) && !seen[id]);
+                seen[id] = true;
+                if ordered {
+                    assert_eq!(id, position);
+                }
+                assert_eq!(record, format!("{id},{payload},{id}.00"));
+            }
+            assert!(records.next().is_none());
+        };
+        verify_rows(false);
         app.new_tab(None, sql, Some(0));
         app.execute(false);
         wait(&mut app);
@@ -615,6 +772,7 @@ mod tests {
         );
         assert_eq!(export(&mut app, &csv, false), 100000);
         assert_eq!(lines(), 100001);
+        verify_rows(true);
         assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 100);
         app.execute(false);
         wait(&mut app);
@@ -624,7 +782,7 @@ mod tests {
         assert!(loaded.cursor.is_none());
         assert!(loaded.budget.bytes() <= ReadBudget::query_limit());
         assert_eq!(loaded.truncated, loaded.sets[0].rows.len() < 100000);
-        if ReadBudget::query_limit() < 51_200_000 {
+        if ReadBudget::query_limit() < 76_800_000 {
             assert!(loaded.truncated && loaded.notices.contains("memória"));
         }
         println!(

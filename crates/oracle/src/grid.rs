@@ -44,11 +44,7 @@ SELECT t.owner, t.table_name, o.object_id, c.column_name, c.column_id, c.data_ty
  ORDER BY c.column_id
 "#;
 
-pub(super) fn identify(
-    conn: &Connection,
-    sql: &str,
-    set: &mut ResultSet,
-) -> std::result::Result<GridTarget, String> {
+pub(super) fn identify(conn: &Connection, sql: &str, set: &mut ResultSet) -> Result<GridTarget> {
     identify_in(Dictionary::Native(conn), sql, set)
 }
 
@@ -56,10 +52,9 @@ pub(crate) fn identify_in(
     conn: Dictionary<'_>,
     sql: &str,
     set: &mut ResultSet,
-) -> std::result::Result<GridTarget, String> {
+) -> Result<GridTarget> {
     let (schema, table, names) = projection::projection(sql, &set.columns)?;
-    let target =
-        resolve(conn, schema.as_deref(), &table, &names, Some(set)).map_err(|e| e.to_string())?;
+    let target = resolve(conn, schema.as_deref(), &table, &names, Some(set))?;
     let mut seen = HashSet::new();
     for row in &set.rows {
         let key = target

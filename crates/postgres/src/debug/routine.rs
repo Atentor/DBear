@@ -222,6 +222,7 @@ pub(super) async fn inspect(client: &Client, target: &Target) -> Result<Plan, St
             invocation: direct.then(String::new),
             can_attach,
             diagnostic: diagnostic.into(),
+            ..Default::default()
         },
     })
 }

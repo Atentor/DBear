@@ -144,6 +144,7 @@ fn manual_sql_stays_private_until_commit_and_restarts_after_rollback() {
     assert_eq!(count(&other), cell("1"));
     db.manual(Command::GridQuery("SAVEPOINT kept".into()));
     assert!(matches!(db.submit(insert(2), false), Event::Error(e) if e.contains("23505")));
+    assert!(matches!(db.submit(Command::Ping, false), Event::Pong));
     assert!(matches!(state(), Event::TransactionAborted));
     db.manual(Command::GridQuery("-- repair\nROLLBACK TO kept".into()));
     assert_eq!(count(&db), cell("2"));
@@ -171,7 +172,10 @@ fn manual_sql_stays_private_until_commit_and_restarts_after_rollback() {
     let result = db.manual(Command::GridQuery("SELECT generate_series(1, 200)".into()));
     assert!(result.cursor.is_some());
     assert!(matches!(state(), Event::TransactionOpen(true)));
-    drop(result);
+    assert!(matches!(db.submit(Command::Ping, false), Event::Pong));
+    let next = db.manual(Command::FetchRows(result.cursor.unwrap()));
+    assert_eq!(next.sets[0].rows[0][0], cell("101"));
+    drop(next);
     db.manual(insert(5));
     assert_eq!(count(&other), cell("2"));
     db.execute("ROLLBACK");
@@ -560,6 +564,72 @@ fn automatic_cursor_never_commits_a_partial_function_call_batch() {
 
 #[test]
 #[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
+fn guarded_editor_uses_its_own_read_only_transaction() {
+    assert_eq!(env::var("PGHOST").unwrap(), "127.0.0.1");
+    let db = Worker::scoped(Some("dbear_guarded_editor"));
+    db.execute(
+        "CREATE TABLE entries (id integer PRIMARY KEY);
+         CREATE FUNCTION write_entry() RETURNS integer LANGUAGE plpgsql AS $$
+         BEGIN
+           INSERT INTO dbear_guarded_editor.entries VALUES (1);
+           RETURN 1;
+         END; $$",
+    );
+    let guarded = |sql: &str, script, autocommit| {
+        let (mut delivery, _) = database::PageDelivery::new(Box::new(|| {}), false);
+        delivery.read_only = true;
+        db.submit(
+            Command::Interactive {
+                sql: sql.into(),
+                script,
+                delivery,
+            },
+            autocommit,
+        )
+    };
+
+    let Event::Finished(result) = guarded(
+        "SELECT current_setting('transaction_read_only')",
+        true,
+        false,
+    ) else {
+        panic!("expected a guarded query with manual autocommit disabled");
+    };
+    assert_eq!(result.sets[0].rows[0][0], cell("on"));
+    assert!(matches!(result.grid, Some(Err(_))));
+    assert!(matches!(
+        db.submit(Command::CheckTransaction, true),
+        Event::TransactionOpen(false)
+    ));
+    for sql in [
+        "INSERT INTO entries VALUES (2)",
+        "SELECT 1; INSERT INTO entries VALUES (2)",
+        "WITH written AS (DELETE FROM entries RETURNING id) SELECT * FROM written",
+    ] {
+        assert!(matches!(guarded(sql, true, true), Event::Error(e) if e.contains("SELECT")));
+    }
+    assert!(
+        matches!(guarded("SELECT write_entry()", true, true), Event::Error(e)
+        if e.contains("25006") && !e.contains("Executar script"))
+    );
+    assert_eq!(
+        db.execute("SELECT count(*) FROM entries").sets[0].rows[0][0],
+        cell("0")
+    );
+
+    db.execute("BEGIN");
+    db.execute("INSERT INTO entries VALUES (3)");
+    assert!(matches!(guarded("SELECT 1", false, true), Event::Error(e)
+        if e.contains("transação em andamento")));
+    assert_eq!(
+        db.execute("SELECT * FROM entries").sets[0].rows[0][0],
+        cell("3")
+    );
+    db.execute("ROLLBACK");
+}
+
+#[test]
+#[ignore = "Requires a disposable PostgreSQL database and PG connection variables"]
 fn grid_closes_only_its_cursor_and_preserves_user_transactions() {
     let db = Worker::connect();
     db.execute("CREATE TEMP TABLE txcheck(id int)");
@@ -577,6 +647,7 @@ fn grid_closes_only_its_cursor_and_preserves_user_transactions() {
         cell("0")
     );
     let mut current = db.query(Command::GridQuery("SELECT generate_series(1,101)".into()));
+    assert!(matches!(db.submit(Command::Ping, true), Event::Pong));
     db.session.send(Command::FetchRows(stale)).unwrap();
     assert!(matches!(db.next(), Event::Error(_)));
     let last = db.query(Command::FetchRows(current.cursor.take().unwrap()));

@@ -146,8 +146,10 @@ impl OracleForm {
         relation: &str,
     ) {
         let kind = spec.kind;
-        ui.weak(if catalog.oracle_legacy {
+        ui.weak(if super::short_identifiers(catalog) {
             "Use nomes de até 30 bytes. Para acessá-los sem aspas, escreva em maiúsculas."
+        } else if catalog.oracle_compatible.is_none() {
+            "COMPATIBLE desconhecido. Para nomes acima de 30 bytes, confira COMPATIBLE ≥ 12.2 em V$PARAMETER."
         } else {
             "Os nomes preservam maiúsculas e minúsculas. Use maiúsculas para acessá-los sem aspas."
         });

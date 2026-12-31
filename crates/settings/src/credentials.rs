@@ -27,7 +27,18 @@ mod native {
         // must never make a password saved under a stricter policy available.
         let extended = profile.engine == database::Engine::Oracle
             && (profile.oracle_legacy || profile.oracle_sid);
-        let (version, binding) = if profile.oracle_allow_10g {
+        let (version, binding) = if !profile.oracle_wallet_dir.is_empty() {
+            profile.check_oracle_wallet()?;
+            (
+                "v4",
+                serde_json::to_vec(&(
+                    destination,
+                    profile.oracle_sid,
+                    profile.oracle_allow_10g,
+                    &profile.oracle_wallet_dir,
+                )),
+            )
+        } else if profile.oracle_allow_10g {
             if !profile.can_allow_oracle_10g() {
                 return Err("O verificador 10G exige o driver Oracle nativo e TCPS com verificação de certificado e host.".into());
             }
@@ -127,6 +138,25 @@ mod native {
                 ca_file: "root.pem".into(),
                 ..Profile::default()
             }
+        }
+
+        #[test]
+        fn oracle_wallet_binds_profile_to_explicit_tcps_and_policy() {
+            let mut p = Profile {
+                engine: database::Engine::Oracle,
+                ca_file: String::new(),
+                oracle_wallet_dir: r"C:\Wallet".into(),
+                ..sample()
+            };
+            let key = target(&p, "reference").unwrap();
+            assert!(key.contains("/v4/"));
+            p.oracle_allow_10g = true;
+            assert_ne!(key, target(&p, "reference").unwrap());
+            p.oracle_allow_10g = false;
+            p.oracle_wallet_dir.push('2');
+            assert_ne!(key, target(&p, "reference").unwrap());
+            p.oracle_legacy = true;
+            assert!(target(&p, "reference").is_err());
         }
 
         #[test]

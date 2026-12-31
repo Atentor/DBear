@@ -24,11 +24,63 @@ pub fn verify_autocommit(
         &format!("CREATE TABLE {table} (id NUMBER PRIMARY KEY)"),
         true,
     );
+    let bound = |sql: String, binds| {
+        let (mut delivery, _) = database::PageDelivery::new(Box::new(|| {}), false);
+        delivery.binds = binds;
+        match run(
+            Command::Interactive {
+                sql,
+                script: false,
+                delivery,
+            },
+            false,
+        ) {
+            Event::Finished(result) => result,
+            event => panic!("bound statement failed: {event:?}"),
+        }
+    };
+    let insert_bound = bound(
+        format!(
+            "INSERT INTO {table} VALUES (TO_NUMBER(REPLACE(:1,'.',SUBSTR(TO_CHAR(0.5,'FM0D0'),2,1))))"
+        ),
+        vec![Some("77.01".into())],
+    );
+    assert_eq!(insert_bound.affected, 1);
+    let read_bound = bound(
+        format!(
+            "SELECT :1, :2, TO_CHAR(TO_DATE(:3,'FXYYYY-MM-DD'),'YYYY-MM-DD'), :4 FROM {table} WHERE id = TO_NUMBER(REPLACE(:5,'.',SUBSTR(TO_CHAR(0.5,'FM0D0'),2,1)))"
+        ),
+        vec![
+            Some("D'Avila; --".into()),
+            Some("001".into()),
+            Some("2024-02-29".into()),
+            None,
+            Some("77.01".into()),
+        ],
+    );
+    assert_eq!(
+        read_bound.sets[0].rows[0],
+        [
+            Some("D'Avila; --".into()),
+            Some("001".into()),
+            Some("2024-02-29".into()),
+            None
+        ]
+    );
+    assert_eq!(count(), 0);
+    sql("ROLLBACK", false);
     assert!(!sql(&insert(1), true).notices.contains("Use COMMIT"));
     sql(&format!("BEGIN {}; END;", insert(2)), true);
     assert_eq!(count(), 2);
 
     assert!(sql(&insert(3), false).notices.contains("Use COMMIT"));
+    let page = sql("SELECT level FROM dual CONNECT BY level <= 101", false);
+    assert!(matches!(run(Command::Ping, true), Event::Pong));
+    let Event::Finished(last) = run(Command::FetchRows(page.cursor.unwrap()), false) else {
+        panic!("ping closed the cursor")
+    };
+    assert_eq!(last.sets[0].rows[0][0].as_deref(), Some("101"));
+    assert_eq!(sql(&select, false).sets[0].rows.len(), 3);
     sql(&insert(4), true);
     assert_eq!(count(), 2);
     sql("ROLLBACK", false);

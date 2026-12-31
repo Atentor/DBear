@@ -1062,6 +1062,19 @@ fn oracle_loads_pending_lobs_in_place_before_export() {
             .unwrap()
             .contains("não carregado")
     );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("saved-clob.txt");
+    let id = pending.pending_lobs.as_ref().unwrap().id;
+    app.tab_mut().unwrap().lob_export = Some(database::LobExport {
+        id,
+        row: 124,
+        column: 1,
+        path: path.clone(),
+    });
+    app.tab_mut().unwrap().fetch = Some(Fetch::Lobs);
+    wait(&mut app);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "texto-125");
+    assert!(result(app.tab().unwrap()).pending_lobs.is_some());
     app.tab_mut().unwrap().fetch = Some(Fetch::Lobs);
     wait(&mut app);
     frame(&mut app, &ctx);

@@ -148,6 +148,20 @@ fn workspace_identity_search_path_transactions_and_async_catalogs() {
     assert_eq!(ctx_a.schema, role_a);
     assert_eq!(ctx_b.schema, role_b);
     assert_eq!(root.database, ctx_a.database);
+    admin.sql(&format!("SET ROLE {role_a}"));
+    assert_eq!(
+        admin.sql("SELECT current_user").sets[0].rows[0][0].as_deref(),
+        Some(role_a.as_str())
+    );
+    DatabaseSession::send_scoped(
+        &admin.session,
+        &root,
+        Command::Execute("SELECT 1".into()),
+        Some(true),
+    )
+    .unwrap();
+    assert!(matches!(admin.next(),Event::Error(e) if e.contains("Papel efetivo")));
+    admin.sql("RESET ROLE");
     DatabaseSession::send_scoped(
         &left.session,
         &ctx_b,

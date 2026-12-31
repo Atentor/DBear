@@ -1,4 +1,5 @@
 //! DBear Oracle Database provider. Each session owns a dedicated worker thread.
+pub mod admin;
 mod autocommit;
 mod catalog;
 mod connect;
@@ -22,6 +23,9 @@ use database::{
     CatalogChange, Command, DatabaseSession, Event, OracleContext, Profile, ServerInfo,
     SessionPurpose,
 };
+#[cfg(windows)]
+pub use legacy_client::instant_client_install_root;
+pub use legacy_client::{ORACLE_CLIENT_LOAD_ERROR_PREFIX, instant_client_directory};
 use oracledb::{Connection, ErrorKind};
 use std::{
     cell::{Cell, RefCell},
@@ -48,6 +52,7 @@ enum Failure {
     Driver(oracledb::Error),
     Oci(oracle::Error),
     Uncertain(String),
+    Probe(String),
 }
 
 impl From<oracledb::Error> for Failure {
@@ -72,6 +77,7 @@ impl std::fmt::Display for Failure {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Message(msg) | Self::Uncertain(msg) => fmt.write_str(msg),
+            Self::Probe(msg) => write!(fmt, "Falha ao verificar a conexão Oracle. {msg}"),
             Self::Oci(err) if err.dpi_code() == Some(1067) => {
                 write!(
                     fmt,
@@ -124,12 +130,58 @@ impl std::fmt::Display for Failure {
 
 impl Failure {
     fn disconnected(&self) -> bool {
-        matches!(self, Self::Driver(err) if matches!(err.kind(),
-            ErrorKind::DeadConnection | ErrorKind::NotConnected | ErrorKind::StreamOperation
-            | ErrorKind::UnableToRecover | ErrorKind::LockPoisoned | ErrorKind::TlsOperation
-        ) || matches!(err.db_error_code(), Some(28 | 1012 | 1089 | 3113 | 3114 | 3135)))
-            || matches!(self, Self::Oci(e) if matches!(e.oci_code(), Some(28 | 1012 | 1089 | 3113 | 3114 | 3135 | 12537 | 12547)) || matches!(e.dpi_code(), Some(1010 | 1080)))
+        match self {
+            Self::Driver(err) => {
+                matches!(
+                    err.kind(),
+                    ErrorKind::DeadConnection
+                        | ErrorKind::NotConnected
+                        | ErrorKind::StreamOperation
+                        | ErrorKind::UnableToRecover
+                        | ErrorKind::LockPoisoned
+                        | ErrorKind::TlsOperation
+                ) || err.db_error_code().is_some_and(terminal_oracle_code)
+            }
+            Self::Oci(err) => {
+                matches!(err.dpi_code(), Some(1010 | 1080))
+                    || err
+                        .oci_code()
+                        .and_then(|code| usize::try_from(code).ok())
+                        .is_some_and(terminal_oracle_code)
+            }
+            Self::Probe(_) => true,
+            Self::Message(_) | Self::Uncertain(_) => false,
+        }
     }
+}
+
+// A failed protocol ping cannot release queued SQL on an unverified socket.
+// Keep recoverable timeouts on ordinary SQL in the normal error path.
+fn ping_response(reply: std::result::Result<(), impl Into<Failure>>) -> Result<Event> {
+    reply
+        .map(|()| Event::Pong)
+        .map_err(|error| Failure::Probe(error.into().to_string()))
+}
+
+fn terminal_oracle_code(code: usize) -> bool {
+    matches!(
+        code,
+        28 | 45
+            | 603
+            | 1012
+            | 1089
+            | 1092
+            | 2396
+            | 3113
+            | 3114
+            | 3135
+            | 12153
+            | 12537
+            | 12547
+            | 12570
+            | 12571
+            | 12583
+    )
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -159,6 +211,7 @@ struct Operation {
     autocommit: bool,
     cancelled: AtomicBool,
     cancel_issue: OnceLock<String>,
+    lost_after_result: OnceLock<String>,
     saving: Option<Mutex<interrupt::SavePhase>>,
     // An in-flight ALTER SYSTEM must finish before the worker can publish
     // completion and accept another command on the same Oracle session.
@@ -168,6 +221,29 @@ struct Operation {
 }
 
 impl Operation {
+    fn read_only(&self) -> bool {
+        self.delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.read_only)
+    }
+
+    // Metadata can fail after the server already returned the user's result.
+    // Publish that result once, then retire the session on a transport failure.
+    fn auxiliary_error(&self, error: Failure) -> String {
+        let message = error.to_string();
+        if error.disconnected() {
+            self.lost_after_result.get_or_init(|| message.clone());
+        }
+        message
+    }
+
+    fn check_after_result(&self) -> Result<()> {
+        match self.lost_after_result.get() {
+            Some(message) => Err(message.clone().into()),
+            None => Ok(()),
+        }
+    }
+
     fn set_oci(&self, connection: &Arc<oracle::Connection>) {
         let _ = self.oci.set(Arc::downgrade(connection));
     }
@@ -332,7 +408,10 @@ impl Session {
         if (self.purpose == SessionPurpose::Monitor)
             != matches!(
                 command,
-                Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_)
+                Command::ListSessions
+                    | Command::ControlSession(..)
+                    | Command::ExplainSession(_)
+                    | Command::ExplainSelection { .. }
             )
             || matches!(self.purpose, SessionPurpose::Catalog(_))
                 && !matches!(command, Command::LoadMetadata(_))
@@ -363,7 +442,10 @@ impl Session {
                     command,
                     Command::GridQuery(_) | Command::Execute(_) | Command::SaveGrid(_)
                 ),
-            interruptible: !matches!(command, Command::SaveGrid(_) | Command::ControlSession(..)),
+            // A native ping has no SQL to interrupt through ALTER SYSTEM.
+            // Keep OCIBreak available for older clients without call timeouts.
+            interruptible: !matches!(command, Command::SaveGrid(_) | Command::ControlSession(..))
+                && !(matches!(command, Command::Ping) && self.target.get().is_some()),
             saving: matches!(command, Command::SaveGrid(_)).then(Mutex::default),
             ..Default::default()
         });
@@ -524,9 +606,14 @@ fn serve(
 ) -> Result<()> {
     let mut cursor: Option<query::Active> = None;
     let mut lobs = lobs::Store::default();
+    let mut read_transaction = false;
     let mut configured = false;
     conn.set_call_timeout(Some(interrupt::timeout()))?;
     loop {
+        if read_transaction && cursor.is_none() && lobs.is_empty() {
+            conn.rollback()?;
+            read_transaction = false;
+        }
         let request = if cursor.is_some() || !lobs.is_empty() {
             match inbox.recv_timeout(Duration::from_millis(250)) {
                 Ok(request) => request,
@@ -549,9 +636,16 @@ fn serve(
                 return Err("A sessão Oracle pertence a outro workspace.".into());
             }
             workspace.check_command(&command)?;
-            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog | Command::LoadLobs(_)) {
+            if matches!(command, Command::Ping) {
+                return ping_response(conn.ping());
+            }
+            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::FetchExportBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog | Command::LoadLobs(_) | Command::SaveLob(_)) {
                 cursor.take();
                 lobs = lobs::Store::default();
+                if read_transaction {
+                    conn.rollback()?;
+                    read_transaction = false;
+                }
             }
             if let Some(expected) = &op.context {
                 workspace.check_owner(&expected.schema)?;
@@ -562,17 +656,21 @@ fn serve(
             }
             op.configure_catalog(dictionary::Dictionary::Native(conn), &mut configured)?;
             match command {
-                Command::Interactive { .. } => unreachable!(),
+                Command::Ping | Command::Interactive { .. } => unreachable!(),
                 Command::LoadLobs(id) => lobs.load(id, &mut cursor, &op),
+                Command::SaveLob(req) => lobs.save(req,&op),
                 Command::LoadCatalog => catalog::load(conn, &op, database::CatalogScope::Full, &workspace.schema).map(Event::Catalog),
                 Command::LoadMetadata(scope) => catalog::load(conn, &op, scope, &workspace.schema).map(Event::Catalog),
+                // A read-only editor cursor owns its own transaction lifecycle.
+                Command::CheckTransaction if read_transaction => Ok(Event::TransactionOpen(false)),
                 Command::CheckTransaction => grid::transaction_open(conn).map(Event::TransactionOpen),
                 Command::ListDatabases => Err("O Oracle usa o serviço definido no perfil.".into()),
                 Command::ListSessions
                 | Command::ControlSession(..)
+                | Command::ExplainSelection { .. }
                 | Command::ExplainSession(_) => sessions::run(conn, command).map_err(Into::into),
                 Command::Execute(sql) => {
-                    query::run(conn, &sql, query::Mode::Execute, &mut cursor, &mut lobs, &op)
+                    query::run(conn, &sql, query::Mode::Execute, &mut cursor, &mut lobs, &mut read_transaction, &op)
                 }
                 Command::ApplyTableDdl { .. } | Command::ReplaceDefinition { .. } | Command::GridScript(_) => {
                     Err("Operação exclusiva do PostgreSQL.".into())
@@ -581,22 +679,31 @@ fn serve(
                     if grid::transaction_open(conn)? {
                         return Err("Há uma transação aberta. O DDL Oracle pode confirmar alterações pendentes. Execute COMMIT ou ROLLBACK antes de continuar.".into());
                     }
-                    query::run(conn, &sql, query::Mode::Designer, &mut cursor, &mut lobs, &op)
+                    query::run(conn, &sql, query::Mode::Designer, &mut cursor, &mut lobs, &mut read_transaction, &op)
                 }
                 Command::GridQuery(sql) => {
-                    query::run(conn, &sql, query::Mode::Editor, &mut cursor, &mut lobs, &op)
+                    query::run(conn, &sql, query::Mode::Editor, &mut cursor, &mut lobs, &mut read_transaction, &op)
                 }
                 Command::TableData(sql) => {
-                    query::run(conn, &sql, query::Mode::Table, &mut cursor, &mut lobs, &op)
+                    query::run(conn, &sql, query::Mode::Table, &mut cursor, &mut lobs, &mut read_transaction, &op)
                 }
-                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, database::QUERY_BATCH_SIZE, &mut lobs, &op),
-                Command::FetchBulkBatch(handle) => query::fetch(&mut cursor, handle, database::MAX_ROWS, &mut lobs, &op),
+                Command::FetchRows(handle) => query::fetch(false,&mut cursor, handle, database::QUERY_BATCH_SIZE, &mut lobs, &op),
+                Command::FetchBulkBatch(handle) => query::fetch(false,&mut cursor, handle, database::MAX_ROWS, &mut lobs, &op),
+                Command::FetchExportBatch(handle) => query::fetch(true,&mut cursor, handle, database::MAX_ROWS, &mut lobs, &op),
                 Command::SaveGrid(batch) => grid::apply(conn, batch, &op).map(Event::GridSaved),
             }
         });
         op.changes
             .capture(dictionary::Dictionary::Native(conn), &op);
         *op.finished.lock().unwrap() = true;
+        if read_transaction && op.read_only() && result.is_err() {
+            cursor = None;
+            lobs = lobs::Store::default();
+        }
+        if read_transaction && cursor.is_none() && lobs.is_empty() {
+            conn.rollback()?;
+            read_transaction = false;
+        }
         match result {
             Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {
                 result.notices.push_str("O Oracle concluiu o comando sem confirmar o cancelamento. Confira o resultado antes de repetir.\n");
@@ -618,6 +725,40 @@ fn serve(
             }
             Err(err) => emit(Event::Error(err.to_string())),
         }
+        op.check_after_result()?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use super::*;
+
+    #[test]
+    fn optional_metadata_only_retires_the_connection_on_terminal_failure() {
+        let op = Operation::default();
+        assert_eq!(op.auxiliary_error("Sem chave".into()), "Sem chave");
+        assert!(op.check_after_result().is_ok());
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        let message = op.auxiliary_error(oracledb::Error::from(reset).into());
+        assert_eq!(op.check_after_result().unwrap_err().to_string(), message);
+    }
+
+    #[test]
+    fn reset_and_idle_expiry_are_terminal_but_an_interrupted_call_is_not() {
+        let failed = |kind| {
+            let driver = oracledb::Error::from(std::io::Error::from(kind));
+            Failure::Driver(driver).disconnected()
+        };
+        assert!(failed(std::io::ErrorKind::ConnectionReset));
+        assert!(failed(std::io::ErrorKind::UnexpectedEof));
+        assert!(!failed(std::io::ErrorKind::TimedOut));
+        let timeout = std::io::Error::from(std::io::ErrorKind::TimedOut);
+        let probe = ping_response(Err(oracledb::Error::from(timeout)));
+        assert!(probe.unwrap_err().disconnected());
+        assert!(terminal_oracle_code(2396));
+        assert!(terminal_oracle_code(3135));
+        assert!(!terminal_oracle_code(1013));
+        assert!(!terminal_oracle_code(942));
+    }
 }

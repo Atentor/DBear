@@ -85,7 +85,7 @@ fn paint_profile(
             name_color,
             0.,
             39.,
-            20.,
+            if conn.profile.read_only { 38. } else { 20. },
         ),
         (
             conn.context_label(),
@@ -117,16 +117,19 @@ fn paint_profile(
         paint.galley(pt + vec2(left_inset, y - line.size().y * 0.5), line, color);
     }
     let status = egui::pos2(r.right() - 10., pt.y);
+    if conn.profile.read_only {
+        glyph(ui, status - vec2(18., 0.), Icon::Lock, 14., p.accent);
+    }
     if conn.connecting.is_some() || conn.live.as_ref().is_some_and(|live| live.loading) {
         glyph(ui, status, Icon::Clock, 13., p.accent);
     } else {
         ui.painter().circle_filled(
             status,
-            3.5,
+            4.5,
             if conn.live.is_some() {
-                p.accent
+                egui::Color32::from_rgb(34, 153, 78)
             } else {
-                p.accent.gamma_multiply(0.45)
+                egui::Color32::from_gray(128)
             },
         );
     }
@@ -370,7 +373,9 @@ impl App {
     }
 
     fn refresh_current_view(&mut self) {
-        if self.tab().is_some_and(|tab| tab.invalid_objects.is_some()) {
+        if self.tab().is_some_and(|tab| tab.admin.is_some()) {
+            self.refresh_admin();
+        } else if self.tab().is_some_and(|tab| tab.invalid_objects.is_some()) {
             self.refresh_invalid_objects();
         } else if self.tab().is_some_and(|tab| tab.sessions.is_some()) {
             self.refresh_sessions();
@@ -390,6 +395,7 @@ impl App {
     }
 
     pub(crate) fn request_exit(&mut self) -> bool {
+        self.persist_operations();
         if self.tabs.iter().any(Tab::compiling_oracle) {
             self.notice = Some("Aguarde a conclusão da recompilação antes de sair.".into());
             return false;
@@ -755,6 +761,11 @@ impl App {
             let label = |ui: &mut Ui, s: &str| ui.label(RichText::new(s).color(p.muted).size(12.));
             let conn = self.connection(self.tab().map_or(self.selected, |t| t.connection));
             let production = conn.is_some_and(|c| c.profile.production);
+            if conn.is_some_and(|c| c.profile.read_only) {
+                ui.colored_label(p.warning, "CONSULTA")
+                    .on_hover_text(crate::model::admin::READ_ONLY);
+                ui::spacer(ui);
+            }
             if production {
                 ui.label(RichText::new("PRODUÇÃO").size(12.).color(p.danger).strong());
                 ui::spacer(ui);
@@ -929,6 +940,14 @@ impl App {
                         );
                     }
                 }
+            } else if let Some(c) = conn.filter(|c| c.can_resume()) {
+                if c.connecting.is_some() {
+                    label(ui, "Reconectando…");
+                } else {
+                    label(ui, "Reconexão ao usar").on_hover_text(
+                        "A próxima solicitação abre uma nova sessão no mesmo banco e schema. Transações e cursores da sessão anterior não podem ser retomados.",
+                    );
+                }
             } else if conn.is_some_and(|c| c.connecting.is_some()) {
                 label(ui, "Conectando…");
             } else {
@@ -1020,11 +1039,7 @@ impl App {
         let header_height = 34_f32.max(ui::text_line_height(ui, bold(14.)) + 10.);
         let profile_line_extra = (ui::text_line_height(ui, bold(13.)) - 18.).max(0.);
         bar(ui, header_height, 10., p.subtle, |ui| {
-            ui.label(RichText::new("Explorador").font(bold(14.)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if !self.connections.is_empty() && tool(ui, Icon::Plus, "Nova conexão") {
-                    self.login(None);
-                }
                 if self.selected.is_some()
                     && tool(
                         ui,
@@ -1034,6 +1049,35 @@ impl App {
                 {
                     nav = self.selected.map(Nav::Refresh);
                 }
+                self.explorer_connection_actions(ui);
+                let enabled = self.selected.is_some();
+                let read_only = self
+                    .selected
+                    .is_some_and(|id| self.connection_read_only(id));
+                let hint = if read_only {
+                    "Desativar modo somente leitura na IDE"
+                } else {
+                    "Ativar modo somente leitura na IDE"
+                };
+                let response = ui
+                    .add_enabled_ui(enabled, |ui| action(ui, Icon::Lock, "", Kind::Plain))
+                    .inner;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(egui::Role::Button, enabled, read_only, hint)
+                });
+                if response
+                    .on_hover_text(hint)
+                    .on_disabled_hover_text("Selecione um perfil no Explorador")
+                    .clicked()
+                    && let Some(id) = self.selected
+                {
+                    self.toggle_connection_read_only(id);
+                }
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new("Explorador").font(bold(14.))).truncate(),
+                    );
+                });
             });
         });
         Frame::NONE
@@ -1061,7 +1105,8 @@ impl App {
                                 && !self.filter().trim().is_empty()
                                 && let Some(c) = self.connection(self.selected)
                                 && c.profile.credential_id.is_some()
-                                && !c.open
+                                && c.live.is_none()
+                                && c.connecting.is_none()
                             {
                                 nav = Some(Nav::Connect(c.id));
                             }
@@ -1182,7 +1227,16 @@ impl App {
                             .selectable(false),
                         );
                         ui.separator();
-                        if !live && !connecting && ui.button("Conectar").clicked() {
+                        if !live
+                            && !connecting
+                            && ui
+                                .button(if conn.can_resume() {
+                                    "Reconectar"
+                                } else {
+                                    "Conectar"
+                                })
+                                .clicked()
+                        {
                             nav = Some(Nav::Connect(id));
                             ui.close();
                         }
@@ -1214,7 +1268,7 @@ impl App {
                             nav = Some(Nav::Object(id, explorer::Action::CopyProfile));
                             ui.close();
                         }
-                        if live && ui.button("Desconectar").clicked() {
+                        if (live || conn.can_resume()) && ui.button("Desconectar").clicked() {
                             nav = Some(Nav::Disconnect(id));
                             ui.close();
                         } else if !live && ui.button("Editar e conectar").clicked() {
@@ -1307,6 +1361,7 @@ impl App {
         };
         match action {
             Action::Select => {}
+            Action::Admin => self.open_admin(id),
             Action::InvalidObjects => self.open_invalid_objects(id),
             Action::Sessions(pid) => self.open_sessions(Some(id), pid),
             Action::Debug(target) => self.open_debugger(id, target),
@@ -1362,6 +1417,30 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::SqlWorkbench(_) => {
+                self.sql_workbench(ctx);
+                return;
+            }
+            Dialog::Comparison(_) => {
+                self.compare_dialog(ctx);
+                return;
+            }
+            Dialog::Fleet => {
+                self.fleet_dialog(ctx);
+                return;
+            }
+            Dialog::RowReview(_) => {
+                self.row_dialog(ctx);
+                return;
+            }
+            Dialog::CheckChange(_) => {
+                self.change_dialog(ctx);
+                return;
+            }
+            Dialog::ReviewDesign(..) => {
+                self.review_design(ctx);
+                return;
+            }
             Dialog::Setup(_) => {
                 self.setup_dialog(ctx);
                 return;
@@ -1380,6 +1459,10 @@ impl App {
             }
             Dialog::Export(_) => {
                 self.export_dialog(ctx);
+                return;
+            }
+            Dialog::Transfer(_) => {
+                self.transfer_dialog(ctx);
                 return;
             }
             Dialog::ResolveTransaction(id) | Dialog::ConfirmTransaction(id, _) => {
@@ -1509,6 +1592,7 @@ impl App {
                 return;
             }
             Dialog::ConfirmWrite {
+                origin,
                 connection,
                 sql,
                 warning,
@@ -1519,6 +1603,18 @@ impl App {
                     self.dialog = None;
                     return;
                 };
+                if let Some(origin) = origin
+                    && c.live
+                        .as_ref()
+                        .is_none_or(|live| !origin.same_session(&live.info.context))
+                {
+                    self.dialog = None;
+                    self.notice = Some(
+                        "A sessão mudou durante a revisão. Confira o destino e execute novamente."
+                            .into(),
+                    );
+                    return;
+                }
                 let p = &c.profile;
                 let mut run = false;
                 let modal = ui::dialog(ctx, egui::Id::unique("confirm-write"), 560., |ui| {
@@ -1533,6 +1629,7 @@ impl App {
                         ui.colored_label(palette(ui).danger, "PRODUÇÃO");
                     }
                     ui.label(*warning);
+                    self.review_context(ui, c);
                     ScrollArea::vertical()
                         .max_height((ui::dialog_body_height(ctx) - 70.).clamp(64., 320.))
                         .show(ui, |ui| {
@@ -1672,7 +1769,7 @@ impl App {
             ),
             Dialog::Disconnect(_) => (
                 "Desconectar do banco?",
-                "As transações abertas nesta conexão serão revertidas e as depurações serão interrompidas. Os scripts permanecerão abertos.",
+                "O DBear encerrará as depurações, descartará a senha temporária e reverterá as transações ainda abertas nesta conexão. Os scripts permanecerão abertos.",
                 "Desconectar",
             ),
             Dialog::Forgetting => {
@@ -2267,13 +2364,20 @@ mod tests {
         let mut app = App::new(
             &ctx,
             Ok(settings::Settings {
-                profiles: vec![database::Profile {
-                    name: "Relatórios".into(),
-                    database: "analytics".into(),
-                    host: "api.relatorios.example.org".into(),
-                    port: 7777,
-                    ..Default::default()
-                }],
+                profiles: vec![
+                    database::Profile {
+                        name: "Relatórios".into(),
+                        database: "analytics".into(),
+                        host: "api.relatorios.example.org".into(),
+                        port: 7777,
+                        ..Default::default()
+                    },
+                    database::Profile {
+                        name: "Perfil offline".into(),
+                        read_only: true,
+                        ..Default::default()
+                    },
+                ],
                 ..Default::default()
             }),
         );
@@ -2317,6 +2421,29 @@ mod tests {
         assert_eq!(database.left(), endpoint.left());
         assert!(name.bottom() <= database.top());
         assert!(database.bottom() <= endpoint.top());
+        let offline_name = line("Perfil offline");
+        let lock = char::from(Icon::Lock).to_string();
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, Shape::Text(text) if text.galley.text() == lock
+                && text.pos.x > offline_name.right()
+                && (offline_name.top()..=offline_name.bottom()).contains(&text.pos.y))
+        }));
+        for (row, color) in [
+            (name, egui::Color32::from_rgb(34, 153, 78)),
+            (offline_name, egui::Color32::from_gray(128)),
+        ] {
+            let dot = output.shapes.iter().find_map(|shape| match &shape.shape {
+                Shape::Circle(dot)
+                    if (row.top()..=row.bottom()).contains(&dot.center.y)
+                        && dot.center.x < app.layout.explorer_width =>
+                {
+                    Some(dot)
+                }
+                _ => None,
+            });
+            let dot = dot.unwrap_or_else(|| panic!("Indicador ausente na linha {row:?}"));
+            assert_eq!((dot.fill, dot.radius), (color, 4.5));
+        }
         assert!(!output.shapes.iter().any(|shape| {
             matches!(&shape.shape, Shape::Text(text) if text.galley.text() == "Consulta")
         }));
@@ -2369,6 +2496,64 @@ mod tests {
                         && (rect.right() - left).abs() <= 1.
                         && rect.bottom() > 2. * WORKSPACE_BAR_HEIGHT
                 }));
+            }
+            frame.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn connection_buttons_fit_in_the_explorer_header() {
+        let ctx = egui::Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![database::Profile::default()],
+                ..Default::default()
+            }),
+        );
+        app.selected = Some(0);
+        app.layout.explorer_width = 196.;
+        app.new_tab(None, String::new(), Some(0));
+
+        for (sidebar, read_only) in [(true, false), (true, true), (false, true)] {
+            app.sidebar = sidebar;
+            app.connections[0].profile.read_only = read_only;
+            let frame = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(800., 550.))),
+                    ..Default::default()
+                },
+                |ui| app.shell(ui),
+            );
+            let buttons = |icon: Icon| {
+                let label = char::from(icon).to_string();
+                frame.shapes.iter().filter_map(move |s| {
+                    let Shape::Text(text) = &s.shape else {
+                        return None;
+                    };
+                    let rect = Rect::from_min_size(text.pos, text.galley.size());
+                    (rect.center().y < 34. && text.galley.text() == label).then_some(rect)
+                })
+            };
+            if sidebar {
+                let [lock] = buttons(Icon::Lock).collect::<Vec<_>>()[..] else {
+                    panic!("Esperava um botão de modo somente leitura");
+                };
+                let [new] = buttons(Icon::DatabasePlus).collect::<Vec<_>>()[..] else {
+                    panic!("Esperava um botão de nova conexão");
+                };
+                let [connect] = buttons(Icon::Plug).collect::<Vec<_>>()[..] else {
+                    panic!("Esperava um botão de conexão");
+                };
+                let refresh = buttons(Icon::RefreshCw)
+                    .find(|rect| rect.right() < app.layout.explorer_width)
+                    .unwrap();
+                assert!(lock.left() > 0. && lock.right() < new.left());
+                assert!(new.right() < connect.left() && connect.right() < refresh.left());
+            } else {
+                assert!(buttons(Icon::Lock).next().is_none());
+                assert!(buttons(Icon::DatabasePlus).next().is_none());
+                assert!(buttons(Icon::Plug).next().is_none());
             }
             frame.drop_without_applying_deltas();
         }

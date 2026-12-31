@@ -87,6 +87,12 @@ fn database_tools(menu: &mut Menu, dialect: Dialect) {
     let caps = Engine::Oracle.capabilities();
     if caps.sessions {
         menu.add(
+            Icon::ChartColumn,
+            "Central DBA…",
+            Shortcut::None,
+            Action::Admin,
+        );
+        menu.add(
             Icon::Users,
             "Gerenciador de sessões",
             Shortcut::None,
@@ -115,13 +121,13 @@ fn database_tools(menu: &mut Menu, dialect: Dialect) {
         menu.divider();
         menu.add(
             Icon::DatabaseBackup,
-            "Exportar com Data Pump…",
+            "Exportar schema com Data Pump…",
             Shortcut::None,
             Action::Backup,
         );
         menu.add(
             Icon::ArchiveRestore,
-            "Importar com Data Pump…",
+            "Importar schema com Data Pump…",
             Shortcut::None,
             Action::Restore,
         );

@@ -281,6 +281,50 @@ impl App {
 
     fn query_menu(&mut self, ui: &mut Ui) {
         let keys = bindings(ui.ctx());
+        if item(
+            ui,
+            "Importar ou transferir para a grade…",
+            "",
+            self.can_transfer(),
+        ) {
+            self.begin_transfer();
+        }
+        let profile = self.tab().and_then(|t| t.connection).or(self.selected);
+        let connected = self.connection(profile).is_some_and(|c| c.live.is_some());
+        let pending = self.ledger.pending();
+        let inventory = if pending == 0 {
+            "Inventário de conexões…".to_owned()
+        } else {
+            format!("Inventário de conexões · {pending} pendências…")
+        };
+        if item(ui, &inventory, "", true) {
+            self.dialog = Some(Dialog::Fleet);
+        }
+        if item(ui, "Comparar resultados e ambientes…", "", true) {
+            self.start_comparison();
+        }
+        if item(ui, "Central DBA…", "", profile.is_some())
+            && let Some(id) = profile
+        {
+            self.open_admin(id);
+        }
+        if item(ui, "Nova aba em sessão própria", "", connected)
+            && let Some(id) = profile
+        {
+            self.independent_query(id);
+        }
+        if item(
+            ui,
+            "Plano da seleção…",
+            "",
+            self.tab().is_some_and(|t| {
+                t.sql_tab() && t.connection.is_some() && connected && !t.running()
+            }),
+        ) {
+            self.explain_selection();
+        }
+        ui.separator();
+        self.sql_workbench_menu(ui);
         if let Some(tab) = self.tab_mut().filter(|tab| tab.script_editor()) {
             ui.menu_button("Ferramentas do editor", |ui| tab.editor.tools_menu(ui));
             ui.separator();

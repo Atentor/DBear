@@ -2,6 +2,22 @@
 
 O perfil identifica o destino configurado. Cada instância desse perfil na janela tem um ID próprio, que as abas conservam da abertura ao fechamento. O login estabelece o usuário e o schema efetivos de trabalho. A sessão física recebe uma identidade nova em cada login, inclusive ao reconectar ao mesmo destino com as mesmas credenciais.
 
+## Reconexão após uma queda
+
+A reconexão depende de um pedido. O contexto esperado inclui a identidade do workspace de origem. A senha temporária continua disponível em memória apenas para o mesmo perfil, com o mesmo destino, configuração TLS e credencial. Desconectar voluntariamente encerra essa possibilidade de reutilização do login manual.
+
+A verificação de uma sessão ociosa usa o protocolo do driver. A consulta aguarda na aba que a solicitou, mesmo que o usuário mude de aba. Se o login retornar outro contexto, o DBear recusa a execução. Uma leitura interrompida no inspetor pode ser gerada novamente uma vez, depois de localizar o objeto no novo catálogo. Cursores, localizadores de LOB e edições da sessão anterior perdem a validade. Uma transação aberta ou de estado desconhecido bloqueia a passagem de pedidos pendentes para a nova sessão.
+
+SQL manual já entregue ao driver, inclusive `SELECT`, não é reenviado. A Central DBA e o monitor podem recuperar leituras. Alterações e comandos de controle de sessões exigem uma nova ação do operador.
+
+### Como foi verificada a reconexão
+
+Os testes de `crates/app/src/reconnect/integration.rs` usam o modelo de abas do DBear e duas conexões locais descartáveis. A conexão de controle encerra a sessão do editor e altera um valor na tabela de teste. Na atualização de **Dados**, o teste confere o novo valor, a identidade do objeto, a aba, o workspace e a mudança de sessão física.
+
+- PostgreSQL 18.7 e Oracle Free com driver nativo passaram pelos testes de consulta ociosa, atualização de **Dados** e perda de transação com uma gravação pendente. A conexão de controle confirmou que a gravação pendente não foi aplicada.
+- PostgreSQL também passou pela expiração com `idle_session_timeout` definido somente na sessão do teste e pela recuperação com uma credencial temporária do Windows, removida ao final.
+- Oracle Free com o Instant Client 19.33 passou pela reconexão de consulta e pela atualização de **Dados**. A validação deste fluxo não incluiu Oracle XE.
+
 ## Origem do problema
 
 As abas já identificavam a conexão, mas a descoberta do catálogo usava o conjunto de objetos visíveis pelas permissões do login. No Oracle, a árvore enumerava usuários acessíveis e a manutenção consultava objetos inválidos por meio de `ALL_OBJECTS` sem restringir `OWNER`. Bastava o usuário ter privilégios sobre outro schema para que os objetos dele aparecessem como alvos da interface. No PostgreSQL, o catálogo percorria namespaces acessíveis e partes da interface assumiam `public`. O filtro de busca era compartilhado entre as árvores da janela.
@@ -12,7 +28,7 @@ As abas já identificavam a conexão, mas a descoberta do catálogo usava o conj
 | --- | --- |
 | Perfil e login | O perfil guarda driver, servidor, porta, banco ou serviço/SID, usuário e schema opcional. O contexto incorpora os valores efetivos do banco, o contêiner Oracle quando disponível e o `search_path` no PostgreSQL. |
 | Aba e sessão SQL | A aba resolve seu ID de conexão para a sessão de edição do próprio workspace. Comandos gerados pela interface levam a identidade daquela sessão. O driver verifica a identidade, o contexto físico e, nos comandos estruturados, o schema do alvo. |
-| Transação | As abas da mesma conexão compartilham a transação daquela sessão. Commit, rollback e modo de autocommit seguem a conexão da aba. Outro perfil, mesmo com credenciais e destino idênticos, tem uma sessão física independente. |
+| Transação | As abas da mesma conexão compartilham a transação daquela sessão. Commit, rollback e modo de autocommit seguem a conexão da aba. Outro perfil, mesmo com credenciais e destino idênticos, tem uma sessão física independente. **Consulta → Nova aba em sessão própria** também abre uma sessão física independente e temporária no destino atual. |
 | Catálogo e autocomplete | Cada conexão possui catálogo, árvore, filtro e leitor próprios. A raiz identifica o schema. Grupos, nomes, detalhes e tamanhos são buscados sob demanda. O leitor confere a identidade lógica do login auxiliar e o escopo do fragmento antes de publicá-lo. O editor recebe somente o catálogo de sua conexão. |
 | Objetos e resultados | Os inspetores retêm schema, tipo e identidade do objeto. A grade verifica a origem do resultado e o alvo da gravação. Editores e resultados conservam a conexão de origem quando o usuário navega. A DDL de objetos PostgreSQL verifica o namespace do OID, inclusive se a tabela foi movida após a abertura da aba. |
 | Operações em segundo plano | Cada leitor, depurador, monitor ou tarefa pertence a uma conexão ou aba. Uma leitura tardia pode preencher o cache de origem. O foco atual determina se uma solicitação de navegação ainda pode abrir um painel em primeiro plano. |
@@ -30,7 +46,7 @@ A seleção explícita de outro schema usa a sessão privada apropriada. Digitar
 
 O login lê `session_user`, `current_database()`, `current_schema()` e o valor de `search_path`. Sem schema explícito no perfil, o editor conserva o caminho de busca configurado pelo servidor. Um schema explícito exige `USAGE` e é aplicado como identificador individual na sessão. Nomes com espaços, vírgulas ou caracteres especiais preservam sua identidade. Tipos internos necessários ao designer continuam disponíveis, além dos tipos do schema.
 
-O SQL manual segue as permissões, a resolução de nomes e os efeitos nativos do banco. A consulta a uma tabela externa autorizada pode devolver linhas. A gravação dessas linhas pela grade exige um workspace daquele schema. Para o backup, `pg_dump` recebe um filtro de namespace literal escapado e `pg_restore` recebe o namespace de destino. A manutenção de todo o banco aparece em um submenu administrativo próprio. [Documentação do PostgreSQL sobre schemas e o caminho de busca](https://www.postgresql.org/docs/current/ddl-schemas.html)
+Com o cadeado do Explorador aberto, o SQL manual segue as permissões, a resolução de nomes e os efeitos nativos do banco. A consulta a uma tabela externa autorizada pode devolver linhas. A gravação dessas linhas pela grade exige um workspace daquele schema. Para o backup, `pg_dump` recebe um filtro de namespace literal escapado e `pg_restore` recebe o namespace de destino. A manutenção de todo o banco aparece em um submenu administrativo próprio. [Documentação do PostgreSQL sobre schemas e o caminho de busca](https://www.postgresql.org/docs/current/ddl-schemas.html)
 
 ## Operação na interface
 

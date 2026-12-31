@@ -47,6 +47,9 @@ pub enum ArgumentValue {
 pub struct Routine {
     pub source: Source,
     pub parameters: Vec<Parameter>,
+    /// Oracle package specification and editable invocation templates.
+    pub specification: Option<String>,
+    pub templates: Vec<(String, String)>,
     /// None when direct calls aren't supported. Some("") for a generated call.
     /// A non-empty string is an editable invocation template for a package or trigger.
     pub invocation: Option<String>,

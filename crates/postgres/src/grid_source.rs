@@ -141,6 +141,7 @@ pub(super) async fn identify(
     sql: &str,
     query: Option<&Query>,
     set: &mut ResultSet,
+    bind_count: usize,
 ) -> Result<GridTarget, String> {
     let query = query.ok_or(SIMPLE)?;
     if set.columns.is_empty() {
@@ -152,7 +153,7 @@ pub(super) async fn identify(
         .await
         .map_err(|_| "O PostgreSQL não conseguiu confirmar a origem da consulta.")?;
     let fields = statement.columns();
-    if !statement.params().is_empty()
+    if statement.params().len() != bind_count
         || !fields
             .iter()
             .map(|f| f.name())

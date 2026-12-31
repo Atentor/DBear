@@ -63,6 +63,16 @@ impl ClientConfig {
             .set_transport_connect_timeout(Some(LOGIN_TIMEOUT))
             .set_connect_string(&descriptor)?;
         let mut wallet = None;
+        profile.check_oracle_wallet()?;
+        let wallet_dir = profile.oracle_wallet_dir.trim();
+        if !wallet_dir.is_empty() {
+            let file = std::path::Path::new(wallet_dir).join("ewallet.pem");
+            if !file.is_file() {
+                return Err("Arquivo ewallet.pem ausente na pasta Oracle Wallet.".into());
+            }
+            // Open the original wallet at TLS handshake. Never stage private keys.
+            config = config.set_wallet_location(wallet_dir);
+        }
         let path = profile.ca_file.trim();
         if profile.tls == TlsMode::VerifyFull && !path.is_empty() {
             let pem = fs::read_to_string(path)
@@ -192,6 +202,25 @@ mod tests {
         p.tls = TlsMode::Disable;
         let c = ClientConfig::new(&p, "").unwrap();
         assert!(c.config.get_connect_descriptor().contains("PROTOCOL=tcp"));
+    }
+
+    #[test]
+    fn explicit_wallet_is_native_verified_and_never_copied() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut p = Profile {
+            oracle_wallet_dir: dir.path().display().to_string(),
+            ..sample()
+        };
+        assert!(ClientConfig::new(&p, "").is_err());
+        fs::write(dir.path().join("ewallet.pem"), "fixture").unwrap();
+        let c = ClientConfig::new(&p, "").unwrap();
+        assert!(c._wallet.is_none());
+        assert_eq!(c.config.wallet_location(), dir.path().to_str());
+        p.ca_file = "other.pem".into();
+        assert!(ClientConfig::new(&p, "").is_err());
+        p.ca_file.clear();
+        p.tls = TlsMode::Disable;
+        assert!(ClientConfig::new(&p, "").is_err());
     }
 
     #[test]

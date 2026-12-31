@@ -18,6 +18,9 @@ const NAVIGATION_TIMEOUT: Duration = Duration::from_secs(12);
 pub(super) struct Reader {
     session: Option<Session>,
     outstanding: Option<CatalogScope>,
+    owner: Option<database::SessionContext>,
+    retrying: bool,
+    retry_deadline: Option<Instant>,
     editor: Option<CatalogScope>,
     action: Option<(NavigationFocus, Action)>,
     pub(super) failed: bool,
@@ -57,6 +60,9 @@ impl Live {
         }
         let seconds = reader.started?.elapsed().as_secs();
         if reader.connecting {
+            if reader.retrying {
+                return Some(format!("Reconectando ao catálogo… · {seconds} s"));
+            }
             return Some(format!("Conectando ao catálogo… · {seconds} s"));
         }
         let stage = reader
@@ -90,6 +96,100 @@ impl Live {
 }
 
 impl Reader {
+    #[cfg(test)]
+    pub(super) fn link_fixture(session: Session) -> Self {
+        Self {
+            session: Some(session),
+            ..Self::default()
+        }
+    }
+
+    // A cancellable link owns its request, independent of explorer and
+    // completion queues. Borrow only a completely idle metadata connection.
+    pub(super) fn begin_link(
+        &mut self,
+        conn: &mut Connection,
+        scope: CatalogScope,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        let live = conn.live.as_mut().ok_or("Conexão encerrada.")?;
+        live.info.check_scope(&scope)?;
+        for idle in [&mut live.navigation_reader, &mut live.reader] {
+            if self.session.is_none()
+                && !idle.active()
+                && idle.editor.is_none()
+                && idle.action.is_none()
+                && !idle.refresh_requested
+                && !idle.failed
+            {
+                self.session = idle.session.take();
+                idle.idle_since = None;
+            }
+        }
+        self.begin(
+            scope,
+            ctx,
+            &live.info.context,
+            Some(NAVIGATION_TIMEOUT),
+            || {
+                open_catalog_session(
+                    &conn.profile,
+                    &live.info.context,
+                    live.session_password.as_deref(),
+                    &live.oracle_context,
+                    ctx,
+                )
+            },
+        )
+    }
+
+    pub(super) fn poll_link(
+        &mut self,
+        conn: &Connection,
+        ctx: &egui::Context,
+        expected: &database::SessionContext,
+    ) -> Result<Option<(CatalogScope, Catalog)>, String> {
+        let live = conn
+            .live
+            .as_ref()
+            .filter(|l| l.info.context.same_session(expected))
+            .ok_or("A sessão de origem mudou.")?;
+        let result = self.receive(ctx, expected, Some(NAVIGATION_TIMEOUT), || {
+            open_catalog_session(
+                &conn.profile,
+                expected,
+                live.session_password.as_deref(),
+                &live.oracle_context,
+                ctx,
+            )
+        })?;
+        if let Some(deadline) = self.deadline {
+            ctx.request_repaint_after(deadline.saturating_duration_since(Instant::now()));
+        }
+        Ok(result)
+    }
+
+    pub(super) fn cancel_link(&mut self) {
+        if self.active()
+            && let Some(worker) = &self.session
+        {
+            self.cancelling = true;
+            worker.cancel();
+        }
+    }
+
+    pub(super) fn return_link(&mut self, live: &mut Live) {
+        let idle = &mut live.navigation_reader;
+        if !idle.active() && idle.editor.is_none() && idle.session.is_none() {
+            idle.session = self.session.take();
+            idle.idle_since = self.idle_since.take();
+        }
+    }
+
+    pub(super) fn connected_or_connecting(&self) -> bool {
+        self.session.is_some()
+    }
+
     pub(super) fn active(&self) -> bool {
         self.outstanding.is_some()
     }
@@ -98,6 +198,9 @@ impl Reader {
         if !self.active() {
             self.session = None;
             self.idle_since = None;
+            self.owner = None;
+            self.retrying = false;
+            self.retry_deadline = None;
         }
     }
 
@@ -113,9 +216,21 @@ impl Reader {
         &mut self,
         scope: CatalogScope,
         ctx: &egui::Context,
+        owner: &database::SessionContext,
         timeout: Option<Duration>,
         connect: impl FnOnce() -> Result<Session, String>,
     ) -> Result<(), String> {
+        owner.check_scope(&scope)?;
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|old| !old.same_session(owner))
+        {
+            if self.active() {
+                return Err("A sessão de origem mudou.".into());
+            }
+            self.reset_session();
+        }
         if let Some(active) = &self.outstanding {
             return if active == &scope {
                 Ok(())
@@ -123,22 +238,73 @@ impl Reader {
                 Err("Já existe uma leitura do catálogo em andamento.".into())
             };
         }
+        if self.cancelling || self.discard {
+            return Err("Leitura cancelada.".into());
+        }
+        self.retrying = false;
+        self.retry_deadline = None;
         let login = self.session.is_none();
-        if let Some(worker) = self.session.as_ref() {
-            worker.send(Command::LoadMetadata(scope.clone()))?;
-        } else {
+        if login {
             self.session = Some(connect()?);
+            self.arm(ctx, true, timeout);
+        } else {
+            self.arm(ctx, false, timeout);
+            self.dispatch(&scope, ctx, timeout, connect)?;
         }
         self.idle_since = None;
+        self.owner = Some(owner.clone());
         self.outstanding = Some(scope);
-        self.arm(ctx, login, timeout);
+        Ok(())
+    }
+
+    fn dispatch(
+        &mut self,
+        scope: &CatalogScope,
+        ctx: &egui::Context,
+        timeout: Option<Duration>,
+        connect: impl FnOnce() -> Result<Session, String>,
+    ) -> Result<(), String> {
+        let worker = self.session.as_ref().ok_or("Sessão de catálogo ausente.")?;
+        if let Err(error) = worker.send(Command::LoadMetadata(scope.clone())) {
+            // A closed channel may reject the request before its terminal
+            // event has been consumed by the next frame.
+            if let Some(Event::Disconnected(reason)) = worker.try_recv() {
+                return self.retry(ctx, timeout, reason, connect);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn retry(
+        &mut self,
+        ctx: &egui::Context,
+        timeout: Option<Duration>,
+        error: String,
+        connect: impl FnOnce() -> Result<Session, String>,
+    ) -> Result<(), String> {
+        if self.connecting
+            || self.retrying
+            || self.discard
+            || self.cancelling
+            || self.deadline.is_some_and(|end| Instant::now() >= end)
+        {
+            return Err(error);
+        }
+        self.retrying = true;
+        self.retry_deadline = self.deadline;
+        self.session = None;
+        self.session = Some(connect()?);
+        self.arm(ctx, true, timeout);
         Ok(())
     }
 
     fn arm(&mut self, ctx: &egui::Context, login: bool, timeout: Option<Duration>) {
         let start = Instant::now();
         self.connecting = login;
-        self.started = Some(start);
+        if !self.retrying {
+            self.started = Some(start);
+        }
         let limit = if self
             .session
             .as_ref()
@@ -152,18 +318,30 @@ impl Reader {
         } else {
             timeout
         };
-        if let Some(limit) = limit {
-            self.deadline = Some(start + limit);
-            ctx.request_repaint_after(limit);
+        self.deadline = limit.map(|limit| start + limit);
+        if let Some(original) = self.retry_deadline {
+            // A new login and its repeated read share the old request's budget.
+            self.deadline = Some(self.deadline.map_or(original, |end| end.min(original)));
+        }
+        if let Some(end) = self.deadline {
+            ctx.request_repaint_after(end.saturating_duration_since(start));
         }
     }
 
     fn receive(
         &mut self,
         ctx: &egui::Context,
-        expected: &database::WorkspaceContext,
+        expected: &database::SessionContext,
         timeout: Option<Duration>,
+        connect: impl FnOnce() -> Result<Session, String>,
     ) -> Result<Option<(CatalogScope, Catalog)>, String> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| !owner.same_session(expected))
+        {
+            return Err("A sessão de origem mudou.".into());
+        }
         let Some(worker) = self.session.as_ref() else {
             return Ok(None);
         };
@@ -172,7 +350,6 @@ impl Reader {
             .deadline
             .is_some_and(|deadline| Instant::now() >= deadline);
         if event.is_some() || expired {
-            self.deadline = None;
             if expired && event.is_none() {
                 worker.cancel();
             }
@@ -182,49 +359,68 @@ impl Reader {
             if self.discard {
                 self.discard = false;
                 self.outstanding = None;
+                self.deadline = None;
                 self.reset_session();
                 return Ok(None);
             }
-            if expired && event.is_none() {
+            if expired
+                && (self.retrying
+                    || matches!(
+                        event,
+                        None | Some(Event::Connected(_) | Event::Disconnected(_))
+                    ))
+            {
                 return Err(format!(
                     "Tempo limite ao carregar {}.",
-                    description(self.outstanding.as_ref().unwrap())
+                    self.outstanding
+                        .as_ref()
+                        .map_or_else(|| "catálogo".into(), description)
                 ));
             }
         }
         match event {
             Some(Event::Connected(info)) => {
-                if info.context.workspace() != expected {
+                if !self.connecting || info.context.workspace() != expected.workspace() {
                     return Err("O contexto da sessão de metadados difere do workspace.".into());
                 }
                 let scope = self
                     .outstanding
                     .as_ref()
+                    .cloned()
                     .ok_or("Pedido de catálogo ausente.")?;
-                worker.send(Command::LoadMetadata(scope.clone()))?;
+                expected.check_scope(&scope)?;
                 self.arm(ctx, false, timeout);
+                self.dispatch(&scope, ctx, timeout, connect)?;
                 Ok(None)
             }
-            Some(Event::Error(_)) if matches!(self.outstanding, Some(CatalogScope::Sizes(_))) => {
+            Some(Event::Error(_))
+                if !self.connecting && matches!(self.outstanding, Some(CatalogScope::Sizes(_))) =>
+            {
+                self.deadline = None;
                 self.idle_since = Some(Instant::now());
                 Ok(Some((self.outstanding.take().unwrap(), Catalog::default())))
             }
             Some(Event::Catalog(fragment)) => {
-                if !fragment.matches_context(expected) {
+                if self.connecting || !fragment.matches_context(expected) {
                     return Err("O catálogo retornado pertence a outro schema.".into());
                 }
                 let scope = self
                     .outstanding
                     .take()
                     .ok_or("Resposta de catálogo inesperada.")?;
+                self.deadline = None;
                 self.idle_since = Some(Instant::now());
                 Ok(Some((scope, fragment)))
             }
             Some(Event::Disconnected(_)) if !self.active() => {
-                self.session = None;
+                self.reset_session();
                 Ok(None)
             }
-            Some(Event::Error(e) | Event::Disconnected(e)) => Err(e),
+            Some(Event::Disconnected(e)) => {
+                self.retry(ctx, timeout, e, connect)?;
+                Ok(None)
+            }
+            Some(Event::Error(e)) => Err(e),
             Some(_) => Err("Resposta inválida na conexão de catálogo.".into()),
             None => Ok(None),
         }
@@ -260,20 +456,23 @@ impl Reader {
 
 fn open_catalog_session(
     profile: &Profile,
+    owner: &database::SessionContext,
     password: Option<&String>,
     oracle_context: &Option<Result<database::OracleContext, String>>,
     ctx: &egui::Context,
 ) -> Result<Session, String> {
+    let mut profile = profile.clone();
+    profile.expected_workspace = Some(Box::new(owner.workspace().clone()));
     let ctx = ctx.clone();
     let wake = move || ctx.request_repaint();
     let purpose = SessionPurpose::Catalog(oracle_context.clone().transpose()?);
     if profile.credential_id.is_some() {
-        Ok(Session::saved(profile.clone(), purpose, wake))
+        Ok(Session::saved(profile, purpose, wake))
     } else {
         let password = password
             .cloned()
             .ok_or("Reconecte o perfil para abrir o catálogo.")?;
-        Ok(Session::open(profile.clone(), password, wake, purpose))
+        Ok(Session::open(profile, password, wake, purpose))
     }
 }
 
@@ -284,15 +483,16 @@ impl Connection {
         ctx: &egui::Context,
     ) -> Result<(), String> {
         let live = self.live.as_mut().unwrap();
-        live.info.check_scope(&scope)?;
-        live.reader.begin(scope, ctx, None, || {
-            open_catalog_session(
-                &self.profile,
-                live.session_password.as_deref(),
-                &live.oracle_context,
-                ctx,
-            )
-        })?;
+        live.reader
+            .begin(scope, ctx, &live.info.context, None, || {
+                open_catalog_session(
+                    &self.profile,
+                    &live.info.context,
+                    live.session_password.as_deref(),
+                    &live.oracle_context,
+                    ctx,
+                )
+            })?;
         live.loading = true;
         Ok(())
     }
@@ -307,8 +507,25 @@ impl Connection {
             return Ok(());
         }
         let reader = &mut live.navigation_reader;
+        let superseded =
+            reader.active() && reader.editor.is_some() && reader.outstanding != reader.editor;
+        if superseded && reader.retrying {
+            reader.cancel_link();
+            reader.restart_pending();
+        }
         if let Some((scope, fragment)) =
-            reader.receive(ctx, &live.info.context, Some(NAVIGATION_TIMEOUT))?
+            reader.receive(ctx, &live.info.context, Some(NAVIGATION_TIMEOUT), || {
+                if superseded {
+                    return Err("A navegação foi substituída.".into());
+                }
+                open_catalog_session(
+                    &self.profile,
+                    &live.info.context,
+                    live.session_password.as_deref(),
+                    &live.oracle_context,
+                    ctx,
+                )
+            })?
         {
             live.catalog.merge(scope, fragment);
             self.tree.invalidate_catalog();
@@ -334,14 +551,21 @@ impl Connection {
                     reader.session = live.reader.session.take();
                     live.reader.idle_since = None;
                 }
-                return reader.begin(scope, ctx, Some(NAVIGATION_TIMEOUT), || {
-                    open_catalog_session(
-                        &self.profile,
-                        live.session_password.as_deref(),
-                        &live.oracle_context,
-                        ctx,
-                    )
-                });
+                return reader.begin(
+                    scope,
+                    ctx,
+                    &live.info.context,
+                    Some(NAVIGATION_TIMEOUT),
+                    || {
+                        open_catalog_session(
+                            &self.profile,
+                            &live.info.context,
+                            live.session_password.as_deref(),
+                            &live.oracle_context,
+                            ctx,
+                        )
+                    },
+                );
             }
             reader.editor = None;
         }
@@ -371,7 +595,15 @@ impl Connection {
         if live.reader.failed || (live.loading && !live.reader.active()) {
             return Ok(None);
         }
-        let update = live.reader.receive(ctx, &live.info.context, None)?;
+        let update = live.reader.receive(ctx, &live.info.context, None, || {
+            open_catalog_session(
+                &self.profile,
+                &live.info.context,
+                live.session_password.as_deref(),
+                &live.oracle_context,
+                ctx,
+            )
+        })?;
         live.loading = live.reader.active();
         if let Some((scope, fragment)) = update {
             use crate::ui_diagnostics::{self, Stage};

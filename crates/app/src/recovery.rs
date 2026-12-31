@@ -168,6 +168,8 @@ enum Content {
         refresh_after_success: bool,
         #[serde(default)]
         generated: bool,
+        #[serde(default)]
+        requires_review: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oracle_editor: Option<Box<SavedOracleEditor>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -176,6 +178,7 @@ enum Content {
     Object(ObjectBookmark),
     Sessions(crate::sessions::SessionPreferences),
     InvalidObjects,
+    Admin(database::admin::Report),
 }
 
 impl Snapshot {
@@ -223,6 +226,7 @@ impl Snapshot {
                     messages: false,
                     refresh_after_success: tab.refresh_after_success,
                     generated: tab.pristine_generated(),
+                    requires_review: tab.expected.is_some(),
                     oracle_editor: tab
                         .oracle_editor
                         .as_ref()
@@ -245,6 +249,10 @@ impl Snapshot {
                 Content::Sessions(monitor.preferences())
             } else if tab.invalid_objects.is_some() && profile.is_some() {
                 Content::InvalidObjects
+            } else if let Some(center) = &tab.admin
+                && profile.is_some()
+            {
+                Content::Admin(center.report())
             } else {
                 // A standalone designer or inspector on a temporary profile
                 // cannot be resumed safely without its original catalog.
@@ -342,6 +350,7 @@ impl Snapshot {
                     collapsed,
                     refresh_after_success,
                     generated,
+                    requires_review,
                     oracle_editor,
                     object,
                     ..
@@ -362,6 +371,9 @@ impl Snapshot {
                         saved.detached || (saved.profile.is_some() && connection.is_none());
                     if *generated && connection.is_some() {
                         tab.mark_generated();
+                        if *requires_review {
+                            tab.expected = Some(super::admin::Expected::expired());
+                        }
                     }
                     tab.path.clone_from(path);
                     tab.editor.restore_selection(*selection);
@@ -392,6 +404,12 @@ impl Snapshot {
                 Content::InvalidObjects => {
                     let tab = app.push_tab(name, String::new(), connection, None);
                     tab.invalid_objects = Some(Box::default());
+                    tab
+                }
+                Content::Admin(report) => {
+                    let Some(id) = connection else { continue };
+                    let tab = app.push_tab(name, String::new(), Some(id), None);
+                    tab.admin = Some(Box::new(super::admin::Center::reopen(*report)));
                     tab
                 }
             };
@@ -467,6 +485,7 @@ impl Workspace {
                             messages: false,
                             refresh_after_success: false,
                             generated: false,
+                            requires_review: false,
                             oracle_editor: draft.oracle_editor.map(Box::new),
                             object: Some(Box::new(bookmark.clone())),
                         };

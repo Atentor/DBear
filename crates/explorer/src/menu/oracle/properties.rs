@@ -172,6 +172,7 @@ fn relation_pages(spec: &mut ObjectSpec, schema: &str, obj: &DbObject, owner: &s
     let legacy = spec.oracle_legacy();
     let visibility = visibility(legacy);
     spec.data = Some(data_select(schema, obj, legacy));
+    spec.data_keys = inspect::primary_keys(obj);
     spec.diagram = Some(obj.oid);
     let fk = constraints(owner, name, legacy);
     spec.sections.extend([

@@ -4,12 +4,12 @@
 mod data_pump;
 #[path = "pg_tools.rs"]
 mod pg_tools;
-use crate::model::{App, Connection, Dialog, Id};
+use crate::model::{App, Connection, Dialog, Id, Transaction};
 pub(crate) use data_pump::DataPumpDialog;
 use database::{Profile, TlsMode};
 use egui::{Align, Frame, Layout, RichText, ScrollArea, Ui};
 use pg_tools::Installer;
-use restgo_postgres::backup::{Job, Operation, Scope};
+use restgo_postgres::backup::{Job, Operation, Review, ReviewJob, Scope, Selection};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -19,13 +19,85 @@ use ui::{Kind, action, palette, tool};
 
 enum Stage {
     Options,
-    Confirm,
+    Reviewing(ReviewJob),
+    Confirm(Box<Review>),
     Running {
         job: Job,
         start: Instant,
         stopping: bool,
     },
     Finished(Result<String, String>),
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum Extent {
+    #[default]
+    Workspace,
+    Database,
+    Schemas,
+    Tables,
+}
+
+#[derive(Default)]
+struct SelectionForm {
+    extent: Extent,
+    schemas: String,
+    tables: String,
+    preview: bool,
+}
+
+impl SelectionForm {
+    fn selection(&self, schema: &str) -> Selection {
+        let lines = |source: &str| {
+            source
+                .lines()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        match self.extent {
+            Extent::Workspace => Selection::Schemas(vec![schema.to_owned()]),
+            Extent::Database => Selection::Database,
+            Extent::Schemas => Selection::Schemas(lines(&self.schemas)),
+            Extent::Tables => Selection::Tables {
+                schema: schema.to_owned(),
+                names: lines(&self.tables),
+            },
+        }
+    }
+
+    fn show(&mut self, ui: &mut Ui, schema: &str, restore: bool) {
+        let p = palette(ui);
+        ui.label(RichText::new("Escopo da operação").font(bold(15.)));
+        ui.radio_value(
+            &mut self.extent,
+            Extent::Workspace,
+            format!("Schema do workspace · {schema}"),
+        );
+        ui.collapsing("Assistente administrativo", |ui| {
+            ui.radio_value(&mut self.extent,Extent::Database,"Banco inteiro");
+            ui.radio_value(&mut self.extent,Extent::Schemas,"Selecionar schemas");
+            ui.radio_value(&mut self.extent,Extent::Tables,format!("Selecionar tabelas em {schema}"));
+            if matches!(self.extent,Extent::Schemas|Extent::Tables) {
+                ui.label("Digite um nome exato por linha, sem aspas delimitadoras.");
+                let source=if self.extent==Extent::Tables {&mut self.tables} else {&mut self.schemas};
+                ui.add(egui::TextEdit::multiline(source).desired_rows(3).desired_width(f32::INFINITY));
+            }
+            ui.label("O backup lógico não inclui papéis globais, definições de tablespaces ou os arquivos físicos do servidor.");
+        });
+        if self.extent != Extent::Workspace {
+            ui.colored_label(
+                p.warning,
+                format!("Escopo administrativo · {}", self.selection(schema).label()),
+            );
+        }
+        if self.extent == Extent::Tables && restore {
+            ui.colored_label(p.warning,"O filtro de tabelas do pg_restore pode omitir índices, constraints e outros objetos dependentes.");
+        }
+        if self.extent != Extent::Database {
+            ui.label("Dependências fora da seleção podem precisar de preparação separada.");
+        }
+    }
 }
 
 pub(crate) struct BackupDialog {
@@ -36,12 +108,22 @@ pub(crate) struct BackupDialog {
     chosen_bin: bool,
     installer: Option<Installer>,
     major: u32,
+    selection: SelectionForm,
+    session: Option<database::SessionContext>,
     stage: Stage,
     error: Option<String>,
 }
 
 impl App {
     pub(crate) fn open_backup(&mut self, id: Id, restore: bool) {
+        if restore
+            && self
+                .connection(Some(id))
+                .is_some_and(|c| c.profile.read_only)
+        {
+            self.notice = Some("Perfil de consulta. A restauração está desativada.".into());
+            return;
+        }
         let Some(live) = self.connection(Some(id)).and_then(|c| c.live.as_ref()) else {
             self.connect(id);
             return;
@@ -53,6 +135,10 @@ impl App {
                 .any(|t| t.connection == Some(id) && t.running())
         {
             self.notice = Some("Aguarde a operação em andamento nesta conexão.".into());
+            return;
+        }
+        if restore && live.activity.transaction != Transaction::Idle {
+            self.notice = Some("Resolva a transação da sessão antes de restaurar.".into());
             return;
         }
         if restore
@@ -67,7 +153,11 @@ impl App {
             return;
         }
         if live.session.engine.capabilities().data_pump {
-            self.dialog = Some(Dialog::DataPump(Box::new(DataPumpDialog::new(id, restore))));
+            self.dialog = Some(Dialog::DataPump(Box::new(DataPumpDialog::new(
+                id,
+                restore,
+                live.info.context.clone(),
+            ))));
             return;
         }
         if !live.session.engine.capabilities().pg_backup {
@@ -94,6 +184,7 @@ impl App {
                 Ok(installer) => (Some(installer), None),
                 Err(e) => (None, Some(e)),
             };
+        let session = Some(live.info.context.clone());
         self.notice = None;
         self.dialog = Some(Dialog::Backup(Box::new(BackupDialog {
             id,
@@ -103,6 +194,8 @@ impl App {
             chosen_bin: false,
             installer,
             major,
+            selection: SelectionForm::default(),
+            session,
             stage: Stage::Options,
             error,
         })));
@@ -117,20 +210,40 @@ impl App {
             return;
         };
         let mut persist = false;
+        if let Stage::Reviewing(job) = &form.stage
+            && let Some(result) = job.poll()
+        {
+            match result {
+                Ok(review) => form.stage = Stage::Confirm(Box::new(review)),
+                Err(error) => {
+                    form.error = Some(error);
+                    form.stage = Stage::Options;
+                }
+            }
+        }
         if let Stage::Running { job, .. } = &mut form.stage
             && let Some(result) = job.poll()
         {
-            if result.is_ok() {
-                if form.chosen_bin && self.postgres_bin != form.bin {
-                    self.postgres_bin.clone_from(&form.bin);
-                    persist = self.settings_writer.is_some();
-                }
-                if form.restore() {
-                    if let Some(live) = &mut conn.live {
-                        self.notice = live.refresh().err();
+            if let Some(scope) = &form.session {
+                self.ledger.add(
+                    scope,
+                    if form.restore() {
+                        settings::OperationKind::Restore
                     } else {
-                        self.notice = Some("Reconecte o perfil para atualizar o catálogo.".into());
-                    }
+                        settings::OperationKind::Backup
+                    },
+                    result.is_ok(),
+                );
+            }
+            if result.is_ok() && form.chosen_bin && self.postgres_bin != form.bin {
+                self.postgres_bin.clone_from(&form.bin);
+                persist = self.settings_writer.is_some();
+            }
+            if form.restore() {
+                if let Some(live) = &mut conn.live {
+                    self.notice = live.refresh().err();
+                } else {
+                    self.notice = Some("Reconecte o perfil para atualizar o catálogo.".into());
                 }
             }
             form.stage = Stage::Finished(result);
@@ -150,7 +263,7 @@ impl BackupDialog {
     }
 
     pub(crate) fn running(&self) -> bool {
-        matches!(self.stage, Stage::Running { .. })
+        matches!(self.stage, Stage::Running { .. } | Stage::Reviewing(_))
     }
 
     fn restore(&self) -> bool {
@@ -163,12 +276,45 @@ impl BackupDialog {
             .bin
             .clone()
             .ok_or("Selecione a pasta bin do PostgreSQL.")?;
-        let mut profile = conn.profile.clone();
-        let context = &conn.live.as_ref().ok_or("Conexão encerrada.")?.info.context;
-        context.check_owner(&context.schema)?;
-        profile.schema.clone_from(&context.schema);
-        let job =
-            Job::start_with_password(profile, conn.password_source()?, bin, file, self.operation)?;
+        let live = conn.live.as_ref().ok_or("Conexão encerrada.")?;
+        let context = &live.info.context;
+        if !self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.same_session(context))
+        {
+            return Err("A sessão mudou. Abra novamente o assistente.".into());
+        }
+        if live.busy()
+            || self.restore()
+                && (conn.profile.read_only || live.activity.transaction != Transaction::Idle)
+        {
+            return Err(
+                "O estado da sessão impede a operação. Confira a conexão e a transação.".into(),
+            );
+        }
+        if matches!(self.selection.extent, Extent::Workspace | Extent::Tables) {
+            context.check_owner(&context.schema)?;
+        }
+        let profile = conn.worker_profile();
+        let password = conn.password_source()?;
+        if matches!(self.stage, Stage::Options) {
+            let selection = self.selection.selection(&context.schema);
+            self.stage = Stage::Reviewing(ReviewJob::start(
+                profile,
+                password,
+                bin,
+                file,
+                self.operation,
+                selection,
+                self.selection.preview,
+            )?);
+            return Ok(());
+        }
+        let Stage::Confirm(review) = std::mem::replace(&mut self.stage, Stage::Options) else {
+            return Err("Revise a operação antes de continuar.".into());
+        };
+        let job = Job::start_reviewed(profile, password, *review)?;
         self.stage = Stage::Running {
             job,
             start: Instant::now(),
@@ -194,9 +340,9 @@ impl BackupDialog {
         let connected = conn.live.is_some();
         let restore = self.restore();
         let (title, icon) = if restore {
-            ("Restaurar backup", Icon::ArchiveRestore)
+            ("Restaurar backup lógico", Icon::ArchiveRestore)
         } else {
-            ("Gerar backup", Icon::DatabaseBackup)
+            ("Gerar backup lógico", Icon::DatabaseBackup)
         };
         let mut close = false;
         let id = egui::Id::unique("database-backup");
@@ -247,12 +393,22 @@ impl BackupDialog {
                                 ),
                             );
                         });
+                    if profile.production {
+                        ui.colored_label(
+                            p.danger,
+                            "Produção · confira o servidor e o escopo da operação.",
+                        );
+                    }
                     if matches!(self.stage, Stage::Options) {
-                        self.options(ui, profile);
+                        let schema = conn
+                            .live
+                            .as_ref()
+                            .map_or(profile.schema.as_str(), |l| l.info.schema.as_str());
+                        self.options(ui, profile, schema);
                     } else {
                         self.summary(ui);
                     }
-                    if !connected && matches!(self.stage, Stage::Options | Stage::Confirm) {
+                    if !connected && matches!(self.stage, Stage::Options | Stage::Confirm(_)) {
                         ui.colored_label(
                             p.danger,
                             "Conexão encerrada. Reconecte o perfil antes de continuar.",
@@ -264,6 +420,11 @@ impl BackupDialog {
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 match &mut self.stage {
+                    Stage::Reviewing(job) => {
+                        if action(ui, Icon::Square, "Cancelar revisão", Kind::Plain).clicked() {
+                            job.cancel();
+                        }
+                    }
                     Stage::Running { job, stopping, .. } => {
                         ui.add_enabled_ui(!*stopping, |ui| {
                             if action(ui, Icon::Square, "Cancelar operação", Kind::Plain).clicked()
@@ -282,15 +443,22 @@ impl BackupDialog {
                             self.stage = Stage::Options;
                         }
                     }
-                    Stage::Options | Stage::Confirm => {
-                        let confirm = matches!(self.stage, Stage::Confirm);
-                        let review = !confirm && restore;
-                        let label = if review {
-                            "Revisar restauração"
+                    Stage::Options | Stage::Confirm(_) => {
+                        let confirm = matches!(self.stage, Stage::Confirm(_));
+                        let label = if !confirm {
+                            if restore {
+                                "Revisar restauração"
+                            } else {
+                                "Revisar backup"
+                            }
                         } else {
                             title
                         };
-                        let kind = if confirm { Kind::Danger } else { Kind::Primary };
+                        let kind = if confirm && restore {
+                            Kind::Danger
+                        } else {
+                            Kind::Primary
+                        };
                         let ready = connected && self.bin.is_some() && self.file.is_some();
                         let proceed = ui
                             .add_enabled_ui(ready, |ui| action(ui, icon, label, kind).clicked())
@@ -311,9 +479,7 @@ impl BackupDialog {
                             }
                         } else if proceed {
                             self.error = None;
-                            if review {
-                                self.stage = Stage::Confirm;
-                            } else if let Err(error) = self.start(conn) {
+                            if let Err(error) = self.start(conn) {
                                 self.error = Some(error);
                             }
                         }
@@ -324,9 +490,11 @@ impl BackupDialog {
         !self.running() && (close || modal.should_close())
     }
 
-    fn options(&mut self, ui: &mut Ui, profile: &Profile) {
+    fn options(&mut self, ui: &mut Ui, profile: &Profile, schema: &str) {
         let p = palette(ui);
         let restore = self.restore();
+        self.selection.show(ui, schema, restore);
+        ui.separator();
         let file_label = if restore {
             "Arquivo de origem"
         } else {
@@ -343,8 +511,13 @@ impl BackupDialog {
             let selected = if restore {
                 dialog.add_filter("Todos os arquivos", &["*"]).pick_file()
             } else {
-                let name = profile
-                    .database
+                let tag = match self.selection.extent {
+                    Extent::Workspace => format!("schema-{schema}"),
+                    Extent::Tables => format!("tabelas-{schema}"),
+                    Extent::Schemas => "schemas".into(),
+                    Extent::Database => "banco".into(),
+                };
+                let name = format!("{}-{tag}", profile.database)
                     .replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
                 dialog.set_file_name(format!("{name}.backup")).save_file()
             };
@@ -362,10 +535,15 @@ impl BackupDialog {
                     ui.radio_value(scope, Scope::Schema, "Só estrutura");
                     ui.radio_value(scope, Scope::Data, "Só dados");
                 });
-                ui.colored_label(p.muted, "Formato personalizado compactado. Inclui as alterações confirmadas no schema do workspace.");
+                ui.colored_label(p.muted, "Formato personalizado compactado. Inclui apenas alterações confirmadas no escopo escolhido.");
             }
             Operation::Restore { clean, ownership } => {
                 ui.label(RichText::new("Opções de restauração").font(bold(15.)));
+                ui.checkbox(
+                    &mut self.selection.preview,
+                    "Inspecionar SQL da estrutura na revisão",
+                );
+                ui.colored_label(p.warning,"Use somente arquivos de origem confiável. O inventário não determina se o código é seguro.");
                 ui.checkbox(ownership, "Restaurar proprietários e permissões")
                     .on_hover_text("Os papéis de origem precisam existir no servidor de destino.");
                 ui.checkbox(clean, "Excluir antes de recriar os objetos do backup");
@@ -437,7 +615,42 @@ impl BackupDialog {
             ui.label(file.display().to_string());
         }
         match &self.stage {
-            Stage::Confirm => {
+            Stage::Reviewing(_) => {
+                ui.horizontal(|ui| {
+                    ui::busy(ui);
+                    ui.label("Conferindo utilitários, catálogo e inventário…");
+                });
+                ui.ctx().request_repaint_after(Duration::from_millis(150));
+            }
+            Stage::Confirm(review) => {
+                if let Operation::Dump(scope) = self.operation {
+                    ui.label(match scope {
+                        Scope::All => "Estrutura e dados",
+                        Scope::Data => "Só dados",
+                        Scope::Schema => "Só estrutura",
+                    });
+                }
+                ScrollArea::both()
+                    .id_salt("backup-inventory")
+                    .max_height(172.)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(RichText::new(&review.summary).monospace())
+                                .extend()
+                                .selectable(true),
+                        );
+                    });
+                if !review.preview.is_empty() {
+                    ui.collapsing("SQL da estrutura · prévia local", |ui| {
+                        ScrollArea::both().max_height(210.).show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(&review.preview).monospace())
+                                    .extend()
+                                    .selectable(true),
+                            );
+                        });
+                    });
+                }
                 let Operation::Restore { clean, ownership } = self.operation else {
                     return;
                 };
@@ -469,17 +682,10 @@ impl BackupDialog {
                 });
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             }
-            Stage::Finished(Ok(warnings)) => {
-                ui.colored_label(
-                    p.accent,
-                    if self.restore() {
-                        "Restauração concluída."
-                    } else {
-                        "Backup gerado com sucesso."
-                    },
-                );
-                if !warnings.is_empty() {
-                    ui.colored_label(p.warning, warnings);
+            Stage::Finished(Ok(report)) => {
+                ui.add(egui::Label::new(report.as_str()).selectable(true).wrap());
+                if action(ui, Icon::Copy, "Copiar relatório", Kind::Plain).clicked() {
+                    ui.ctx().copy_text(report.clone());
                 }
             }
             Stage::Finished(Err(error)) => {
@@ -528,6 +734,8 @@ mod tests {
             chosen_bin: false,
             installer: None,
             major: 18,
+            selection: SelectionForm::default(),
+            session: None,
             stage: Stage::Finished(Ok(String::new())),
             error: None,
         })));

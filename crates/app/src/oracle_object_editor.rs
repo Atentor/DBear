@@ -5,6 +5,8 @@ use egui::{RichText, Ui};
 use std::sync::{Arc, mpsc};
 use theme::Icon;
 use ui::{Kind, action, bar, palette};
+#[path = "oracle_object_editor/compare.rs"]
+mod compare;
 
 struct Pending {
     submitted: Arc<String>,
@@ -16,12 +18,14 @@ pub(crate) struct OracleObjectEditor {
     pub(crate) context: Option<OracleContext>,
     pending: Option<Pending>,
     confirmation: Option<Arc<String>>,
+    comparison: Option<compare::Comparison>,
     status: Option<Result<bool, String>>,
 }
 
 impl OracleObjectEditor {
     pub(crate) fn disconnect(&mut self) {
         self.confirmation = None;
+        self.comparison = None;
         if self.pending.take().is_some() {
             self.status = Some(Err(
                 "Sessão encerrada durante a compilação. Confira o resultado no Oracle.".into(),
@@ -34,6 +38,7 @@ impl OracleObjectEditor {
             context,
             pending: None,
             confirmation: None,
+            comparison: None,
             status: None,
         }
     }
@@ -190,6 +195,7 @@ impl App {
             && (tab.object.is_none() || tab.available_object_script())
             && editor.pending.is_none()
             && editor.confirmation.is_none()
+            && editor.comparison.is_none()
             && !tab.editor.text.trim().is_empty()
             && (invalid::supports_definition_edit(&editor.object.kind) || !tab.dirty())
             && self.connection(tab.connection).is_some_and(|c| {
@@ -238,6 +244,10 @@ impl App {
         let tab = self.tab().unwrap();
         let editor = tab.oracle_editor.as_ref().unwrap();
         let conn = self.connection(tab.connection).unwrap();
+        if conn.profile.read_only {
+            self.notice = Some(crate::model::admin::READ_ONLY.into());
+            return;
+        }
         let started = (|| -> Result<Pending, String> {
             if *submitted != tab.editor.text {
                 return Err("O texto mudou. Confira a definição antes de recompilar.".into());
@@ -301,6 +311,7 @@ impl App {
             let Some(editor) = &mut tab.oracle_editor else {
                 continue;
             };
+            editor.poll_comparison();
             let Some(job) = &editor.pending else { continue };
             let result = match job.result.try_recv() {
                 Ok(result) => result,
@@ -352,6 +363,7 @@ impl App {
             .as_ref()
             .is_some_and(|live| live.reading_inspector_definition(tab.id));
         let mut revert = false;
+        let mut compare = false;
         let mut reconnect = false;
         let (message, color) = if reading {
             ("Carregando script…", p.muted)
@@ -378,7 +390,7 @@ impl App {
         } else {
             ("", p.muted)
         };
-        if !inside_object || !online || !message.is_empty() {
+        if !inside_object || !online || !message.is_empty() || editable {
             bar(ui, 35., 8., p.surface, |ui| {
                 if !inside_object {
                     ui.label(RichText::new(tab.display_name()).strong());
@@ -394,6 +406,19 @@ impl App {
                 }
                 if inside_object && dirty && editor.pending.is_none() && !reading {
                     revert = action(ui, Icon::Undo2, "Reverter rascunho", Kind::Plain).clicked();
+                }
+                if online && editable && !reading && editor.pending.is_none() {
+                    if editor.comparison.is_none() {
+                        compare = ui
+                            .button("Comparar…")
+                            .on_hover_text(
+                                "Ver original, rascunho e definição atual do Oracle lado a lado.",
+                            )
+                            .clicked();
+                    } else if matches!(&editor.comparison, Some(compare::Comparison::Loading(_))) {
+                        ui::busy(ui);
+                        ui.label("Lendo definição…");
+                    }
                 }
                 if reading || editor.pending.is_some() {
                     ui::busy(ui);
@@ -454,6 +479,10 @@ impl App {
         if reconnect {
             self.connect(conn_id);
         }
+        if compare {
+            self.compare_definition();
+        }
+        self.show_definition_comparison(ui);
         if revert {
             self.revert_object_script();
         }

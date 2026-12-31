@@ -106,6 +106,14 @@ fn verifies_ca_and_server_name_and_uses_tcps() {
     };
     assert!(!profile.oracle_allow_10g);
     let modern = login_and_reconnect(&profile, &password, None);
+    let wallet = tempfile::tempdir().unwrap();
+    std::fs::copy(&profile.ca_file, wallet.path().join("ewallet.pem")).unwrap();
+    let wallet_profile = Profile {
+        ca_file: String::new(),
+        oracle_wallet_dir: wallet.path().display().to_string(),
+        ..profile.clone()
+    };
+    login_and_reconnect(&wallet_profile, &password, Some(modern));
     profile.oracle_allow_10g = true;
     // This intentional bad password is restricted to the disposable fixture.
     let rejected = Session::connect(profile.clone(), "invalid".into(), || {});

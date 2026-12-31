@@ -2,10 +2,13 @@
 mod changes;
 mod clipboard;
 mod csv;
-pub use csv::CsvScope;
+pub use csv::{CsvScope, ImportRows, TransferFormat, validate_import};
 mod edit;
+mod inspector;
 mod numeric;
 mod order;
+mod report;
+pub use report::ReportViewState;
 #[cfg(test)]
 mod performance;
 mod selection;
@@ -84,6 +87,7 @@ pub struct DataGrid {
     row_number_width: Option<f32>,
     widths: Vec<f32>,
     edges: Vec<f32>,
+    manual_report_widths: bool,
     order: RowOrder,
     ordering: Option<order::Task>,
     numeric_sort: bool,
@@ -92,6 +96,9 @@ pub struct DataGrid {
     selected: Option<(usize, usize)>,
     focus_id: Option<egui::Id>,
     detail_page: Option<usize>,
+    inspector: Option<Box<inspector::Inspector>>,
+    editor_status: Option<Result<String, String>>,
+    masked: std::collections::BTreeSet<usize>,
     selection: Selection,
     row_count: usize,
     near_end: bool,
@@ -103,12 +110,72 @@ pub struct DataGrid {
     review_save: bool,
     search: String,
     exact: Option<(usize, Option<String>)>,
+    report: Option<Box<report::FilterBar>>,
+    same_projection: bool,
     reveal: bool,
     status: Option<Result<String, String>>,
     uncertain: bool,
 }
 
 impl DataGrid {
+    /// A refresh of the same projection invalidates row selection, but not the
+    /// user's explicit decision to hide columns on copy.
+    pub fn refresh_same_columns(&mut self) {
+        let mut report = self.report.take();
+        if let Some(bar) = &mut report {
+            bar.saved = None;
+            bar.scroll_selected = false;
+        }
+        *self = Self {
+            masked: std::mem::take(&mut self.masked),
+            sorting: self.sorting,
+            search: std::mem::take(&mut self.search),
+            exact: self.exact.take(),
+            row_number_width: self.row_number_width,
+            widths: std::mem::take(&mut self.widths),
+            edges: std::mem::take(&mut self.edges),
+            manual_report_widths: self.manual_report_widths,
+            report,
+            same_projection: true,
+            ..Self::default()
+        };
+    }
+
+    pub fn masked_count(&self) -> usize {
+        self.masked.len()
+    }
+
+    /// Masks belong to one result, including subsequent pages. Always apply
+    /// them by column index. SQL result labels need not be unique.
+    fn shared<'a>(&self, col: usize, value: Option<&'a str>) -> Option<&'a str> {
+        if self.masked.contains(&col) {
+            value.map(|_| "****")
+        } else {
+            value
+        }
+    }
+
+    pub fn mask_checkbox(&mut self, ui: &mut Ui, col: usize, label: &str) {
+        let mut masked = self.masked.contains(&col);
+        if ui.checkbox(&mut masked, label).changed() {
+            self.set_masked(col, masked);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn set_masked(&mut self, col: usize, masked: bool) {
+        // This is also called by export dialogs. Preserve the live order and
+        // selected rows until the user deliberately changes the filter.
+        if masked {
+            self.masked.insert(col);
+        } else {
+            self.masked.remove(&col);
+        }
+        if let Some(bar) = &mut self.report {
+            bar.search_initialized = false;
+        }
+    }
+
     /// Only the grid body can receive row or SQL commands. A selected cell may
     /// outlive focus, including while typing in the filter or a cell editor.
     pub fn has_focus(&self, ctx: &egui::Context) -> bool {
@@ -141,7 +208,11 @@ impl DataGrid {
             // them on completion, including pages received between frames.
             return;
         }
-        if self.sorting.is_none() && self.search.trim().is_empty() && self.exact.is_none() {
+        if self.sorting.is_none()
+            && self.search.trim().is_empty()
+            && self.exact.is_none()
+            && !self.has_report_filter()
+        {
             self.order = RowOrder::Natural(self.row_count);
         } else if self.editor.is_some() || self.detail_page.is_some() {
             // A multi-cell edit still needs its original selection.
@@ -149,6 +220,15 @@ impl DataGrid {
         } else {
             self.merge_page(set, start);
         }
+    }
+
+    /// Physical row and column of an unmasked, deferred locator after sort/filter.
+    pub fn selected_lob(&self, set: &ResultSet) -> Option<(usize, usize)> {
+        let (r, c) = self.cell()?;
+        if self.masked.contains(&c) {
+            return None;
+        }
+        inspector::pending(set.rows.get(r)?.get(c)?.as_deref()?).then_some((r, c))
     }
 
     /// Physical index of the active row, including after a local sort.
@@ -167,9 +247,9 @@ impl DataGrid {
         &mut self,
         ui: &mut Ui,
         set: &ResultSet,
-        action: impl FnMut(usize, RowAction) -> bool,
+        mut action: impl FnMut(usize, RowAction) -> bool,
     ) {
-        self.show_read_only(ui, set, false, action);
+        self.show_read_only(ui, set, false, |row, _, kind| action(row, kind));
     }
 
     /// Show database objects and offer DDL generation for the selected rows.
@@ -177,9 +257,9 @@ impl DataGrid {
         &mut self,
         ui: &mut Ui,
         set: &ResultSet,
-        action: impl FnMut(usize, RowAction) -> bool,
+        mut action: impl FnMut(usize, RowAction) -> bool,
     ) {
-        self.show_read_only(ui, set, true, action);
+        self.show_read_only(ui, set, true, |row, _, kind| action(row, kind));
     }
 
     fn show_read_only(
@@ -187,17 +267,44 @@ impl DataGrid {
         ui: &mut Ui,
         set: &ResultSet,
         object_rows: bool,
-        mut action: impl FnMut(usize, RowAction) -> bool,
+        mut action: impl FnMut(usize, usize, RowAction) -> bool,
     ) {
         let new_set = self.prepare(set);
         self.advance_order(ui.ctx(), set);
-        self.draw(ui, set, None, new_set, object_rows, &mut action);
+        let reset = self
+            .report
+            .as_mut()
+            .is_some_and(|r| std::mem::take(&mut r.reset_scroll));
+        self.draw(ui, set, None, new_set || reset, object_rows, &mut action);
     }
 
     fn prepare(&mut self, set: &ResultSet) -> bool {
-        let new_set = self.widths.len() != set.columns.len() || self.row_count != set.rows.len();
-        if new_set {
+        let same =
+            std::mem::take(&mut self.same_projection) && self.widths.len() == set.columns.len();
+        let new_set =
+            same || self.widths.len() != set.columns.len() || self.row_count != set.rows.len();
+        if same {
+            self.row_count = set.rows.len();
+            self.order = RowOrder::Natural(self.row_count);
+            self.prepare_report(set);
+            self.reorder(set);
+        } else if new_set {
+            let first = self.widths.is_empty();
+            if let Some(bar) = &mut self.report {
+                bar.saved = None;
+            }
             *self = Self {
+                sorting: if first {
+                    self.sorting.filter(|&(c, _)| c < set.columns.len())
+                } else {
+                    None
+                },
+                report: self.report.take(),
+                masked: if first {
+                    std::mem::take(&mut self.masked)
+                } else {
+                    Default::default()
+                },
                 row_number_width: self.row_number_width,
                 widths: (0..set.columns.len())
                     .map(|col| suggested_width(set, col))
@@ -208,6 +315,12 @@ impl DataGrid {
             };
             self.edges.resize(self.widths.len() + 1, 0.);
             self.remeasure_from(0);
+            if self.prepare_report(set) || self.sorting.is_some() {
+                self.reorder(set);
+            }
+        } else if self.report.as_ref().is_some_and(|bar| bar.pending) {
+            self.prepare_report(set);
+            self.reorder(set);
         } else if self.editor.is_none()
             && self.detail_page.is_none()
             && let Some(deferred) = self.deferred_order.take()
@@ -253,7 +366,7 @@ impl DataGrid {
         target: Option<&GridTarget>,
         new_set: bool,
         object_rows: bool,
-        action: &mut dyn FnMut(usize, RowAction) -> bool,
+        action: &mut dyn FnMut(usize, usize, RowAction) -> bool,
     ) {
         let p = Palette::for_ui(ui);
         let cell_font = grid_font(ui, FontId::proportional(CELL_TEXT_SIZE));
@@ -276,9 +389,9 @@ impl DataGrid {
             )
         });
         // Store widths in the original units so live preference changes retain manual resizing.
-        let column_scale = (cell_font.size / CELL_TEXT_SIZE).max(1.0);
+        let font_scale = (cell_font.size / CELL_TEXT_SIZE).max(1.0);
         let header_style = HeaderStyle {
-            column_scale,
+            column_scale: font_scale,
             font: header_font,
             badge_font,
         };
@@ -293,12 +406,22 @@ impl DataGrid {
         if new_set {
             scroll = scroll.scroll_offset(Vec2::ZERO);
         }
+        let report = self.report.as_ref().is_some_and(|bar| bar.in_report);
         scroll.show_viewport(ui, |ui, viewport| {
             if self.ordering.is_some() {
                 ui.disable();
             }
-            let width =
-                gutter_width + self.edges.last().copied().unwrap_or_default() * column_scale;
+            let columns_width = self.edges.last().copied().unwrap_or_default() * font_scale;
+            let available = viewport.width() - gutter_width;
+            let fit = report
+                && !self.manual_report_widths
+                && columns_width > 0.
+                && available > columns_width;
+            let (column_scale, width) = if fit {
+                (font_scale * (available / columns_width), viewport.width())
+            } else {
+                (font_scale, gutter_width + columns_width)
+            };
             let height = header_height + row_height * self.order.len() as f32;
             ui.set_min_size(vec2(width, height));
             let area = ui.clip_rect();
@@ -342,7 +465,12 @@ impl DataGrid {
                 self.keyboard(ui, focus.id, set, target, action);
             }
 
-            if std::mem::take(&mut self.reveal)
+            let request_focus = std::mem::take(&mut self.reveal);
+            let scroll_selection = self
+                .report
+                .as_mut()
+                .is_some_and(|bar| std::mem::take(&mut bar.scroll_selected));
+            if (request_focus || scroll_selection)
                 && let Some((r, c)) = self.selected
             {
                 let start =
@@ -357,7 +485,9 @@ impl DataGrid {
                     ),
                     None,
                 );
-                focus.request_focus();
+                if request_focus && ui.memory(|m| m.top_modal_layer().is_none()) {
+                    focus.request_focus();
+                }
             }
             // Only create widgets for cells inside the viewport. The header and
             // row numbers stay fixed while both axes share a single scroll area.
@@ -375,12 +505,15 @@ impl DataGrid {
                 (area.right() - origin) / column_scale,
             );
             ui.set_clip_rect(content.intersect(header));
+            let mut resize = None;
             for col in visible.clone() {
                 let rect = Rect::from_min_size(
                     pos2(origin + self.edges[col] * column_scale, area.top()),
                     vec2(self.widths[col] * column_scale, header_height),
                 );
-                self.header(ui, set, col, rect, target, &header_style);
+                if let Some(width) = self.header(ui, set, col, rect, target, &header_style) {
+                    resize = Some((col, width));
+                }
             }
             ui.set_clip_rect(area);
             let painter = ui.painter_at(body);
@@ -446,6 +579,13 @@ impl DataGrid {
                     let value = set.rows[source][col].as_deref();
                     let cell =
                         ui.interact(clipped, focus.id.with((row, col)), Sense::click_and_drag());
+                    let linked = self.report_open_column(col, value);
+                    let cell = if linked && cell.hovered() {
+                        cell.on_hover_cursor(CursorIcon::PointingHand)
+                            .on_hover_text("Duplo clique ou Enter para abrir o objeto")
+                    } else {
+                        cell
+                    };
                     self.gesture(&cell, (row, col), Axis::Cell, focus.id, object_rows);
                     let editable = target.is_some_and(|t| !t.columns[col].generated) && !deleted;
                     let boolean = target.is_some_and(|t| t.columns[col].data_type == "boolean");
@@ -468,12 +608,25 @@ impl DataGrid {
                             } else {
                                 Intent::Edit(false)
                             });
-                        } else if col != 0 || !action(source, RowAction::Open) {
+                        } else if !self.opens_column(col, value)
+                            || !action(source, col, RowAction::Open)
+                        {
                             self.detail_page = Some(0);
                         }
                     }
                     if popup_open || cell.secondary_clicked() {
-                        cell.context_menu(|ui| self.cell_menu(ui, set, target, object_rows));
+                        cell.context_menu(|ui| {
+                            if linked {
+                                if ui.button("Abrir objeto").clicked() {
+                                    if !action(source, col, RowAction::Open) {
+                                        self.detail_page = Some(0);
+                                    }
+                                    ui.close();
+                                }
+                                ui.separator();
+                            }
+                            self.cell_menu(ui, set, target, object_rows);
+                        });
                     }
                     let changed = has_edits && self.changes.changed(source, col);
                     let in_range = self.in_range(row, col);
@@ -540,7 +693,13 @@ impl DataGrid {
                             p.text,
                         );
                     } else if let Some(text) = value {
-                        draw_text(painter, rect, text, cell_font.clone(), p.text);
+                        draw_text(
+                            painter,
+                            rect,
+                            text,
+                            cell_font.clone(),
+                            if linked { p.accent } else { p.text },
+                        );
                     } else {
                         draw_text(painter, rect, "NULL", placeholder_font.clone(), p.muted);
                     }
@@ -574,17 +733,33 @@ impl DataGrid {
                     p.muted,
                 );
             }
+            if let Some((col, width)) = resize {
+                self.manual_report_widths |= report;
+                if fit {
+                    // Start manual sizing from the widths visible at the start of the gesture.
+                    let scale = column_scale / font_scale;
+                    self.widths.iter_mut().for_each(|w| *w *= scale);
+                    self.widths[col] = width;
+                    self.remeasure_from(0);
+                } else {
+                    self.resize_column(col, width);
+                }
+                ui.ctx().request_repaint();
+            }
         });
         self.detail(ui, set, p);
         // Local filtering is available in read-only inspectors as well as
         // editable results. Rebuild the row order after drawing the viewport.
         if matches!(self.intent, Some(Intent::Match | Intent::Clear)) {
             self.exact = if matches!(self.intent.take(), Some(Intent::Match)) {
-                self.cell().map(|(r, c)| (c, set.rows[r][c].clone()))
+                self.cell()
+                    .filter(|&(_, c)| !self.is_masked(c))
+                    .map(|(r, c)| (c, set.rows[r][c].clone()))
             } else {
                 None
             };
             self.search.clear();
+            self.sync_report_match(set);
             self.reorder(set);
             ui.ctx().request_repaint();
         }
@@ -598,7 +773,7 @@ impl DataGrid {
         rect: Rect,
         target: Option<&GridTarget>,
         style: &HeaderStyle,
-    ) {
+    ) -> Option<f32> {
         let p = Palette::for_ui(ui);
         let clip = ui.clip_rect();
         let field = target.map(|t| &t.columns[col]);
@@ -644,6 +819,9 @@ impl DataGrid {
                     )
                 };
                 ui.label(hint);
+                if self.masked.contains(&col) {
+                    ui.strong("Cópia e exportação mascaradas neste resultado");
+                }
             });
         self.gesture(
             &title,
@@ -653,7 +831,11 @@ impl DataGrid {
             false,
         );
         if title.secondary_clicked() || egui::Popup::is_any_open(ui.ctx()) {
-            title.context_menu(|ui| self.cell_menu(ui, set, target, false));
+            title.context_menu(|ui| {
+                self.mask_checkbox(ui, col, "Ocultar ao copiar e exportar");
+                ui.separator();
+                self.cell_menu(ui, set, target, false);
+            });
         }
         let sort = ui
             .interact(
@@ -771,6 +953,7 @@ impl DataGrid {
             label.min.x += 18.;
         }
         for (visible, text, ink) in [
+            (self.masked.contains(&col), "***", p.warning),
             (primary, "PK", p.warning),
             (!refs.is_empty(), "FK", p.accent),
         ] {
@@ -800,19 +983,24 @@ impl DataGrid {
                 Sense::click_and_drag(),
             )
             .on_hover_cursor(CursorIcon::ResizeHorizontal);
-        if resize.double_clicked() {
-            self.resize_column(col, suggested_width(set, col));
+        let new_width = if resize.double_clicked() {
+            Some(suggested_width(set, col))
         } else if resize.dragged() {
-            let width = (self.widths[col] + resize.drag_delta().x / style.column_scale)
-                .clamp(76.0 + key_width(set, col), 1200.0);
-            self.resize_column(col, width);
-        }
+            let current = rect.width() / style.column_scale;
+            Some(
+                (current + resize.drag_delta().x / style.column_scale)
+                    .clamp(76.0 + key_width(set, col), 1200.0_f32.max(current)),
+            )
+        } else {
+            None
+        };
         let border = if resize.hovered() || resize.dragged() {
             (2.0, p.accent)
         } else {
             (1.0, p.line)
         };
         painter.vline(rect.right(), rect.y_range(), border);
+        new_width
     }
 
     fn sort(&mut self, set: &ResultSet, col: usize) {
@@ -830,7 +1018,7 @@ impl DataGrid {
         id: egui::Id,
         set: &ResultSet,
         target: Option<&GridTarget>,
-        action: &mut dyn FnMut(usize, RowAction) -> bool,
+        action: &mut dyn FnMut(usize, usize, RowAction) -> bool,
     ) {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
@@ -877,9 +1065,8 @@ impl DataGrid {
         let (Some((row, col)), Some(page)) = (self.selected, self.detail_page) else {
             return;
         };
-        let value = set.rows[self.order.row(row)][col]
-            .as_deref()
-            .unwrap_or("NULL");
+        let loaded = self.shared(col, set.rows[self.order.row(row)][col].as_deref());
+        let value = loaded.unwrap_or("NULL");
         let pages = value.len().div_ceil(PAGE_BYTES).max(1);
         let bounds = ui.ctx().content_rect().size();
         let modal = ui::dialog_for_ui(
@@ -894,6 +1081,14 @@ impl DataGrid {
                     .truncate(),
                 )
                 .on_hover_text(&set.columns[col]);
+                if self.masked.contains(&col) {
+                    ui.label("Valor mascarado. Para ver ou salvar o original, desative a máscara no cabeçalho da coluna.");
+                }
+                let mut shown = page;
+                self.inspector
+                    .get_or_insert_with(Default::default)
+                    .show(ui, loaded, &mut shown);
+                self.detail_page = Some(shown);
                 Frame::new()
                     .fill(p.subtle)
                     .stroke((1.0, p.line))
@@ -901,7 +1096,7 @@ impl DataGrid {
                     .inner_margin(10)
                     .show(ui, |ui| {
                         ScrollArea::vertical()
-                            .max_height(bounds.y * 0.5)
+                            .max_height((bounds.y * 0.5).min((bounds.y - 285.).max(65.)))
                             .id_salt(page)
                             .show(ui, |ui| {
                                 ui.set_min_size(vec2(ui.available_width(), 64.0));
@@ -943,6 +1138,7 @@ impl DataGrid {
         );
         if modal.should_close() {
             self.detail_page = None;
+            self.inspector = None;
         }
     }
 }

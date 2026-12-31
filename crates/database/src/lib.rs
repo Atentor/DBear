@@ -1,4 +1,5 @@
 //! Contracts shared by the desktop and the database providers.
+pub mod admin;
 pub mod debug;
 mod delivery;
 pub use delivery::{FirstPage, PageDelivery};
@@ -52,6 +53,9 @@ pub struct Profile {
     /// Trusted Oracle Client location for OCI. Empty enables local discovery.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub oracle_client_dir: String,
+    /// Local directory containing ewallet.pem. Never persist key material.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub oracle_wallet_dir: String,
     pub name: String,
     /// Identifier for the profile's accent in the desktop workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,6 +71,9 @@ pub struct Profile {
     /// Mark an environment explicitly. Never infer it from the profile name.
     #[serde(default)]
     pub production: bool,
+    /// Restrict generated write operations in the client. SQL still uses the server's ACL.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
     /// Shared by all editors, designers and data grids on this profile.
     #[serde(default = "default_autocommit")]
     pub autocommit: bool,
@@ -92,6 +99,7 @@ impl Default for Profile {
             oracle_allow_10g: false,
             oracle_sid: false,
             oracle_client_dir: String::new(),
+            oracle_wallet_dir: String::new(),
             name: String::new(),
             accent: None,
             host: String::new(),
@@ -100,6 +108,7 @@ impl Default for Profile {
             show_all_databases: false,
             schema: String::new(),
             production: false,
+            read_only: false,
             autocommit: default_autocommit(),
             user: String::new(),
             tls: TlsMode::default(),
@@ -110,6 +119,23 @@ impl Default for Profile {
 }
 
 impl Profile {
+    pub fn check_oracle_wallet(&self) -> Result<(), String> {
+        let dir = self.oracle_wallet_dir.trim();
+        if dir.is_empty() {
+            return Ok(());
+        }
+        if self.engine != Engine::Oracle || self.oracle_legacy || self.tls != TlsMode::VerifyFull {
+            return Err("Oracle Wallet exige TCPS verificado no driver nativo.".into());
+        }
+        if !self.ca_file.trim().is_empty() {
+            return Err("Escolha entre a pasta Oracle Wallet e o arquivo de CA separado.".into());
+        }
+        if !std::path::Path::new(dir).is_absolute() || dir.replace('/', "\\").starts_with(r"\\") {
+            return Err("Selecione uma pasta local confiável com ewallet.pem.".into());
+        }
+        Ok(())
+    }
+
     pub fn verify_workspace(&self, actual: &WorkspaceContext) -> Result<(), String> {
         if self
             .expected_workspace
@@ -138,6 +164,9 @@ pub struct WorkspaceContext {
     pub port: u16,
     pub oracle_sid: bool,
     pub search_path: Option<String>,
+    /// Initial current_user when distinct from session_user (PostgreSQL).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effective_role: Option<String>,
     /// Oracle multitenant container, when supported by the server.
     #[serde(default)]
     pub container: Option<String>,
@@ -249,8 +278,10 @@ pub struct Catalog {
     /// Search results are hints for lazy expansion, never actual object details.
     pub search_parents: Option<Box<SearchParents>>,
     pub engine: Engine,
-    /// Generate SQL usable by 10g/11g for an Instant Client profile.
+    /// Target the legacy SQL dialect of pre-12c servers, independent of transport.
     pub oracle_legacy: bool,
+    /// COMPATIBLE when visible in the Oracle dictionary, e.g. 120200.
+    pub oracle_compatible: Option<u32>,
     /// Segment sizes outside the login schema require DBA_SEGMENTS privileges.
     pub oracle_delegated_schema: bool,
     pub default_schema: String,
@@ -459,7 +490,26 @@ pub struct GridSaved {
 }
 
 #[derive(Clone, Debug, Default)]
+pub struct SessionDiagnostics {
+    pub blockers: Vec<Blocker>,
+    pub wait_ms: Option<i64>,
+    pub transaction_ms: Option<i64>,
+    pub object: Option<String>,
+    pub container: Option<String>,
+    pub previous_sql: bool,
+    pub control_unavailable: Option<String>,
+    pub cancel_unavailable: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Blocker {
+    pub instance: Option<i32>,
+    pub pid: i32,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct SessionActivity {
+    pub diagnostics: SessionDiagnostics,
     pub oracle: Option<OracleSession>,
     pub pid: i32,
     pub is_current: bool,
@@ -507,6 +557,20 @@ pub struct SessionTarget {
 
 impl SessionActivity {
     pub fn plan_target(&self) -> Option<SessionTarget> {
+        if self.oracle.is_some() {
+            let id = self.oracle.as_ref()?;
+            if self.is_current || id.sql_id.is_none() || id.child.is_none() {
+                return None;
+            }
+            // DISPLAY_CURSOR reads the existing cursor under the monitor's own
+            // privileges. Never use another user's SQL as an EXPLAIN statement.
+            return Some(SessionTarget {
+                oracle: self.oracle.clone(),
+                pid: self.pid,
+                backend_start: self.backend_start.clone()?,
+                query_start: self.query_start.clone(),
+            });
+        }
         if !self.same_database_and_user || self.query.as_deref().is_none_or(str::is_empty) {
             return None;
         }
@@ -517,6 +581,7 @@ impl SessionActivity {
 
     pub fn target(&self, action: SessionAction) -> Option<SessionTarget> {
         if self.is_current
+            || self.diagnostics.control_unavailable.is_some()
             || !matches!(
                 (&self.oracle, self.backend_type.as_deref()),
                 (None, Some("client backend")) | (Some(_), Some("USER"))
@@ -525,7 +590,7 @@ impl SessionActivity {
             return None;
         }
         let query_start = match action {
-            SessionAction::CancelQuery if self.oracle.as_ref().is_some_and(|id| id.legacy) => {
+            SessionAction::CancelQuery if self.diagnostics.cancel_unavailable.is_some() => {
                 return None;
             }
             SessionAction::CancelQuery if self.state.as_deref() == Some("active") => {
@@ -546,12 +611,19 @@ impl SessionActivity {
 pub enum Command {
     LoadCatalog,
     LoadMetadata(CatalogScope),
+    /// Round trip on this physical session without SQL, cursor or transaction changes.
+    Ping,
     /// Check the user's transaction without disturbing a paginated result.
     CheckTransaction,
     ListDatabases,
     ListSessions,
     ControlSession(SessionTarget, SessionAction),
     ExplainSession(SessionTarget),
+    /// A single statement selected in an editor. Only a monitor may accept this.
+    ExplainSelection {
+        sql: String,
+        measure: bool,
+    },
     Execute(String),
     /// Generated changes must respect the active tab transaction on this profile.
     ApplyDdl(String),
@@ -578,19 +650,33 @@ pub enum Command {
         delivery: PageDelivery,
     },
     LoadLobs(u64),
+    /// Transfer a single deferred Oracle locator into an atomic local file.
+    SaveLob(LobExport),
     /// PostgreSQL: execute the whole editor script once, without an implicit cursor.
     GridScript(String),
     FetchRows(GridCursor),
     /// One larger batch from the same cursor for Show all or CSV export.
     FetchBulkBatch(GridCursor),
+    /// The consumer writes a batch to disk and releases it before asking for more.
+    FetchExportBatch(GridCursor),
     /// A table browser query, already paginated using the provider's dialect.
     TableData(String),
     SaveGrid(GridBatch),
 }
 
 #[derive(Debug)]
+pub struct LobExport {
+    pub id: u64,
+    pub row: usize,
+    pub column: usize,
+    pub path: std::path::PathBuf,
+}
+
+#[derive(Debug)]
 pub enum Event {
     Connected(ServerInfo),
+    /// The server answered a Ping on the original session.
+    Pong,
     TransactionOpen(bool),
     TransactionAborted,
     Databases(Vec<String>),
@@ -599,7 +685,14 @@ pub enum Event {
     SessionPlan(Vec<String>),
     Catalog(Catalog),
     Finished(QueryResult),
-    LobsLoaded { id: u64, cells: Vec<LobValue> },
+    LobsLoaded {
+        id: u64,
+        cells: Vec<LobValue>,
+    },
+    LobSaved {
+        id: u64,
+        bytes: u64,
+    },
     GridSaved(GridSaved),
     GridSaveUncertain(String),
     Error(String),

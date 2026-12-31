@@ -594,6 +594,61 @@ END;");
 
 #[test]
 #[ignore = "disposable Oracle database with DEBUG CONNECT SESSION"]
+fn package_overload_returns_cursor_preview() {
+    let db = Fixture::new();
+    db.sql(
+        "CREATE OR REPLACE PACKAGE DBEAR_DEBUG_RESULTS IS
+    PROCEDURE list_rows(p OUT SYS_REFCURSOR);
+    PROCEDURE list_rows(n IN NUMBER,p OUT SYS_REFCURSOR);
+    END;",
+    );
+    db.sql(
+        "CREATE OR REPLACE PACKAGE BODY DBEAR_DEBUG_RESULTS IS
+    PROCEDURE list_rows(p OUT SYS_REFCURSOR) IS
+    BEGIN
+        OPEN p FOR SELECT 42 n FROM dual;
+    END;
+    PROCEDURE list_rows(n IN NUMBER,p OUT SYS_REFCURSOR) IS
+    BEGIN
+        OPEN p FOR SELECT n FROM dual;
+    END;
+    END;",
+    );
+    db.sql("ALTER PACKAGE DBEAR_DEBUG_RESULTS COMPILE DEBUG BODY");
+    let run = db.debug("DBEAR_DEBUG_RESULTS", ObjectKind::PackageBody);
+    let Event::Ready(routine) = run.next() else {
+        panic!()
+    };
+    assert!(
+        routine
+            .specification
+            .unwrap()
+            .to_uppercase()
+            .contains("LIST_ROWS")
+    );
+    assert_eq!(routine.templates.len(), 2);
+    let invocation = routine
+        .templates
+        .into_iter()
+        .find(|(title, _)| !title.contains("NUMBER"))
+        .unwrap()
+        .1;
+    run.send(Command::Start(Launch {
+        invocation,
+        ..Default::default()
+    }));
+    run.pause();
+    run.send(Command::Continue);
+    let Event::Finished(output) = run.next() else {
+        panic!()
+    };
+    assert_eq!(output.columns, ["N"]);
+    assert_eq!(output.rows[0][0].as_deref(), Some("42"));
+    db.sql("DROP PACKAGE DBEAR_DEBUG_RESULTS");
+}
+
+#[test]
+#[ignore = "disposable Oracle database with DEBUG CONNECT SESSION"]
 fn trigger_package_and_transaction_isolation() {
     let db = Fixture::new();
     db.sql("CREATE OR REPLACE PACKAGE DBEAR_DEBUG_PACK IS PROCEDURE go; END;");

@@ -46,7 +46,7 @@ pub(super) struct Commit {
 #[derive(Default)]
 pub(super) struct Writes {
     pub(super) running: Option<Job<()>>,
-    dirty: bool,
+    pub(super) dirty: bool,
     forgetting: Option<(Id, bool, Job<()>)>,
 }
 
@@ -68,11 +68,26 @@ impl App {
             }
         }
         let pos = slot.unwrap_or(profiles.len());
+        let mut parameter_values = self.parameter_values.clone();
+        let mut sql_libraries = self.sql_libraries.clone();
+        if !parameter_values.is_empty() || !sql_libraries.is_empty() {
+            let saved: HashSet<_> = self
+                .connections
+                .iter()
+                .filter(|c| c.saved)
+                .map(|c| parameters::scope(&c.profile))
+                .collect();
+            parameter_values.retain(|k, _| saved.contains(k));
+            sql_libraries
+                .retain(|k, lib| saved.contains(k) && (lib.days > 0 || !lib.entries.is_empty()));
+        }
         (
             Settings {
                 setup_completed: self.setup_completed,
                 shortcuts: shortcuts::bindings(&self.ctx).to_map(true),
-                parameter_values: self.parameter_values.clone(),
+                parameter_values,
+                sql_libraries,
+                operation_history: self.ledger.snapshot(),
                 dark: self.dark,
                 fonts: self.fonts,
                 profiles,
@@ -92,6 +107,7 @@ impl App {
             return;
         };
         let (settings, _) = self.snapshot(None);
+        self.ledger.saving();
         self.writes.running = Some(Job::start(&self.ctx, move || {
             write(&settings).map_err(|e| format!("Não foi possível salvar as configurações. {e}"))
         }));
@@ -114,6 +130,13 @@ impl App {
     }
 
     fn finish_forget(&mut self, id: Id, remove: bool) {
+        if let Some(c) = self.connection(Some(id)) {
+            let scope = parameters::scope(&c.profile);
+            self.parameter_values.remove(&scope);
+            if remove {
+                self.sql_libraries.remove(&scope);
+            }
+        }
         if remove {
             self.connections.retain(|c| c.id != id);
             if let Some(first) = self.connections.first_mut() {
@@ -123,6 +146,7 @@ impl App {
                 t.connection != Some(id)
                     || (t.object.is_none()
                         && t.sessions.is_none()
+                        && t.admin.is_none()
                         && t.invalid_objects.is_none()
                         && t.debugger.is_none())
             });
@@ -154,8 +178,10 @@ impl App {
                 }
             }
             self.history.retain(|entry| entry.connection != Some(id));
+            self.closed_drafts.retain(|d| d.connection != Some(id));
         } else if let Some(conn) = self.connections.iter_mut().find(|c| c.id == id) {
             conn.profile.credential_id = None;
+            conn.reconnect = None;
         }
         self.persist();
     }
@@ -176,6 +202,7 @@ impl App {
         }
         if let Some(result) = self.writes.running.as_ref().and_then(Job::poll) {
             self.writes.running = None;
+            self.ledger.saved(result.is_ok());
             if let Err(e) = result {
                 self.notice = Some(e);
             }
@@ -232,6 +259,13 @@ impl App {
             form.password.clone_from(&login.form.password);
         }
         let (mut settings, slot) = self.snapshot(existing);
+        if let Some(old) = &previous {
+            let scope = parameters::scope(old);
+            if !saved || scope != parameters::scope(&profile) {
+                settings.parameter_values.remove(&scope);
+                settings.sql_libraries.remove(&scope);
+            }
+        }
         let write = self.settings_writer;
         let done = Job::start(&self.ctx, move || {
             let warning = commit_profile(previous.as_ref(), &mut profile, &form, |p| {
@@ -295,17 +329,25 @@ impl App {
             profile,
             saved,
             connecting: None,
+            reconnect: None,
             bound_context: Some(live.info.context.workspace().clone()),
             live: Some(live),
-            open: true,
+            open: false,
             tree: Tree::default(),
             filter: String::new(),
             points: Default::default(),
         };
         if let Some(c) = self.connections.iter_mut().find(|c| c.id == id) {
+            let scope = parameters::scope(&c.profile);
+            if !saved || scope != parameters::scope(&entry.profile) {
+                self.parameter_values.remove(&scope);
+                self.sql_libraries.remove(&scope);
+            }
             if !same_target(&c.profile, &entry.profile) {
                 self.history.retain(|entry| entry.connection != Some(id));
+                self.closed_drafts.retain(|d| d.connection != Some(id));
             } else {
+                entry.open = c.open;
                 entry.filter = std::mem::take(&mut c.filter);
                 entry.tree.restore_expansion(c.tree.expansion().clone());
                 entry.points = c.points.clone();
@@ -349,6 +391,50 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn explorer_lock_saves_only_the_selected_profile_and_preserves_open_transactions() {
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(Settings {
+                profiles: vec![Profile::default(), Profile::default()],
+                ..Default::default()
+            }),
+        );
+        app.settings_writer = Some(|settings| {
+            assert!(settings.profiles[0].read_only);
+            assert!(!settings.profiles[1].read_only);
+            Ok(())
+        });
+        app.connections[0].connecting = Some(Session::with_catalog(Catalog::default()));
+        app.poll();
+        app.new_tab(None, "SELECT 1".into(), Some(1));
+        let active = app.active;
+        app.selected = Some(0);
+        app.connections[0]
+            .live
+            .as_mut()
+            .unwrap()
+            .activity
+            .transaction = Transaction::Open;
+        app.toggle_connection_read_only(0);
+        assert!(!app.connection_read_only(0));
+        assert!(!app.writing_preferences());
+
+        app.connections[0]
+            .live
+            .as_mut()
+            .unwrap()
+            .activity
+            .transaction = Transaction::Idle;
+        app.toggle_connection_read_only(0);
+        assert!(app.connection_read_only(0));
+        assert!(!app.connection_read_only(1));
+        assert_eq!(app.active, active);
+        assert_eq!(app.tab().unwrap().connection, Some(1));
+        finish(&mut app);
+        assert!(app.notice.is_none());
     }
 
     #[test]
@@ -570,6 +656,9 @@ mod tests {
             let connection = app.connection(app.selected).unwrap();
             assert_eq!(connection.profile.name, name);
             assert_eq!(connection.profile.accent, Some(accent));
+            assert!(!connection.open);
+            app.use_profile(connection.id, ChooseAction::Connect);
+            assert!(!app.connection(app.selected).unwrap().open);
         }
         app.finish_forget(0, true);
         finish(&mut app);
@@ -620,8 +709,15 @@ mod tests {
         );
         app.settings_writer = Some(|s| {
             assert!(s.profiles.is_empty());
+            assert!(s.parameter_values.is_empty() && s.sql_libraries.is_empty());
             Ok(())
         });
+        let key = parameters::scope(&app.connections[0].profile);
+        app.parameter_values.entry(key.clone()).or_default().insert(
+            ":VALUE".into(),
+            settings::ParameterValue::Legacy("sample".into()),
+        );
+        app.sql_libraries.entry(key).or_default().days = 7;
         app.new_tab(None, "select 1".into(), Some(0));
         app.new_tab(Some("CALCULAR".into()), "FUNCTION CALCULAR".into(), Some(0));
         let tab = app.tab_mut().unwrap();
@@ -642,6 +738,7 @@ mod tests {
         assert!(app.tab().unwrap().oracle_editor.is_some());
         finish(&mut app);
         assert!(app.connections.is_empty() && app.dialog.is_none() && app.notice.is_none());
+        assert!(app.parameter_values.is_empty() && app.sql_libraries.is_empty());
         assert_eq!(app.tabs.len(), 2);
         assert!(
             app.tabs

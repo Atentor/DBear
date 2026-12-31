@@ -13,6 +13,65 @@ use std::{
 
 struct Db(Session, mpsc::Receiver<()>);
 
+#[test]
+#[ignore = "Disposable XE with DBEAR_TEST_OCI"]
+fn read_only_editor_keeps_paged_reads_and_releases_its_transaction() {
+    let db = Db::login(profile(), false);
+    let guarded = |sql: &str| {
+        let (mut delivery, _) = database::PageDelivery::new(Box::new(|| {}), false);
+        delivery.read_only = true;
+        db.request(Command::Interactive {
+            sql: sql.into(),
+            script: false,
+            delivery,
+        })
+    };
+    db.sql("CREATE TABLE DBEAR_RO_EDITOR (ID NUMBER)");
+    assert!(
+        matches!(guarded("DELETE FROM DBEAR_RO_EDITOR"), Event::Error(e) if e.contains("somente leitura"))
+    );
+    let page = guarded("SELECT LEVEL FROM DUAL CONNECT BY LEVEL <= 250");
+    let Event::Finished(mut page) = page else {
+        panic!("{page:?}")
+    };
+    assert!(matches!(
+        db.request(Command::CheckTransaction),
+        Event::TransactionOpen(false)
+    ));
+    let handle = page.cursor.take().unwrap();
+    assert!(
+        matches!(db.request(Command::FetchRows(handle)), Event::Finished(next) if !next.sets[0].rows.is_empty())
+    );
+    db.sql("INSERT INTO DBEAR_RO_EDITOR VALUES (2)");
+    assert!(matches!(guarded("SELECT 1 FROM dual"), Event::Error(e) if e.contains("ORA-01453")));
+    db.sql("ROLLBACK");
+    db.sql("DROP TABLE DBEAR_RO_EDITOR PURGE");
+}
+
+#[test]
+#[ignore = "Requires disposable Oracle"]
+fn export_cursor_larger_than_grid_budget() {
+    let db = Db::login(profile(), false);
+    let mut page = db.sql("SELECT level, rpad('x',3800,'x') FROM dual CONNECT BY level<=20000");
+    let mut count = 0;
+    loop {
+        assert!(!page.truncated);
+        for row in &page.sets[0].rows {
+            count += 1;
+            assert_eq!(row[0].as_ref().unwrap(), &count.to_string());
+            assert_eq!(row[1].as_ref().unwrap().len(), 3800);
+        }
+        let Some(cursor) = page.cursor.take() else {
+            break;
+        };
+        let event = db.request(Command::FetchExportBatch(cursor));
+        let Event::Finished(next) = event else {
+            panic!("{event:?}")
+        };
+        page = next;
+    }
+    assert_eq!(count, 20000);
+}
 fn profile() -> Profile {
     assert_eq!(env::var("ORACLE_HOST").as_deref(), Ok("127.0.0.1"));
     Profile {
@@ -149,7 +208,8 @@ fn read_only_account_needs_no_monitor_privileges() {
         panic!("{event:?}")
     };
     assert_eq!(c.default_schema, "DBEAR_PUMP");
-    assert!(c.oracle_legacy && !c.sections.contains_key("Sessões"));
+    assert_eq!(c.oracle_legacy, c.server_version_num < 120000);
+    assert!(!c.sections.contains_key("Sessões"));
     assert!(db.sql("SELECT 1 FROM dual").sets[0].rows.len() == 1);
 }
 
@@ -253,7 +313,8 @@ fn catalog_grid_changes_conflicts_and_transactions() {
     let Event::Catalog(cat) = event else {
         panic!("{event:?}")
     };
-    assert!(cat.oracle_legacy && cat.server_version_num >= 100000);
+    assert_eq!(cat.oracle_legacy, cat.server_version_num < 120000);
+    assert!(cat.server_version_num >= 100000);
     let obj = cat.schemas[0]
         .objects
         .iter()

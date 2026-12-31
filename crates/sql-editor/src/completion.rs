@@ -1,5 +1,6 @@
 //! Build suggestions from the tab's in-memory catalog, only on editing or request.
 pub(super) mod context;
+pub(super) mod join;
 
 use self::context::{Context, Source, Target};
 use crate::{

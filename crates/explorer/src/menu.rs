@@ -13,6 +13,7 @@ pub use oracle::{oracle_has_object_ddl, oracle_objects_ddl};
 
 #[derive(Debug)]
 pub enum Action {
+    Admin,
     Select,
     OpenDatabase(String),
     Sessions(Option<i32>),
@@ -420,6 +421,12 @@ FROM pg_catalog.pg_database WHERE datname = current_database();"#);
     let mut tools = Menu::default();
     tools.query(Icon::ChartColumn, "Tamanho das tabelas", SIZES);
     tools.add(
+        Icon::ChartColumn,
+        "Central DBA…",
+        Shortcut::None,
+        Action::Admin,
+    );
+    tools.add(
         Icon::Users,
         "Gerenciador de sessões",
         Shortcut::None,
@@ -451,13 +458,13 @@ FROM pg_catalog.pg_database WHERE datname = current_database();"#);
     tools.divider();
     tools.add(
         Icon::DatabaseBackup,
-        "Gerar backup…",
+        "Gerar backup lógico…",
         Shortcut::None,
         Action::Backup,
     );
     tools.add(
         Icon::ArchiveRestore,
-        "Restaurar backup…",
+        "Restaurar backup lógico…",
         Shortcut::None,
         Action::Restore,
     );
@@ -1429,8 +1436,8 @@ mod tests {
             matches!(tool("Vacuum e análise"), Action::Maintenance { sql, .. } if sql == "VACUUM (ANALYZE, VERBOSE);")
         );
         assert_eq!(spec.title, name);
-        assert!(matches!(tool("Gerar backup…"), Action::Backup));
-        assert!(matches!(tool("Restaurar backup…"), Action::Restore));
+        assert!(matches!(tool("Gerar backup lógico…"), Action::Backup));
+        assert!(matches!(tool("Restaurar backup lógico…"), Action::Restore));
         assert!(matches!(
             tool("Gerenciador de sessões"),
             Action::Sessions(None)

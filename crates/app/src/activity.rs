@@ -8,6 +8,8 @@ pub struct HistoryEntry {
     session: u64,
     started: Instant,
     summary: Option<String>,
+    timestamp: u64,
+    duration_ms: u64,
 }
 
 impl HistoryEntry {
@@ -18,6 +20,8 @@ impl HistoryEntry {
             session,
             started: Instant::now(),
             summary: None,
+            timestamp: now(),
+            duration_ms: 0,
         }
     }
 
@@ -29,13 +33,14 @@ impl HistoryEntry {
         )
     }
 
-    pub(super) fn finish(history: &mut [Self], session: u64, event: &Event) {
-        let Some(entry) = history
+    pub(super) fn finish<'a>(
+        history: &'a mut [Self],
+        session: u64,
+        event: &Event,
+    ) -> Option<&'a Self> {
+        let entry = history
             .iter_mut()
-            .find(|h| h.session == session && h.summary.is_none())
-        else {
-            return;
-        };
+            .find(|h| h.session == session && h.summary.is_none())?;
         let status = match event {
             Event::Finished(r) => {
                 let rows: usize = r.sets.iter().map(|s| s.rows.len()).sum();
@@ -56,13 +61,100 @@ impl HistoryEntry {
                 "Cancelado".into()
             }
             Event::Error(_) => "Erro".into(),
-            _ => return,
+            _ => return None,
         };
+        entry.duration_ms = entry.started.elapsed().as_millis() as u64;
         entry.summary = Some(format!(
             "{} · {status}",
             milliseconds(entry.started.elapsed())
         ));
+        Some(entry)
     }
+
+    pub(super) fn view(&self) -> SqlView<'_> {
+        SqlView {
+            sql: &self.sql,
+            timestamp: self.timestamp,
+            duration_ms: self.duration_ms,
+            summary: self.caption().into(),
+            favorite: false,
+        }
+    }
+}
+
+pub(super) struct SqlView<'a> {
+    pub sql: &'a str,
+    pub timestamp: u64,
+    pub duration_ms: u64,
+    pub summary: std::borrow::Cow<'a, str>,
+    pub favorite: bool,
+}
+
+impl<'a> From<&'a settings::SavedSql> for SqlView<'a> {
+    fn from(saved: &'a settings::SavedSql) -> Self {
+        Self {
+            sql: &saved.sql,
+            timestamp: saved.timestamp,
+            duration_ms: saved.duration_ms,
+            summary: saved.summary.as_str().into(),
+            favorite: saved.favorite,
+        }
+    }
+}
+
+impl SqlView<'_> {
+    pub(super) fn stored(&self) -> settings::SavedSql {
+        settings::SavedSql {
+            sql: self.sql.to_owned(),
+            timestamp: self.timestamp,
+            duration_ms: self.duration_ms,
+            summary: self.summary.to_string(),
+            favorite: self.favorite,
+        }
+    }
+}
+
+pub(super) fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(super) fn trim(lib: &mut settings::SqlLibrary) {
+    let since = now().saturating_sub(lib.days as u64 * 86_400_000);
+    let mut bytes = 0;
+    let mut count = 0;
+    lib.entries.retain(|row| {
+        if row.favorite {
+            return true;
+        }
+        if lib.days == 0 || row.timestamp < since {
+            return false;
+        }
+        count += 1;
+        bytes += row.sql.len();
+        count <= 200 && bytes <= 2 * 1024 * 1024
+    });
+}
+
+pub(super) fn archive(
+    history: &mut settings::SqlLibraries,
+    profile: &database::Profile,
+    row: &HistoryEntry,
+) -> bool {
+    if history.is_empty() {
+        return false;
+    }
+    let Some(library) = history
+        .get_mut(&super::parameters::scope(profile))
+        .filter(|lib| lib.days > 0)
+    else {
+        return false;
+    };
+    library.entries.insert(0, row.view().stored());
+    trim(library);
+    true
 }
 
 #[derive(PartialEq, Eq, Default, Clone, Copy, Debug)]
@@ -79,14 +171,21 @@ pub enum TxRequest {
     Inspect,
     Commit,
     Rollback,
+    Savepoint(u32),
+    RollbackTo(u32),
+    Release(u32),
 }
 
 impl Transaction {
     pub(crate) fn allows(self, request: TxRequest) -> bool {
         match request {
             TxRequest::Inspect => true,
-            TxRequest::Commit => self == Self::Open,
-            TxRequest::Rollback => matches!(self, Self::Open | Self::Aborted),
+            TxRequest::Commit | TxRequest::Savepoint(_) | TxRequest::Release(_) => {
+                self == Self::Open
+            }
+            TxRequest::Rollback | TxRequest::RollbackTo(_) => {
+                matches!(self, Self::Open | Self::Aborted)
+            }
         }
     }
 }
@@ -96,6 +195,10 @@ pub struct Activity {
     pub transaction: Transaction,
     pub pending: Option<TxRequest>,
     pub tabs: Vec<Id>,
+    pub(super) savepoints: Vec<u32>,
+    pub(super) observed: Option<Instant>,
+    pub(super) last_command: Option<Instant>,
+    pub(super) sequence: u32,
     pub(super) inspect_after_refresh: bool,
 }
 
@@ -107,6 +210,10 @@ impl Default for Activity {
             transaction: Transaction::Idle,
             pending: None,
             tabs: Vec::new(),
+            savepoints: Vec::new(),
+            observed: None,
+            last_command: None,
+            sequence: 0,
             inspect_after_refresh: false,
         }
     }
@@ -114,10 +221,94 @@ impl Default for Activity {
 
 impl Activity {
     pub(super) fn track(&mut self, tab: Id) {
+        self.last_command = Some(Instant::now());
         if !self.tabs.contains(&tab) {
             self.tabs.push(tab);
         }
         self.inspect_after_refresh = true;
+    }
+
+    pub(super) fn marker(&self, n: u32) -> String {
+        // Unquoted ASCII identifiers work even with the 30 byte Oracle limit.
+        format!("DBR_{:X}_{n:X}", self.number)
+    }
+
+    fn command(&self, request: TxRequest, engine: database::Engine) -> Result<Command, String> {
+        if !self.transaction.allows(request) {
+            return Err("O estado da transação mudou. Verifique a sessão.".into());
+        }
+        Ok(match request {
+            TxRequest::Inspect => Command::CheckTransaction,
+            TxRequest::Commit => Command::Execute("COMMIT".into()),
+            TxRequest::Rollback => Command::Execute("ROLLBACK".into()),
+            TxRequest::Savepoint(n)
+                if self.sequence.checked_add(1) == Some(n) && self.savepoints.len() < 64 =>
+            {
+                Command::Execute(format!("SAVEPOINT {}", self.marker(n)))
+            }
+            TxRequest::RollbackTo(n) if self.savepoints.contains(&n) => {
+                Command::Execute(format!("ROLLBACK TO SAVEPOINT {}", self.marker(n)))
+            }
+            TxRequest::Release(n)
+                if engine == database::Engine::PostgreSql && self.savepoints.contains(&n) =>
+            {
+                Command::Execute(format!("RELEASE SAVEPOINT {}", self.marker(n)))
+            }
+            _ => return Err("O ponto de salvamento não está disponível nesta sessão.".into()),
+        })
+    }
+
+    fn finished(&mut self, request: TxRequest) {
+        self.last_command = Some(Instant::now());
+        match request {
+            TxRequest::Savepoint(n) => {
+                self.sequence = n;
+                self.savepoints.push(n);
+            }
+            TxRequest::Release(n) => self.savepoints.retain(|v| *v < n),
+            TxRequest::RollbackTo(n) => self.savepoints.retain(|v| *v <= n),
+            TxRequest::Commit | TxRequest::Rollback => self.savepoints.clear(),
+            TxRequest::Inspect => {}
+        }
+    }
+
+    pub(super) fn sent_sql(&mut self, engine: database::Engine, sql: &str) {
+        // Never let a button reuse a point across COMMIT AND CHAIN, ROLLBACK,
+        // Oracle implicit DDL commits or manual savepoint manipulation.
+        if self.savepoints.is_empty() && self.observed.is_none() {
+            return;
+        }
+        let mut first = true;
+        for (kind, word) in sql_editor::tokens(engine, sql) {
+            if matches!(
+                kind,
+                database::oracle_sql::Kind::Comment | database::oracle_sql::Kind::Space
+            ) {
+                continue;
+            }
+            if first
+                && (["COMMIT", "ROLLBACK", "ABORT", "END", "PREPARE"]
+                    .iter()
+                    .any(|w| word.eq_ignore_ascii_case(w))
+                    || engine == database::Engine::Oracle
+                        && [
+                            "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "BEGIN",
+                            "DECLARE", "CALL",
+                        ]
+                        .iter()
+                        .any(|w| word.eq_ignore_ascii_case(w)))
+            {
+                self.observed = None;
+                self.savepoints.clear();
+                return;
+            }
+            if first
+                && (word.eq_ignore_ascii_case("SAVEPOINT") || word.eq_ignore_ascii_case("RELEASE"))
+            {
+                self.savepoints.clear();
+            }
+            first = word == ";";
+        }
     }
 
     pub fn label(&self) -> &'static str {
@@ -125,6 +316,9 @@ impl Activity {
             (Some(TxRequest::Commit), _) => "Confirmando…",
             (Some(TxRequest::Rollback), _) => "Revertendo…",
             (Some(TxRequest::Inspect), _) => "Verificando…",
+            (Some(TxRequest::Savepoint(_)), _) => "Criando ponto…",
+            (Some(TxRequest::RollbackTo(_)), _) => "Revertendo até o ponto…",
+            (Some(TxRequest::Release(_)), _) => "Liberando ponto…",
             (None, Transaction::Idle) => "Sem transação",
             (None, Transaction::Open) => "Transação aberta",
             (None, Transaction::Aborted) => "Transação abortada",
@@ -172,14 +366,7 @@ impl Live {
         if self.busy() {
             return Err("A sessão está ocupada.".into());
         }
-        if !self.activity.transaction.allows(request) {
-            return Err("O estado da transação mudou. Verifique a sessão.".into());
-        }
-        let command = match request {
-            TxRequest::Inspect => Command::CheckTransaction,
-            TxRequest::Commit => Command::Execute("COMMIT".into()),
-            TxRequest::Rollback => Command::Execute("ROLLBACK".into()),
-        };
+        let command = self.activity.command(request, self.session.engine)?;
         self.session.send(command)?;
         self.activity.pending = Some(request);
         Ok(())
@@ -195,19 +382,72 @@ impl Live {
             (TxRequest::Inspect, Event::TransactionOpen(false)) => {
                 self.activity.transaction = Transaction::Idle;
                 self.activity.tabs.clear();
+                self.activity.observed = None;
+                self.activity.last_command = None;
+                self.activity.savepoints.clear();
             }
             (TxRequest::Inspect, Event::TransactionOpen(true)) => {
+                self.activity.observed.get_or_insert_with(Instant::now);
                 self.activity.transaction = Transaction::Open
             }
             (TxRequest::Inspect, Event::TransactionAborted) => {
+                self.activity.observed.get_or_insert_with(Instant::now);
                 self.activity.transaction = Transaction::Aborted
             }
-            (TxRequest::Commit | TxRequest::Rollback, Event::Finished(_)) => {
+            (_, Event::Finished(_)) if request != TxRequest::Inspect => {
+                self.activity.finished(request);
                 self.transaction_request(TxRequest::Inspect)?;
             }
             (_, Event::Error(e) | Event::Disconnected(e)) => return Err(e.clone()),
             _ => return Err("Resposta inesperada ao consultar a transação.".into()),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use database::Engine;
+
+    #[test]
+    fn savepoints_are_scoped_acknowledged_and_trimmed_in_server_order() {
+        let mut state = Activity::default();
+        let pg = Engine::PostgreSql;
+        assert!(state.command(TxRequest::Savepoint(1), pg).is_err());
+        state.transaction = Transaction::Open;
+        for n in 1..=3 {
+            assert!(
+                matches!(state.command(TxRequest::Savepoint(n),pg),Ok(Command::Execute(sql)) if sql==format!("SAVEPOINT {}",state.marker(n)))
+            );
+            assert!(state.command(TxRequest::RollbackTo(n), pg).is_err());
+            state.finished(TxRequest::Savepoint(n));
+        }
+        state.sent_sql(
+            pg,
+            "SELECT 'COMMIT AND CHAIN' /* ROLLBACK */; INSERT INTO t VALUES (2)",
+        );
+        assert_eq!(state.savepoints, [1, 2, 3]);
+        state.transaction = Transaction::Aborted;
+        assert!(state.command(TxRequest::Release(2), pg).is_err());
+        assert!(
+            matches!(state.command(TxRequest::RollbackTo(2),pg),Ok(Command::Execute(sql)) if sql.starts_with("ROLLBACK TO SAVEPOINT DBR_"))
+        );
+        state.finished(TxRequest::RollbackTo(2));
+        assert_eq!(state.savepoints, [1, 2]);
+        state.transaction = Transaction::Open;
+        assert!(
+            state
+                .command(TxRequest::Release(2), Engine::Oracle)
+                .is_err()
+        );
+        assert!(state.command(TxRequest::Release(2), pg).is_ok());
+        state.finished(TxRequest::Release(2));
+        assert_eq!(state.savepoints, [1]);
+        state.sent_sql(pg, "UPDATE t SET x=1; /* fim */ COMMIT AND CHAIN;");
+        assert!(state.savepoints.is_empty());
+        state.finished(TxRequest::Savepoint(4));
+        state.sent_sql(Engine::Oracle, "ALTER TABLE t ADD id number");
+        assert!(state.savepoints.is_empty());
     }
 }

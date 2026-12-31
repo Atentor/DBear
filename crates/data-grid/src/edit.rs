@@ -5,6 +5,7 @@ use ui::{Kind, action, bar};
 
 pub enum GridRequest {
     Save,
+    CheckRow(usize),
     OpenTable(u32),
     Export(CsvScope),
     /// Physical result indices for distinct selected rows in display order.
@@ -55,6 +56,10 @@ impl DataGrid {
 
     pub fn take_request(&mut self) -> Option<GridRequest> {
         self.request.take()
+    }
+
+    pub fn original_row(&self, set: &ResultSet, row: usize) -> Option<(Vec<Option<String>>, bool)> {
+        self.changes.before(set, row)
     }
 
     pub fn review(&mut self) {
@@ -157,7 +162,7 @@ impl DataGrid {
             ui.disable();
         }
         let target = target.filter(|_| !self.uncertain && !saving);
-        self.draw(ui, set, target, fresh, false, &mut |_, _| false);
+        self.draw(ui, set, target, fresh, false, &mut |_, _, _| false);
         if saving {
             return;
         }
@@ -468,11 +473,52 @@ impl DataGrid {
                             .font(grid_font(ui, FontId::monospace(15.))),
                     );
                     editor.modified |= response.changed();
+                    if editor.first || response.changed() {
+                        self.editor_status = None;
+                    }
                     if editor.first {
                         response.request_focus();
                         editor.first = false;
                     }
                 });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Validar conteúdo").clicked() {
+                    self.editor_status = Some(super::inspector::editor_check(
+                        &editor.text,
+                        field.map_or("", |f| f.data_type.as_str()),
+                    ));
+                }
+                if editor.batch == 1 && ui.button("Comparar com a grade").clicked() {
+                    self.editor_status =
+                        Some(Ok(match set.rows[editor.row][editor.col].as_deref() {
+                            None => "Valor original NULL.".into(),
+                            Some(s) if s == editor.text => "Sem diferenças.".into(),
+                            Some(s) => {
+                                let same = s
+                                    .chars()
+                                    .zip(editor.text.chars())
+                                    .take_while(|(a, b)| a == b)
+                                    .count();
+                                format!(
+                                    "Primeira diferença no caractere {}. {} → {} bytes.",
+                                    same + 1,
+                                    s.len(),
+                                    editor.text.len()
+                                )
+                            }
+                        }));
+                }
+                if let Some(status) = &self.editor_status {
+                    match status {
+                        Ok(s) => {
+                            ui.label(s);
+                        }
+                        Err(e) => {
+                            ui.colored_label(p.danger, e);
+                        }
+                    }
+                }
+            });
             ui.separator();
             ui.horizontal(|ui| {
                 ui.colored_label(
@@ -524,6 +570,7 @@ impl DataGrid {
     fn confirm_save(&mut self, ui: &Ui, set: &ResultSet, target: &GridTarget, destination: &str) {
         let p = ui::palette(ui);
         let [added, modified, deleted] = self.changes.counts();
+        let mut compare = None;
         let mut accept = false;
         let modal = ui::dialog_for_ui(ui, egui::Id::unique("grid-review"), 480., |ui| {
             ui.label(RichText::new("Salvar alterações?").font(theme::bold(20.)));
@@ -541,6 +588,18 @@ impl DataGrid {
                     col.label(RichText::new(count.to_string()).font(theme::bold(18.)));
                 }
             });
+            ui.small("Prévia por chave · original → edição · até 100 caracteres por valor");
+            egui::ScrollArea::both()
+                .max_height(172.)
+                .auto_shrink([false, true])
+                .show_rows(ui, 20., self.changes.len(), |ui, range| {
+                    for (i,line) in self.changes.preview(set, target, range) {
+                        ui.horizontal(|ui|{
+                            if !self.changes.added(i) && ui.small_button("Conferir").on_hover_text("Consultar a chave original em outra sessão. A chave será enviada ao servidor.").clicked(){compare=Some(i);}
+                            ui.add(egui::Label::new(line).extend());
+                        });
+                    }
+                });
             if deleted > 0 {
                 ui.colored_label(p.warning, "As linhas marcadas serão excluídas do banco.");
             }
@@ -561,7 +620,9 @@ impl DataGrid {
                 }
             });
         });
-        if accept {
+        if let Some(i) = compare {
+            self.request = Some(GridRequest::CheckRow(i));
+        } else if accept {
             self.request = Some(GridRequest::Save);
         } else if !modal.should_close() {
             self.review_save = true;
@@ -817,6 +878,7 @@ mod tests {
         grid.changes.put(&mut set, 1, 2, Some("t".into()));
         grid.changes.put(&mut set, 1, 1, Some("primeiro".into()));
         grid.changes.put(&mut set, 1, 1, Some("segundo".into()));
+        assert_eq!(grid.original_row(&set, 1), Some((before.clone(), false)));
         let batch = grid.batch(&set, &target).unwrap();
         let GridChange::Update { original, values } = &batch.changes[0] else {
             panic!("expected updated row");

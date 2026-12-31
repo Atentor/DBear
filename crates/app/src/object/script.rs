@@ -64,6 +64,7 @@ impl App {
         let object = tab.object.as_ref().unwrap();
         if let Some((_, sql)) = object.spec.editable_script_query() {
             let tab = self.tab_mut().unwrap();
+            tab.retrying = false;
             tab.object.as_mut().unwrap().script_applied = false;
             tab.output = Output::Waiting { sql, script: false };
         } else if let Some(live) = self.connection(Some(id)).and_then(|c| c.live.as_ref()) {
@@ -151,6 +152,10 @@ impl App {
         let connection = tab.connection.unwrap();
         let sql = tab.editor.text.to_string();
         let conn = self.connection(Some(connection)).unwrap();
+        if conn.profile.read_only {
+            self.notice = Some(crate::model::admin::READ_ONLY.into());
+            return;
+        }
         if let Some(expected) = approved {
             if expected != (tab_id, connection, sql.as_str()) {
                 self.notice = Some(
@@ -160,6 +165,7 @@ impl App {
             }
         } else if conn.profile.production {
             self.dialog = Some(Dialog::ConfirmWrite {
+                origin: conn.live.as_ref().map(|l| l.info.context.clone()),
                 warning: "Ambiente de produção. Confira o objeto e o script a aplicar.",
                 tab: tab_id,
                 connection,

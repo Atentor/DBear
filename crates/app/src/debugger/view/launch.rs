@@ -100,6 +100,25 @@ impl Debugger {
                         }
                         ui.separator();
                         if routine.invocation.as_ref().is_some_and(|s| !s.is_empty()) {
+                            if !routine.templates.is_empty() {
+                                ui.add_enabled_ui(ready,|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        egui::ComboBox::from_id_salt("debug-template")
+                                            .width(ui.available_width().clamp(120.,350.))
+                                            .selected_text(self.view.template.and_then(|i|routine.templates.get(i)).map_or("Membro ou sobrecarga",|v|v.0.as_str()))
+                                            .show_ui(ui,|ui|{
+                                                for (i,(signature,_)) in routine.templates.iter().enumerate(){
+                                                    ui.selectable_value(&mut self.view.template,Some(i),signature);
+                                                }
+                                            });
+                                        if let Some((_,sql))=self.view.template.and_then(|i|routine.templates.get(i))
+                                            && ui.button("Substituir bloco").clicked() {
+                                                self.invocation.clone_from(sql);
+                                            }
+                                    });
+                                });
+                                ui.weak("Preencha as variáveis no bloco. O bind :dbear_cursor exibe uma prévia de um SYS_REFCURSOR de saída.");
+                            }
                             ui.label("Bloco PL/SQL para chamar a rotina, sem a barra final (/)");
                             let field = ui.add_enabled(
                                 ready,

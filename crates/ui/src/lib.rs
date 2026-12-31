@@ -360,4 +360,6 @@ pub fn section(ui: &mut Ui, label: &str) {
 }
 
 mod connection;
-pub use connection::{ConnectAction, ConnectionForm};
+pub use connection::{
+    ConnectAction, ConnectionForm, OracleClientDownload, OracleClientProgress, OracleClientSetup,
+};

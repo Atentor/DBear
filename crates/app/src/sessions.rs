@@ -5,6 +5,10 @@ use ui::{Kind, action, bar, palette};
 
 #[path = "sessions/grid.rs"]
 mod grid;
+#[path = "sessions/locks.rs"]
+mod locks;
+#[path = "sessions/plans.rs"]
+mod plans;
 #[cfg(test)]
 #[path = "sessions/tests.rs"]
 mod tests;
@@ -18,6 +22,7 @@ pub(crate) enum SessionRequest {
     },
     Control(SessionTarget, SessionAction),
     Explain(SessionTarget),
+    Selection(bool),
 }
 
 #[derive(Clone, Copy)]
@@ -47,6 +52,14 @@ pub(crate) struct SessionPreferences {
     page: InspectorPage,
 }
 
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Section {
+    #[default]
+    Sessions,
+    Locks,
+    Plans,
+}
+
 pub(crate) struct SessionsView {
     rows: Vec<SessionActivity>,
     order: Vec<usize>,
@@ -58,6 +71,12 @@ pub(crate) struct SessionsView {
     page: InspectorPage,
     plan: Option<(SessionTarget, String)>,
     confirm: Option<(SessionTarget, SessionAction)>,
+    section: Section,
+    locks: locks::Locks,
+    plans: plans::Plans,
+    pub(crate) read_only: bool,
+    pub(crate) context: String,
+    updated: Option<std::time::Instant>,
 }
 
 impl Default for SessionsView {
@@ -73,6 +92,12 @@ impl Default for SessionsView {
             page: InspectorPage::Sql,
             plan: None,
             confirm: None,
+            section: Section::Sessions,
+            locks: locks::Locks::default(),
+            plans: plans::Plans::default(),
+            read_only: false,
+            context: String::new(),
+            updated: None,
         }
     }
 }
@@ -109,15 +134,45 @@ impl SessionsView {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.context.clear();
+        self.reveal = false;
         self.rows.clear();
         self.order.clear();
         self.selected = None;
         self.requested_pid = None;
         self.confirm = None;
         self.plan = None;
+        self.plans = plans::Plans::default();
+        self.locks = locks::Locks::default();
+        self.section = Section::Sessions;
+        self.updated = None;
+    }
+
+    pub(crate) fn open_selection(&mut self, context: database::SessionContext, sql: String) {
+        self.plans.select(context, sql);
+        self.section = Section::Plans;
+    }
+
+    pub(crate) fn selection(&self) -> Option<(&database::SessionContext, &str)> {
+        self.plans.selection()
+    }
+
+    pub(crate) fn selection_plan(&mut self, lines: Vec<String>, measure: bool) {
+        self.plans.capture(
+            lines.join("\n"),
+            self.context.clone(),
+            if measure {
+                "Medição do editor"
+            } else {
+                "Estimativa do editor"
+            }
+            .into(),
+        );
+        self.section = Section::Plans;
     }
 
     pub(crate) fn select_pid(&mut self, pid: i32) {
+        self.section = Section::Sessions;
         if let Some(index) = self.rows.iter().position(|row| row.pid == pid) {
             if !self.order.contains(&index) {
                 self.show_idle = true;
@@ -134,6 +189,8 @@ impl SessionsView {
     }
 
     pub(crate) fn replace_rows(&mut self, rows: Vec<SessionActivity>) {
+        // A confirmation belongs to the exact snapshot it was opened on.
+        self.confirm = None;
         let initial = self.rows.is_empty();
         let previous = self.selected.and_then(|i| self.rows.get(i));
         self.selected = previous.and_then(|old| {
@@ -144,6 +201,8 @@ impl SessionsView {
                         == old.oracle.as_ref().map(|k| (k.instance, k.serial))
             })
         });
+        self.locks = locks::Locks::build(&rows);
+        self.updated = Some(std::time::Instant::now());
         self.rows = rows;
         self.reorder();
         if let Some(pid) = self.requested_pid.take() {
@@ -158,6 +217,10 @@ impl SessionsView {
                 .find(|&i| !self.rows[i].is_current && query(&self.rows[i]).is_some())
                 .or_else(|| self.order.first().copied());
             self.reveal = true;
+        }
+        if self.section == Section::Locks && !self.selected.is_some_and(|i| self.locks.contains(i))
+        {
+            self.selected = None;
         }
         self.validate_plan();
     }
@@ -194,7 +257,22 @@ impl SessionsView {
             .as_ref()
             == Some(&target)
         {
-            self.plan = Some((target, lines.join("\n")));
+            let source = target.oracle.as_ref().map_or_else(
+                || format!("Estimativa do monitor · PID {}", target.pid),
+                |key| {
+                    format!(
+                        "Cursor · SID {} · SQL_ID {} · child {}",
+                        target.pid,
+                        key.sql_id.as_deref().unwrap_or("—"),
+                        key.child.unwrap_or_default()
+                    )
+                },
+            );
+            let text = lines.join("\n");
+            self.plans
+                .capture(text.clone(), self.context.clone(), source);
+            self.section = Section::Plans;
+            self.plan = Some((target, text));
         }
     }
 
@@ -212,7 +290,45 @@ impl SessionsView {
 
     pub(crate) fn show(&mut self, ui: &mut Ui, ready: bool) -> Option<SessionRequest> {
         let mut intent = None;
+        let from_plans = self.section == Section::Plans;
         let p = palette(ui);
+        bar(ui, 31., 6., p.subtle, |ui| {
+            if ui
+                .selectable_value(&mut self.section, Section::Sessions, "Sessões")
+                .clicked()
+            {
+                self.reveal = true;
+            }
+            if ui
+                .selectable_value(
+                    &mut self.section,
+                    Section::Locks,
+                    format!("Bloqueios ({})", self.locks.blocked),
+                )
+                .clicked()
+                && !self.selected.is_some_and(|i| self.locks.contains(i))
+            {
+                self.selected = None;
+            }
+            ui.selectable_value(&mut self.section, Section::Plans, "Planos");
+            if self.read_only {
+                ui.weak("Somente leitura");
+            }
+            if let Some(updated) = self.updated
+                && ui.available_width() > 150.
+            {
+                ui.weak(format!("Leitura há {} s", updated.elapsed().as_secs()));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_secs(1));
+            }
+        });
+        if self.section == Section::Plans {
+            return self.plans.show(ui, ready, self.read_only);
+        }
+        if ready && from_plans && self.updated.is_none() {
+            intent = Some(Intent::Refresh);
+        }
+        let controls = ready && !self.read_only;
         bar(ui, 35., 6., p.surface, |ui| {
             let compact = ui.available_width() < 640.;
             let narrow = ui.available_width() < 365.;
@@ -220,15 +336,16 @@ impl SessionsView {
             if command_button(ui, Icon::RefreshCw, "Atualizar", compact, ready) {
                 intent = Some(Intent::Refresh);
             }
-            if ui
-                .checkbox(
-                    &mut self.show_idle,
-                    if narrow { "Ociosas" } else { "Mostrar ociosas" },
-                )
-                .on_hover_text(
-                    "Incluir conexões no estado idle. Transações ociosas continuam visíveis.",
-                )
-                .changed()
+            if self.section == Section::Sessions
+                && ui
+                    .checkbox(
+                        &mut self.show_idle,
+                        if narrow { "Ociosas" } else { "Mostrar ociosas" },
+                    )
+                    .on_hover_text(
+                        "Incluir conexões no estado idle. Transações ociosas continuam visíveis.",
+                    )
+                    .changed()
             {
                 self.reorder();
             }
@@ -250,8 +367,36 @@ impl SessionsView {
                 (SessionAction::CancelQuery, Icon::Square),
                 (SessionAction::Terminate, Icon::Unplug),
             ] {
-                let enabled = ready && row.and_then(|r| r.target(control)).is_some();
-                if command_button(ui, icon, control_label(control), compact_control, enabled) {
+                let enabled = controls && row.and_then(|r| r.target(control)).is_some();
+                let reason = row.and_then(|r| {
+                    r.diagnostics.control_unavailable.as_deref().or_else(|| {
+                        (control == SessionAction::CancelQuery)
+                            .then_some(r.diagnostics.cancel_unavailable.as_deref())
+                            .flatten()
+                    })
+                });
+                if ui
+                    .add_enabled_ui(enabled, |ui| {
+                        action(
+                            ui,
+                            icon,
+                            if compact_control {
+                                ""
+                            } else {
+                                control_label(control)
+                            },
+                            Kind::Plain,
+                        )
+                    })
+                    .inner
+                    .on_hover_text(control_label(control))
+                    .on_disabled_hover_text(if self.read_only {
+                        "Perfil somente leitura."
+                    } else {
+                        reason.unwrap_or(control_label(control))
+                    })
+                    .clicked()
+                {
                     intent = Some(Intent::Control(control));
                 }
             }
@@ -289,7 +434,9 @@ impl SessionsView {
                 intent = Some(choice);
             }
         });
-        if let Some(choice) = self.grid(ui, ready) {
+        if self.section == Section::Locks {
+            self.locks.show(ui, &self.rows, &mut self.selected);
+        } else if let Some(choice) = self.grid(ui, controls) {
             intent = Some(choice);
         }
         self.validate_plan();
@@ -324,14 +471,14 @@ impl SessionsView {
                     ui.ctx().copy_text(grid::copy_row(row, headers));
                 }
             }
-            Some(Intent::Control(action)) if ready => {
+            Some(Intent::Control(action)) if controls => {
                 self.confirm = row
                     .and_then(|r| r.target(action))
                     .map(|target| (target, action));
             }
             _ => {}
         }
-        self.confirmation(ui, ready)
+        self.confirmation(ui, controls)
     }
 
     fn confirmation(&mut self, ui: &Ui, ready: bool) -> Option<SessionRequest> {
@@ -353,6 +500,23 @@ impl SessionsView {
             435.,
             |ui| {
                 ui.label(RichText::new(format!("{title}?")).font(bold(19.)));
+                ui.label(&self.context);
+                if let Some(k) = &row.oracle {
+                    ui.label(format!(
+                        "Instância {}  ·  serial {}  ·  SQL_ID {}",
+                        k.instance,
+                        k.serial,
+                        k.sql_id.as_deref().unwrap_or("—")
+                    ));
+                }
+                if let Some(sql) = query(row) {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&sql[..sql.floor_char_boundary(320)]).monospace(),
+                        )
+                        .truncate(),
+                    );
+                }
                 ui.label(format!(
                     "{} {}   ·   {}   ·   {}",
                     if row.oracle.is_some() { "SID" } else { "PID" },
@@ -451,7 +615,15 @@ fn inspector_view(
         *page = InspectorPage::Sql;
     }
     bar(ui, 31., 7., p.subtle, |ui| {
-        ui.selectable_value(page, InspectorPage::Sql, "SQL");
+        ui.selectable_value(
+            page,
+            InspectorPage::Sql,
+            if row.is_some_and(|r| r.diagnostics.previous_sql) {
+                "Último SQL"
+            } else {
+                "SQL"
+            },
+        );
         ui.selectable_value(page, InspectorPage::Plan, "Plano de execução");
         if !wide {
             ui.selectable_value(page, InspectorPage::Details, "Detalhes");
@@ -530,7 +702,7 @@ fn inspector_view(
                     } else if available {
                         ui.label(RichText::new(if oracle { "Plano do cursor da consulta atual no Oracle." } else { "Estimativa do PostgreSQL com os parâmetros do monitor." }).color(p.muted));
                     } else {
-                        ui.label(RichText::new("Selecione uma consulta de outra sessão do mesmo usuário e banco de dados.").color(p.muted));
+                        ui.label(RichText::new(if oracle {"Selecione outra sessão com SQL_ID e cursor filho identificados."} else {"Selecione uma consulta de outra sessão do mesmo usuário e banco de dados."}).color(p.muted));
                     }
                 });
             });
@@ -557,6 +729,12 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>) {
                     |key| format!("{},{} · instância {}", row.pid, key.serial, key.instance),
                 );
                 let port = row.client_port.map(|v| v.to_string());
+                let blocked_by = locks::blockers(row);
+                let tx = locks::elapsed(row.diagnostics.transaction_ms);
+                let wait = locks::elapsed(row.diagnostics.wait_ms);
+                let oid = row.oracle.as_ref();
+                let execution = oid.and_then(|k| k.execution).map(|v| v.to_string());
+                let child = oid.and_then(|k| k.child).map(|v| v.to_string());
                 type Property<'a> = (&'static str, Option<&'a str>);
                 let groups: &[(&str, &[Property<'_>])] = &[
                     (
@@ -579,9 +757,22 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>) {
                                 row.database.as_deref(),
                             ),
                             ("Estado", row.state.as_deref()),
+                            ("Bloqueada por", Some(&blocked_by)),
+                            ("Recurso", row.diagnostics.object.as_deref()),
+                            ("Duração da espera", Some(&wait)),
+                            ("Duração da transação", Some(&tx)),
                             ("Tipo de processo", row.backend_type.as_deref()),
                             ("Tipo de espera", row.wait_event_type.as_deref()),
                             ("Evento de espera", row.wait_event.as_deref()),
+                        ],
+                    ),
+                    (
+                        "Oracle",
+                        &[
+                            ("Contêiner", row.diagnostics.container.as_deref()),
+                            ("SQL_ID", oid.and_then(|k| k.sql_id.as_deref())),
+                            ("SQL_EXEC_ID", execution.as_deref()),
+                            ("Cursor filho", child.as_deref()),
                         ],
                     ),
                     (
@@ -605,6 +796,9 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>) {
                     ),
                 ];
                 for &(group, fields) in groups {
+                    if group == "Oracle" && oid.is_none() {
+                        continue;
+                    }
                     egui::CollapsingHeader::new(RichText::new(group).font(bold(13.)))
                         .default_open(true)
                         .show(ui, |ui| {

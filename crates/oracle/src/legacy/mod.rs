@@ -29,6 +29,7 @@ fn descriptor(profile: &Profile) -> Result<String> {
     if profile.engine != Engine::Oracle || !profile.oracle_legacy {
         return Err("Selecione o provedor Oracle com Instant Client.".into());
     }
+    profile.check_oracle_wallet()?;
     if profile.tls != TlsMode::Disable {
         return Err("O provedor legado não oferece TCPS com validação de certificado e host. Use o provedor Oracle nativo para TCPS.".into());
     }
@@ -138,8 +139,13 @@ pub(super) fn serve(
         connect_elapsed: started.elapsed(),
     }));
     let mut cursor: Option<query::Active> = None;
+    let mut read_transaction = false;
     let mut configured = false;
     loop {
+        if read_transaction && cursor.is_none() {
+            conn.rollback()?;
+            read_transaction = false;
+        }
         let (command, op) = if let Some(c) = &mut cursor {
             match inbox.recv_timeout(Duration::from_millis(250)) {
                 Ok(request) => request,
@@ -166,8 +172,15 @@ pub(super) fn serve(
                 return Err("A sessão Oracle pertence a outro workspace.".into());
             }
             workspace.check_command(&command)?;
-            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog) {
+            if matches!(command, Command::Ping) {
+                return super::ping_response(conn.ping());
+            }
+            if !matches!(command, Command::FetchRows(_) | Command::FetchBulkBatch(_) | Command::FetchExportBatch(_) | Command::CheckTransaction | Command::LoadMetadata(_) | Command::LoadCatalog) {
                 cursor.take();
+                if read_transaction {
+                    conn.rollback()?;
+                    read_transaction = false;
+                }
             }
             if let Some(expected) = &op.context {
                 workspace.check_owner(&expected.schema)?;
@@ -178,16 +191,18 @@ pub(super) fn serve(
             }
             op.configure_catalog(crate::dictionary::Dictionary::Oci(&conn), &mut configured)?;
             match command {
-                Command::Interactive { .. } => unreachable!(),
-                Command::LoadLobs(_) => Err("Operação exclusiva do Oracle nativo.".into()),
+                Command::Ping | Command::Interactive { .. } => unreachable!(),
+                Command::LoadLobs(_) | Command::SaveLob(_) => Err("Operação exclusiva do Oracle nativo.".into()),
                 Command::LoadCatalog => catalog::load(&conn, &op, database::CatalogScope::Full, &workspace.schema).map(Event::Catalog),
                 Command::LoadMetadata(scope) => catalog::load(&conn, &op, scope, &workspace.schema).map(Event::Catalog),
+                // A read-only editor cursor owns its own transaction lifecycle.
+                Command::CheckTransaction if read_transaction => Ok(Event::TransactionOpen(false)),
                 Command::CheckTransaction => transaction_open(&conn).map(Event::TransactionOpen),
                 Command::ListDatabases => Err("O Oracle usa o serviço ou SID definido no perfil.".into()),
-                Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_) => {
+                Command::ListSessions | Command::ControlSession(..) | Command::ExplainSession(_) | Command::ExplainSelection { .. } => {
                     sessions::run(&conn, command)
                 }
-                Command::Execute(sql) => query::run(&conn, &sql, query::Mode::Execute, &mut cursor, &op),
+                Command::Execute(sql) => query::run(&conn, &sql, query::Mode::Execute, &mut cursor, &mut read_transaction, &op),
                 Command::ApplyTableDdl { .. } | Command::ReplaceDefinition { .. } | Command::GridScript(_) => {
                     Err("Operação exclusiva do PostgreSQL.".into())
                 }
@@ -195,12 +210,13 @@ pub(super) fn serve(
                     if transaction_open(&conn)? {
                         return Err("Há uma transação aberta. O DDL Oracle pode confirmar alterações pendentes. Execute COMMIT ou ROLLBACK antes de continuar.".into());
                     }
-                    query::run(&conn, &sql, query::Mode::Designer, &mut cursor, &op)
+                    query::run(&conn, &sql, query::Mode::Designer, &mut cursor, &mut read_transaction, &op)
                 }
-                Command::GridQuery(sql) => query::run(&conn, &sql, query::Mode::Editor, &mut cursor, &op),
-                Command::TableData(sql) => query::run(&conn, &sql, query::Mode::Table, &mut cursor, &op),
-                Command::FetchRows(handle) => query::fetch(&mut cursor, handle, database::QUERY_BATCH_SIZE, &op),
-                Command::FetchBulkBatch(handle) => query::fetch(&mut cursor, handle, database::MAX_ROWS, &op),
+                Command::GridQuery(sql) => query::run(&conn, &sql, query::Mode::Editor, &mut cursor, &mut read_transaction, &op),
+                Command::TableData(sql) => query::run(&conn, &sql, query::Mode::Table, &mut cursor, &mut read_transaction, &op),
+                Command::FetchRows(handle) => query::fetch(false,&mut cursor, handle, database::QUERY_BATCH_SIZE, &op),
+                Command::FetchBulkBatch(handle) => query::fetch(false,&mut cursor, handle, database::MAX_ROWS, &op),
+                Command::FetchExportBatch(handle) => query::fetch(true,&mut cursor, handle, database::MAX_ROWS, &op),
                 Command::SaveGrid(batch) => grid::apply(&conn, batch, &op).map(Event::GridSaved),
             }
         });
@@ -210,6 +226,13 @@ pub(super) fn serve(
         // An old request can never interrupt a new command.
         *op.finished.lock().unwrap() = true;
         drop(watchdog);
+        if read_transaction && op.read_only() && outcome.is_err() {
+            cursor = None;
+        }
+        if read_transaction && cursor.is_none() {
+            conn.rollback()?;
+            read_transaction = false;
+        }
         match outcome {
             Ok(Event::Finished(mut result)) if op.cancelled.load(Ordering::Acquire) => {
                 result.notices.push_str("O Oracle concluiu o comando sem confirmar o cancelamento. Confira o resultado antes de repetir.\n");
@@ -239,6 +262,7 @@ pub(super) fn serve(
             }
             Err(err) => emit(Event::Error(err.to_string())),
         }
+        op.check_after_result()?;
     }
     Ok(())
 }

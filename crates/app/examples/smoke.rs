@@ -21,6 +21,9 @@ mod native;
 mod object;
 #[path = "smoke/oracle.rs"]
 mod oracle;
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[path = "../src/oracle_client.rs"]
+mod oracle_client;
 #[path = "../src/oracle_object_editor.rs"]
 mod oracle_object_editor;
 #[path = "../src/provider.rs"]
@@ -392,6 +395,64 @@ impl native::Application for Smoke {
                 );
                 assert!(PROFILE.lock().unwrap().is_none());
                 screenshot(&ctx, "connection-time");
+            }
+            36 if env::var("DBEAR_TEST_ADMIN").as_deref() == Ok("1") => {
+                self.app
+                    .open_admin(self.app.selected.expect("connected profile"));
+                self.tick = 1400;
+            }
+            1406 => screenshot(&ctx, "central-dba"),
+            1410 => {
+                self.app.dark = true;
+                theme::apply(&ctx, true);
+            }
+            1415 => screenshot(&ctx, "central-dba-dark"),
+            1420 => self.app.dialog = Some(Dialog::Fleet),
+            1425 => screenshot(&ctx, "inventory"),
+            1430 => {
+                self.app.dialog = None;
+                self.app.start_comparison();
+            }
+            1435 => screenshot(&ctx, "compare"),
+            1440 if env::var("DBEAR_TEST_ADMIN_TABLE").as_deref() == Ok("1") => {
+                self.app.dialog = None;
+                theme::apply(&ctx, false);
+                self.app.dark = false;
+                if self.small {
+                    self.click_next = Some(egui::pos2(350., 88.));
+                }
+            }
+            1456 => screenshot(&ctx, "central-tables"),
+            1463 => screenshot(&ctx, "central-maintenance"),
+            1478 => screenshot(&ctx, "central-indexes"),
+            1490 => {
+                let tab = self.app.tab().unwrap();
+                let o = tab.object.as_ref().expect("index inspector");
+                assert_eq!(o.spec.title, "pedidos_cliente_idx");
+                self.app.open_admin(tab.connection.unwrap());
+            }
+            1494 => {
+                screenshot(&ctx, "central-return");
+                assert_eq!(
+                    self.app.tabs.iter().filter(|t| t.object.is_some()).count(),
+                    1
+                );
+            }
+            1504 => {
+                let tab = self.app.tab().unwrap();
+                assert_eq!(
+                    tab.object.as_ref().expect("table inspector").spec.title,
+                    "pedidos"
+                );
+                assert_eq!(
+                    self.app.tabs.iter().filter(|t| t.object.is_some()).count(),
+                    2
+                );
+                self.app.open_admin(tab.connection.unwrap());
+            }
+            1440 | 1508 => {
+                println!("OK Central DBA, inventário e captura");
+                ctx.send_viewport_cmd(ViewportCommand::Close);
             }
             // A disposable database with public.tbvideos(id integer, titulo text).
             36 if env::var("DBADMIN_TEST_COMPLETION").as_deref() == Ok("1") => {
@@ -1143,6 +1204,44 @@ impl native::Application for Smoke {
         // Scripted coordinates are relative to the workspace content.
         self.app.workspace_ui(ui);
         match self.tick {
+            1445 => {
+                self.click_next = Some(editor_label(&ctx, "Tabelas e estatísticas"));
+            }
+            1451 => self.click_next = Some(editor_label(&ctx, "pedidos")),
+            1459 => self.click_next = Some(editor_label(&ctx, "Manutenção")),
+            1467 => {
+                self.click_next = Some(editor_label(
+                    &ctx,
+                    if self.small {
+                        "Vínculos"
+                    } else {
+                        "Relacionados"
+                    },
+                ))
+            }
+            1471 => self.click_next = Some(editor_label(&ctx, "Índices")),
+            1480 => self.click_next = Some(editor_label(&ctx, "pedidos_cliente")),
+            1497 | 1498 => {
+                // Double-click the table name in that same index row.
+                let index =
+                    visible_label(&ctx, "pedidos_cliente", |p| p.y > 190.).expect("index row");
+                self.click_next = Some(
+                    visible_label(&ctx, "pedidos", |p| {
+                        p.x > index.x + 32. && (p.y - index.y).abs() < 4.
+                    })
+                    .expect("linked table name"),
+                );
+            }
+            1494 => {
+                editor_label(&ctx, "pedidos_cliente");
+                editor_label(&ctx, "Igual (Aa)");
+            }
+            1484 => {
+                self.click_next = Some(editor_label(
+                    &ctx,
+                    if self.small { "Abrir" } else { "Abrir objeto" },
+                ))
+            }
             141 if self.check_vault => self.click_next = Some(editor_label(&ctx, "Loja local")),
             302 => self.click_next = Some(editor_label(&ctx, "Contar linhas")),
             500 | 506 | 512 | 539 => {
@@ -1199,6 +1298,16 @@ impl native::Application for Smoke {
         }
         // Poll the real server without assuming a fixed login or query latency.
         let waiting = match self.tick {
+            1403 => visible_label(&ctx, "Ativas", |_| true).is_none(),
+            1449 => visible_label(&ctx, "pedidos", |p| p.x > 335.).is_none(),
+            1476 => visible_label(&ctx, "pedidos_cliente", |p| p.x > 335.).is_none(),
+            1489 | 1503 => self
+                .app
+                .tab()
+                .is_none_or(|t| t.object.is_none() || t.running()),
+            1408 | 1417 | 1427 | 1437 | 1457 | 1465 | 1479 | 1495 => {
+                PENDING_SCREENSHOTS.load(Ordering::Relaxed) != 0
+            }
             518 if self.small => self.click_next.is_none(),
             52 | 58 if env::var_os("DBADMIN_TEST_TOOLS").is_some() => {
                 matches!(&self.app.dialog, Some(Dialog::Backup(d)) if d.preparing_tools())

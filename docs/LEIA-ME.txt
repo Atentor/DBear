@@ -16,6 +16,51 @@ Ajuda > Assistente de configuração. Ajuste o tema, as fontes e os
 atalhos. Na última etapa, clique em Concluir para salvar, mesmo que
 prefira criar uma conexão mais tarde.
 
+Reconexão automática
+
+Se a sessão cair, execute a consulta ou clique em Atualizar na aba Dados,
+na Central DBA ou em Sessões. O DBear tenta conectar de novo ao mesmo
+destino usando a senha salva ou a senha mantida em memória durante o uso.
+Desconectar ou fechar o aplicativo descarta a senha temporária.
+
+O DBear não repete SQL manual já enviado nem gravações. Se a conexão cair
+durante uma alteração, confira o resultado no banco antes de repeti-la.
+A nova sessão não recupera transações nem cursores. Atualize os dados
+antes de editar.
+
+Administração e análise
+
+Abra Consulta > Central DBA para revisar o estado do servidor. Na aba
+Saúde e atividade, atualize duas vezes para medir taxas. Em Inventário
+de conexões você encontra as coletas, os túneis SSH e o registro local de
+operações. Confira as pendências de resultado incerto antes de repetir
+uma ação. Os túneis exigem o cliente OpenSSH do Windows e uma chave de
+servidor conhecida. Encerrar o DBear encerra os túneis abertos por ele.
+
+Na Central DBA, procure Tabelas e estatísticas na lista de relatórios.
+Use Ctrl+F na grade para filtrar as linhas carregadas. Selecione uma
+tabela e abra Relacionados > Índices. Em janelas pequenas, use Vínculos.
+Dê um duplo clique no nome para inspecionar o objeto. Voltar recupera o
+filtro anterior. Exportar usa a ordem e as linhas visíveis na grade.
+
+Para preparar uma mudança, selecione uma linha, abra Manutenção e escolha
+Abrir SQL. Revise a aba antes de executar. Em permissões, Revisar lote
+inclui as instruções adicionadas mesmo quando o filtro oculta as linhas.
+
+As abas de um perfil compartilham a transação. Para isolar uma consulta,
+use Consulta > Nova aba em sessão própria. Para comparar dois resultados,
+use Consulta > Comparar resultados e ambientes. Capture o primeiro como
+origem e repita o comando no segundo para escolher as colunas da chave.
+Uma captura salva é protegida pelo usuário do Windows. O comparador só
+gera scripts de migração com um destino conectado e cobertura completa.
+
+Na revisão da grade, Conferir busca a chave original em uma sessão
+auxiliar. O banco pode ocultar dados conforme as permissões da conta.
+O cadeado no Explorador alterna o modo Somente leitura na IDE no perfil
+selecionado. O editor aceita apenas consultas de leitura e as ferramentas
+de gravação ficam bloqueadas. No PostgreSQL, execute um SELECT por vez.
+Os privilégios da conta continuam sob controle do servidor.
+
 Atalhos
 
 As teclas citadas neste guia usam o padrão do DBear. Em Preferências >
@@ -129,18 +174,20 @@ Use F5 para reconectar e atualizar uma aba de objeto ou de sessões. Salve as ed
 da grade e do designer antes de sair. O DBear não recupera essas edições,
 as transações, o histórico ou os resultados da consulta.
 
-Oracle com cliente instalado (OCI)
+Oracle com Instant Client (OCI)
 
-Instale o Oracle Instant Client Basic para Windows x64 compatível com o servidor.
-Para Oracle 10g, consulte o administrador sobre o cliente 11.2. No DBear,
-escolha Oracle e o driver Legado (OCI). Deixe a pasta em branco para detectar
-o cliente de 64 bits. Se necessário, selecione a pasta do Oracle Client ou
-Instant Client. O DBear prepara as variáveis para a conexão. Ao trocar de cliente, reinicie
-o DBear. Esse modo exige confirmação de TCP sem TCPS. Use em rede protegida.
-O DBear não instala o cliente. Os testes reais desse modo usaram XE 11.2.0.2
-com Instant Client 19.33. Valide em seu servidor antes de usar em produção.
-Consulte o arquivo oracle-legado.md para escolher a versão do cliente,
-configurar a conexão e diagnosticar erros.
+Abra Nova conexão > Oracle > Legado (OCI). Deixe a pasta em branco para
+detectar um cliente de 64 bits. Se precisar do Oracle Instant Client Basic
+19.33 para Windows x64, clique em Baixar Instant Client. O DBear baixa o
+ZIP da Oracle por HTTPS, confere o SHA-256 e extrai o pacote na pasta do
+usuário, sem exigir administrador nem alterar o PATH do sistema.
+
+Para Oracle 10g ou 11g R1, consulte o administrador sobre a versão do
+cliente e selecione a pasta do cliente x64 compatível. O guia
+oracle-legado.md também indica o Visual C++ da Microsoft se ele for
+necessário. Ao trocar de cliente após conectar, reinicie o DBear.
+Esse modo exige confirmação de TCP sem TCPS. Use em rede protegida.
+Os testes reais desse modo usaram XE 11.2.0.2 com Instant Client 19.33.
 
 Consultas
 
@@ -177,8 +224,9 @@ ou da gravação antes da confirmação do lote.
 
 Backup
 
-O Oracle Data Pump exporta e importa o esquema do usuário conectado. O arquivo
-.dmp e o log ficam no servidor. É preciso ter acesso ao objeto DIRECTORY.
+O Oracle Data Pump permite escolher o escopo e revisar o remapeamento
+conforme os privilégios do usuário. O arquivo .dmp e o log ficam no
+servidor. É preciso ter acesso ao objeto DIRECTORY.
 Para o PostgreSQL, o DBear pode baixar e conferir pg_dump e pg_restore.
 
 O driver Oracle nativo está em versão beta. Valide seu ambiente em

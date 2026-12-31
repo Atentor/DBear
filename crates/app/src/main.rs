@@ -13,6 +13,8 @@ mod model;
 #[cfg(windows)]
 mod native;
 mod object;
+#[cfg(all(windows, target_arch = "x86_64"))]
+mod oracle_client;
 mod oracle_object_editor;
 mod provider;
 mod session_monitor;

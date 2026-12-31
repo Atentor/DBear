@@ -4,6 +4,9 @@ use database::{Command, DatabaseSession, Engine, Event, Profile};
 
 pub(crate) use database::QuickQuery;
 use database::{DatabaseProvider, SessionPurpose};
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use dbear_oracle::ORACLE_CLIENT_LOAD_ERROR_PREFIX;
+pub(crate) use dbear_oracle::instant_client_directory as oracle_client_directory;
 
 fn provider(engine: Engine) -> &'static dyn DatabaseProvider {
     match engine {
@@ -276,7 +279,7 @@ impl Session {
         let caps = self.engine.capabilities();
         let supported = match command {
             Command::ListDatabases => caps.list_databases,
-            Command::ListSessions => caps.sessions,
+            Command::ListSessions | Command::ExplainSelection { .. } => caps.sessions,
             Command::ControlSession(target, _) | Command::ExplainSession(target) => {
                 caps.sessions && (self.engine == Engine::Oracle) == target.oracle.is_some()
             }

@@ -198,4 +198,65 @@ impl Db {
         }
         Ok(())
     }
+
+    pub fn cursor_preview(&self, sql: &str) -> Result<database::debug::Output> {
+        // Fetch on the target connection after DEBUG_OFF and before rollback.
+        // A cursor must never be sent to the controller or fetched by the GUI.
+        let mut result = database::debug::Output::default();
+        let mut remaining = 1024 * 1024usize;
+        let mut append = |row: Vec<Option<String>>| {
+            let bytes = row.len() * size_of::<Option<String>>()
+                + row.iter().flatten().map(String::len).sum::<usize>();
+            if result.rows.len() == 100 || bytes > remaining {
+                result.summary="Prévia parcial de SYS_REFCURSOR limitada a 100 linhas e 1 MiB. Rollback da transação pendente.".into();
+                false
+            } else {
+                remaining -= bytes;
+                result.rows.push(row);
+                true
+            }
+        };
+        match self {
+            Self::Native(c) => {
+                let mut data = c
+                    .execute(sql, &[&oracledb::DB_TYPE_CURSOR])?
+                    .out_bind_data();
+                self.timeout(15)?;
+                if let Some(rows) = data.take::<Option<oracledb::Cursor>>(0)? {
+                    result.columns = rows.columns().iter().map(|c| c.name().to_owned()).collect();
+                    for row in rows {
+                        if !append(crate::values::row(row?)?) {
+                            break;
+                        }
+                    }
+                }
+            }
+            Self::Oci(c) => {
+                let stmt = c.execute(sql, &[&None::<oracle::sql_type::RefCursor>])?;
+                self.timeout(15)?;
+                if let Some(mut cursor) =
+                    stmt.bind_value::<_, Option<oracle::sql_type::RefCursor>>(1)?
+                {
+                    let rows = cursor.query()?;
+                    result.columns = rows
+                        .column_info()
+                        .iter()
+                        .map(|c| c.name().to_owned())
+                        .collect();
+                    for row in rows {
+                        if !append(legacy::values::row(&row?)?) {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if result.summary.is_empty() {
+            result.summary = format!(
+                "SYS_REFCURSOR · {} linhas. Rollback da transação pendente.",
+                result.rows.len()
+            );
+        }
+        Ok(result)
+    }
 }

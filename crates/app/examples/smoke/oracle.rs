@@ -8,6 +8,7 @@ fn approve_ddl(app: &mut App) {
         sql,
         script,
         warning,
+        ..
     }) = app.dialog.take()
     else {
         panic!("DDL Oracle deve pedir confirmação");

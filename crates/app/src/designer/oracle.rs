@@ -32,6 +32,12 @@ fn comment(text: &str) -> String {
     format!("'{}'", text.replace('\'', "''"))
 }
 
+fn short_identifiers(catalog: &Catalog) -> bool {
+    catalog.oracle_legacy
+        || (catalog.server_version_num > 0 && catalog.server_version_num < 120200)
+        || catalog.oracle_compatible.is_some_and(|v| v < 120200)
+}
+
 fn legacy_identifiers(sql: &str) -> Result<(), String> {
     use database::oracle_sql::{Kind, tokens};
     // The server counts bytes, including for quoted names. String literals and
@@ -43,7 +49,9 @@ fn legacy_identifiers(sql: &str) -> Result<(), String> {
             _ => continue,
         };
         if bytes > 30 {
-            return Err(format!("O nome {text} excede 30 bytes no Oracle 10g/11g."));
+            return Err(format!(
+                "O nome {text} excede 30 bytes. Nomes longos exigem Oracle e COMPATIBLE a partir de 12.2."
+            ));
         }
     }
     Ok(())
@@ -307,7 +315,7 @@ impl OracleForm {
                 _ => return Err("Operação indisponível neste serviço Oracle.".into()),
             }
         };
-        if catalog.oracle_legacy {
+        if short_identifiers(catalog) {
             legacy_identifiers(&sql)?;
         }
         if sql.contains('\0') || database::oracle_statements(&sql).as_slice() != [sql.trim()] {
