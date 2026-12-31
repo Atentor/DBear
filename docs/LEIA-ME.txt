@@ -8,6 +8,14 @@ https://github.com/Atentor/DBear/blob/main/docs/distribuicao-windows.md
 PostgreSQL e Oracle nativo já estão incluídos. Para Oracle 10g ou 11g,
 consulte o modo legado abaixo.
 
+Assistente de configuração
+
+Se ainda não concluiu o assistente e não há perfis salvos, o DBear
+abre o assistente ao iniciar. Para abri-lo manualmente, escolha
+Ajuda > Assistente de configuração. Ajuste o tema, as fontes e os
+atalhos. Na última etapa, clique em Concluir para salvar, mesmo que
+prefira criar uma conexão mais tarde.
+
 Atalhos
 
 As teclas citadas neste guia usam o padrão do DBear. Em Preferências >

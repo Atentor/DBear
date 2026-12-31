@@ -69,6 +69,7 @@ fn test_app(ctx: &Context) -> App {
         ctx,
         Ok(settings::Settings {
             dark: false,
+            setup_completed: true,
             profiles,
             ..Default::default()
         }),
@@ -77,6 +78,8 @@ fn test_app(ctx: &Context) -> App {
         *PROFILE.lock().unwrap() = settings.profiles.first().cloned();
         Ok(())
     });
+    app.start_setup_if_needed();
+    assert!(app.dialog.is_none());
     app
 }
 

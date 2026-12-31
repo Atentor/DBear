@@ -44,6 +44,7 @@ fn main() -> native::Result {
     native::run(viewport, |ctx| {
         let mut app = model::App::new(ctx, preferences);
         app.resume_workspace(workspace);
+        app.start_setup_if_needed();
         app
     })
 }

@@ -12,6 +12,12 @@ IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultanea
 
 **Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abrir `DBear.exe`. O PostgreSQL e o modo **Oracle nativo** dispensam a instalação de drivers. O modo [Legado (OCI)](docs/oracle-legado.md) detecta o Oracle Client ou Instant Client de 64 bits instalado no Windows. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
 
+### Assistente de configuração
+
+O DBear abre o [assistente](docs/assistente.png) ao iniciar se você ainda não o concluiu e não tem uma conexão configurada. Se já tiver um perfil salvo, mesmo desconectado, o assistente só abre pelo menu **Ajuda → Assistente de configuração**.
+
+Escolha o tema, ajuste as fontes e configure ou importe os atalhos. Use **Voltar** para revisar as escolhas. **Cancelar** descarta as alterações. Na última etapa, escolha **Sim, configurar uma conexão** para abrir o formulário de PostgreSQL ou Oracle, ou **Agora não** para continuar sem criar uma conexão. Nos dois casos, clique em **Concluir** para salvar as preferências.
+
 ### Atualizações automáticas
 
 **Se você usa o ZIP manual da `v0.1.3`**, baixe e [valide uma versão estável assinada](docs/distribuicao-windows.md#primeira-instalação-assinada) uma vez. As atualizações seguintes são automáticas nas versões oficiais compiladas a partir de uma tag estável com a chave pública do projeto. Pacotes manuais, compilações sem essa chave e pré-releases ficam fora desse processo.

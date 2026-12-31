@@ -1,5 +1,5 @@
 //! Shortcut preferences use a private draft. Neither capture nor a file preview
-//! changes the active window until Save, even when a conflict is reassigned.
+//! changes the active window until Save or completion of the setup wizard.
 use super::{App, Dialog, preferences::Job};
 use egui::{Align, Button, ComboBox, Context, Event, Key, Layout, RichText, ScrollArea, Ui, vec2};
 use shortcuts::{
@@ -48,20 +48,17 @@ pub(crate) struct Draft {
 
 impl App {
     pub(crate) fn open_shortcuts(&mut self) {
-        self.dialog = Some(Dialog::Keymap(Box::new(Draft {
-            keys: (*bindings(&self.ctx)).clone(),
-            page: Page::List,
-            query: String::new(),
-            group: None,
-            filter: Filter::All,
-            status: None,
-            job: None,
-        })));
+        self.dialog = Some(Dialog::Keymap(Box::new(Draft::new(&self.ctx))));
     }
 
     // Before egui routes Tab, Escape, text or clipboard events to widgets.
     pub(crate) fn capture_shortcut(&mut self, events: &mut Vec<Event>) {
-        if let Some(Dialog::Keymap(draft)) = &mut self.dialog
+        let draft = match &mut self.dialog {
+            Some(Dialog::Keymap(draft)) => Some(draft.as_mut()),
+            Some(Dialog::Setup(setup)) => setup.shortcut_draft(),
+            _ => None,
+        };
+        if let Some(draft) = draft
             && let Page::Edit(edit) = &mut draft.page
             && edit.recording.is_some()
         {
@@ -73,49 +70,9 @@ impl App {
         let Some(Dialog::Keymap(draft)) = &mut self.dialog else {
             return;
         };
-        draft.poll();
         let modal = ui::dialog(ctx, egui::Id::unique("keyboard-preferences"), 820., |ui| {
-            theme::color_profile(ui, None);
-            ui.spacing_mut().item_spacing = vec2(8., 8.);
-            ui.horizontal(|ui| {
-                ui.label(theme::icon(Icon::Keyboard, 22., palette(ui).accent));
-                ui.label(RichText::new("Atalhos").font(bold(20.)));
-                if matches!(draft.page, Page::List) && draft.job.is_none() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| draft.files(ui));
-                }
-            });
             let height = (ui::dialog_body_height(ctx) - 6.).min(540.);
-            let mut save = false;
-            let mut next = None;
-            match &mut draft.page {
-                Page::List => save = draft.list(ui, height),
-                Page::Edit(edit) => {
-                    if let Some(apply) = edit.ui(ui, height, &draft.keys) {
-                        if apply {
-                            draft.keys.set(edit.command, edit.assigned.clone());
-                        }
-                        next = Some(Page::List);
-                    }
-                }
-                Page::Preview(title, preview) => {
-                    if let Some(apply) = review(ui, height, title, preview, &draft.keys) {
-                        if apply {
-                            draft.keys = preview.keys.clone();
-                            draft.query.clear();
-                            draft.group = None;
-                            draft.filter = Filter::All;
-                            draft.status = Some(Ok(
-                                "Revise os atalhos e clique em Salvar para ativá-los.".into(),
-                            ));
-                        }
-                        next = Some(Page::List);
-                    }
-                }
-            }
-            if let Some(page) = next {
-                draft.page = page;
-            }
-            save
+            draft.editor(ui, height, false)
         });
         if modal.inner {
             let keys = draft.keys.clone();
@@ -124,17 +81,111 @@ impl App {
                 shortcuts::install(ctx, keys);
                 self.persist();
             }
-        } else if modal.should_close() && draft.job.is_none() {
-            match &mut draft.page {
-                Page::List => self.dialog = None,
-                Page::Edit(edit) if edit.recording.is_some() => edit.recording = None,
-                _ => draft.page = Page::List,
-            }
+        } else if modal.should_close() && draft.dismiss() {
+            self.dialog = None;
         }
     }
 }
 
 impl Draft {
+    pub(super) fn new(ctx: &Context) -> Self {
+        Self {
+            keys: (*bindings(ctx)).clone(),
+            page: Page::List,
+            query: String::new(),
+            group: None,
+            filter: Filter::All,
+            status: None,
+            job: None,
+        }
+    }
+
+    pub(super) fn into_keys(self) -> Bindings {
+        self.keys
+    }
+
+    pub(super) fn dismiss(&mut self) -> bool {
+        if self.job.is_some() {
+            return false;
+        }
+        match &mut self.page {
+            Page::List => return true,
+            Page::Edit(edit) if edit.recording.is_some() => {
+                edit.recording = None;
+                edit.error = None;
+            }
+            _ => self.page = Page::List,
+        }
+        false
+    }
+
+    /// Only the list allows navigating between setup steps. Edits and file
+    /// previews have their own Apply and Back actions.
+    pub(super) fn wizard_ui(&mut self, ui: &mut Ui, height: f32) -> bool {
+        let list = matches!(self.page, Page::List);
+        ui.scope(|ui| {
+            self.editor(ui, height, true);
+        });
+        list && self.job.is_none() && matches!(self.page, Page::List)
+    }
+
+    fn editor(&mut self, ui: &mut Ui, height: f32, wizard: bool) -> bool {
+        self.poll();
+        theme::color_profile(ui, None);
+        ui.spacing_mut().item_spacing = vec2(8., 8.);
+        let header = ui.horizontal(|ui| {
+            ui.label(theme::icon(Icon::Keyboard, 22., palette(ui).accent));
+            ui.label(RichText::new("Atalhos").font(bold(if wizard { 18. } else { 20. })));
+            if matches!(self.page, Page::List) {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.job.is_none() {
+                        self.files(ui);
+                        if wizard {
+                            self.reset_button(ui);
+                        }
+                    } else if wizard {
+                        ui::busy(ui);
+                    }
+                });
+            }
+        });
+        // In setup, the subpage actions replace the wizard footer.
+        let height = if wizard {
+            height - header.response.rect.height() - ui.spacing().item_spacing.y
+        } else {
+            height
+        };
+        match &mut self.page {
+            Page::List => return self.list(ui, height, wizard),
+            Page::Edit(edit) => {
+                if let Some(apply) = edit.ui(ui, height, &self.keys) {
+                    if apply {
+                        self.keys.set(edit.command, edit.assigned.clone());
+                    }
+                    self.page = Page::List;
+                }
+            }
+            Page::Preview(title, preview) => {
+                if let Some(apply) = review(ui, height, title, preview, &self.keys, wizard) {
+                    if apply {
+                        self.keys = preview.keys.clone();
+                        self.query.clear();
+                        self.group = None;
+                        self.filter = Filter::All;
+                        let message = if wizard {
+                            "Os atalhos serão ativados ao concluir o assistente."
+                        } else {
+                            "Revise os atalhos e clique em Salvar para ativá-los."
+                        };
+                        self.status = Some(Ok(message.into()));
+                    }
+                    self.page = Page::List;
+                }
+            }
+        }
+        false
+    }
+
     fn poll(&mut self) {
         if let Some(result) = self.job.as_ref().and_then(Job::poll) {
             self.job = None;
@@ -200,7 +251,35 @@ impl Draft {
             });
     }
 
-    fn list(&mut self, ui: &mut Ui, height: f32) -> bool {
+    fn reset_button(&mut self, ui: &mut Ui) {
+        let label = "Restaurar padrão";
+        let width = ui
+            .painter()
+            .layout_no_wrap(label.into(), bold(13.), palette(ui).text)
+            .size()
+            .x
+            + 33.;
+        if action(
+            ui,
+            Icon::RotateCcw,
+            if ui.available_width() >= width {
+                label
+            } else {
+                ""
+            },
+            Kind::Plain,
+        )
+        .on_hover_text("Rever os atalhos de fábrica do DBear")
+        .clicked()
+        {
+            self.page = Page::Preview(
+                "Padrão do DBear".into(),
+                Preview::replace(Bindings::default()),
+            );
+        }
+    }
+
+    fn list(&mut self, ui: &mut Ui, height: f32, wizard: bool) -> bool {
         let p = palette(ui);
         let busy = self.job.is_some();
         let filter_changed = self.filters(ui);
@@ -284,14 +363,23 @@ impl Draft {
             }
         });
         ui.spacing_mut().item_spacing.y = spacing;
+        if let Some(command) = edit {
+            self.status = None;
+            self.page = Page::Edit(Edit {
+                command,
+                assigned: self.keys.keys(command).to_vec(),
+                recording: None,
+                error: None,
+            });
+        }
+        if wizard {
+            return false;
+        }
         ui.separator();
         let mut save = false;
-        let mut reset = false;
         ui.add_enabled_ui(!busy, |ui| {
             ui.horizontal(|ui| {
-                reset = action(ui, Icon::RotateCcw, "Restaurar padrão", Kind::Plain)
-                    .on_hover_text("Rever os atalhos de fábrica do DBear")
-                    .clicked();
+                self.reset_button(ui);
                 if busy {
                     ui::busy(ui);
                 }
@@ -303,20 +391,6 @@ impl Draft {
                 });
             });
         });
-        if reset && !busy {
-            self.page = Page::Preview(
-                "Padrão do DBear".into(),
-                Preview::replace(Bindings::default()),
-            );
-        } else if let Some(command) = edit {
-            self.status = None;
-            self.page = Page::Edit(Edit {
-                command,
-                assigned: self.keys.keys(command).to_vec(),
-                recording: None,
-                error: None,
-            });
-        }
         save
     }
 
@@ -704,6 +778,7 @@ fn review(
     title: &str,
     preview: &Preview,
     current: &Bindings,
+    wizard: bool,
 ) -> Option<bool> {
     let p = palette(ui);
     let changed: Vec<_> = Action::ALL
@@ -724,7 +799,12 @@ fn review(
             preview.transfers.len(),
             preview.skipped.len()
         ));
-        ui.colored_label(p.muted, "Aplicar atualiza a lista em edição. Salvar ativa as mudanças na IDE.");
+        let hint = if wizard {
+            "Aplicar atualiza a lista. Os atalhos entram em vigor ao concluir o assistente."
+        } else {
+            "Aplicar atualiza a lista em edição. Salvar ativa as mudanças na IDE."
+        };
+        ui.colored_label(p.muted, hint);
         if !preview.transfers.is_empty() {
             ui.colored_label(p.danger, "Estas teclas sairão dos comandos à esquerda");
             for text in &preview.transfers {

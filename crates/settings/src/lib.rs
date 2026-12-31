@@ -115,6 +115,8 @@ pub struct FontPreferences {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub setup_completed: bool,
     #[serde(
         deserialize_with = "read_shortcuts",
         skip_serializing_if = "Shortcuts::is_empty"
@@ -173,6 +175,28 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn setup_completion_defaults_to_pending_and_persists_without_a_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        assert!(!Settings::read(&file).unwrap().setup_completed);
+        fs::write(&file, r#"{"dark":true}"#).unwrap();
+        let mut settings = Settings::read(&file).unwrap();
+        assert!(!settings.setup_completed);
+        assert!(
+            serde_json::to_value(&settings)
+                .unwrap()
+                .get("setup_completed")
+                .is_none()
+        );
+
+        settings.setup_completed = true;
+        settings.write(&file).unwrap();
+        let loaded = Settings::read(&file).unwrap();
+        assert!(loaded.setup_completed);
+        assert!(loaded.dark && loaded.profiles.is_empty());
+    }
 
     #[test]
     fn font_preferences_default_independently_and_round_trip() {

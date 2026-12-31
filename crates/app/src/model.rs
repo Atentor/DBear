@@ -21,6 +21,9 @@ mod activity;
 mod catalog_reader;
 #[path = "debugger/mod.rs"]
 mod debugger;
+#[cfg(test)]
+#[path = "dialog_test.rs"]
+mod dialog_test;
 #[path = "font_dialog.rs"]
 mod font_dialog;
 #[path = "parameters.rs"]
@@ -29,6 +32,8 @@ mod parameters;
 mod preferences;
 #[path = "query_progress.rs"]
 mod query_progress;
+#[path = "setup.rs"]
+mod setup;
 #[path = "shortcut_dialog.rs"]
 mod shortcut_dialog;
 use database::CatalogScope;
@@ -573,6 +578,7 @@ pub enum Dialog {
     DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
     Login(Box<Login>),
+    Setup(Box<setup::Setup>),
     GettingStarted,
     About,
     Keymap(Box<shortcut_dialog::Draft>),
@@ -627,6 +633,7 @@ pub struct App {
     pub confirmation: Option<(String, Instant)>,
     parameter_values: settings::ParameterValues,
     pub dark: bool,
+    setup_completed: bool,
     pub(crate) fonts: FontPreferences,
     pub(crate) postgres_bin: Option<PathBuf>,
     unbound_filter: String,
@@ -740,6 +747,7 @@ impl App {
             confirmation: None,
             parameter_values: settings.parameter_values,
             dark: settings.dark,
+            setup_completed: settings.setup_completed,
             fonts: settings.fonts,
             postgres_bin: settings.postgres_bin,
             unbound_filter: String::new(),

@@ -146,6 +146,9 @@ impl App {
                     }
                 });
                 MenuButton::new("Ajuda").ui(ui, |ui| {
+                    if item(ui, "Assistente de configuração", "", true) {
+                        self.open_setup();
+                    }
                     if item(ui, "Primeiros passos", "", true) {
                         self.dialog = Some(Dialog::GettingStarted);
                     }

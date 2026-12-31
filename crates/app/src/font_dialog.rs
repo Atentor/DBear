@@ -21,57 +21,14 @@ impl App {
                     });
                 ui.label(RichText::new("Fontes da IDE").font(bold(20.)));
             });
-            egui::ScrollArea::vertical()
-                .id_salt("font-settings-body")
-                .max_height(ui::dialog_body_height(ctx))
-                .show(ui, |ui| {
-                    ui.set_min_width(ui.available_width());
-                    Frame::new()
-                        .fill(p.subtle)
-                        .stroke((1., p.line))
-                        .corner_radius(7)
-                        .inner_margin(3)
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing.x = 3.;
-                                let width = ui.available_width() - 6.;
-                                for (section, label, icon, fraction) in [
-                                    (FontArea::General, "Interface", Icon::PanelLeft, 0.31),
-                                    (FontArea::Grid, "Grade", Icon::Table2, 0.25),
-                                    (FontArea::Editor, "Editor de scripts", Icon::FileCode, 0.44),
-                                ] {
-                                    let active = *area == section;
-                                    let button = Button::selectable(
-                                        active,
-                                        (
-                                            theme::icon(
-                                                icon,
-                                                15.,
-                                                if active { p.accent } else { p.muted },
-                                            ),
-                                            label,
-                                        ),
-                                    )
-                                    .min_size(vec2((width * fraction).floor(), 31.));
-                                    if ui.add(button).clicked() {
-                                        *area = section;
-                                    }
-                                }
-                            });
-                        });
-                    ui.add_space(3.);
-                    controls(ui, *area, draft);
-                    ui.add_space(3.);
-                    ui.label(RichText::new("Prévia").font(bold(13.)).color(p.muted));
-                    preview(ui, *area, draft);
-                });
+            font_controls(ui, draft, area, ui::dialog_body_height(ctx));
             ui.separator();
             ui.horizontal_wrapped(|ui| {
                 if action(ui, Icon::RotateCcw, "Restaurar padrão", Kind::Plain)
                     .on_hover_text("Restaurar a família, o tamanho e o peso desta área")
                     .clicked()
                 {
-                    area.set(draft, FontChoice::Default, FontStyle::default());
+                    reset_area(draft, *area);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let save = action(ui, Icon::Check, "Salvar", Kind::Primary).clicked();
@@ -96,6 +53,59 @@ impl App {
             self.dialog = None;
         }
     }
+}
+
+pub(super) fn reset_area(draft: &mut FontPreferences, area: FontArea) {
+    area.set(draft, FontChoice::Default, FontStyle::default());
+}
+
+pub(super) fn font_controls(
+    ui: &mut Ui,
+    draft: &mut FontPreferences,
+    area: &mut FontArea,
+    height: f32,
+) {
+    let p = palette(ui);
+    egui::ScrollArea::vertical()
+        .id_salt("font-settings-body")
+        .max_height(height)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            Frame::new()
+                .fill(p.subtle)
+                .stroke((1., p.line))
+                .corner_radius(7)
+                .inner_margin(3)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 3.;
+                        let width = ui.available_width() - 6.;
+                        for (section, label, icon, fraction) in [
+                            (FontArea::General, "Interface", Icon::PanelLeft, 0.31),
+                            (FontArea::Grid, "Grade", Icon::Table2, 0.25),
+                            (FontArea::Editor, "Editor de scripts", Icon::FileCode, 0.44),
+                        ] {
+                            let active = *area == section;
+                            let button = Button::selectable(
+                                active,
+                                (
+                                    theme::icon(icon, 15., if active { p.accent } else { p.muted }),
+                                    label,
+                                ),
+                            )
+                            .min_size(vec2((width * fraction).floor(), 31.));
+                            if ui.add(button).clicked() {
+                                *area = section;
+                            }
+                        }
+                    });
+                });
+            ui.add_space(3.);
+            controls(ui, *area, draft);
+            ui.add_space(3.);
+            ui.label(RichText::new("Prévia").font(bold(13.)).color(p.muted));
+            preview(ui, *area, draft);
+        });
 }
 
 fn selector(ui: &mut Ui, label: &str, width: f32, text: &str, options: impl FnOnce(&mut Ui)) {

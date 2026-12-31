@@ -1362,6 +1362,10 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::Setup(_) => {
+                self.setup_dialog(ctx);
+                return;
+            }
             Dialog::Keymap(_) => {
                 self.shortcut_dialog(ctx);
                 return;

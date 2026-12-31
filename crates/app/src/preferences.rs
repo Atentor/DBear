@@ -70,6 +70,7 @@ impl App {
         let pos = slot.unwrap_or(profiles.len());
         (
             Settings {
+                setup_completed: self.setup_completed,
                 shortcuts: shortcuts::bindings(&self.ctx).to_map(true),
                 parameter_values: self.parameter_values.clone(),
                 dark: self.dark,
