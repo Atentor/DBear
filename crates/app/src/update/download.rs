@@ -1,4 +1,8 @@
-use super::{feed, install, trust};
+use super::{
+    MAX_EXE,
+    feed::{self, Format},
+    install, trust,
+};
 use semver::Version;
 use sha2::{Digest, Sha256};
 use std::{
@@ -10,7 +14,6 @@ use std::{
 };
 
 const RELEASES: &str = "https://api.github.com/repos/Atentor/DBear/releases?per_page=30";
-pub(super) const MAX_EXE: u64 = 256 * 1024 * 1024;
 
 pub(super) fn sha256(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(64);
@@ -65,19 +68,25 @@ fn update_with(
         return Ok(None);
     };
     downloading(release.version.clone());
-    let checksum = fetch(&format!("{}.sha256", release.url), 256)?;
-    if checksum.trim_ascii_end() != format!("{}  DBear-portable.zip", release.sha256).as_bytes() {
-        return Err("O SHA-256 publicado não corresponde ao pacote do GitHub.".into());
+    if release.format == Format::LegacyZip {
+        let checksum = fetch(&format!("{}.sha256", release.url), 256)?;
+        let expected = format!("{}  {}", release.sha256, release.format.filename());
+        if checksum.trim_ascii_end() != expected.as_bytes() {
+            return Err("O SHA-256 publicado não corresponde ao pacote do GitHub.".into());
+        }
     }
     let package = fetch(&release.url, release.size)?;
     if package.len() as u64 != release.size || sha256(&package) != release.sha256 {
-        return Err("O pacote baixado está incompleto ou foi alterado.".into());
+        return Err("O arquivo baixado está incompleto ou foi alterado.".into());
     }
     if !*open.lock().map_err(|_| "Atualização interrompida.")? {
         return Ok(None);
     }
     let folder = target.parent().ok_or("Pasta do DBear indisponível.")?;
-    let staged = unpack(&package, folder)?;
+    let staged = match release.format {
+        Format::Executable => stage_executable(package.as_slice(), release.size, folder),
+        Format::LegacyZip => unpack(&package, folder),
+    }?;
     drop(package);
     // Closing can abandon a download or verification. Only replacement
     // needs the exit lock.
@@ -102,6 +111,14 @@ fn unpack(package: &[u8], folder: &Path) -> Result<tempfile::TempPath, String> {
     if !entry.is_file() || entry.is_symlink() || !(1..=MAX_EXE).contains(&size) {
         return Err(invalid.into());
     }
+    stage_executable(entry, size, folder)
+}
+
+fn stage_executable(
+    executable: impl Read,
+    size: u64,
+    folder: &Path,
+) -> Result<tempfile::TempPath, String> {
     let write_error = |e| format!("Não foi possível gravar na pasta do DBear. {e}");
     // ReplaceFileW keeps the staged file's attributes. Use a normal file
     // with automatic cleanup instead of marking the installed EXE temporary.
@@ -110,8 +127,8 @@ fn unpack(package: &[u8], folder: &Path) -> Result<tempfile::TempPath, String> {
         .suffix(".exe")
         .make_in(folder, |path| std::fs::File::create_new(path))
         .map_err(write_error)?;
-    if io::copy(&mut entry.take(size + 1), &mut file).map_err(write_error)? != size {
-        return Err(invalid.into());
+    if io::copy(&mut executable.take(size + 1), &mut file).map_err(write_error)? != size {
+        return Err("Tamanho inválido do executável de atualização.".into());
     }
     file.as_file().sync_all().map_err(write_error)?;
     Ok(file.into_temp_path())
@@ -123,22 +140,30 @@ mod tests {
     use serde_json::json;
     use std::{fs, io::Write};
 
-    // Only the three GitHub responses are simulated. The same verification
-    // and installation path is used in the Windows package test and in DBear.
+    // Only GitHub responses are simulated. Verification and installation use
+    // the same code as DBear.
     fn simulate(
         target: &Path,
         package: &[u8],
         digest: &str,
-        checksum: &str,
+        checksum: Option<&str>,
         open: bool,
     ) -> Result<Option<Version>, String> {
+        let format = if checksum.is_some() {
+            Format::LegacyZip
+        } else {
+            Format::Executable
+        };
+        let mut assets = vec![json!({
+            "name": format.filename(), "state": "uploaded", "size": package.len(),
+            "digest": format!("sha256:{digest}")
+        })];
+        if checksum.is_some() {
+            assets.push(json!({"name": feed::ZIP_CHECKSUM, "state": "uploaded", "size": 85}));
+        }
         let releases = json!([{
             "tag_name": "v0.1.1", "draft": false, "prerelease": false,
-            "assets": [
-                {"name": "DBear-portable.zip", "state": "uploaded", "size": package.len(),
-                 "digest": format!("sha256:{digest}")},
-                {"name": "DBear-portable.zip.sha256", "state": "uploaded", "size": 85}
-            ]
+            "assets": assets
         }]);
         update_with(
             &Version::new(0, 1, 0),
@@ -146,14 +171,20 @@ mod tests {
             &Mutex::new(open),
             |v| assert_eq!(v, Version::new(0, 1, 1)),
             |url, limit| {
-                let bytes = match url {
-                    RELEASES => serde_json::to_vec(&releases).unwrap(),
-                    "https://github.com/Atentor/DBear/releases/download/v0.1.1/DBear-portable.zip.sha256" => {
-                        format!("{checksum}  DBear-portable.zip\n").into_bytes()
-                    }
-                    "https://github.com/Atentor/DBear/releases/download/v0.1.1/DBear-portable.zip" => {
-                        package.to_vec()
-                    }
+                let bytes = match (url, checksum) {
+                    (RELEASES, _) => serde_json::to_vec(&releases).unwrap(),
+                    (
+                        "https://github.com/Atentor/DBear/releases/download/v0.1.1/DBear-portable.zip.sha256",
+                        Some(checksum),
+                    ) => format!("{checksum}  DBear-portable.zip\n").into_bytes(),
+                    (
+                        "https://github.com/Atentor/DBear/releases/download/v0.1.1/DBear-portable.zip",
+                        Some(_),
+                    )
+                    | (
+                        "https://github.com/Atentor/DBear/releases/download/v0.1.1/DBear.exe",
+                        None,
+                    ) => package.to_vec(),
                     _ => panic!("unexpected URL {url}"),
                 };
                 assert!(bytes.len() as u64 <= limit);
@@ -170,13 +201,15 @@ mod tests {
         let package = b"corrupt";
         let digest = sha256(package);
         let wrong = "a".repeat(64);
-        let err = simulate(&target, package, &digest, &wrong, true).unwrap_err();
+        let err = simulate(&target, package, &digest, Some(&wrong), true).unwrap_err();
         assert!(err.contains("SHA-256"));
-        let err = simulate(&target, package, &wrong, &wrong, true).unwrap_err();
+        let err = simulate(&target, package, &wrong, Some(&wrong), true).unwrap_err();
         assert!(err.contains("alterado"));
-        assert!(simulate(&target, package, &digest, &digest, true).is_err());
+        let err = simulate(&target, package, &wrong, None, true).unwrap_err();
+        assert!(err.contains("alterado"));
+        assert!(simulate(&target, package, &digest, Some(&digest), true).is_err());
         assert!(
-            simulate(&target, package, &digest, &digest, false)
+            simulate(&target, package, &digest, Some(&digest), false)
                 .unwrap()
                 .is_none()
         );
@@ -209,7 +242,7 @@ mod tests {
 
     #[test]
     #[ignore = "Requires the signed Windows fixtures and test key from scripts/test-windows-update.ps1"]
-    fn two_release_packages() {
+    fn two_signed_releases() {
         use std::os::windows::fs::MetadataExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
 
@@ -217,30 +250,38 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("DBear.exe");
         let backup = dir.path().join("DBear.exe.bak");
-        let package = fs::read(source.join("DBear-portable.zip")).unwrap();
+        let mut executable = fs::read(source.join("next/DBear.exe")).unwrap();
         let mut old = fs::read(source.join("DBear.exe")).unwrap();
-        let digest = sha256(&package);
         fs::write(&target, &old).unwrap();
         drop(trust::verify(&target).unwrap());
-        // Even a matching GitHub digest and checksum cannot authorize a
-        // replacement if someone changed the executable in the ZIP.
+        // A matching GitHub digest cannot authorize a modified executable.
+        *executable.last_mut().unwrap() ^= 1;
+        let err = simulate(&target, &executable, &sha256(&executable), None, true).unwrap_err();
+        assert!(err.contains("assinatura"), "{err}");
+        *executable.last_mut().unwrap() ^= 1;
+
+        // Older stable releases remain usable through the original ZIP path.
         {
-            let mut altered = fs::read(unpack(&package, dir.path()).unwrap()).unwrap();
-            *altered.last_mut().unwrap() ^= 1;
+            let legacy_dir = tempfile::tempdir().unwrap();
+            let legacy_target = legacy_dir.path().join("DBear.exe");
+            fs::write(&legacy_target, &old).unwrap();
             let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
             let options = zip::write::SimpleFileOptions::default()
-                .compression_method(zip::CompressionMethod::Stored);
+                .compression_method(zip::CompressionMethod::Deflated);
             zip.start_file("DBear.exe", options).unwrap();
-            zip.write_all(&altered).unwrap();
-            drop(altered);
-            let changed = zip.finish().unwrap().into_inner();
-            let hash = sha256(&changed);
-            let err = simulate(&target, &changed, &hash, &hash, true).unwrap_err();
-            assert!(err.contains("assinatura"), "{err}");
+            zip.write_all(&executable).unwrap();
+            let package = zip.finish().unwrap().into_inner();
+            let digest = sha256(&package);
+            assert_eq!(
+                simulate(&legacy_target, &package, &digest, Some(&digest), true).unwrap(),
+                Some(Version::new(0, 1, 1))
+            );
+            assert_eq!(fs::read(&legacy_target).unwrap(), executable);
         }
         assert_eq!(fs::read(&target).unwrap(), old);
         assert!(!backup.exists());
-        let run = || simulate(&target, &package, &digest, &digest, true);
+        let digest = sha256(&executable);
+        let run = || simulate(&target, &executable, &digest, None, true);
         fs::write(&backup, b"unrelated").unwrap();
         assert!(run().is_err());
         assert_eq!(fs::read(&backup).unwrap(), b"unrelated");
@@ -250,9 +291,7 @@ mod tests {
         let attributes = fs::metadata(&target).unwrap().file_attributes();
         assert_eq!(attributes & FILE_ATTRIBUTE_TEMPORARY, 0);
         assert_eq!(fs::read(&backup).unwrap(), old);
-        let expected = unpack(&package, dir.path()).unwrap();
-        assert_eq!(fs::read(&target).unwrap(), fs::read(&expected).unwrap());
-        drop(expected);
+        assert_eq!(fs::read(&target).unwrap(), executable);
         // Another instance checking with the old version must leave both files alone.
         assert!(run().is_err());
         assert_eq!(fs::read(&backup).unwrap(), old);

@@ -339,7 +339,7 @@ impl Center {
                     ui,
                     Icon::DatabaseBackup,
                     if pg {
-                        "Backup lógico"
+                        "Gerar backup"
                     } else {
                         "Exportar Data Pump"
                     },
@@ -354,7 +354,7 @@ impl Center {
                         ui,
                         Icon::ArchiveRestore,
                         if pg {
-                            "Restaurar"
+                            "Restaurar backup"
                         } else {
                             "Importar Data Pump"
                         },

@@ -10,6 +10,8 @@ use shortcuts::{Action, bindings};
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
+#[path = "help_dialog.rs"]
+mod help_dialog;
 #[path = "key_dispatch.rs"]
 mod key_dispatch;
 #[path = "main_actions.rs"]
@@ -1804,50 +1806,11 @@ impl App {
                 message.as_str(),
                 "Sair sem salvar",
             ),
-            Dialog::GettingStarted | Dialog::About => {
-                let guide = matches!(dialog, Dialog::GettingStarted);
-                let modal = ui::dialog(ctx, egui::Id::unique("help"), 440., |ui| {
-                    theme::color_profile(ui, None);
-                    ui.horizontal(|ui| {
-                        let (logo, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
-                        self.logo.paint(ui, logo.center(), 34.);
-                        ui.label(
-                            RichText::new(if guide {
-                                "Primeiros passos"
-                            } else {
-                                "Sobre o DBear"
-                            })
-                            .font(bold(20.)),
-                        );
-                    });
-                    if guide {
-                        ScrollArea::vertical().max_height(ui::dialog_body_height(ctx)).show(ui, |ui| {
-                            for (title, body) in [
-                                ("1. Crie uma conexão", "Em Arquivo → Nova conexão, escolha PostgreSQL ou Oracle e informe os dados de acesso."),
-                                ("2. Abra uma consulta", "Selecione o perfil no Explorador e escolha Arquivo → Nova consulta. Confira a conexão da aba antes de executar."),
-                                ("3. Execute o comando", "Escreva uma consulta e clique em Executar. Se houver texto selecionado, o DBear executa apenas a seleção. Os resultados aparecem abaixo do editor."),
-                            ] {
-                                ui.label(RichText::new(title).font(bold(14.)).color(palette(ui).accent));
-                                ui.label(body);
-                            }
-                        });
-                    } else {
-                        let version = option_env!("DBEAR_RELEASE_VERSION")
-                            .unwrap_or(env!("CARGO_PKG_VERSION"));
-                        ui.label(RichText::new(format!("Versão {version}")).font(bold(14.)));
-                        ui.label("IDE para PostgreSQL e Oracle");
-                    }
-                    ui.separator();
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        action(ui, Icon::Check, "Fechar", Kind::Primary).clicked()
-                    })
-                    .inner
-                });
-                if modal.inner || modal.should_close() {
-                    self.dialog = None;
-                }
-                return;
+            Dialog::GettingStarted => {
+                return self.help_dialog(ctx, "Primeiros passos", help_dialog::getting_started);
             }
+            Dialog::About => return self.help_dialog(ctx, "Sobre o DBear", help_dialog::about),
+            Dialog::Credits => return self.help_dialog(ctx, "Créditos", help_dialog::credits),
         };
         let connection = match dialog {
             Dialog::Disconnect(id) | Dialog::Forget(id) | Dialog::ForgetPassword(id) => Some(*id),
@@ -2040,30 +2003,72 @@ mod tests {
     }
 
     #[test]
-    fn help_offers_a_guide_and_version_without_technical_details() {
+    fn help_opens_the_guide_about_and_credits() {
         let mut app = App::new(&egui::Context::default(), Ok(Default::default()));
+        let visible = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().any(|shape| match &shape.shape {
+                Shape::Text(text) if text.galley.text() == label => shape
+                    .clip_rect
+                    .contains_rect(Rect::from_min_size(text.pos, text.galley.size())),
+                _ => false,
+            })
+        };
         tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
         click_tab_focus_label(&mut app, "Ajuda");
         let output = tab_focus_frame(&mut app, vec![]);
-        let visible = |label: &str| {
-            output
-                .shapes
-                .iter()
-                .any(|s| matches!(&s.shape, Shape::Text(text) if text.galley.text() == label))
-        };
-        assert!(visible("Primeiros passos") && visible("Sobre o DBear"));
-        assert!(!visible("Atalhos de teclado") && !visible("Renderização"));
+        for label in ["Primeiros passos", "Sobre o DBear", "Créditos"] {
+            assert!(visible(&output, label), "Item de Ajuda ausente: {label}");
+        }
+        assert!(!visible(&output, "Atalhos de teclado") && !visible(&output, "Renderização"));
         assert!(app.pointer.area.get().is_none());
         output.drop_without_applying_deltas();
+
         click_tab_focus_label(&mut app, "Primeiros passos");
         assert!(matches!(app.dialog, Some(Dialog::GettingStarted)));
         tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
         click_tab_focus_label(&mut app, "Fechar");
         assert!(app.dialog.is_none());
+
         click_tab_focus_label(&mut app, "Ajuda");
         click_tab_focus_label(&mut app, "Sobre o DBear");
         assert!(matches!(app.dialog, Some(Dialog::About)));
-        tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
+        let output = tab_focus_frame(&mut app, vec![]);
+        let version = option_env!("DBEAR_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+        for label in [
+            &format!("Versão {version}"),
+            "Rust, egui e winit",
+            "PostgreSQL",
+            "Oracle Database",
+            "O modo Oracle Legado (OCI) requer um Oracle Client compatível.",
+            "dbear.atentor.com",
+            "atentor.com",
+        ] {
+            assert!(
+                visible(&output, label),
+                "Informação de Sobre ausente: {label}"
+            );
+        }
+        output.drop_without_applying_deltas();
+        click_tab_focus_label(&mut app, "Fechar");
+        assert!(app.dialog.is_none());
+
+        click_tab_focus_label(&mut app, "Ajuda");
+        click_tab_focus_label(&mut app, "Créditos");
+        assert!(matches!(app.dialog, Some(Dialog::Credits)));
+        let output = tab_focus_frame(&mut app, vec![]);
+        for label in [
+            "egui e winit",
+            "tokio-postgres",
+            "rust-oracledb, rust-oracle e ODPI-C",
+            "Lucide e Feather",
+            "JetBrains Mono e JetBrains Mono NL",
+            "Avisos de terceiros",
+            "Licença do driver Oracle nativo",
+            "Licença do componente RustCrypto DES",
+        ] {
+            assert!(visible(&output, label), "Crédito ausente: {label}");
+        }
+        output.drop_without_applying_deltas();
         click_tab_focus_label(&mut app, "Fechar");
         assert!(app.dialog.is_none());
     }

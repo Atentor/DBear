@@ -266,15 +266,38 @@ impl native::Application for OracleSmoke {
             }
             36 => capture("diagram"),
             38 => app.open_backup(0, false),
-            42 => capture("pump"),
-            45 => {
+            42 | 46 => {
+                assert!(matches!(&app.dialog, Some(Dialog::DataPump(d)) if !d.running()));
+                for label in [
+                    "Arquivo no servidor",
+                    "Diretório Oracle",
+                    "Arquivo (.dmp)",
+                    "Escopo da operação",
+                    "Tabelas específicas",
+                    "Revisar",
+                    "Cancelar",
+                ] {
+                    editor_label(&ctx, label);
+                }
+                if self.tick == 46 {
+                    editor_label(&ctx, "Remapear schema ou tablespace");
+                    capture("pump-restore");
+                } else {
+                    capture("pump");
+                }
+            }
+            43 => {
+                app.dialog = None;
+                app.open_backup(0, true);
+            }
+            49 => {
                 app.dialog = None;
                 app.new_tab(None, format!("DROP TABLE {} PURGE", self.name), Some(0));
                 app.execute(true);
                 approve_ddl(app);
             }
-            48 if PENDING_SCREENSHOTS.load(Ordering::Relaxed) > 0 => return,
-            48 if self.check_vault => {
+            52 if PENDING_SCREENSHOTS.load(Ordering::Relaxed) > 0 => return,
+            52 if self.check_vault => {
                 reset_app(app, &ctx);
                 let profile = &app.connections[0].profile;
                 check_profile(profile);
@@ -297,10 +320,10 @@ impl native::Application for OracleSmoke {
                 app.new_tab(None, "SELECT 321 FROM dual".into(), Some(0));
                 app.execute(true);
             }
-            48 => ctx.send_viewport_cmd(ViewportCommand::Close),
+            52 => ctx.send_viewport_cmd(ViewportCommand::Close),
             // Closing now checks transactions asynchronously. While it waits,
-            // only a vault run has submitted the SELECT from step 48.
-            50 if self.check_vault => {
+            // only a vault run has submitted the SELECT from step 52.
+            54 if self.check_vault => {
                 let Output::Finished(result) = &app.tab().unwrap().output else {
                     panic!("Oracle automatic reconnect did not complete");
                 };

@@ -20,7 +20,7 @@ IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultanea
 
 ## Executar no Windows
 
-**Para usar o DBear no Windows x64**, baixe `DBear-portable.zip` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases), extraia o ZIP em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abrir `DBear.exe`. Os drivers PostgreSQL e **Oracle nativo** já vêm no executável. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+**Para usar o DBear no Windows x64**, baixe `DBear.exe` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases). Salve o executável em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abri-lo. Os drivers PostgreSQL e **Oracle nativo** já vêm no executável. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
 
 Em **Nova conexão → Oracle → Legado (OCI)**, o DBear procura um cliente Oracle x64. Se precisar do **Oracle Instant Client Basic 19.33**, clique em **Baixar Instant Client**. O DBear baixa o ZIP por HTTPS diretamente da Oracle, confere o SHA-256 e extrai o pacote na pasta do usuário sem exigir administrador nem alterar o `PATH` do sistema. Para selecionar outra versão compatível com o servidor ou obter o runtime do Visual C++ quando necessário, consulte o [guia do modo Legado (OCI)](docs/oracle-legado.md).
 
@@ -32,17 +32,17 @@ Escolha o tema, ajuste as fontes e configure ou importe os atalhos. Use **Voltar
 
 ### Atualizações automáticas
 
-**Se você usa o ZIP manual da `v0.1.3`**, baixe e [valide uma versão estável assinada](docs/distribuicao-windows.md#primeira-instalação-assinada) uma vez. As atualizações seguintes são automáticas nas versões oficiais compiladas a partir de uma tag estável com a chave pública do projeto. Pacotes manuais, compilações sem essa chave e pré-releases ficam fora desse processo.
+**Se a sua versão ainda atualiza por ZIP ou foi compilada sem assinatura**, baixe e [valide o novo `DBear.exe` de uma versão estável](docs/distribuicao-windows.md#primeira-instalação-assinada). Feche o DBear e substitua o executável uma vez. As atualizações seguintes são automáticas nas versões oficiais compiladas a partir de uma tag estável com a chave pública do projeto.
 
 Mantenha o nome `DBear.exe` e a permissão de gravação na pasta. O DBear verifica as versões estáveis do GitHub ao abrir e a cada quatro horas. Clique na versão exibida na barra inferior para verificar novamente. Se a consulta ou a instalação falhar, passe o mouse sobre **Verificar atualização** para ver o motivo. O DBear tenta de novo após 30 minutos.
 
-O download ocorre em segundo plano. O DBear confere o tamanho e o SHA-256 do ZIP com os dados do GitHub e o arquivo `.sha256`. Antes da troca, verifica o nome e a versão do produto e valida a assinatura Ed25519 do executável com a chave pública incorporada. Só o `DBear.exe` é substituído. A cópia anterior fica em `DBear.exe.bak`. Suas consultas e conexões continuam abertas. **A versão nova entra em uso na próxima abertura.**
+O download ocorre em segundo plano. O DBear confere o tamanho e o SHA-256 do executável com os dados do GitHub. Antes da troca, verifica o nome e a versão do produto e valida a assinatura Ed25519 com a chave pública incorporada. Só o `DBear.exe` é substituído. A cópia anterior fica em `DBear.exe.bak`. Suas consultas e conexões continuam abertas. **A versão nova entra em uso na próxima abertura.**
 
 Para voltar à versão anterior, feche o DBear e execute `.\DBear.exe --rollback` no PowerShell, na pasta do programa. O arquivo `DBear.exe.bak` precisa conter uma versão anterior assinada com a mesma chave. A restauração pausa as atualizações. [Confira como reativá-las](docs/distribuicao-windows.md#reversão).
 
 ### Desempenho
 
-O DBear para Windows x64 usa exclusivamente [desenho 2D pela CPU com GDI](docs/desempenho.md#gdi-no-windows-x64), inclusive em TS/RDP. Em **Ajuda → Primeiros passos**, veja como executar a primeira consulta. Confira a versão em **Ajuda → Sobre o DBear**. As abas respondem ao entrar com o mouse e mostram o editor ao pressionar o botão esquerdo. No Explorador, clique com o botão direito na conexão para ver os detalhes do perfil.
+O DBear para Windows x64 usa exclusivamente [desenho 2D pela CPU com GDI](docs/desempenho.md#gdi-no-windows-x64), inclusive em TS/RDP. Em **Ajuda → Primeiros passos**, veja como executar a primeira consulta. Confira a versão, a stack e os bancos compatíveis em **Ajuda → Sobre o DBear**. Os avisos de terceiros ficam em **Ajuda → Créditos**. As abas respondem ao entrar com o mouse e mostram o editor ao pressionar o botão esquerdo. No Explorador, clique com o botão direito na conexão para ver os detalhes do perfil.
 
 O editor oferece até 128 sugestões automáticas. Use **Ctrl+Espaço** para ver a lista completa. Scripts maiores podem ter menos etapas de desfazer para poupar memória. Veja o [roteiro de validação em computadores de segunda geração](docs/desempenho.md#como-repetir).
 
@@ -78,9 +78,9 @@ git push origin v0.2.0
 
 Use uma versão crescente no formato `vX.Y.Z` ou `X.Y.Z`, com cada número entre 0 e 65535. A tag define a versão do executável, sem precisar editar o `Cargo.toml`. Use uma única tag por versão.
 
-Depois dos testes do Windows, PostgreSQL e Oracle, confira o commit da tag e aprove uma vez o ambiente `windows-signing` em **Actions → Review deployments**. O workflow assina `DBear.exe` com Ed25519, verifica o pacote e publica `DBear-portable.zip` e `DBear-portable.zip.sha256` em [Releases](https://github.com/Atentor/DBear/releases). **Uma tag sem sufixo já publica a versão como estável** e a disponibiliza ao atualizador.
+Depois dos testes do Windows, PostgreSQL e Oracle, confira o commit da tag e aprove uma vez o ambiente `windows-signing` em **Actions → Review deployments**. O workflow assina `DBear.exe` com Ed25519, verifica a assinatura e publica somente o executável em [Releases](https://github.com/Atentor/DBear/releases). **Uma tag sem sufixo já publica a versão como estável** e a disponibiliza ao atualizador.
 
-Para homologar antes da distribuição automática, envie uma tag com sufixo, como `v0.2.0-rc.1`. O workflow publica uma pré-release que o atualizador ignora. Para [gerar somente um ZIP manual de uma tag existente](docs/distribuicao-windows.md#gerar-o-zip-manual-de-uma-tag-existente), execute **Run workflow** em `main`. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
+Para homologar antes da distribuição automática, envie uma tag com sufixo, como `v0.2.0-rc.1`. O workflow publica uma pré-release que o atualizador ignora. Para [gerar um executável manual de uma tag existente](docs/distribuicao-windows.md#gerar-o-executável-manual-de-uma-tag-existente), execute **Run workflow** em `main`. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
 
 ## Continuar de onde parou
 
@@ -199,7 +199,7 @@ No PostgreSQL, **Aplicar** bloqueia o objeto e confere se a definição mudou de
 - Em tabelas, o script inclui colunas, valores padrão, identidade, colunas geradas, sequências próprias, restrições, chaves estrangeiras, índices, partições, triggers, regras, políticas de RLS, estatísticas estendidas, proprietário, comentários e permissões de tabela e coluna. Um índice criado por uma restrição aparece com a própria restrição.
 - Em views e views materializadas, o script preserva a consulta, as opções e os objetos associados. Uma view materializada criada com `WITH DATA` consulta os dados disponíveis no destino.
 - Também há definições individuais para índices, sequências, tipos, domínios, funções, procedures, agregados e componentes das tabelas. Para objetos herdados, confira a tabela de origem indicada no SQL.
-- A DDL de banco ou de esquema cria o próprio objeto. Para transferir a estrutura de um banco PostgreSQL, use **Gerar backup lógico → Assistente administrativo → Banco inteiro → Só estrutura**.
+- A DDL de banco ou de esquema cria o próprio objeto. Para transferir a estrutura de um banco PostgreSQL, use **Gerar backup → Escopo administrativo → Banco inteiro → Só estrutura**.
 
 Antes de executar, confira a conexão e os objetos externos que o script referencia, como esquemas, papéis, tipos, tabelas de destino de chaves estrangeiras, funções de trigger e servidores estrangeiros. A DDL não copia registros nem o valor corrente de sequências. Para `CREATE DATABASE` e `CREATE TABLESPACE`, execute a criação separadamente, fora de uma transação, antes dos comandos seguintes.
 
@@ -238,10 +238,10 @@ Clique com o botão direito no **banco** no Explorador e abra **Ferramentas**.
 **Reindexar**, **Analisar**, **Vacuum** e **Vacuum e análise** usam `VERBOSE` no banco e nos objetos compatíveis. **Vacuum** executa a limpeza sem chamar `ANALYZE`. **Analisar** atualiza as estatísticas sem executar vacuum. Ao concluir, a aba do objeto exibe as mensagens do PostgreSQL em um painel redimensionável com opção de copiar. No editor SQL, consulte **Mensagens**. O limite é de 1 MiB por execução.
 
 - **Reindexar** abre a aba do banco com `REINDEX DATABASE`. Confira o comando e clique em **Executar** fora de uma transação. A reconstrução pode bloquear gravações. Para limitar a operação a uma tabela ou índice, use o menu desse objeto.
-- **Gerar backup lógico…** usa [pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html). Escolha o **escopo** e depois o **conteúdo**. O padrão é somente o schema do workspace. **Estrutura e dados**, **Só estrutura** e **Só dados** aplicam-se ao escopo escolhido. O arquivo temporário só substitui o anterior após a conclusão e a leitura do inventário pelo `pg_restore`.
-- **Restaurar backup lógico…** usa [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html). Selecione um arquivo confiável em formato personalizado (`.backup` ou `.dump`). **Revisar restauração** lê o inventário filtrado, identifica objetos já presentes no destino e recusa seleção vazia. A prévia opcional mostra até 256 KiB do SQL de estrutura produzido localmente. Um backup pode executar código no servidor. A prévia e o inventário não certificam a origem.
+- **Gerar backup…** usa [pg_dump](https://www.postgresql.org/docs/18/app-pgdump.html). Escolha o **escopo** e depois o **conteúdo**. O padrão é somente o schema do workspace. **Estrutura e dados**, **Só estrutura** e **Só dados** aplicam-se ao escopo escolhido. O arquivo temporário só substitui o anterior após a conclusão e a leitura do inventário pelo `pg_restore`.
+- **Restaurar backup…** usa [pg_restore](https://www.postgresql.org/docs/18/app-pgrestore.html). Selecione um arquivo confiável em formato personalizado (`.backup` ou `.dump`). **Revisar restauração** lê o inventário filtrado, identifica objetos já presentes no destino e recusa seleção vazia. A prévia opcional mostra até 256 KiB do SQL de estrutura produzido localmente. Um backup pode executar código no servidor. A prévia e o inventário não certificam a origem.
 
-**Assistente administrativo** permite operar no banco inteiro, em vários schemas ou em tabelas do schema do workspace. Informe os nomes exatos sem aspas delimitadoras, um por linha. A revisão informa as versões dos utilitários e do servidor e mostra dependências externas visíveis de chaves estrangeiras e views no catálogo consultado. O filtro de tabelas do `pg_restore` pode omitir índices, constraints e dependências. Uma cópia lógica de banco não inclui definições globais de papéis e tablespaces, WAL ou arquivos físicos.
+**Escopo administrativo** permite operar no banco inteiro, em vários schemas ou em tabelas do schema do workspace. Informe os nomes exatos sem aspas delimitadoras, um por linha. A revisão informa as versões dos utilitários e do servidor e mostra dependências externas visíveis de chaves estrangeiras e views no catálogo consultado. O filtro de tabelas do `pg_restore` pode omitir índices, constraints e dependências. Uma cópia lógica de banco não inclui definições globais de papéis e tablespaces, WAL ou arquivos físicos.
 
 Para ensaiar uma recuperação, crie um banco de teste vazio e conecte um perfil a ele. Para restaurar somente um schema, prepare no destino o namespace com o mesmo nome. Para recuperar todos os schemas, selecione **Banco inteiro** também na restauração. Por padrão, a operação usa o usuário conectado como proprietário dos objetos novos e ignora as permissões do arquivo. Marque **Restaurar proprietários e permissões** se os papéis já existirem no destino e seu usuário tiver os privilégios necessários.
 
@@ -251,7 +251,7 @@ Após o processo, confira o relatório. A IDE busca tabelas, views, sequências,
 
 #### Configurar os utilitários
 
-No Windows x64, você pode copiar apenas `DBear.exe`. Ao abrir o assistente de backup lógico, o DBear verifica a pasta escolhida anteriormente, `pgsql\bin` ao lado do executável, as instalações padrão do Windows e o `PATH`. Se faltar o utilitário solicitado, o DBear prepara automaticamente `pg_dump`, `pg_restore` e suas DLLs para a versão principal do servidor, do PostgreSQL 15 ao 19. Para gerar e conferir uma cópia, mantenha os dois utilitários na mesma pasta.
+No Windows x64, você pode copiar apenas `DBear.exe`. Ao abrir o assistente de backup, o DBear verifica a pasta escolhida anteriormente, `pgsql\bin` ao lado do executável, as instalações padrão do Windows e o `PATH`. Se faltar o utilitário solicitado, o DBear prepara automaticamente `pg_dump`, `pg_restore` e suas DLLs para a versão principal do servidor, do PostgreSQL 15 ao 19. Para gerar e conferir uma cópia, mantenha os dois utilitários na mesma pasta.
 
 O download usa o Windows PowerShell em segundo plano e mostra o progresso na janela. O DBear tenta o GitHub Releases do projeto. Se o pacote estiver indisponível, baixa apenas os trechos necessários do [arquivo oficial da EDB](https://www.enterprisedb.com/download-postgresql-binaries). No PostgreSQL 18 são cerca de 4,6 MB de transferência. O DBear confere os hashes SHA-256 incorporados ao aplicativo e as assinaturas digitais da EnterpriseDB antes de executar os utilitários.
 

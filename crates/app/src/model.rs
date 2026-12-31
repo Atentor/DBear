@@ -633,6 +633,7 @@ pub enum Dialog {
     Setup(Box<setup::Setup>),
     GettingStarted,
     About,
+    Credits,
     Keymap(Box<shortcut_dialog::Draft>),
     Fonts(FontPreferences, theme::FontArea),
     Discard(Id),

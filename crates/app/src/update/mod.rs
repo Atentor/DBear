@@ -15,6 +15,7 @@ use std::{
 
 const INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(30 * 60);
+const MAX_EXE: u64 = 256 * 1024 * 1024;
 
 enum Status {
     Paused,

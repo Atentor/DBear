@@ -1,14 +1,31 @@
+use super::MAX_EXE;
 use semver::Version;
 use serde::Deserialize;
 #[path = "version.rs"]
 mod version;
 use version::stable_version;
 
-const PACKAGE: &str = "DBear-portable.zip";
+pub(super) const ZIP_CHECKSUM: &str = "DBear-portable.zip.sha256";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Format {
+    Executable,
+    LegacyZip,
+}
+
+impl Format {
+    pub(super) fn filename(self) -> &'static str {
+        match self {
+            Self::Executable => "DBear.exe",
+            Self::LegacyZip => "DBear-portable.zip",
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(super) struct Candidate {
     pub(super) version: Version,
+    pub(super) format: Format,
     pub(super) url: String,
     pub(super) size: u64,
     pub(super) sha256: String,
@@ -62,24 +79,41 @@ pub(super) fn select(json: &[u8], current: &Version) -> Result<Option<Candidate>
         ));
     }
 
-    let zip = release.uploaded(PACKAGE)?;
-    release.uploaded("DBear-portable.zip.sha256")?;
-    if !(1..=128 * 1024 * 1024).contains(&zip.size) {
-        return Err("Tamanho inválido do pacote de atualização do DBear.".into());
+    let format = if release
+        .assets
+        .iter()
+        .any(|asset| asset.name == Format::Executable.filename())
+    {
+        Format::Executable
+    } else {
+        Format::LegacyZip
+    };
+    let filename = format.filename();
+    let asset = release.uploaded(filename)?;
+    let max_size = match format {
+        Format::Executable => MAX_EXE,
+        Format::LegacyZip => {
+            release.uploaded(ZIP_CHECKSUM)?;
+            128 * 1024 * 1024
+        }
+    };
+    if !(1..=max_size).contains(&asset.size) {
+        return Err("Tamanho inválido do arquivo de atualização do DBear.".into());
     }
-    let digest = zip
+    let digest = asset
         .digest
         .as_deref()
         .and_then(|value| value.strip_prefix("sha256:"))
         .filter(|hex| hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        .ok_or("SHA-256 ausente ou inválido no pacote de atualização do DBear.")?;
+        .ok_or("SHA-256 ausente ou inválido no arquivo de atualização do DBear.")?;
 
     // Only the validated tag is interpolated. Ignore URLs supplied in the release.
     let tag = &release.tag_name;
     Ok(Some(Candidate {
         version,
-        url: format!("https://github.com/Atentor/DBear/releases/download/{tag}/{PACKAGE}"),
-        size: zip.size,
+        format,
+        url: format!("https://github.com/Atentor/DBear/releases/download/{tag}/{filename}"),
+        size: asset.size,
         sha256: digest.to_ascii_lowercase(),
     }))
 }
@@ -95,10 +129,10 @@ mod tests {
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": PACKAGE, "state": "uploaded", "size": 123,
+                {"name": Format::LegacyZip.filename(), "state": "uploaded", "size": 123,
                  "digest": format!("sha256:{}", "Ab".repeat(32)),
                  "browser_download_url": "https://example.org/wrong.zip"},
-                {"name": "DBear-portable.zip.sha256", "state": "uploaded", "size": 85}
+                {"name": ZIP_CHECKSUM, "state": "uploaded", "size": 85}
             ]
         })
     }
@@ -127,6 +161,7 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(candidate.version, Version::new(1, 10, 0));
+        assert_eq!(candidate.format, Format::LegacyZip);
         assert_eq!(candidate.size, 123);
         assert_eq!(candidate.sha256, "ab".repeat(32));
         assert_eq!(
@@ -134,6 +169,45 @@ mod tests {
             "https://github.com/Atentor/DBear/releases/download/v1.10.0/DBear-portable.zip"
         );
         assert_eq!(stable_version("65535.0.0"), Some(Version::new(65535, 0, 0)));
+    }
+
+    #[test]
+    fn selects_a_standalone_executable() {
+        let mut item = release("v2.0.0");
+        item["assets"][0]["name"] = json!("DBear.exe");
+        item["assets"][0]["size"] = json!(MAX_EXE);
+        item["assets"].as_array_mut().unwrap().pop();
+        let candidate = check(json!([release("v1.3.0"), item])).unwrap().unwrap();
+        assert_eq!(candidate.format, Format::Executable);
+        assert_eq!(candidate.size, MAX_EXE);
+        assert_eq!(candidate.sha256, "ab".repeat(32));
+        assert_eq!(
+            candidate.url,
+            "https://github.com/Atentor/DBear/releases/download/v2.0.0/DBear.exe"
+        );
+    }
+
+    #[test]
+    fn an_invalid_executable_does_not_fall_back_to_a_zip() {
+        let mut item = release("v2.0.0");
+        let exe = json!({"name": "DBear.exe", "state": "uploaded", "size": 456,
+                         "digest": format!("sha256:{}", "cd".repeat(32))});
+        item["assets"].as_array_mut().unwrap().push(exe.clone());
+        assert_eq!(
+            check(json!([item])).unwrap().unwrap().format,
+            Format::Executable
+        );
+        for (field, value) in [
+            ("state", json!("starter")),
+            ("digest", json!(null)),
+            ("size", json!(MAX_EXE + 1)),
+        ] {
+            let mut invalid = item.clone();
+            invalid["assets"][2][field] = value;
+            assert!(check(json!([invalid])).is_err());
+        }
+        item["assets"].as_array_mut().unwrap().push(exe);
+        assert!(check(json!([item])).is_err());
     }
 
     #[test]

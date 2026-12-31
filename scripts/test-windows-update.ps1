@@ -36,14 +36,13 @@ try {
         node ./scripts/update-signature.mjs verify $copy
         if ($LASTEXITCODE -ne 0) { throw 'The signed fixture failed verification.' }
     }
-    Compress-Archive -LiteralPath $copy -DestinationPath (Join-Path $dir.FullName 'DBear-portable.zip') -CompressionLevel Fastest
     Remove-Item Env:DBEAR_RELEASE_TAG
-    cargo test --locked -p dbear --bin DBear -- --ignored two_release_packages
+    cargo test --locked -p dbear --bin DBear -- --ignored two_signed_releases
     if ($LASTEXITCODE -ne 0) { throw 'Signature validation, installation or rollback failed.' }
 } finally {
     Pop-Location
     foreach ($key in $before.Keys) { [Environment]::SetEnvironmentVariable($key, $before[$key], 'Process') }
-    foreach ($name in @('DBear.exe','DBear-portable.zip','next\DBear.exe','next')) {
+    foreach ($name in @('DBear.exe','next\DBear.exe','next')) {
         Remove-Item -LiteralPath (Join-Path $dir.FullName $name) -ErrorAction SilentlyContinue
     }
     Remove-Item -LiteralPath $dir.FullName

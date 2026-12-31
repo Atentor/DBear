@@ -156,6 +156,9 @@ impl App {
                     if item(ui, "Sobre o DBear", "", true) {
                         self.dialog = Some(Dialog::About);
                     }
+                    if item(ui, "Créditos", "", true) {
+                        self.dialog = Some(Dialog::Credits);
+                    }
                 });
                 let drag = ui.interact(
                     ui.available_rect_before_wrap(),

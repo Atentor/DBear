@@ -1,5 +1,7 @@
 //! Database tools always use the profile selected in the Explorer, even if
 //! another connection owns the active SQL tab.
+#[path = "backup_layout.rs"]
+mod backup_layout;
 #[path = "data_pump.rs"]
 mod data_pump;
 #[path = "pg_tools.rs"]
@@ -15,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 use theme::{Icon, bold};
-use ui::{Kind, action, palette, tool};
+use ui::{Kind, action, palette};
 
 enum Stage {
     Options,
@@ -68,22 +70,34 @@ impl SelectionForm {
 
     fn show(&mut self, ui: &mut Ui, schema: &str, restore: bool) {
         let p = palette(ui);
-        ui.label(RichText::new("Escopo da operação").font(bold(15.)));
+        backup_layout::section(ui, "Escopo da operação");
         ui.radio_value(
             &mut self.extent,
             Extent::Workspace,
             format!("Schema do workspace · {schema}"),
         );
-        ui.collapsing("Assistente administrativo", |ui| {
-            ui.radio_value(&mut self.extent,Extent::Database,"Banco inteiro");
-            ui.radio_value(&mut self.extent,Extent::Schemas,"Selecionar schemas");
-            ui.radio_value(&mut self.extent,Extent::Tables,format!("Selecionar tabelas em {schema}"));
-            if matches!(self.extent,Extent::Schemas|Extent::Tables) {
-                ui.label("Digite um nome exato por linha, sem aspas delimitadoras.");
-                let source=if self.extent==Extent::Tables {&mut self.tables} else {&mut self.schemas};
-                ui.add(egui::TextEdit::multiline(source).desired_rows(3).desired_width(f32::INFINITY));
+        ui.collapsing("Escopo administrativo", |ui| {
+            ui.radio_value(&mut self.extent, Extent::Database, "Banco inteiro");
+            ui.radio_value(&mut self.extent, Extent::Schemas, "Selecionar schemas");
+            ui.radio_value(
+                &mut self.extent,
+                Extent::Tables,
+                format!("Selecionar tabelas em {schema}"),
+            );
+            if matches!(self.extent, Extent::Schemas | Extent::Tables) {
+                let source = if self.extent == Extent::Tables {
+                    &mut self.tables
+                } else {
+                    &mut self.schemas
+                };
+                ui.add(
+                    egui::TextEdit::multiline(source)
+                        .hint_text("Um nome exato por linha, sem aspas")
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY),
+                );
             }
-            ui.label("O backup lógico não inclui papéis globais, definições de tablespaces ou os arquivos físicos do servidor.");
+            ui.colored_label(p.muted, "O backup não inclui papéis globais, definições de tablespaces ou arquivos físicos do servidor.");
         });
         if self.extent != Extent::Workspace {
             ui.colored_label(
@@ -95,7 +109,10 @@ impl SelectionForm {
             ui.colored_label(p.warning,"O filtro de tabelas do pg_restore pode omitir índices, constraints e outros objetos dependentes.");
         }
         if self.extent != Extent::Database {
-            ui.label("Dependências fora da seleção podem precisar de preparação separada.");
+            ui.colored_label(
+                p.muted,
+                "Dependências fora da seleção podem precisar de preparação separada.",
+            );
         }
     }
 }
@@ -340,66 +357,65 @@ impl BackupDialog {
         let connected = conn.live.is_some();
         let restore = self.restore();
         let (title, icon) = if restore {
-            ("Restaurar backup lógico", Icon::ArchiveRestore)
+            ("Restaurar backup", Icon::ArchiveRestore)
         } else {
-            ("Gerar backup lógico", Icon::DatabaseBackup)
+            ("Gerar backup", Icon::DatabaseBackup)
         };
         let mut close = false;
         let id = egui::Id::unique("database-backup");
-        let modal = ui::dialog(ctx, id, 580., |ui| {
+        let modal = ui::dialog(ctx, id, backup_layout::WIDTH, |ui| {
             theme::color_profile(ui, profile.accent);
             let p = palette(ui);
-            ui.horizontal(|ui| {
-                ui.label(theme::icon(icon, 18., p.accent));
-                ui.label(RichText::new(title).font(bold(20.)));
-                if !self.running() {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        close = tool(ui, Icon::X, "Fechar");
-                    });
-                }
-            });
-            ScrollArea::vertical()
-                .id_salt("backup-options")
-                .max_height(ui::dialog_body_height(ctx))
-                .auto_shrink([false, true])
+            close = backup_layout::title(ui, title, icon, !self.running());
+            let tls = match profile.tls {
+                TlsMode::VerifyFull => "TLS verificado",
+                TlsMode::Require => "TLS sem verificação",
+                TlsMode::Disable => "Sem TLS",
+            };
+            let label = if restore {
+                "Banco de destino"
+            } else {
+                "Banco de origem"
+            };
+            let context = Frame::new()
+                .fill(p.subtle)
+                .inner_margin(egui::Margin::symmetric(12, 8))
+                .corner_radius(5)
                 .show(ui, |ui| {
-                    let tls = match profile.tls {
-                        TlsMode::VerifyFull => "TLS verificado",
-                        TlsMode::Require => "TLS sem verificação",
-                        TlsMode::Disable => "Sem TLS",
-                    };
-                    let label = if restore {
-                        "Banco de destino"
-                    } else {
-                        "Banco de origem"
-                    };
-                    Frame::new()
-                        .fill(p.subtle)
-                        .inner_margin(12)
-                        .corner_radius(5)
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.spacing_mut().item_spacing.y = 4.;
-                            ui.label(
-                                RichText::new(format!("{label} · {}", conn.context_label()))
-                                    .font(bold(14.))
-                                    .color(p.accent),
-                            );
-                            ui.colored_label(
-                                p.muted,
-                                format!(
-                                    "{}@{}:{}  ·  {tls}",
-                                    profile.user, profile.host, profile.port
-                                ),
-                            );
-                        });
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    ui.label(
+                        RichText::new(format!("{label} · {}", conn.context_label()))
+                            .font(bold(14.))
+                            .color(p.accent),
+                    );
+                    ui.colored_label(
+                        p.muted,
+                        format!(
+                            "{}@{}:{}  ·  {tls}",
+                            profile.user, profile.host, profile.port
+                        ),
+                    );
                     if profile.production {
                         ui.colored_label(
                             p.danger,
                             "Produção · confira o servidor e o escopo da operação.",
                         );
                     }
-                    if matches!(self.stage, Stage::Options) {
+                });
+            let disconnected =
+                !connected && matches!(self.stage, Stage::Options | Stage::Confirm(_));
+            let gap = ui.spacing().item_spacing.y;
+            let feedback_height = 64.;
+            let mut body_height =
+                ui::dialog_body_height(ctx) - context.response.rect.height() - gap;
+            if disconnected || self.error.is_some() {
+                body_height -= feedback_height + gap;
+            }
+            let options = matches!(self.stage, Stage::Options);
+            ui.push_id(if options { "options" } else { "summary" }, |ui| {
+                backup_layout::body(ui, body_height, |ui| {
+                    if options {
                         let schema = conn
                             .live
                             .as_ref()
@@ -408,15 +424,20 @@ impl BackupDialog {
                     } else {
                         self.summary(ui);
                     }
-                    if !connected && matches!(self.stage, Stage::Options | Stage::Confirm(_)) {
-                        ui.colored_label(
-                            p.danger,
-                            "Conexão encerrada. Reconecte o perfil antes de continuar.",
-                        );
-                    } else if let Some(err) = &self.error {
-                        ui.colored_label(p.danger, err);
-                    }
                 });
+            });
+            let feedback = if disconnected {
+                Some("Conexão encerrada. Reconecte o perfil antes de continuar.")
+            } else {
+                self.error.as_deref()
+            };
+            if let Some(feedback) = feedback {
+                ScrollArea::vertical()
+                    .id_salt("backup-feedback")
+                    .max_height(feedback_height)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| ui.colored_label(p.danger, feedback));
+            }
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 match &mut self.stage {
@@ -491,14 +512,24 @@ impl BackupDialog {
     }
 
     fn options(&mut self, ui: &mut Ui, profile: &Profile, schema: &str) {
-        let p = palette(ui);
+        if ui.available_width() >= backup_layout::COLUMNS_MIN_WIDTH {
+            ui.columns_const(|[files, settings]| {
+                files.vertical(|ui| self.file_and_tools(ui, profile, schema));
+                settings.vertical(|ui| self.scope_and_options(ui, schema));
+            });
+        } else {
+            self.file_and_tools(ui, profile, schema);
+            ui.separator();
+            self.scope_and_options(ui, schema);
+        }
+    }
+
+    fn file_and_tools(&mut self, ui: &mut Ui, profile: &Profile, schema: &str) {
         let restore = self.restore();
-        self.selection.show(ui, schema, restore);
-        ui.separator();
         let file_label = if restore {
             "Arquivo de origem"
         } else {
-            "Salvar em"
+            "Arquivo de destino"
         };
         if choose_path(
             ui,
@@ -526,39 +557,17 @@ impl BackupDialog {
                 self.error = None;
             }
         }
-        ui.separator();
-        match &mut self.operation {
-            Operation::Dump(scope) => {
-                ui.label(RichText::new("Conteúdo do backup").font(bold(15.)));
-                ui.horizontal_wrapped(|ui| {
-                    ui.radio_value(scope, Scope::All, "Estrutura e dados");
-                    ui.radio_value(scope, Scope::Schema, "Só estrutura");
-                    ui.radio_value(scope, Scope::Data, "Só dados");
-                });
-                ui.colored_label(p.muted, "Formato personalizado compactado. Inclui apenas alterações confirmadas no escopo escolhido.");
-            }
-            Operation::Restore { clean, ownership } => {
-                ui.label(RichText::new("Opções de restauração").font(bold(15.)));
-                ui.checkbox(
-                    &mut self.selection.preview,
-                    "Inspecionar SQL da estrutura na revisão",
-                );
-                ui.colored_label(p.warning,"Use somente arquivos de origem confiável. O inventário não determina se o código é seguro.");
-                ui.checkbox(ownership, "Restaurar proprietários e permissões")
-                    .on_hover_text("Os papéis de origem precisam existir no servidor de destino.");
-                ui.checkbox(clean, "Excluir antes de recriar os objetos do backup");
-                ui.colored_label(if *clean { p.danger } else { p.muted }, if *clean {
-                    "Os dados atuais desses objetos serão perdidos."
-                } else {
-                    "Para restaurar estrutura e dados, use um schema vazio. Um conflito interrompe a restauração."
-                });
-            }
+        if restore {
+            ui.colored_label(
+                palette(ui).warning,
+                "Use somente arquivos de origem confiável. O inventário não garante que o conteúdo é seguro.",
+            );
         }
         ui.separator();
-        let tool_name = self.operation.tool();
+        backup_layout::section(ui, "Utilitários PostgreSQL");
         if choose_path(
             ui,
-            &format!("Pasta dos utilitários  ·  {tool_name}"),
+            &format!("Pasta bin · {}", self.operation.tool()),
             self.bin.as_deref(),
             if self.preparing_tools() {
                 "Automático · PostgreSQL para Windows x64"
@@ -603,9 +612,40 @@ impl BackupDialog {
             }
         }
         ui.colored_label(
-            p.muted,
-            "O utilitário abre outra conexão. Finalize as transações pendentes antes de continuar.",
+            palette(ui).muted,
+            "Finalize as transações pendentes. O utilitário usa outra conexão.",
         );
+    }
+
+    fn scope_and_options(&mut self, ui: &mut Ui, schema: &str) {
+        let p = palette(ui);
+        let restore = self.restore();
+        self.selection.show(ui, schema, restore);
+        ui.separator();
+        match &mut self.operation {
+            Operation::Dump(scope) => {
+                backup_layout::section(ui, "Conteúdo do backup");
+                ui.radio_value(scope, Scope::All, "Estrutura e dados");
+                ui.radio_value(scope, Scope::Schema, "Só estrutura");
+                ui.radio_value(scope, Scope::Data, "Só dados");
+                ui.colored_label(p.muted, "Formato personalizado compactado. Inclui apenas alterações confirmadas no escopo escolhido.");
+            }
+            Operation::Restore { clean, ownership } => {
+                backup_layout::section(ui, "Opções de restauração");
+                ui.checkbox(
+                    &mut self.selection.preview,
+                    "Inspecionar SQL da estrutura na revisão",
+                );
+                ui.checkbox(ownership, "Restaurar proprietários e permissões")
+                    .on_hover_text("Os papéis de origem precisam existir no servidor de destino.");
+                ui.checkbox(clean, "Excluir antes de recriar os objetos do backup");
+                ui.colored_label(if *clean { p.danger } else { p.muted }, if *clean {
+                    "Os dados atuais desses objetos serão perdidos."
+                } else {
+                    "Use um schema vazio para restaurar estrutura e dados. Conflitos interrompem a restauração."
+                });
+            }
+        }
     }
 
     fn summary(&self, ui: &mut Ui) {
@@ -623,6 +663,7 @@ impl BackupDialog {
                 ui.ctx().request_repaint_after(Duration::from_millis(150));
             }
             Stage::Confirm(review) => {
+                backup_layout::section(ui, "Inventário e escopo");
                 if let Operation::Dump(scope) = self.operation {
                     ui.label(match scope {
                         Scope::All => "Estrutura e dados",

@@ -486,7 +486,7 @@ impl native::Application for Smoke {
                     panic!("login result {:?}", l.form.status);
                 }
                 let live = self.app.connections[0].live.as_ref().unwrap();
-                assert!(!live.catalog.schemas.is_empty());
+                assert!(!live.info.schema.is_empty());
                 let sql = "SELECT id, nome, cidade, ativo\nFROM (VALUES\n    (1, 'Ana Beatriz', 'São Paulo', true),\n    (2, 'João Nunes', NULL, true)\n) AS clientes(id, nome, cidade, ativo)\nWHERE ativo = true\nORDER BY nome;";
                 self.app
                     .new_tab(Some("clientes".into()), sql.into(), self.app.selected);
@@ -1204,6 +1204,34 @@ impl native::Application for Smoke {
         // Scripted coordinates are relative to the workspace content.
         self.app.workspace_ui(ui);
         match self.tick {
+            53 | 59 => {
+                let restore = self.tick == 59;
+                for label in [
+                    if restore {
+                        "Arquivo de origem"
+                    } else {
+                        "Arquivo de destino"
+                    },
+                    "Escopo da operação",
+                    "Utilitários PostgreSQL",
+                    if restore {
+                        "Opções de restauração"
+                    } else {
+                        "Conteúdo do backup"
+                    },
+                    "Cancelar",
+                    if restore {
+                        "Revisar restauração"
+                    } else {
+                        "Revisar backup"
+                    },
+                ] {
+                    editor_label(&ctx, label);
+                }
+                if restore {
+                    editor_label(&ctx, "Excluir antes de recriar os objetos do backup");
+                }
+            }
             1445 => {
                 self.click_next = Some(editor_label(&ctx, "Tabelas e estatísticas"));
             }

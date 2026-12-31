@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Tag existente para gerar somente o ZIP manual, sem assinatura ou publicação'
+        description: 'Tag existente para gerar somente DBear.exe, sem assinatura ou publicação'
         required: true
         type: string
 
@@ -26,7 +26,7 @@ jobs:
       commit: ${{ steps.plan.outputs.commit }}
       mode: ${{ steps.plan.outputs.mode }}
     steps:
-      - name: Selecionar o commit e o tipo de pacote
+      - name: Selecionar o commit e o modo de distribuição
         id: plan
         shell: pwsh
         env:
@@ -58,7 +58,7 @@ jobs:
           }
           if ($commit -notmatch '\A[0-9a-f]{40}\z') { throw 'Commit de origem inválido.' }
           if ($mode -eq 'manual') {
-            Write-Output '::warning::Somente ZIP para instalação manual, sem assinatura, publicação ou atualização automática.'
+            Write-Output '::warning::Somente DBear.exe para instalação manual, sem assinatura, publicação ou atualização automática.'
           }
           "tag=$tag", "commit=$commit", "mode=$mode" >> $env:GITHUB_OUTPUT
           "DBear $tag · $commit · $mode" >> $env:GITHUB_STEP_SUMMARY
@@ -128,46 +128,39 @@ jobs:
         run: |
           if ($env:PACKAGE_MODE -eq 'manual') {
             Remove-Item Env:DBEAR_UPDATE_PUBLIC_KEY -ErrorAction SilentlyContinue
-            ./scripts/package-portable.ps1
-            $name = "DBear-$env:DBEAR_RELEASE_TAG-manual.zip"
-            $zip = "target/release/$name"
-            Rename-Item -LiteralPath target/release/DBear-portable.zip -NewName $name
-            $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-            Set-Content -LiteralPath "$zip.sha256" -Encoding ascii -Value "$hash  $name"
-          } elseif ($env:PACKAGE_MODE -eq 'signed' -and $env:DBEAR_UPDATE_PUBLIC_KEY -cmatch '\A[0-9a-f]{64}\z') {
-            cargo build --locked --release --bin DBear
-            if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
-            "public_key=$env:DBEAR_UPDATE_PUBLIC_KEY" >> $env:GITHUB_OUTPUT
-            "sha256=$((Get-FileHash -LiteralPath target/release/DBear.exe -Algorithm SHA256).Hash)" >> $env:GITHUB_OUTPUT
-          } else {
+          } elseif ($env:PACKAGE_MODE -ne 'signed' -or $env:DBEAR_UPDATE_PUBLIC_KEY -cnotmatch '\A[0-9a-f]{64}\z') {
             throw 'Configuração de assinatura inválida.'
           }
+          cargo build --locked --release --bin DBear
+          if ($LASTEXITCODE -ne 0) { throw 'Falha ao compilar o DBear.' }
           $version = (Get-Item -LiteralPath target/release/DBear.exe).VersionInfo.ProductVersion
           $tested = (Get-FileHash -LiteralPath target/release/DBear.exe -Algorithm SHA256).Hash
           "Windows x64 · compilação $version · SHA-256 pré-assinatura $tested" >> $env:GITHUB_STEP_SUMMARY
           if ($env:DBEAR_RELEASE_TAG -cmatch '^v?([0-9]+\.[0-9]+\.[0-9]+)$' -and $Matches[1] -cne $version) {
-            throw 'Tag and product version do not match.'
+            throw 'A tag e a versão do executável são diferentes.'
           }
-      - name: Disponibilizar o ZIP manual e seu SHA-256 no Actions
+          if ($env:PACKAGE_MODE -eq 'signed') {
+            Copy-Item -LiteralPath target/release/DBear.exe -Destination target/release/DBear-unsigned.exe
+            "public_key=$env:DBEAR_UPDATE_PUBLIC_KEY" >> $env:GITHUB_OUTPUT
+            "sha256=$tested" >> $env:GITHUB_OUTPUT
+          }
+      - name: Disponibilizar DBear.exe para instalação manual no Actions
         if: needs.prepare.outputs.mode == 'manual'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dbear-windows-x64-manual-${{ needs.prepare.outputs.tag }}
-          path: |
-            target/release/DBear-${{ needs.prepare.outputs.tag }}-manual.zip
-            target/release/DBear-${{ needs.prepare.outputs.tag }}-manual.zip.sha256
+          path: target/release/DBear.exe
           if-no-files-found: error
-          compression-level: 0
+          archive: false
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: needs.prepare.outputs.mode == 'signed'
         with:
-          name: dbear-build
-          path: target/release/DBear.exe
+          path: target/release/DBear-unsigned.exe
           if-no-files-found: error
           retention-days: 1
+          archive: false
 
   sign:
-    name: Assinar e verificar o pacote portátil
+    name: Assinar e verificar o executável
     needs: [prepare, build, integration]
     if: github.event_name == 'push' && needs.prepare.outputs.mode == 'signed'
     environment: windows-signing
@@ -182,29 +175,29 @@ jobs:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dbear-build
+          name: DBear-unsigned.exe
           path: package
       - name: Confirmar o executável recebido da compilação
         env:
           BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
         run: |
-          $exe = Get-Item -LiteralPath package/DBear.exe
+          $exe = Get-Item -LiteralPath package/DBear-unsigned.exe
           if ($exe.VersionInfo.ProductName -cne 'DBear' -or
               (Get-FileHash -LiteralPath $exe.FullName -Algorithm SHA256).Hash -ne $env:BUILD_SHA256) {
             throw 'O executável recebido não corresponde à compilação do DBear.'
           }
+          Rename-Item -LiteralPath $exe.FullName -NewName DBear.exe
       - name: Assinar o executável com a chave Ed25519 do DBear
         env:
           DBEAR_UPDATE_PRIVATE_KEY: ${{ secrets.DBEAR_UPDATE_PRIVATE_KEY }}
         run: node scripts/update-signature.mjs sign package/DBear.exe
-      - name: Verificar assinatura e conteúdo do ZIP
-        run: ./scripts/package-portable.ps1 -SignedBinary package/DBear.exe
+      - name: Verificar a assinatura do executável
+        run: node scripts/update-signature.mjs verify package/DBear.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: dbear-windows-x64
-          path: package/DBear-portable.zip
+          path: package/DBear.exe
           if-no-files-found: error
-          compression-level: 0
+          archive: false
 
   publish:
     name: Publicar no GitHub Releases
@@ -215,7 +208,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: dbear-windows-x64
+          name: DBear.exe
       - name: Publicar versões estáveis e separar as pré-releases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -224,13 +217,13 @@ jobs:
             echo "::error::A tag não aponta mais para o commit testado."
             exit 1
           }
-          checksum=$(sha256sum --binary DBear-portable.zip)
-          printf '%s  DBear-portable.zip\n' "${checksum%% *}" > DBear-portable.zip.sha256
           options=(--latest)
+          notes='Windows x64 — Baixe e execute DBear.exe. Se a sua versão ainda atualiza por ZIP, feche o DBear e substitua o executável uma vez para voltar a receber atualizações automáticas.'
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             options=(--prerelease --latest=false)
+            notes='Pré-release para Windows x64 — Baixe DBear.exe e execute em uma pasta separada para homologação.'
           fi
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "DBear $GITHUB_REF_NAME" --generate-notes "${options[@]}" \
-            --notes 'Windows x64 — Extraia o arquivo DBear-portable.zip e abra DBear.exe.' \
-            -- "$GITHUB_REF_NAME" DBear-portable.zip DBear-portable.zip.sha256
+            --notes "$notes" \
+            -- "$GITHUB_REF_NAME" DBear.exe

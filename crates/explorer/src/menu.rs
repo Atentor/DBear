@@ -458,13 +458,13 @@ FROM pg_catalog.pg_database WHERE datname = current_database();"#);
     tools.divider();
     tools.add(
         Icon::DatabaseBackup,
-        "Gerar backup lógico…",
+        "Gerar backup…",
         Shortcut::None,
         Action::Backup,
     );
     tools.add(
         Icon::ArchiveRestore,
-        "Restaurar backup lógico…",
+        "Restaurar backup…",
         Shortcut::None,
         Action::Restore,
     );
@@ -1436,8 +1436,8 @@ mod tests {
             matches!(tool("Vacuum e análise"), Action::Maintenance { sql, .. } if sql == "VACUUM (ANALYZE, VERBOSE);")
         );
         assert_eq!(spec.title, name);
-        assert!(matches!(tool("Gerar backup lógico…"), Action::Backup));
-        assert!(matches!(tool("Restaurar backup lógico…"), Action::Restore));
+        assert!(matches!(tool("Gerar backup…"), Action::Backup));
+        assert!(matches!(tool("Restaurar backup…"), Action::Restore));
         assert!(matches!(
             tool("Gerenciador de sessões"),
             Action::Sessions(None)

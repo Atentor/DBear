@@ -103,8 +103,8 @@ pub(super) fn rollback(
         .map_err(failure)?;
     let mut source = File::open(&backup)
         .map_err(failure)?
-        .take(super::download::MAX_EXE + 1);
-    if io::copy(&mut source, &mut staged).map_err(failure)? > super::download::MAX_EXE {
+        .take(super::MAX_EXE + 1);
+    if io::copy(&mut source, &mut staged).map_err(failure)? > super::MAX_EXE {
         return Err("Cópia anterior maior que o limite de segurança.".into());
     }
     drop(source);

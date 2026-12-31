@@ -1,6 +1,6 @@
 //! The release signing key is pinned at compile time. Each executable carries
 //! its own signature so a backup can be authenticated offline as well.
-use super::download::MAX_EXE;
+use super::MAX_EXE;
 use ring::signature;
 use sha2::{Digest, Sha256};
 use std::{
