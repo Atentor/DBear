@@ -4,8 +4,8 @@ use crate::{
 };
 use database::Catalog;
 use egui::{
-    Align2, Event, EventFilter, FontId, Frame, Key, LayerId, Modifiers, Popup, PopupKind, Rect,
-    ScrollArea, Sense, Stroke, Ui,
+    Align2, Event, EventFilter, FontId, Frame, Key, LayerId, Popup, PopupKind, Rect, ScrollArea,
+    Sense, Stroke, Ui,
     text::{CCursor, CCursorRange},
     text_edit::TextEditOutput,
     vec2,
@@ -34,12 +34,13 @@ pub(super) struct Input {
 
 impl SqlEditor {
     // Consume only the popup's keys, leaving modified shortcuts to the editor/app.
-    pub(super) fn completion_input(&mut self, ui: &Ui) -> Input {
+    pub(super) fn completion_input(&mut self, ui: &Ui, can_focus: bool) -> Input {
         let mut keys = Input {
             scroll: std::mem::take(&mut self.reveal_cursor),
+            manual: std::mem::take(&mut self.tools.manual_completion),
             ..Default::default()
         };
-        if !ui.memory(|m| m.has_focus(self.id)) {
+        if !can_focus || !ui.memory(|m| m.has_focus(self.id)) {
             self.dismiss_completion();
             return keys;
         }
@@ -67,13 +68,6 @@ impl SqlEditor {
                 else {
                     return true;
                 };
-                if *key == Key::Space
-                    && (modifiers.matches_exact(Modifiers::COMMAND)
-                        || modifiers.matches_exact(Modifiers::CTRL))
-                {
-                    keys.manual = true;
-                    return false;
-                }
                 if matches!(key, Key::Backspace | Key::Delete) {
                     keys.typing = true;
                 }
@@ -208,11 +202,12 @@ impl SqlEditor {
         state.set_undoer(undo);
         let end = list.replace.start + item.insert.len();
         self.text.replace_range(list.replace, &item.insert);
-        crate::layout::Document::sync(
+        crate::layout::Document::sync_editor(
             &mut self.highlighted,
             &mut self.brackets,
             self.engine,
             &self.text,
+            &mut self.tools.bookmarks,
         );
         self.text_changed();
         self.selection = CCursorRange::one(CCursor::new(self.text[..end].chars().count()));
@@ -323,14 +318,14 @@ impl Completion {
                     }
                 });
                 if self.limited {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new("Digite mais ou use Ctrl+Espaço para ver todas")
-                                .weak()
-                                .size(11.),
-                        )
-                        .truncate(),
-                    );
+                    let keys = shortcuts::bindings(ui.ctx());
+                    let key = keys.hint(shortcuts::Action::Complete);
+                    let tip = if key.is_empty() {
+                        "Digite mais para filtrar as sugestões".to_owned()
+                    } else {
+                        format!("Digite mais ou use {key} para ver todas")
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(tip).weak().size(11.)).truncate());
                 }
             });
         clicked

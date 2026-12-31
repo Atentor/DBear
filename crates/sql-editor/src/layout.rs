@@ -16,7 +16,7 @@ use egui::{
 };
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     ops::Range,
     sync::{Arc, Mutex, OnceLock, Weak, mpsc},
     time::Duration,
@@ -79,6 +79,59 @@ fn scan_lines(text: &str, mut start: usize, mut first_char: usize) -> impl Itera
         first_char += row.chars + 1;
         row
     })
+}
+
+/// The line index already knows how many rows a paste, a replacement or an
+/// undo changed. Reuse that delta without retaining another script snapshot.
+fn update_bookmarks(
+    marks: &mut BTreeSet<usize>,
+    rows: Range<usize>,
+    new_end: usize,
+    starts_at_margin: bool,
+    old: &str,
+    new: &str,
+) {
+    if rows.end != new_end {
+        let anchor = rows.start + usize::from(!starts_at_margin);
+        let shifted = marks.split_off(&anchor);
+        let deleted = rows.end.saturating_sub(new_end);
+        marks.extend(
+            shifted
+                .into_iter()
+                .filter(|&row| row >= anchor + deleted)
+                .map(|row| row + new_end - rows.end),
+        );
+        return;
+    }
+    if rows.len() < 2 || marks.range(rows.clone()).next().is_none() {
+        return;
+    }
+    // Moving a line rotates a contiguous block. Compare whole lines so
+    // undo and redo can move their bookmarks too.
+    fn rotated(a: &str, b: &str) -> bool {
+        fn lines(s: &str) -> impl Iterator<Item = &str> {
+            s.split('\n').map(|l| l.trim_end_matches('\r'))
+        }
+        let mut before = lines(a);
+        let first = before.next();
+        before.chain(first).eq(lines(b))
+    }
+    let offset = if rotated(new, old) {
+        1
+    } else if rotated(old, new) {
+        rows.len() - 1
+    } else {
+        return;
+    };
+    let moved: Vec<_> = marks.range(rows.clone()).copied().collect();
+    for row in &moved {
+        marks.remove(row);
+    }
+    marks.extend(
+        moved
+            .into_iter()
+            .map(|row| rows.start + (row - rows.start + offset) % rows.len()),
+    );
 }
 
 struct Cached {
@@ -218,6 +271,16 @@ impl Document {
         engine: Engine,
         text: &str,
     ) -> bool {
+        Self::sync_editor(cache, index, engine, text, &mut BTreeSet::new())
+    }
+
+    pub(super) fn sync_editor(
+        cache: &mut Option<Self>,
+        index: &mut Brackets,
+        engine: Engine,
+        text: &str,
+        bookmarks: &mut BTreeSet<usize>,
+    ) -> bool {
         if let Some(doc) = cache {
             if doc.job.text == text {
                 return false;
@@ -227,7 +290,7 @@ impl Document {
             } else {
                 Unchanged::unindexed(&doc.job.text, text)
             };
-            doc.update_lines(text, unchanged);
+            doc.update_lines(text, unchanged, bookmarks);
             let font = &doc.job.sections[0].format.font_id;
             doc.job = Arc::new(syntax::plain(text.to_owned(), false, font));
             doc.analysis = None;
@@ -247,6 +310,7 @@ impl Document {
                 index_ready,
                 pending_index: None,
             });
+            bookmarks.retain(|&row| row < cache.as_ref().unwrap().count());
         }
         true
     }
@@ -315,7 +379,7 @@ impl Document {
     }
 
     /// Rescan complete edited lines, retaining the metrics of the others.
-    fn update_lines(&mut self, text: &str, unchanged: Unchanged) {
+    fn update_lines(&mut self, text: &str, unchanged: Unchanged, bookmarks: &mut BTreeSet<usize>) {
         let old_len = self.job.text.len();
         let first = self
             .lines
@@ -328,12 +392,23 @@ impl Document {
         let first_char = self.lines[first].first_char;
         let last = &self.lines[stop - 1];
         let old_chars = last.first_char + last.chars;
-        let end = text.len() - (old_len - last.bytes.end);
+        let old_end = last.bytes.end;
+        let end = text.len() - (old_len - old_end);
         self.lines.splice(
             first..stop,
             scan_lines(&text[start..end], start, first_char),
         );
         let next = self.lines.len() - tail;
+        if !bookmarks.is_empty() {
+            update_bookmarks(
+                bookmarks,
+                first..stop,
+                next,
+                unchanged.prefix == start,
+                &self.job.text[start..old_end],
+                &text[start..end],
+            );
+        }
         let last = &self.lines[next - 1];
         let chars = last.first_char + last.chars;
         for line in &mut self.lines[next..] {

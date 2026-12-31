@@ -42,6 +42,265 @@ fn setup(sql: &str) -> (Context, SqlEditor) {
     (ctx, editor)
 }
 
+fn remap(ctx: &Context, map: &[(Action, &str)]) {
+    let mut bindings = shortcuts::Bindings::default();
+    for &(action, key) in map {
+        let chords = (!key.is_empty())
+            .then(|| key.parse().unwrap())
+            .into_iter()
+            .collect();
+        bindings.set(action, chords);
+        assert_eq!(bindings.hint(action), key);
+    }
+    shortcuts::install(ctx, bindings);
+}
+
+#[test]
+fn imported_plsql_keyconfig_controls_real_edits_navigation_and_undo() {
+    let source = b"[KeyConfig]\r\nEdit / Undo=16474\r\nEdit / Redo=24666\r\n\
+        Editor: Delete Line=16473\r\nEdit / Selection / Uppercase=24614\r\n\
+        Editor: Start of Document=16417\r\nEditor: End of Document=16418\r\n\
+        Editor: Set Bookmark=16459\r\nEditor: Goto Bookmark=16465";
+    let (ctx, mut ed) = setup("select 1;\nselect 2;");
+    let profile = shortcuts::profile::read(source, shortcuts::Bindings::factory()).unwrap();
+    assert_eq!(profile.recognized, 8);
+    shortcuts::install(&ctx, profile.keys);
+    let shift = CTRL | Modifiers::SHIFT;
+    frame(&ctx, &mut ed, vec![key(Key::K, CTRL)]);
+    assert_eq!(ed.tools.bookmarks, [0].into());
+    frame(&ctx, &mut ed, vec![key(Key::PageDown, CTRL)]);
+    assert_eq!(ed.cursor(), (2, 10));
+    frame(&ctx, &mut ed, vec![key(Key::Q, CTRL)]);
+    assert_eq!(ed.cursor(), (1, 1));
+    frame(&ctx, &mut ed, vec![key(Key::ArrowUp, shift)]);
+    assert_eq!(ed.text, "SELECT 1;\nselect 2;");
+    frame(&ctx, &mut ed, vec![key(Key::Y, CTRL)]);
+    assert_eq!(ed.text, "select 2;");
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, "SELECT 1;\nselect 2;");
+    frame(&ctx, &mut ed, vec![key(Key::Z, shift)]);
+    assert_eq!(ed.text, "select 2;");
+}
+
+#[test]
+fn alt_shortcuts_consume_their_text_echo_but_keep_other_input() {
+    let (ctx, mut ed) = setup("selecT");
+    remap(
+        &ctx,
+        &[(Action::Uppercase, "Alt+U"), (Action::EndDocument, "Alt+E")],
+    );
+    frame(
+        &ctx,
+        &mut ed,
+        vec![
+            key(Key::AltLeft, Modifiers::ALT),
+            key(Key::U, Modifiers::ALT),
+            Event::Text("u".into()),
+        ],
+    );
+    assert_eq!(ed.text, "SELECT");
+    frame(
+        &ctx,
+        &mut ed,
+        vec![
+            key(Key::E, Modifiers::ALT),
+            Event::Text("e".into()),
+            Event::Text(" 1;".into()),
+        ],
+    );
+    assert_eq!(ed.text, "SELECT 1;");
+}
+
+#[test]
+fn redirected_native_shortcuts_keep_undo_history_and_disarm_egui_aliases() {
+    let original = "select preço, água";
+    let (ctx, mut ed) = setup(original);
+    remap(
+        &ctx,
+        &[
+            (Action::Undo, "Ctrl+F7"),
+            (Action::Redo, "Ctrl+F8"),
+            (Action::SelectAll, "Ctrl+F9"),
+            (Action::CloseTab, ""),
+            (Action::Replace, ""),
+            (Action::FindNext, ""),
+            (Action::Lowercase, ""),
+            (Action::DeletePreviousWord, "Ctrl+F10"),
+            (Action::DeleteNextWord, "Ctrl+F12"),
+        ],
+    );
+    let at = CCursorRange::one(CCursor::new(7));
+    ed.move_to(&ctx, at, None);
+    for k in [
+        Key::A,
+        Key::H,
+        Key::U,
+        Key::K,
+        Key::W,
+        Key::Backspace,
+        Key::Delete,
+    ] {
+        frame(&ctx, &mut ed, vec![key(k, CTRL)]);
+        assert_eq!(ed.text, original, "{k:?}");
+        assert_eq!(ed.selection_indices(), [7; 2]);
+    }
+    frame(&ctx, &mut ed, vec![key(Key::F12, CTRL)]);
+    let changed = ed.text.clone();
+    assert_ne!(changed, original);
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, changed);
+    frame(&ctx, &mut ed, vec![key(Key::F7, CTRL)]);
+    assert_eq!(ed.text, original);
+    frame(&ctx, &mut ed, vec![key(Key::Y, CTRL)]);
+    assert_eq!(ed.text, original);
+    frame(&ctx, &mut ed, vec![key(Key::F8, CTRL)]);
+    assert_eq!(ed.text, changed);
+    frame(&ctx, &mut ed, vec![key(Key::F9, CTRL)]);
+    assert_eq!(ed.selection.slice_str(&ed.text), changed.as_str());
+}
+
+#[test]
+fn custom_search_and_completion_only_act_on_the_focused_document() {
+    let (ctx, mut ed) = setup("select 1;\nselect 2;");
+    remap(
+        &ctx,
+        &[
+            (Action::Complete, "Ctrl+F7"),
+            (Action::Find, "Ctrl+F8"),
+            (Action::Indent, "Ctrl+I"),
+            (Action::Outdent, "Ctrl+U"),
+        ],
+    );
+    frame(
+        &ctx,
+        &mut ed,
+        vec![key(Key::F, CTRL), key(Key::Space, CTRL)],
+    );
+    assert!(ed.tools.panel.is_none() && ed.completion.is_none());
+    frame(&ctx, &mut ed, vec![key(Key::F7, CTRL)]);
+    assert!(ed.completion.is_some());
+    frame(&ctx, &mut ed, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(ed.completion.is_none());
+    frame(&ctx, &mut ed, vec![key(Key::Tab, Modifiers::NONE)]);
+    assert_eq!(ed.text, "select 1;\nselect 2;");
+    frame(&ctx, &mut ed, vec![key(Key::I, CTRL)]);
+    assert_eq!(ed.text, "\tselect 1;\nselect 2;");
+    frame(&ctx, &mut ed, vec![key(Key::U, CTRL)]);
+    assert_eq!(ed.text, "select 1;\nselect 2;");
+    frame(&ctx, &mut ed, vec![key(Key::F8, CTRL)]);
+    assert!(ed.tools_focused(&ctx));
+    frame(&ctx, &mut ed, vec![key(Key::D, CTRL)]);
+    assert_eq!(ed.text, "select 1;\nselect 2;");
+    frame(&ctx, &mut ed, vec![key(Key::Escape, Modifiers::NONE)]);
+    ctx.memory_mut(|m| m.surrender_focus(ed.id));
+    frame(&ctx, &mut ed, vec![key(Key::F8, CTRL)]);
+    assert!(ed.tools.panel.is_none());
+    assert!(!ed.has_focus(&ctx));
+}
+
+#[test]
+fn clicking_gutter_toggles_the_same_bookmark_as_keyboard_without_editing_sql() {
+    let (ctx, mut ed) = setup("select 1;\nselect 2;");
+    let pos = frame(&ctx, &mut ed, vec![])
+        .into_iter()
+        .find_map(|shape| match shape.shape {
+            Shape::Text(t) if t.galley.text() == "2" => {
+                Some(egui::pos2(6., t.pos.y + t.galley.size().y / 2.))
+            }
+            _ => None,
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        frame(
+            &ctx,
+            &mut ed,
+            vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    assert_eq!(ed.tools.bookmarks, [1].into());
+    frame(&ctx, &mut ed, vec![key(Key::F2, Modifiers::NONE)]);
+    assert_eq!(ed.cursor(), (2, 1));
+    frame(&ctx, &mut ed, vec![key(Key::F2, CTRL)]);
+    assert!(ed.tools.bookmarks.is_empty());
+    assert_eq!(ed.text, "select 1;\nselect 2;");
+}
+
+#[test]
+fn bookmarks_follow_insertions_moves_undo_and_tab_cache_eviction() {
+    let (ctx, mut ed) = setup("α\r\nβ\r\nγ");
+    let mark = |ed: &mut SqlEditor, index| {
+        ed.move_to(&ctx, CCursorRange::one(CCursor::new(index)), None);
+        frame(&ctx, ed, vec![key(Key::F2, CTRL)]);
+    };
+    mark(&mut ed, 0);
+    mark(&mut ed, 6);
+    frame(&ctx, &mut ed, vec![key(Key::F2, Modifiers::NONE)]);
+    assert_eq!(ed.cursor(), (1, 1));
+    frame(&ctx, &mut ed, vec![key(Key::F2, Modifiers::SHIFT)]);
+    assert_eq!(ed.cursor(), (3, 1));
+    frame(&ctx, &mut ed, vec![key(Key::ArrowUp, Modifiers::ALT)]);
+    assert_eq!(ed.text, "α\r\nγ\r\nβ");
+    assert_eq!(ed.tools.bookmarks, [0, 1].into());
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, "α\r\nβ\r\nγ");
+    assert_eq!(ed.tools.bookmarks, [0, 2].into());
+    ed.move_to(&ctx, CCursorRange::one(CCursor::new(0)), None);
+    frame(&ctx, &mut ed, vec![Event::Paste("á\r\n".into())]);
+    assert_eq!(ed.tools.bookmarks, [1, 3].into());
+    ed.evict_view_cache();
+    frame(&ctx, &mut ed, vec![key(Key::F2, Modifiers::NONE)]);
+    assert_eq!(ed.cursor(), (4, 1));
+    mark(&mut ed, 9);
+    assert_eq!(ed.tools.bookmarks, [1].into());
+}
+
+#[test]
+fn select_statement_matches_execution_for_oracle_blocks_and_postgres_strings() {
+    for (engine, script) in [
+        (
+            database::Engine::Oracle,
+            "SELECT '🍉' FROM dual;\nBEGIN\n  dbms_output.put_line(q'[ação; oi]');\n  NULL;\nEND;\n/\nSELECT 3 FROM dual;",
+        ),
+        (
+            database::Engine::PostgreSql,
+            "SELECT '🍉';\n  SELECT $$ação; oi$$, 2;\nSELECT 3;",
+        ),
+    ] {
+        let (ctx, mut ed) = setup(script);
+        ed.set_engine(engine);
+        let caret = script[..script.find("oi").unwrap()].chars().count();
+        ed.move_to(&ctx, CCursorRange::one(CCursor::new(caret)), None);
+        let expected = ed.current_sql();
+        assert!(expected.contains("ação; oi") && !expected.contains("SELECT 3"));
+        frame(&ctx, &mut ed, vec![key(Key::A, CTRL | Modifiers::SHIFT)]);
+        assert_eq!(ed.selection.slice_str(&ed.text), expected);
+        assert_eq!(ed.text, script);
+    }
+}
+
+#[test]
+fn new_line_and_case_commands_are_single_undoable_edits() {
+    let (ctx, mut ed) = setup("ação\r\nMaçã");
+    frame(&ctx, &mut ed, vec![key(Key::L, CTRL | Modifiers::SHIFT)]);
+    assert_eq!(ed.selection.slice_str(&ed.text), "ação\r\n");
+    frame(&ctx, &mut ed, vec![key(Key::U, CTRL | Modifiers::SHIFT)]);
+    assert_eq!(ed.text, "AÇÃO\r\nMaçã");
+    frame(&ctx, &mut ed, vec![key(Key::D, CTRL | Modifiers::SHIFT)]);
+    assert_eq!(ed.text, "Maçã");
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, "AÇÃO\r\nMaçã");
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, "ação\r\nMaçã");
+}
+
 #[test]
 fn restored_selection_survives_an_unfocused_frame_and_edits_the_expected_text() {
     let ctx = crate::test_context();

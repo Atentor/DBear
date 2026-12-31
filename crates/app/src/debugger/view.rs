@@ -4,6 +4,7 @@ use database::{
     debug::{Breakpoint, Command},
 };
 use egui::{Align, Frame, Layout, Panel, RichText, ScrollArea, Ui};
+use shortcuts::Action;
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, palette};
 
@@ -33,13 +34,43 @@ pub(super) struct View {
     cursor: Option<Breakpoint>,
     scroll: bool,
     watch: String,
+    focused_input: Option<egui::Id>,
     seen_messages: usize,
     result: Option<(database::ResultSet, data_grid::DataGrid)>,
+}
+
+impl View {
+    fn track_input(&mut self, response: &egui::Response) {
+        if response.has_focus() {
+            self.focused_input = Some(response.id);
+        }
+    }
+
+    pub(super) fn accepts_shortcut(&self, ctx: &egui::Context) -> bool {
+        let Some(id) = ctx.memory(|m| m.focused()) else {
+            return true;
+        };
+        // Function keys work while preparing the call or entering a watch.
+        // Leave all editing combinations to the focused text field.
+        self.focused_input == Some(id)
+            && ctx.input(|i| {
+                i.events
+                    .iter()
+                    .find_map(|event| match event {
+                        egui::Event::Key {
+                            key, pressed: true, ..
+                        } => Some((egui::Key::F1..=egui::Key::F24).contains(key)),
+                        _ => None,
+                    })
+                    .unwrap_or(false)
+            })
+    }
 }
 
 impl Debugger {
     pub(crate) fn show(&mut self, ui: &mut Ui) {
         let p = palette(ui);
+        self.view.focused_input = None;
         let old = self.view.last_state.replace(self.state);
         if old != Some(self.state) {
             self.view.result = None;
@@ -133,7 +164,7 @@ impl Debugger {
                 icon,
                 label,
                 Kind::Primary,
-                "F5",
+                Action::DebugContinue,
                 ui.available_width() < 270.,
             ) {
                 self.primary();
@@ -144,7 +175,7 @@ impl Debugger {
                 Icon::StepForward,
                 "Avançar",
                 Kind::Plain,
-                "F10",
+                Action::DebugStepOver,
                 compact,
             ) {
                 self.command(Command::StepOver);
@@ -155,7 +186,7 @@ impl Debugger {
                 Icon::CornerDownRight,
                 "Entrar",
                 Kind::Plain,
-                "F11",
+                Action::DebugStepInto,
                 compact,
             ) {
                 self.command(Command::StepInto);
@@ -166,7 +197,7 @@ impl Debugger {
                 Icon::Square,
                 "Parar",
                 Kind::Danger,
-                "Shift+F5",
+                Action::DebugStop,
                 compact,
             ) {
                 self.stop();
@@ -179,7 +210,7 @@ impl Debugger {
                 Icon::CircleDot,
                 "Ponto de parada",
                 Kind::Plain,
-                "F9",
+                Action::DebugBreakpoint,
                 compact,
             ) && let Some(line) = line
             {
@@ -324,10 +355,10 @@ fn button(
     icon: Icon,
     name: &str,
     kind: Kind,
-    key: &str,
+    key: Action,
     compact: bool,
 ) -> bool {
-    let hint = format!("{name}  ·  {key}");
+    let hint = shortcuts::bindings(ui.ctx()).tooltip(key, name);
     ui.add_enabled_ui(enabled, |ui| {
         action(ui, icon, if compact { "" } else { name }, kind)
     })

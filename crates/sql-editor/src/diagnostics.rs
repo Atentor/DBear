@@ -11,11 +11,12 @@ pub struct CompilerDiagnostic {
 
 impl SqlEditor {
     pub fn set_compiler_diagnostics(&mut self, diagnostics: Vec<CompilerDiagnostic>) {
-        Document::sync(
+        Document::sync_editor(
             &mut self.highlighted,
             &mut self.brackets,
             self.engine,
             &self.text,
+            &mut self.tools.bookmarks,
         );
         let lines = self.highlighted.as_ref().unwrap().count();
         let first = diagnostics

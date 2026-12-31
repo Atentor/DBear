@@ -41,6 +41,7 @@ pub struct Tree {
     dialect: Dialect,
     open_nodes: HashMap<u64, u64>,
     selected: Option<Id>,
+    focus_id: Option<Id>,
     hovered_row: Option<Rect>,
     action: Option<Action>,
     scope: u64,
@@ -262,6 +263,13 @@ impl Tree {
         self.hovered_row
     }
 
+    /// The same object can be selected in several connections. Keyboard
+    /// commands belong to the visible widget in the focused tree only.
+    pub fn has_focus(&self, ctx: &egui::Context) -> bool {
+        self.focus_id
+            .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    }
+
     /// Each open node records its parent, including off-screen and unloaded branches.
     pub fn expansion(&self) -> &HashMap<u64, u64> {
         &self.open_nodes
@@ -335,6 +343,7 @@ impl Tree {
     /// Expanded IDs and the active search survive a refresh.
     pub fn invalidate_catalog(&mut self) {
         self.hovered_row = None;
+        self.focus_id = None;
         self.projection = None;
         self.index = Default::default();
         self.menu_request = None;
@@ -417,6 +426,7 @@ impl Tree {
         filter: &str,
     ) -> Option<Action> {
         self.hovered_row = None;
+        self.focus_id = None;
         self.dialect = catalog.into();
         self.scope = ui.scope_id().value();
         let previous_menu = self.menu_request.take();
@@ -617,7 +627,13 @@ impl Tree {
                     self.index.set_expanded(at, !open);
                 }
                 if resp.hovered() {
-                    resp.on_hover_text("Duplo clique para abrir o objeto  ·  F4 para propriedades");
+                    let keys = shortcuts::bindings(ui.ctx());
+                    let hint = keys.hint(shortcuts::Action::ExplorerProperties);
+                    let mut text = String::from("Duplo clique para abrir o objeto");
+                    if !hint.is_empty() {
+                        text.push_str(&format!("  ·  {hint} para propriedades"));
+                    }
+                    resp.on_hover_text(text);
                 }
             }
             Row::Column(at, index) => {

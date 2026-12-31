@@ -12,6 +12,7 @@ impl Debugger {
         }
         let cursor = self.cursor_line();
         let editable = self.editable();
+        let keys = shortcuts::bindings(ui.ctx());
         let (_, area) = ui.allocate_space(ui.available_size());
         let gutter_width = 38. + 39. * (gutter_font.size / theme::script_font().size).max(1.);
         let body = area.with_min_x((area.min.x + gutter_width).min(area.max.x));
@@ -124,7 +125,10 @@ impl Debugger {
             }
             if editable {
                 let action = if marked { "Remover" } else { "Adicionar" };
-                hit.on_hover_text(format!("{action} ponto de parada na linha {line}  ·  F9"));
+                hit.on_hover_text(keys.tooltip(
+                    Action::DebugBreakpoint,
+                    &format!("{action} ponto de parada na linha {line}"),
+                ));
             }
         }
         ui::rule(ui, body.left_top(), body.left_bottom());

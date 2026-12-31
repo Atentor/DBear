@@ -334,7 +334,10 @@ impl InvalidObjects {
                     action(ui, Icon::RefreshCw, refresh_label, Kind::Plain)
                 })
                 .inner
-                .on_hover_text("Consultar novamente os objetos inválidos · F5")
+                .on_hover_text(shortcuts::bindings(ui.ctx()).tooltip(
+                    shortcuts::Action::Refresh,
+                    "Consultar novamente os objetos inválidos",
+                ))
                 .clicked()
             {
                 request = Some(Request::List);

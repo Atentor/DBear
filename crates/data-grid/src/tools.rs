@@ -1,5 +1,5 @@
 use super::*;
-use egui::{Align, Layout, Modifiers, TextEdit};
+use egui::{Align, Layout, TextEdit};
 use ui::{Kind, action, bar, palette, spacer, tool};
 
 impl DataGrid {
@@ -12,6 +12,7 @@ impl DataGrid {
         mut footer: Option<GridFooter<'_>>,
     ) {
         let p = palette(ui);
+        let keys = shortcuts::bindings(ui.ctx());
         let current = self.cell();
         let updating = self.ordering.is_some() || self.deferred_order.is_some();
         let writable = target.filter(|_| !self.uncertain && !updating);
@@ -41,7 +42,12 @@ impl DataGrid {
                             &label,
                             if dirty { Kind::Primary } else { Kind::Plain },
                         )
-                        .on_hover_text(format!("Salvar em {}.{}  ·  Ctrl+S", t.schema, t.table))
+                        .on_hover_text(
+                            keys.tooltip(
+                                Action::Save,
+                                &format!("Salvar em {}.{}", t.schema, t.table),
+                            ),
+                        )
                         .clicked()
                     })
                     .inner
@@ -66,7 +72,11 @@ impl DataGrid {
                 spacer(ui);
                 if ui
                     .add_enabled_ui(writable.is_some(), |ui| {
-                        tool(ui, Icon::Plus, "Inserir linha  ·  Insert")
+                        tool(
+                            ui,
+                            Icon::Plus,
+                            &keys.tooltip(Action::GridInsert, "Inserir linha"),
+                        )
                     })
                     .inner
                 {
@@ -77,7 +87,10 @@ impl DataGrid {
                         tool(
                             ui,
                             Icon::CopyPlus,
-                            "Duplicar linhas selecionadas sem as chaves",
+                            &keys.tooltip(
+                                Action::GridDuplicate,
+                                "Duplicar linhas selecionadas sem as chaves",
+                            ),
                         )
                     })
                     .inner
@@ -89,7 +102,13 @@ impl DataGrid {
                         writable.is_some()
                             && current.is_some()
                             && self.selection.axis != Axis::Column,
-                        |ui| tool(ui, Icon::Trash2, "Marcar ou desmarcar exclusão  ·  Delete"),
+                        |ui| {
+                            tool(
+                                ui,
+                                Icon::Trash2,
+                                &keys.tooltip(Action::GridDelete, "Marcar ou desmarcar exclusão"),
+                            )
+                        },
                     )
                     .inner
                 {
@@ -98,15 +117,12 @@ impl DataGrid {
                 spacer(ui);
                 if ui
                     .add_enabled_ui(editable, |ui| {
-                        tool(
-                            ui,
-                            Icon::Pencil,
-                            if multi {
-                                "Preencher seleção · F2"
-                            } else {
-                                "Editar valor em janela  ·  Shift+Enter"
-                            },
-                        )
+                        let hint = if multi {
+                            keys.tooltip(Action::GridEdit, "Preencher seleção")
+                        } else {
+                            keys.tooltip(Action::GridEditWindow, "Editar valor em janela")
+                        };
+                        tool(ui, Icon::Pencil, &hint)
                     })
                     .inner
                 {
@@ -118,7 +134,10 @@ impl DataGrid {
                             tool(
                                 ui,
                                 Icon::CircleSlash,
-                                "Definir NULL nas células compatíveis  ·  Ctrl+Delete",
+                                &keys.tooltip(
+                                    Action::GridNull,
+                                    "Definir NULL nas células compatíveis",
+                                ),
                             )
                         })
                         .inner
@@ -179,7 +198,10 @@ impl DataGrid {
                 } else if tool(
                     ui,
                     Icon::Download,
-                    "Exportar CSV. Escolha as linhas carregadas ou leia em lotes.",
+                    &keys.tooltip(
+                        Action::GridExport,
+                        "Exportar CSV. Escolha as linhas carregadas ou leia em lotes.",
+                    ),
                 ) {
                     self.request = Some(GridRequest::Export(CsvScope::Visible));
                 }
@@ -197,7 +219,11 @@ impl DataGrid {
                 }
                 spacer(ui);
                 if !self.search.is_empty() || self.exact.is_some() {
-                    if tool(ui, Icon::X, "Limpar filtros") {
+                    if tool(
+                        ui,
+                        Icon::X,
+                        &keys.tooltip(Action::GridClearFilter, "Limpar filtros"),
+                    ) {
                         self.intent = Some(Intent::Clear);
                     }
                     if !updating {
@@ -218,16 +244,25 @@ impl DataGrid {
                         });
                 }
                 let reserved = if footer.is_some() { 145. } else { 14. };
-                let response = ui.add(
-                    TextEdit::singleline(&mut self.search)
-                        .id_salt("quick-filter")
-                        .desired_width((ui.available_width() - reserved).clamp(50., 224.))
-                        .hint_text("Filtrar linhas…"),
-                );
+                let response = ui
+                    .add(
+                        TextEdit::singleline(&mut self.search)
+                            .id_salt("quick-filter")
+                            .desired_width((ui.available_width() - reserved).clamp(50., 224.))
+                            .hint_text("Filtrar linhas…"),
+                    )
+                    .on_hover_text(keys.tooltip(Action::GridFilter, "Filtrar linhas carregadas"));
                 if response.changed() {
                     self.search_changed(ui.ctx(), set);
                 }
-                if ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::F)) {
+                if ui.is_enabled()
+                    && self.editor.is_none()
+                    && self.detail_page.is_none()
+                    && ui.memory(|m| m.top_modal_layer().is_none())
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && (self.has_focus(ui.ctx()) || ui.memory(|m| m.focused().is_none()))
+                    && keys.consume(ui.ctx(), Action::GridFilter)
+                {
                     response.request_focus();
                 }
                 if let Some(footer) = footer
@@ -265,6 +300,7 @@ impl DataGrid {
         object_rows: bool,
     ) {
         let Some((r, c)) = self.cell() else { return };
+        let keys = shortcuts::bindings(ui.ctx());
         let editable = target.is_some_and(|t| !t.columns[c].generated)
             && !self.changes.deleted(r)
             && !self.uncertain;
@@ -302,39 +338,64 @@ impl DataGrid {
                 } else {
                     "Editar célula"
                 },
-                "F2",
+                keys.hint(Action::GridEdit),
             ) {
                 self.intent = Some(Intent::Edit(false));
             }
-            if !multi && item(ui, Icon::FileText, "Editar em janela", "Shift+Enter") {
+            if !multi
+                && item(
+                    ui,
+                    Icon::FileText,
+                    "Editar em janela",
+                    keys.hint(Action::GridEditWindow),
+                )
+            {
                 self.intent = Some(Intent::Edit(true));
             }
         }
         if editable || (multi && target.is_some() && !self.uncertain) {
-            if item(ui, Icon::CircleSlash, "Definir NULL", "Ctrl+Del") {
+            if item(
+                ui,
+                Icon::CircleSlash,
+                "Definir NULL",
+                keys.hint(Action::GridNull),
+            ) {
                 self.intent = Some(Intent::Null);
             }
-            if item(ui, Icon::Undo2, "Restaurar seleção", "Ctrl+Z") {
+            if item(
+                ui,
+                Icon::Undo2,
+                "Restaurar seleção",
+                keys.hint(Action::GridReset),
+            ) {
                 self.intent = Some(Intent::Reset);
             }
             ui.separator();
         }
-        if item(ui, Icon::Eye, "Ver conteúdo", "") {
+        if item(ui, Icon::Eye, "Ver conteúdo", keys.hint(Action::GridView)) {
             self.detail_page = Some(0);
         }
         if item(ui, Icon::Copy, "Copiar", "Ctrl+C") {
             self.copy_selection(ui, set, false);
         }
-        if item(ui, Icon::Table2, "Copiar com cabeçalhos", "") {
+        if item(
+            ui,
+            Icon::Table2,
+            "Copiar com cabeçalhos",
+            keys.hint(Action::GridCopyHeaders),
+        ) {
             self.copy_selection(ui, set, true);
         }
         if item(ui, Icon::Download, "Exportar seleção em CSV", "") {
             self.request = Some(GridRequest::Export(CsvScope::Selection));
         }
-        if item(ui, Icon::Rows3, "Copiar linhas", "") {
-            let rows = self.selection.rows.iter().map(|&i| self.order.row(i));
-            ui.ctx()
-                .copy_text(clipboard::tsv(set, rows, 0..=set.columns.len() - 1, false));
+        if item(
+            ui,
+            Icon::Rows3,
+            "Copiar linhas",
+            keys.hint(Action::GridCopyRows),
+        ) {
+            self.copy_rows(ui, set);
         }
         if editable && item(ui, Icon::ClipboardPaste, "Colar", "Ctrl+V") {
             self.reveal = true;
@@ -349,20 +410,40 @@ impl DataGrid {
             }
             ui.separator();
         }
-        if item(ui, Icon::ListFilter, "Filtrar por este valor", "") {
+        if item(
+            ui,
+            Icon::ListFilter,
+            "Filtrar por este valor",
+            keys.hint(Action::GridMatch),
+        ) {
             self.intent = Some(Intent::Match);
         }
         if (self.exact.is_some() || !self.search.is_empty())
-            && item(ui, Icon::X, "Limpar filtros", "")
+            && item(
+                ui,
+                Icon::X,
+                "Limpar filtros",
+                keys.hint(Action::GridClearFilter),
+            )
         {
             self.intent = Some(Intent::Clear);
         }
         if target.is_some() && !self.uncertain {
             ui.separator();
-            if item(ui, Icon::Plus, "Inserir linha", "Ins") {
+            if item(
+                ui,
+                Icon::Plus,
+                "Inserir linha",
+                keys.hint(Action::GridInsert),
+            ) {
                 self.intent = Some(Intent::Add(false));
             }
-            if item(ui, Icon::CopyPlus, "Duplicar linhas", "") {
+            if item(
+                ui,
+                Icon::CopyPlus,
+                "Duplicar linhas",
+                keys.hint(Action::GridDuplicate),
+            ) {
                 self.intent = Some(Intent::Add(true));
             }
             let label = if self.changes.deleted(r) {
@@ -370,7 +451,9 @@ impl DataGrid {
             } else {
                 "Excluir linha(s)"
             };
-            if self.selection.axis != Axis::Column && item(ui, Icon::Trash2, label, "Del") {
+            if self.selection.axis != Axis::Column
+                && item(ui, Icon::Trash2, label, keys.hint(Action::GridDelete))
+            {
                 self.intent = Some(Intent::Delete);
             }
         }
@@ -382,44 +465,95 @@ impl DataGrid {
         }
     }
 
-    pub(super) fn shortcuts(&mut self, ui: &Ui, set: &ResultSet, target: Option<&GridTarget>) {
-        let Some((r, c)) = self.cell() else { return };
-        if ui.input(|i| i.events.contains(&Event::Copy)) {
-            self.copy_selection(ui, set, false);
+    fn copy_rows(&self, ui: &Ui, set: &ResultSet) {
+        let rows = self.selection.rows.iter().map(|&i| self.order.row(i));
+        ui.ctx()
+            .copy_text(clipboard::tsv(set, rows, 0..=set.columns.len() - 1, false));
+    }
+
+    pub(super) fn shortcuts(
+        &mut self,
+        ui: &Ui,
+        set: &ResultSet,
+        target: Option<&GridTarget>,
+        row_action: &mut dyn FnMut(usize, RowAction) -> bool,
+    ) -> bool {
+        use Action::*;
+        let keys = shortcuts::bindings(ui.ctx());
+        let command = keys.consume_group(ui.ctx(), shortcuts::Group::Grid);
+        match command {
+            Some(GridSelectAll) => self.select_all(),
+            Some(GridExport) => self.request = Some(GridRequest::Export(CsvScope::Visible)),
+            Some(GridInsert) if target.is_some() => self.intent = Some(Intent::Add(false)),
+            Some(GridClearFilter) if self.exact.is_some() || !self.search.is_empty() => {
+                self.intent = Some(Intent::Clear)
+            }
+            Some(GridView) if self.cell().is_some() => self.detail_page = Some(0),
+            Some(GridCopyRows) if self.cell().is_some() => self.copy_rows(ui, set),
+            Some(GridMatch) if self.cell().is_some() => self.intent = Some(Intent::Match),
+            _ => return self.cell_shortcut(ui, set, target, command, row_action),
         }
-        let edit = ui.input(|i| {
-            i.key_pressed(Key::F2) || (i.key_pressed(Key::Enter) && !i.modifiers.command)
+        true
+    }
+
+    fn cell_shortcut(
+        &mut self,
+        ui: &Ui,
+        set: &ResultSet,
+        target: Option<&GridTarget>,
+        command: Option<Action>,
+        row_action: &mut dyn FnMut(usize, RowAction) -> bool,
+    ) -> bool {
+        use Action::*;
+        let Some((row, col)) = self.cell() else {
+            return false;
+        };
+        let enter = command.is_none() && ui.input(|i| i.events.iter().any(|e| {
+            matches!(e, Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none())
+        }));
+        if target.is_none() {
+            let inspector = match command {
+                Some(GridEdit) => Some(RowAction::Rename),
+                Some(GridDelete) => Some(RowAction::Delete),
+                _ if enter && col == 0 => Some(RowAction::Open),
+                _ => None,
+            };
+            if inspector.is_some_and(|action| row_action(row, action)) {
+                return true;
+            }
+        }
+        if enter || matches!(command, Some(GridEdit | GridEditWindow)) {
+            if target.is_none_or(|t| t.columns[col].generated) || self.changes.deleted(row) {
+                self.detail_page = Some(0);
+            } else {
+                self.intent = Some(Intent::Edit(command == Some(GridEditWindow)));
+            }
+            return true;
+        }
+        if command == Some(GridCopyHeaders) || ui.input(|i| i.events.contains(&Event::Copy)) {
+            self.copy_selection(ui, set, command == Some(GridCopyHeaders));
+            return true;
+        }
+        let Some(target) = target else { return false };
+        // Reuse the same local intents and write review as the toolbar.
+        self.intent = Some(match command {
+            Some(GridToggle) if target.columns[col].data_type == "boolean" => Intent::Toggle,
+            Some(GridDelete) => Intent::Delete,
+            Some(GridNull) => Intent::Null,
+            Some(GridDuplicate) => Intent::Add(true),
+            Some(GridReset) => Intent::Reset,
+            _ => {
+                let Some(text) = ui.input(|i| {
+                    i.events.iter().find_map(|event| match event {
+                        Event::Paste(text) => Some(text.clone()),
+                        _ => None,
+                    })
+                }) else {
+                    return false;
+                };
+                Intent::Paste(text)
+            }
         });
-        if edit && (target.is_none_or(|t| t.columns[c].generated) || self.changes.deleted(r)) {
-            self.detail_page = Some(0);
-        } else if target.is_some() {
-            ui.input(|i| {
-                if i.key_pressed(Key::Space)
-                    && target.is_some_and(|t| t.columns[c].data_type == "boolean")
-                {
-                    self.intent = Some(Intent::Toggle);
-                } else if edit {
-                    self.intent = Some(Intent::Edit(i.modifiers.shift));
-                } else if i.key_pressed(Key::Delete) {
-                    self.intent = Some(if i.modifiers.command {
-                        Intent::Null
-                    } else {
-                        Intent::Delete
-                    });
-                } else if i.key_pressed(Key::Insert) && i.modifiers.is_none() {
-                    self.intent = Some(Intent::Add(false));
-                } else if i.modifiers.command && i.key_pressed(Key::Z) {
-                    self.intent = Some(Intent::Reset);
-                } else if let Some(text) = i.events.iter().find_map(|event| {
-                    if let Event::Paste(s) = event {
-                        Some(s)
-                    } else {
-                        None
-                    }
-                }) {
-                    self.intent = Some(Intent::Paste(text.clone()));
-                }
-            });
-        }
+        true
     }
 }

@@ -84,7 +84,6 @@ fn test_app(ctx: &Context) -> App {
 fn reset_app(app: &mut App, ctx: &Context) {
     let mut next = test_app(ctx);
     next.pointer = app.pointer.clone();
-    next.renderer_info = app.renderer_info.take();
     *app = next;
 }
 

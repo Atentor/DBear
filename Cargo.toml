@@ -18,6 +18,7 @@ serde_json = "1"
 database = { path = "crates/database" }
 theme = { path = "crates/theme" }
 settings = { path = "crates/settings" }
+shortcuts = { path = "crates/shortcuts" }
 ui = { path = "crates/ui" }
 explorer = { path = "crates/explorer" }
 sql-editor = { path = "crates/sql-editor" }

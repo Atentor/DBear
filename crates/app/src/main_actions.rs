@@ -1,12 +1,14 @@
 use super::short;
 use crate::model::{App, ChooseAction, Tab, Transaction, TxRequest};
 use egui::{Popup, RichText, Role, ScrollArea, Ui, WidgetInfo, vec2};
+use shortcuts::{Action, bindings};
 use theme::Icon;
 use ui::{Kind, action, bar, palette, spacer};
 
 impl App {
     pub(super) fn main_actions(&mut self, ui: &mut Ui, height: f32) {
         let colors = palette(ui);
+        let keys = bindings(ui.ctx());
         bar(ui, height, 4., colors.subtle, |ui| {
             let text_growth = (height - super::WORKSPACE_BAR_HEIGHT).max(0.);
             let wide = ui.available_width() >= 700. + text_growth * 20.;
@@ -14,18 +16,25 @@ impl App {
             ui.spacing_mut().item_spacing = vec2(1., 0.);
 
             let hint = if self.sidebar {
-                "Ocultar Explorador · Ctrl+B"
+                "Ocultar Explorador"
             } else {
-                "Mostrar Explorador · Ctrl+B"
+                "Mostrar Explorador"
             };
-            if button(ui, Icon::PanelLeft, None, hint, true, Kind::Plain) {
+            if button(
+                ui,
+                Icon::PanelLeft,
+                None,
+                &keys.tooltip(Action::ToggleExplorer, hint),
+                true,
+                Kind::Plain,
+            ) {
                 self.sidebar = !self.sidebar;
             }
             if button(
                 ui,
                 Icon::DatabasePlus,
                 None,
-                "Nova conexão · Ctrl+Shift+N",
+                &keys.tooltip(Action::NewConnection, "Nova conexão"),
                 true,
                 Kind::Plain,
             ) {
@@ -47,7 +56,7 @@ impl App {
                 (
                     Icon::Play,
                     "Recompilar",
-                    "Recompilar a definição inteira no Oracle · Ctrl+Enter",
+                    "Recompilar a definição inteira no Oracle",
                     if can_compile {
                         Kind::Primary
                     } else {
@@ -58,14 +67,14 @@ impl App {
                 (
                     Icon::Square,
                     "Cancelar",
-                    "Cancelar operação · Ctrl+.",
+                    "Cancelar operação",
                     Kind::DangerFilled,
                 )
             } else if inline_script {
                 (
                     Icon::Play,
                     "Aplicar",
-                    "Aplicar a definição do objeto · Ctrl+Enter",
+                    "Aplicar a definição do objeto",
                     if can_apply {
                         Kind::Primary
                     } else {
@@ -76,7 +85,7 @@ impl App {
                 (
                     Icon::Play,
                     "Executar",
-                    "Executar comando ou seleção · Ctrl+Enter",
+                    "Executar comando ou seleção",
                     if can_run { Kind::Primary } else { Kind::Plain },
                 )
             };
@@ -84,7 +93,14 @@ impl App {
                 ui,
                 icon,
                 (wide || object_editor).then_some(label),
-                hint,
+                &keys.tooltip(
+                    if can_cancel {
+                        Action::Cancel
+                    } else {
+                        Action::Execute
+                    },
+                    hint,
+                ),
                 can_run || can_cancel || can_compile || can_apply,
                 kind,
             ) {
@@ -100,7 +116,7 @@ impl App {
                     ui,
                     Icon::ListVideo,
                     None,
-                    "Executar script completo · Ctrl+Shift+Enter",
+                    &keys.tooltip(Action::ExecuteScript, "Executar script completo"),
                     can_run,
                     Kind::Plain,
                 )
@@ -111,7 +127,7 @@ impl App {
                 ui,
                 Icon::Search,
                 None,
-                "Localizar e substituir no SQL · Ctrl+F / Ctrl+H",
+                &keys.tooltip(Action::Find, "Localizar e substituir no SQL"),
                 self.tab().is_some_and(Tab::script_editor),
                 Kind::Plain,
             ) && let Some(tab) = self.tab_mut()
@@ -122,13 +138,16 @@ impl App {
             if !object_editor || inline_script {
                 self.transaction_actions(ui);
             }
+            if self.tab().is_some_and(Tab::sql_tab) {
+                self.sql_buttons(ui);
+            }
             spacer(ui);
 
             if button(
                 ui,
                 Icon::RefreshCw,
                 None,
-                "Atualizar seção ou catálogo · F5",
+                &self.refresh_tooltip("Atualizar seção ou catálogo"),
                 true,
                 Kind::Plain,
             ) {
@@ -138,16 +157,11 @@ impl App {
                 ui,
                 Icon::Activity,
                 None,
-                "Gerenciador de sessões",
+                &keys.tooltip(Action::Sessions, "Gerenciador de sessões"),
                 true,
                 Kind::Plain,
             ) {
-                let profile = self.tab().and_then(|tab| tab.connection).or(self.selected);
-                if let Some(id) = profile {
-                    self.use_profile(id, ChooseAction::Sessions);
-                } else {
-                    self.choose(ChooseAction::Sessions);
-                }
+                self.show_sessions();
             }
             let target = self
                 .selected
@@ -169,12 +183,93 @@ impl App {
                 ui,
                 Icon::CopyX,
                 None,
-                "Fechar todas as abas",
+                &keys.tooltip(Action::CloseAll, "Fechar todas as abas"),
                 self.tabs.iter().any(|tab| !tab.pinned),
                 Kind::Plain,
             ) {
                 self.close_all_tabs(false);
             }
+        });
+    }
+
+    fn sql_buttons(&mut self, ui: &mut Ui) {
+        let keys = bindings(ui.ctx());
+        let step = ui::ACTION_HEIGHT + ui.spacing().item_spacing.x;
+        let divider = 9. + ui.spacing().item_spacing.x;
+        // Keep room for refresh, sessions, Oracle diagnostics and close-all.
+        let tail = 4. * step + divider;
+        if ui.available_width() < tail + divider + step {
+            return;
+        }
+        spacer(ui);
+        if ui.available_width() >= tail + 5. * step + divider {
+            let ready = !self.script_pending();
+            if button(
+                ui,
+                Icon::FolderOpen,
+                None,
+                &keys.tooltip(Action::OpenFile, "Abrir arquivo SQL"),
+                ready,
+                Kind::Plain,
+            ) {
+                self.open_file();
+            }
+            let save = if self.tab().is_some_and(|tab| tab.grid.dirty()) {
+                "Salvar script SQL em arquivo".to_owned()
+            } else {
+                keys.tooltip(Action::Save, "Salvar script SQL em arquivo")
+            };
+            if button(ui, Icon::Save, None, &save, ready, Kind::Plain) {
+                self.save_file(false);
+            }
+            spacer(ui);
+        }
+        let Some(tab) = self.tab_mut() else { return };
+        let groups: &[&[(Icon, Action)]] = &[
+            &[
+                (Icon::Replace, Action::Replace),
+                (Icon::TextSelect, Action::SelectStatement),
+            ],
+            &[
+                (Icon::MessageSquareCode, Action::LineComment),
+                (Icon::CopyPlus, Action::Duplicate),
+            ],
+            &[
+                (Icon::IndentDecrease, Action::Outdent),
+                (Icon::IndentIncrease, Action::Indent),
+            ],
+            &[
+                (Icon::CaseUpper, Action::Uppercase),
+                (Icon::CaseLower, Action::Lowercase),
+            ],
+            &[(Icon::Bookmark, Action::ToggleBookmark)],
+        ];
+        for (index, group) in groups.iter().enumerate() {
+            let gap = if index == 0 { 0. } else { divider };
+            if ui.available_width() < tail + gap + step * (group.len() + 1) as f32 {
+                break;
+            }
+            if index > 0 {
+                spacer(ui);
+            }
+            for &(icon, cmd) in *group {
+                if button(
+                    ui,
+                    icon,
+                    None,
+                    &keys.tooltip(cmd, cmd.label()),
+                    true,
+                    Kind::Plain,
+                ) {
+                    tab.editor.request_tool(cmd);
+                }
+            }
+        }
+        let label = "Mais ferramentas do editor SQL";
+        let response = action(ui, Icon::Ellipsis, "", Kind::Plain).on_hover_text(label);
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
+        Popup::menu(&response).show(|ui| {
+            tab.editor.tools_menu(ui);
         });
     }
 
@@ -186,48 +281,51 @@ impl App {
         let muted = palette(ui).muted;
         let mut reopen = None;
         let label = "Histórico desta conexão";
-        let response = action(ui, Icon::History, "", Kind::Plain).on_hover_text(label);
+        let response = action(ui, Icon::History, "", Kind::Plain)
+            .on_hover_text(bindings(ui.ctx()).tooltip(Action::History, label));
         response.widget_info(|| WidgetInfo::labeled(Role::Button, true, label));
-        Popup::menu(&response).show(|ui| {
-            ui.set_width(350.);
-            ui.spacing_mut().item_spacing.y = 4.;
-            ui.label(RichText::new(label).strong());
-            let mut entries = self
-                .history
-                .iter()
-                .filter(|item| item.connection == conn)
-                .peekable();
-            if entries.peek().is_none() {
-                ui.colored_label(
-                    muted,
-                    "Nenhuma consulta executada nesta sessão do aplicativo.",
-                );
-            }
-            ScrollArea::vertical().max_height(320.).show(ui, |ui| {
-                for entry in entries {
-                    let sql = &entry.sql;
-                    ui.label(RichText::new(entry.caption()).color(muted).size(11.));
-                    let line = short(
-                        &sql.split_whitespace()
-                            .take(49)
-                            .map(|word| short(word, 49))
-                            .collect::<Vec<_>>()
-                            .join(" "),
-                        48,
+        Popup::menu(&response)
+            .id(super::key_dispatch::history_id(tab))
+            .show(|ui| {
+                ui.set_width(350.);
+                ui.spacing_mut().item_spacing.y = 4.;
+                ui.label(RichText::new(label).strong());
+                let mut entries = self
+                    .history
+                    .iter()
+                    .filter(|item| item.connection == conn)
+                    .peekable();
+                if entries.peek().is_none() {
+                    ui.colored_label(
+                        muted,
+                        "Nenhuma consulta executada nesta sessão do aplicativo.",
                     );
-                    if ui
-                        .button(line)
-                        .on_hover_ui(|ui| {
-                            ui.label(short(sql, 480));
-                        })
-                        .clicked()
-                    {
-                        reopen = Some(sql.clone());
-                        ui.close();
-                    }
                 }
+                ScrollArea::vertical().max_height(320.).show(ui, |ui| {
+                    for entry in entries {
+                        let sql = &entry.sql;
+                        ui.label(RichText::new(entry.caption()).color(muted).size(11.));
+                        let line = short(
+                            &sql.split_whitespace()
+                                .take(49)
+                                .map(|word| short(word, 49))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            48,
+                        );
+                        if ui
+                            .button(line)
+                            .on_hover_ui(|ui| {
+                                ui.label(short(sql, 480));
+                            })
+                            .clicked()
+                        {
+                            reopen = Some(sql.clone());
+                            ui.close();
+                        }
+                    }
+                });
             });
-        });
         if let Some(sql) = reopen {
             self.new_tab(None, sql, conn);
         }
@@ -287,7 +385,8 @@ impl App {
                 ui,
                 Icon::Check,
                 None,
-                "Commit · Confirmar a transação da conexão",
+                &bindings(ui.ctx())
+                    .tooltip(Action::Commit, "Commit · Confirmar a transação da conexão"),
                 ready && can_commit,
                 if can_commit {
                     Kind::Primary
@@ -301,7 +400,10 @@ impl App {
                 ui,
                 Icon::Undo2,
                 None,
-                "Rollback · Reverter a transação da conexão",
+                &bindings(ui.ctx()).tooltip(
+                    Action::Rollback,
+                    "Rollback · Reverter a transação da conexão",
+                ),
                 ready && can_rollback,
                 if can_rollback {
                     Kind::DangerFilled

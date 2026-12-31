@@ -133,7 +133,7 @@ impl<A: Application, F: FnOnce(&Context) -> A> ApplicationHandler<UserEvent> for
         );
         let mut app = create(&self.ctx);
         app.app().pointer = self.hover.clone();
-        app.app().renderer_info = Some(ui_diagnostics::renderer_ready(&window));
+        ui_diagnostics::renderer_ready(&window);
         window.request_redraw();
         self.surface = Some(Surface {
             window,

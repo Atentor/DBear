@@ -588,7 +588,9 @@ impl App {
                     (Icon::Plug, "Reconectar")
                 };
                 action(ui, icon, label, Kind::Plain)
-                    .on_hover_text("F5")
+                    .on_hover_text(
+                        shortcuts::bindings(ui.ctx()).tooltip(shortcuts::Action::Refresh, label),
+                    )
                     .clicked()
             });
             if retry.inner {
@@ -740,10 +742,20 @@ impl Tab {
                 if self.saving == Some(Saving::Sent) {
                     ui::busy(ui);
                 } else if busy {
-                    if tool(ui, Icon::Square, "Cancelar  ·  Ctrl+.") {
+                    if tool(
+                        ui,
+                        Icon::Square,
+                        &shortcuts::bindings(ui.ctx())
+                            .tooltip(shortcuts::Action::Cancel, "Cancelar"),
+                    ) {
                         task = Some(Task::Cancel);
                     }
-                } else if tool(ui, Icon::RefreshCw, "Atualizar seção  ·  F5") {
+                } else if tool(
+                    ui,
+                    Icon::RefreshCw,
+                    &shortcuts::bindings(ui.ctx())
+                        .tooltip(shortcuts::Action::Refresh, "Atualizar seção"),
+                ) {
                     task = Some(Task::Reload);
                 }
                 if o.page != Page::Script
@@ -926,7 +938,17 @@ impl Tab {
                             });
                             let next = ui
                                 .add_enabled_ui(o.more && !busy, |ui| {
-                                    tool(ui, Icon::ChevronRight, "Próxima página")
+                                    tool(
+                                        ui,
+                                        Icon::ChevronRight,
+                                        &shortcuts::bindings(ui.ctx()).tooltip(
+                                            shortcuts::Action::FetchNext,
+                                            "Próxima página",
+                                        ),
+                                    ) || crate::workspace::paging_key(
+                                        ui,
+                                        shortcuts::Action::FetchNext,
+                                    )
                                 })
                                 .inner;
                             if next {
@@ -1097,8 +1119,8 @@ impl Tab {
                                         return false;
                                     };
                                     let cmd = match key {
-                                        egui::Key::F2 => spec.change(catalog, true),
-                                        egui::Key::Delete => spec.change(catalog, false),
+                                        data_grid::RowAction::Rename => spec.change(catalog, true),
+                                        data_grid::RowAction::Delete => spec.change(catalog, false),
                                         _ if o.spec.diagram.is_some()
                                             && crate::designer::editor::editable(
                                                 &spec, catalog,

@@ -29,6 +29,8 @@ mod parameters;
 mod preferences;
 #[path = "query_progress.rs"]
 mod query_progress;
+#[path = "shortcut_dialog.rs"]
+mod shortcut_dialog;
 use database::CatalogScope;
 use query_progress::QueryProgress;
 #[path = "csv_export.rs"]
@@ -571,7 +573,9 @@ pub enum Dialog {
     DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
     Login(Box<Login>),
-    Shortcuts,
+    GettingStarted,
+    About,
+    Keymap(Box<shortcut_dialog::Draft>),
     Fonts(FontPreferences, theme::FontArea),
     Discard(Id),
     StopDebug(Id),
@@ -602,7 +606,6 @@ pub enum Dialog {
 }
 
 pub struct App {
-    pub(crate) renderer_info: Option<String>,
     pub(crate) ctx: egui::Context,
     pub(crate) pointer: std::rc::Rc<PassivePointer>,
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -667,6 +670,12 @@ impl App {
             .err()
             .map(|e| format!("Configurações indisponíveis. Gravação suspensa. {e}"));
         let mut settings = settings.unwrap_or_default();
+        let keys = shortcuts::Bindings::from_map(&settings.shortcuts);
+        let key_warning = keys
+            .as_ref()
+            .err()
+            .map(|e| format!("{e} Usando os atalhos padrão."));
+        shortcuts::install(ctx, keys.unwrap_or_default());
         if let Some(first) = settings.profiles.first_mut() {
             first.accent = Some(theme::DBEAR_PROFILE_ACCENT);
         }
@@ -705,7 +714,6 @@ impl App {
             })
             .collect();
         Self {
-            renderer_info: None,
             ctx: ctx.clone(),
             pointer: Default::default(),
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -728,7 +736,7 @@ impl App {
             catalog_poll_start: 0,
             dialog: None,
             settings_writer: notice.is_none().then_some(Settings::save),
-            notice,
+            notice: notice.or(key_warning),
             confirmation: None,
             parameter_values: settings.parameter_values,
             dark: settings.dark,

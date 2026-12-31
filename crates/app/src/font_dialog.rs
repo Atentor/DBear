@@ -9,6 +9,7 @@ impl App {
             return;
         };
         let modal = ui::dialog(ctx, egui::Id::unique("font-preferences"), 560., |ui| {
+            theme::color_profile(ui, None);
             let p = palette(ui);
             ui.horizontal(|ui| {
                 Frame::new()
@@ -108,6 +109,7 @@ fn selector(ui: &mut Ui, label: &str, width: f32, text: &str, options: impl FnOn
             .truncate()
             .selected_text(text)
             .show_ui(ui, |ui| {
+                theme::color_profile(ui, None);
                 ui.ctx().set_sublayer(modal_layer, ui.layer_id());
                 options(ui);
             })

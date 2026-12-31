@@ -282,6 +282,15 @@ fn statement(sql: &str, cursor: usize) -> &str {
 }
 
 pub fn statement_for(engine: Engine, sql: &str, cursor: usize) -> &str {
+    statement_range(engine, sql, cursor).map_or("", |range| &sql[range])
+}
+
+/// The exact bytes executed when there is no explicit user selection.
+pub(super) fn statement_range(
+    engine: Engine,
+    sql: &str,
+    cursor: usize,
+) -> Option<std::ops::Range<usize>> {
     let range = command_range(engine, sql, cursor);
     let block = &sql[range.clone()];
     let mut first = range.start;
@@ -296,9 +305,11 @@ pub fn statement_for(engine: Engine, sql: &str, cursor: usize) -> &str {
         {
             break;
         }
-        return block.trim_ascii();
+        let start = range.end - block.trim_ascii_start().len();
+        let end = range.start + block.trim_ascii_end().len();
+        return Some(start..end);
     }
-    ""
+    None
 }
 
 #[cfg(test)]

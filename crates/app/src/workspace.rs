@@ -3,6 +3,7 @@ use egui::{
     Align, Align2, Color32, DragAndDrop, FontId, Frame, Layout, Panel, PointerButton, Rect,
     RichText, ScrollArea, Sense, Ui, pos2, vec2,
 };
+use shortcuts::{Action, bindings};
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
@@ -23,6 +24,12 @@ enum TabMenuAction {
     Rename(Id, String),
 }
 
+pub(crate) fn paging_key(ui: &Ui, action: Action) -> bool {
+    ui.is_enabled()
+        && ui.memory(|m| m.top_modal_layer().is_none())
+        && bindings(ui.ctx()).consume(ui.ctx(), action)
+}
+
 pub(crate) fn show_all_button(ui: &mut Ui) -> bool {
     let label = if ui.available_width() >= 128. {
         "Exibir todos"
@@ -31,8 +38,12 @@ pub(crate) fn show_all_button(ui: &mut Ui) -> bool {
     };
     let id = ui.make_persistent_id("confirm-read-all");
     if action(ui, Icon::ChevronsDown, label, Kind::Plain)
-        .on_hover_text("Carregar em lotes, respeitando os limites de memória das grades.")
+        .on_hover_text(bindings(ui.ctx()).tooltip(
+            Action::FetchAll,
+            "Carregar em lotes, respeitando os limites de memória das grades.",
+        ))
         .clicked()
+        || paging_key(ui, Action::FetchAll)
     {
         ui.data_mut(|data| data.insert_temp(id, true));
     }
@@ -47,9 +58,10 @@ pub(crate) fn show_all_button(ui: &mut Ui) -> bool {
             database::ReadBudget::query_limit() >> 20,
             database::ReadBudget::total_limit() >> 20,
         ));
-        ui.label(
-            "Para gerar um arquivo, use Exportar CSV. Você pode interromper a leitura com Ctrl+.",
-        );
+        ui.label(bindings(ui.ctx()).tooltip(
+            Action::Cancel,
+            "Para gerar um arquivo, use Exportar CSV. A leitura pode ser cancelada",
+        ));
         ui.separator();
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             read = action(ui, Icon::ChevronsDown, "Carregar", Kind::Primary).clicked();
@@ -219,7 +231,11 @@ fn tab_button(
         rect.right_top() + vec2(0., 11.),
         rect.right_bottom() - vec2(0., 11.),
     );
-    (rect, resp, close.on_hover_text("Fechar aba  ·  Ctrl+W"))
+    (
+        rect,
+        resp,
+        close.on_hover_text(bindings(ui.ctx()).tooltip(Action::CloseTab, "Fechar aba")),
+    )
 }
 
 impl App {
@@ -429,17 +445,26 @@ impl App {
                                     (Icon::Pin, "Fixar aba")
                                 };
                                 if ui
-                                    .button((theme::icon(icon, 14., palette(ui).muted), label))
+                                    .add(
+                                        egui::Button::new((
+                                            theme::icon(icon, 14., palette(ui).muted),
+                                            label,
+                                        ))
+                                        .shortcut_text(bindings(ui.ctx()).hint(Action::PinTab)),
+                                    )
                                     .clicked()
                                 {
                                     menu_action = Some(TabMenuAction::TogglePin(tab.id));
                                     ui.close();
                                 }
                                 if ui
-                                    .button((
-                                        theme::icon(Icon::Pencil, 14., palette(ui).muted),
-                                        "Renomear aba",
-                                    ))
+                                    .add(
+                                        egui::Button::new((
+                                            theme::icon(Icon::Pencil, 14., palette(ui).muted),
+                                            "Renomear aba",
+                                        ))
+                                        .shortcut_text(bindings(ui.ctx()).hint(Action::RenameTab)),
+                                    )
                                     .clicked()
                                 {
                                     menu_action = Some(TabMenuAction::Rename(
@@ -499,7 +524,11 @@ impl App {
                     reorder = Some((from, if slot > from { slot - 1 } else { slot }));
                 }
             }
-            add = tool(ui, Icon::Plus, "Nova consulta  ·  Ctrl+N");
+            add = tool(
+                ui,
+                Icon::Plus,
+                &bindings(ui.ctx()).tooltip(Action::NewQuery, "Nova consulta"),
+            );
         });
         if let Some((from, to)) = reorder {
             let tab = self.tabs.remove(from);
@@ -566,7 +595,7 @@ impl App {
                 });
         })
         .response
-        .on_hover_text("Abas abertas  ·  Ctrl+Tab");
+        .on_hover_text(bindings(ui.ctx()).tooltip(Action::NextTab, "Abas abertas"));
         if let Some(id) = activate.filter(|&id| Some(id) != early) {
             self.select_tab_from_input(id, crate::ui_diagnostics::TabSource::Menu);
         }
@@ -644,7 +673,7 @@ impl App {
             bar(ui, 32., 7., palette(ui).subtle, |ui| {
                 if can_stop
                     && action(ui, Icon::Square, "Cancelar", Kind::Danger)
-                        .on_hover_text("Ctrl+.")
+                        .on_hover_text(bindings(ui.ctx()).tooltip(Action::Cancel, "Cancelar"))
                         .clicked()
                 {
                     self.cancel();
@@ -832,9 +861,7 @@ impl App {
 impl Tab {
     // Give the focused editor the shortcut before the results grid handles it.
     fn find_in_editor(&mut self, ui: &Ui) {
-        if self.editor.has_focus(ui.ctx())
-            && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
-        {
+        if self.editor.has_focus(ui.ctx()) && bindings(ui.ctx()).consume(ui.ctx(), Action::Find) {
             self.editor.open_search();
         }
     }
@@ -1074,7 +1101,14 @@ impl Tab {
                                     },
                                     summary: &|ui| summary(ui, Some(rows), more, result.elapsed),
                                     trailing: &|ui| {
-                                        if tool(ui, Icon::ChevronDown, "Recolher resultados") {
+                                        if tool(
+                                            ui,
+                                            Icon::ChevronDown,
+                                            &bindings(ui.ctx()).tooltip(
+                                                Action::ToggleResults,
+                                                "Recolher resultados",
+                                            ),
+                                        ) {
                                             collapse.set(true);
                                         }
                                         if self.fetch.is_some() {
@@ -1101,7 +1135,7 @@ impl Tab {
                     }
                     let show_all = show_all.get();
                     if !self.collapsed
-                        && (show_all || self.grid.near_end())
+                        && (show_all || self.grid.near_end() || paging_key(ui, Action::FetchNext))
                         && (show_all || ui.ctx().memory(|m| m.top_modal_layer().is_none()))
                         && result.cursor.is_some()
                         && self.fetch.is_none()

@@ -613,10 +613,11 @@ impl Drop for NativeCallback {
     }
 }
 
+#[cfg(windows)]
 const ADAPTER: &str = "DBear 2D";
 
 #[cfg(windows)]
-pub(crate) fn renderer_ready(window: &winit::window::Window) -> String {
+pub(crate) fn renderer_ready(window: &winit::window::Window) {
     if enabled() {
         let size = window.inner_size();
         send(Record::Renderer {
@@ -633,25 +634,6 @@ pub(crate) fn renderer_ready(window: &winit::window::Window) -> String {
             scale: window.scale_factor(),
             startup_us: SINK.get().map_or(0, |sink| micros(sink.start.elapsed())),
         });
-    }
-    renderer_summary(platform::session())
-}
-
-fn renderer_summary(session: &str) -> String {
-    let session = match session {
-        "rdp" => "Sessão remota (RDP) · ",
-        "console" => "Sessão local · ",
-        _ => "",
-    };
-    format!("{session}GDI · CPU (software)\n{ADAPTER}")
-}
-
-#[test]
-fn gdi_reports_software_rendering_in_every_session() {
-    for session in ["console", "rdp", "unknown"] {
-        let summary = renderer_summary(session);
-        assert!(summary.contains("GDI · CPU (software)"));
-        assert_eq!(summary.contains("RDP"), session == "rdp");
     }
 }
 

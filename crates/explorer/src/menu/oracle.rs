@@ -70,7 +70,16 @@ fn inspect(
     icon: Icon,
 ) {
     if let Some(action) = target.inspect_for(dialect, Some(page)) {
-        menu.add(icon, title, if page == "Geral" { "F4" } else { "" }, action);
+        menu.add(
+            icon,
+            title,
+            if page == "Geral" {
+                Shortcut::Bound(Binding::ExplorerProperties)
+            } else {
+                Shortcut::None
+            },
+            action,
+        );
     }
 }
 
@@ -80,7 +89,7 @@ fn database_tools(menu: &mut Menu, dialect: Dialect) {
         menu.add(
             Icon::Users,
             "Gerenciador de sessões",
-            "",
+            Shortcut::None,
             Action::Sessions(None),
         );
         menu.query(Icon::KeyRound, "Bloqueios", "SELECT sid, serial#, username, blocking_instance, blocking_session, event, seconds_in_wait FROM v$session WHERE blocking_session IS NOT NULL ORDER BY blocking_session, sid");
@@ -95,20 +104,25 @@ fn database_tools(menu: &mut Menu, dialect: Dialect) {
         "Parâmetros da sessão",
         "SELECT parameter, value FROM nls_session_parameters ORDER BY parameter",
     );
-    menu.add(Icon::List, "Objetos inválidos", "", Action::InvalidObjects);
+    menu.add(
+        Icon::List,
+        "Objetos inválidos",
+        Shortcut::None,
+        Action::InvalidObjects,
+    );
     menu.query(Icon::FileText, "Último plano de execução", properties::PLAN);
     if caps.data_pump {
         menu.divider();
         menu.add(
             Icon::DatabaseBackup,
             "Exportar com Data Pump…",
-            "",
+            Shortcut::None,
             Action::Backup,
         );
         menu.add(
             Icon::ArchiveRestore,
             "Importar com Data Pump…",
-            "",
+            Shortcut::None,
             Action::Restore,
         );
         menu.query(Icon::List, "Operações do Data Pump", "SELECT job_name, operation, job_mode, state, degree, attached_sessions FROM user_datapump_jobs ORDER BY job_name");
@@ -212,7 +226,7 @@ fn object(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject) {
         tools.add(
             Icon::Bug,
             "Preparar compilação com DEBUG",
-            "",
+            Shortcut::None,
             Action::Editor {
                 title: format!("Compilar · {}", obj.name),
                 sql: format!(
@@ -250,7 +264,7 @@ fn object(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject) {
             menu.add(
                 Icon::Pencil,
                 "Editar tabela…",
-                "",
+                Shortcut::None,
                 Action::Design(Box::new(Design::new("EDIT TABLE", Some(schema), Some(obj)))),
             );
             tools.script(Icon::Wrench, "Coletar estatísticas", format!("BEGIN\n  DBMS_STATS.GATHER_TABLE_STATS(ownname => {}, tabname => {}, cascade => TRUE);\nEND;", literal(&quote(schema)), literal(&quote(&obj.name))), true);
@@ -421,7 +435,12 @@ fn column(dialect: Dialect, menu: &mut Menu, schema: &str, obj: &DbObject, col: 
         ] {
             let mut design = Design::new(kind, Some(schema), Some(obj));
             design.column = Some(col.clone());
-            menu.add(design.icon, label, "", Action::Design(Box::new(design)));
+            menu.add(
+                design.icon,
+                label,
+                Shortcut::None,
+                Action::Design(Box::new(design)),
+            );
         }
         if !col.primary_key && col.details.identity.is_empty() {
             let mode = if col.nullable { "NOT NULL" } else { "NULL" };
@@ -459,7 +478,7 @@ fn item(dialect: Dialect, menu: &mut Menu, group: Group<'_>, name: &str) {
         menu.add(
             Icon::Users,
             "Gerenciador de sessões",
-            "",
+            Shortcut::None,
             session_item(name),
         );
         return;
@@ -556,14 +575,24 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
         && let Some(action) = target.inspect_for(dialect, Some("Geral"))
     {
         let has_script = matches!(&action, Action::Inspect { spec, .. } if spec.has_script());
-        menu.add(Icon::Info, "Propriedades", "F4", action);
+        menu.add(
+            Icon::Info,
+            "Propriedades",
+            Shortcut::Bound(Binding::ExplorerProperties),
+            action,
+        );
         if has_script {
             menu.open_script();
         }
     }
     match target {
         Target::Database(name) => {
-            menu.add(Icon::FolderOpen, "Abrir arquivo SQL…", "", Action::OpenFile);
+            menu.add(
+                Icon::FolderOpen,
+                "Abrir arquivo SQL…",
+                Shortcut::Bound(Binding::OpenFile),
+                Action::OpenFile,
+            );
             let mut tools = Menu::default();
             database_tools(&mut tools, dialect);
             menu.sub(Icon::Wrench, "Ferramentas", tools);
@@ -571,7 +600,7 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
             menu.add(
                 Icon::FileText,
                 "Copiar informações",
-                "Ctrl+Shift+C",
+                Shortcut::Bound(Binding::ExplorerCopySql),
                 Action::CopyProfile,
             );
         }
@@ -608,7 +637,7 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
                 menu.add(
                     Icon::Users,
                     "Gerenciador de sessões",
-                    "",
+                    Shortcut::None,
                     Action::Sessions(None),
                 );
             } else if let Some(schema) = group.schema
@@ -616,7 +645,12 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
                 && let Some(kind) = child_kind(group.label, group.parent)
             {
                 let design = Design::new(kind, Some(schema), group.parent);
-                menu.add(Icon::Plus, "Criar…", "", Action::Design(Box::new(design)));
+                menu.add(
+                    Icon::Plus,
+                    "Criar…",
+                    Shortcut::None,
+                    Action::Design(Box::new(design)),
+                );
             }
             if group.parent.is_some() {
                 inspect(
@@ -632,6 +666,11 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
         }
     }
     menu.divider();
-    menu.add(Icon::RefreshCw, "Atualizar", "F5", Action::Refresh);
+    menu.add(
+        Icon::RefreshCw,
+        "Atualizar",
+        Shortcut::Bound(Binding::Refresh),
+        Action::Refresh,
+    );
     menu
 }

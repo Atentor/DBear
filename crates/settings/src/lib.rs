@@ -14,6 +14,14 @@ use std::{
 pub type ParameterValues =
     std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
+pub type Shortcuts = std::collections::BTreeMap<String, Vec<String>>;
+
+// An incompatible shortcut entry must not make saved connections unreadable.
+fn read_shortcuts<'de, D: Deserializer<'de>>(d: D) -> Result<Shortcuts, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FontChoice {
@@ -107,6 +115,11 @@ pub struct FontPreferences {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
+    #[serde(
+        deserialize_with = "read_shortcuts",
+        skip_serializing_if = "Shortcuts::is_empty"
+    )]
+    pub shortcuts: Shortcuts,
     #[serde(skip_serializing_if = "ParameterValues::is_empty")]
     pub parameter_values: ParameterValues,
     pub dark: bool,

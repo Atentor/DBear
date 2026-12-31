@@ -46,7 +46,10 @@ impl Debugger {
         if self.breakpoints.is_empty() {
             note(
                 ui,
-                "Clique no número de uma linha ou use F9 no código para marcar um ponto de parada.",
+                &shortcuts::bindings(ui.ctx()).tooltip(
+                    Action::DebugBreakpoint,
+                    "Clique no número de uma linha para marcar um ponto de parada.",
+                ),
             );
             return;
         }
@@ -149,6 +152,7 @@ impl Debugger {
                 self.watch(name, true);
                 field.request_focus();
             }
+            self.view.track_input(&field);
         });
     }
 

@@ -24,7 +24,7 @@ Para voltar à versão anterior, feche o DBear e execute `.\DBear.exe --rollback
 
 ### Desempenho
 
-O DBear para Windows x64 usa exclusivamente [desenho 2D pela CPU com GDI](docs/desempenho.md#gdi-no-windows-x64), inclusive em TS/RDP. Abra `DBear.exe` e confira **Ajuda → Renderização**. As abas respondem ao entrar com o mouse e mostram o editor ao pressionar o botão esquerdo. No Explorador, clique com o botão direito na conexão para ver os detalhes do perfil.
+O DBear para Windows x64 usa exclusivamente [desenho 2D pela CPU com GDI](docs/desempenho.md#gdi-no-windows-x64), inclusive em TS/RDP. Em **Ajuda → Primeiros passos**, veja como executar a primeira consulta. Confira a versão em **Ajuda → Sobre o DBear**. As abas respondem ao entrar com o mouse e mostram o editor ao pressionar o botão esquerdo. No Explorador, clique com o botão direito na conexão para ver os detalhes do perfil.
 
 O editor oferece até 128 sugestões automáticas. Use **Ctrl+Espaço** para ver a lista completa. Scripts maiores podem ter menos etapas de desfazer para poupar memória. Veja o [roteiro de validação em computadores de segunda geração](docs/desempenho.md#como-repetir).
 
@@ -45,7 +45,7 @@ Para gerar o pacote portátil, execute `./scripts/package-portable.ps1` no Power
 
 O [backup do PostgreSQL](#reindexar-gerar-e-restaurar-backups) usa `pg_dump` e `pg_restore`. Para as versões disponíveis no [manifesto](crates/app/src/pg_tools.json), o DBear pode baixar e verificar os utilitários automaticamente no Windows x64. Sem acesso à rede, aponte para uma pasta `bin` compatível. O Data Pump do Oracle roda no servidor.
 
-Em **Preferências → Fontes da IDE…**, escolha a interface, a grade ou o editor de scripts para ajustar a família, o tamanho base (10 a 24 px) e o peso. A prévia mostra as escolhas antes de salvar. **Restaurar padrão** recupera os valores da área selecionada. O tamanho padrão é 14 px nas três áreas. O editor usa JetBrains Mono Light (peso 300) sem ligaduras.
+Em **Preferências → Fontes**, escolha a interface, a grade ou o editor de scripts para ajustar a família, o tamanho base (10 a 24 px) e o peso. A prévia mostra as escolhas antes de salvar. **Restaurar padrão** recupera os valores da área selecionada. O tamanho padrão é 14 px nas três áreas. O editor usa JetBrains Mono Light (peso 300) sem ligaduras.
 
 A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de terceiros](THIRD_PARTY_NOTICES.md).
 
@@ -322,7 +322,19 @@ O depurador executa código real em sessões dedicadas. **Rollback ao final** co
 
 ![Depurador do DBear com rotina e dados de demonstração](docs/depuracao.png)
 
+## Personalizar atalhos
+
+Abra **Preferências → Atalhos** ou pressione **Ctrl+Alt+K**. Procure pelo nome do comando ou pela combinação atual. Os filtros permitem ver apenas uma área, os comandos modificados ou os que ainda estão sem tecla.
+
+Para editar, clique no comando, escolha **Alterar** ou **Adicionar atalho** e pressione as teclas. Use **Esc** para interromper a gravação. Cada comando aceita até quatro combinações. Você pode escolher a principal, remover combinações e restaurar o padrão de um comando ou da IDE inteira. Se houver conflito, confira qual ação vai perder a tecla antes de transferi-la. **Aplicar** altera a lista em edição. **Salvar** ativa as mudanças e grava as preferências locais.
+
+Em **Usar perfil**, escolha DBear, DBeaver, pgAdmin 4, Oracle SQL Developer, DataGrip ou SSMS. Em **Importar**, selecione o INI do PL/SQL Developer, o CSV de teclas do DBeaver ou um JSON do pgAdmin ou DBear. **Exportar** salva somente o mapa de atalhos em JSON. Consulte os [formatos, exemplos e limites de importação](docs/atalhos-importacao.md).
+
+![Janela de atalhos do DBear em tema escuro](docs/atalhos.png)
+
 ## Trabalhar com SQL
+
+A tabela usa o perfil padrão do DBear. Os comandos de edição também estão em **Consulta → Ferramentas do editor**. Os atalhos de execução usam a aba ativa, com as mesmas verificações e confirmações da barra de ferramentas.
 
 | Ação | Atalho |
 | --- | --- |
@@ -334,18 +346,31 @@ O depurador executa código real em sessões dedicadas. **Rollback ao final** co
 | Abrir o objeto sob o ponteiro no SQL | Ctrl + clique |
 | Localizar ou substituir no script | Ctrl + F ou Ctrl + H |
 | Próxima ocorrência ou anterior | F3 ou Shift + F3, também Ctrl + K ou Ctrl + Shift + K |
-| Ir para uma linha ou posição, por exemplo `42:8` | Ctrl + L |
+| Ir para uma linha ou posição, por exemplo `42:8` | Ctrl + G ou Ctrl + L |
 | Ir ao par correspondente | Ctrl + Shift + [ |
 | Selecionar o conteúdo entre parênteses ou colchetes | Ctrl + Shift + ] |
 | Comentar ou descomentar linhas | Ctrl + / |
 | Comentar ou descomentar um bloco | Ctrl + Shift + / |
-| Duplicar linha ou seleção | Ctrl + D |
+| Duplicar linha ou seleção | Ctrl + D ou Alt + Shift + ↓ |
+| Selecionar o comando SQL no cursor | Ctrl + Shift + A |
+| Selecionar ou excluir a linha | Ctrl + Shift + L ou Ctrl + Shift + D |
+| Mover linhas para cima ou para baixo | Alt + ↑ ou Alt + ↓ |
+| Converter a palavra ou seleção para maiúsculas ou minúsculas | Ctrl + Shift + U ou Ctrl + U |
+| Alternar marcador na linha | Ctrl + F2 ou clique na margem numerada |
+| Próximo marcador ou anterior | F2 ou Shift + F2 |
 | Aumentar ou reduzir o recuo das linhas selecionadas | Tab ou Shift + Tab |
 | Executar seleção ou comando sob o cursor | Ctrl + Enter |
 | Executar script inteiro | Ctrl + Shift + Enter |
+| Executar seleção ou, se não houver seleção, o script inteiro | Alt + X |
 | Solicitar cancelamento | Ctrl + . |
+| Abrir histórico da conexão | Ctrl + Alt + H |
+| Recolher ou expandir resultados | Ctrl + T |
+| Pedir a próxima página ou todas as linhas | Alt + PageDown ou Alt + End |
+| Pedir confirmação de Commit ou Rollback | Ctrl + Alt + Shift + K ou Ctrl + Alt + Shift + R |
 | Próxima aba ou aba anterior | Ctrl + Tab ou Ctrl + Shift + Tab |
-| Fechar aba | Ctrl + W |
+| Fechar aba | Ctrl + W ou Ctrl + F4 |
+| Fechar todas as abas não fixadas | Ctrl + Shift + W |
+| Alternar tela cheia | Ctrl + F11 |
 | Alternar explorador | Ctrl + B |
 | Atualizar a seção da aba de objeto ou o catálogo nas demais abas | F5 |
 | Abrir ou reativar o objeto selecionado no Explorador | Enter |
@@ -356,6 +381,8 @@ O depurador executa código real em sessões dedicadas. **Rollback ao final** co
 | Solicitar exclusão de objeto | Delete |
 | Copiar nome ou informações, quando disponíveis | Ctrl + C ou Ctrl + Shift + C |
 | Copiar célula selecionada | Ctrl + C |
+
+Para conferir o trecho que será executado, use **Ctrl + Shift + A**. A seleção segue as regras do dialeto da aba, inclusive para blocos PL/SQL e strings com delimitadores de dólar no PostgreSQL. Os marcadores ficam em memória na própria aba. Para voltar a uma linha depois de editar outro trecho, marque-a com **Ctrl + F2** e use **F2** para percorrer os marcadores.
 
 Nos temas claro e escuro, o editor diferencia tabelas, colunas, apelidos, tipos, operadores, parâmetros como `$1` e os valores `TRUE`, `FALSE` e `NULL`. Os pares de parênteses alternam entre três cores conforme a profundidade. O destaque usa o contexto do próprio script e funciona mesmo sem conexão. A cor de um nome não confirma que ele existe no banco.
 

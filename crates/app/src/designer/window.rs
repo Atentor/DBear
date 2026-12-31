@@ -596,12 +596,14 @@ impl Designer {
                 "RENAME" => ("Renomear", Icon::Pencil, Kind::Primary),
                 _ => ("Salvar", Icon::Save, Kind::Primary),
             };
+            let save_hint =
+                shortcuts::bindings(ui.ctx()).tooltip(shortcuts::Action::Save, "Salvar alterações");
             let reason = if !ready {
                 "Aguarde a conexão ficar disponível."
             } else if let Err(error) = sql {
                 error.as_str()
             } else if self.shortcut_save() {
-                "Salvar alterações  ·  Ctrl+S"
+                save_hint.as_str()
             } else {
                 label
             };

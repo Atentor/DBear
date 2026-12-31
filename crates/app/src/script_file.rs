@@ -134,7 +134,7 @@ impl App {
                 match compare_file(&path, expected, Some(&text)) {
                     Ok((_, true)) => return Ok(Completed::Save(path, text, id)),
                     Ok((true, _)) => {}
-                    _ => return Err("O arquivo mudou ou está indisponível. Use Salvar como (Ctrl+Shift+S) para guardar o texto desta aba.".into()),
+                    _ => return Err("O arquivo mudou ou está indisponível. Use Salvar como para guardar o texto desta aba.".into()),
                 }
             }
             save(&path, expected, |out| out.write_all(text.as_bytes()))

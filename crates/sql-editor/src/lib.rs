@@ -26,7 +26,6 @@ pub use metadata::CatalogRequest;
 pub use navigation::ObjectLink;
 pub use sql::{execution_warning, has_unfiltered_write, tokens};
 pub use syntax::{highlight, highlight_for, highlight_with_font};
-pub use tools::shortcuts;
 
 use database::{Catalog, Engine};
 use egui::{
@@ -343,11 +342,12 @@ impl SqlEditor {
                 .evicted_source
                 .take()
                 .is_some_and(|source| source == self.text);
-            if Document::sync(
+            if Document::sync_editor(
                 &mut self.highlighted,
                 &mut self.brackets,
                 self.engine,
                 &self.text,
+                &mut self.tools.bookmarks,
             ) && !unchanged
             {
                 self.text_changed();
@@ -392,7 +392,14 @@ impl SqlEditor {
         if self.restore_cursor && ui.memory(|m| m.has_focus(self.id)) {
             self.move_to(ui.ctx(), self.selection, None);
         }
-        self.show_tools(ui);
+        let keys = (can_focus
+            && ui.input(|i| {
+                i.events
+                    .iter()
+                    .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+            }))
+        .then(|| shortcuts::bindings(ui.ctx()));
+        self.show_tools(ui, can_focus, keys.as_deref());
         let (_, area) = ui.allocate_space(ui.available_size());
         let gutter = self
             .line_number_width(ui)
@@ -410,7 +417,10 @@ impl SqlEditor {
                 .layout(Layout::top_down(egui::Align::Min)),
         );
         child.shrink_clip_rect(body);
-        let mut input = self.completion_input(ui);
+        let mut input = self.completion_input(ui, can_focus);
+        let translated = keys.as_deref().is_some_and(|keys| {
+            ui.memory(|m| m.has_focus(self.id)) && tools::native::translate(ui, keys)
+        });
         let previous = self.selection;
         let result = ScrollArea::both()
             .id_salt(self.id)
@@ -439,11 +449,12 @@ impl SqlEditor {
                     }
                     // TextEdit can apply multiple mutations in one pass,
                     // even returning to its initial text after an undo.
-                    Document::sync(
+                    Document::sync_editor(
                         &mut self.highlighted,
                         &mut self.brackets,
                         self.engine,
                         text.as_str(),
+                        &mut self.tools.bookmarks,
                     );
                     self.highlighted.as_mut().unwrap().layout(
                         ui,
@@ -455,6 +466,7 @@ impl SqlEditor {
                 let origin = ui.next_widget_position();
                 let out = TextEdit::multiline(&mut buffer)
                     .id(self.id)
+                    .interactive(can_focus)
                     .code_editor()
                     .font(font.clone())
                     .frame(Frame::NONE.inner_margin(PADDING))
@@ -486,6 +498,9 @@ impl SqlEditor {
                 out
             });
         let mut out = result.inner;
+        if translated {
+            tools::native::consume_translated(ui);
+        }
         if out.response.changed() {
             self.text_changed();
         }
@@ -497,6 +512,13 @@ impl SqlEditor {
                 || focus_requested
                 || (input.on_popup && out.response.lost_focus()))
         {
+            // A toolbar click makes TextEdit collapse the range set by the
+            // command. Restore it before reading the newly focused state.
+            if !out.response.has_focus() && !self.selection.is_empty() {
+                out.state.cursor.set_char_range(Some(self.selection));
+                out.state.clone().store(ui.ctx(), self.id);
+                ui.ctx().request_repaint();
+            }
             out.response.request_focus();
         }
         let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -572,6 +594,18 @@ impl SqlEditor {
                 ));
             }
         }
+        let bookmark_target = if can_focus {
+            let margin = egui::Rect::from_min_max(
+                area.left_top(),
+                pos2(
+                    (area.left() + 14.).min(body.left()),
+                    result.inner_rect.bottom(),
+                ),
+            );
+            self.bookmark_target(ui, &out, margin)
+        } else {
+            None
+        };
         for (index, row) in rows.iter().enumerate().skip(start) {
             let mut bounds = row.rect().translate(out.galley_pos.to_vec2());
             if bounds.top() >= result.inner_rect.bottom() {
@@ -621,6 +655,22 @@ impl SqlEditor {
                     pos2(area.left() + 5., bounds.center().y),
                     3.,
                     palette.danger,
+                );
+            }
+            let marked = self.tools.bookmarks.contains(&index);
+            if marked || bookmark_target == Some(index) {
+                let at = pos2(
+                    area.left() + if error_line { 11. } else { 5. },
+                    bounds.center().y,
+                );
+                painter.rect_filled(
+                    egui::Rect::from_center_size(at, vec2(5., 11.)),
+                    1.,
+                    if marked {
+                        palette.accent
+                    } else {
+                        palette.accent.gamma_multiply(0.3)
+                    },
                 );
             }
             painter.text(

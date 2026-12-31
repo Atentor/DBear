@@ -62,7 +62,7 @@ impl Debugger {
                             ui.label(
                             "Identificador retornado por DBMS_DEBUG.INITIALIZE na sessão de origem",
                         );
-                            ui.add_enabled(
+                            let field = ui.add_enabled(
                                 ready,
                                 TextEdit::singleline(&mut *self.session_id)
                                     .id_salt("debug-session-id")
@@ -70,6 +70,7 @@ impl Debugger {
                                     .char_limit(256)
                                     .desired_width(360.),
                             );
+                            self.view.track_input(&field);
                         } else if !routine.diagnostic.is_empty() {
                             ui.colored_label(p.warning, &routine.diagnostic);
                         }
@@ -100,7 +101,7 @@ impl Debugger {
                         ui.separator();
                         if routine.invocation.as_ref().is_some_and(|s| !s.is_empty()) {
                             ui.label("Bloco PL/SQL para chamar a rotina, sem a barra final (/)");
-                            ui.add_enabled(
+                            let field = ui.add_enabled(
                                 ready,
                                 TextEdit::multiline(&mut self.invocation)
                                     .id_salt("debug-invocation")
@@ -109,6 +110,7 @@ impl Debugger {
                                     .desired_rows(4)
                                     .desired_width(f32::INFINITY),
                             );
+                            self.view.track_input(&field);
                         } else if routine.parameters.is_empty() {
                             ui.colored_label(p.muted, "Esta rotina não recebe parâmetros.");
                         } else {
@@ -163,7 +165,11 @@ impl Debugger {
                                     {
                                         ui.push_id(("debug-arg", self.target.oid, i), |ui| {
                                             ui.add_enabled_ui(ready, |ui| {
-                                                input(ui, self.engine, param, arg);
+                                                if let Some(field) =
+                                                    input(ui, self.engine, param, arg)
+                                                {
+                                                    self.view.track_input(&field);
+                                                }
                                             });
                                         });
                                     } else {
@@ -232,7 +238,12 @@ impl Debugger {
     }
 }
 
-fn input(ui: &mut Ui, engine: Engine, param: &Parameter, arg: &mut Argument) {
+fn input(
+    ui: &mut Ui,
+    engine: Engine,
+    param: &Parameter,
+    arg: &mut Argument,
+) -> Option<egui::Response> {
     use ArgumentMode::*;
     let oracle = engine == Engine::Oracle;
     if oracle {
@@ -254,10 +265,10 @@ fn input(ui: &mut Ui, engine: Engine, param: &Parameter, arg: &mut Argument) {
             });
         if arg.mode == Default {
             ui.weak("Definido pela rotina");
-            return;
+            return None;
         }
         if arg.mode == Null {
-            return;
+            return None;
         }
     }
     let hint = match (arg.mode, param.data_type.as_str()) {
@@ -269,7 +280,7 @@ fn input(ui: &mut Ui, engine: Engine, param: &Parameter, arg: &mut Argument) {
         _ => "Valor sem aspas SQL",
     };
     let width = ui.available_width() - if oracle { 0. } else { 64. };
-    ui.add_enabled(
+    let field = ui.add_enabled(
         arg.mode != Null,
         TextEdit::singleline(&mut arg.value)
             .font(theme::script_text_font(ui))
@@ -283,4 +294,5 @@ fn input(ui: &mut Ui, engine: Engine, param: &Parameter, arg: &mut Argument) {
             arg.mode = if null { Null } else { Literal };
         }
     }
+    Some(field)
 }

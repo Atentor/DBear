@@ -2,7 +2,8 @@
 //! identity of the clicked node, never from the active editor's connection.
 use super::{Design, Dialect, Tree, quote};
 use database::{Catalog, Column, DbObject, Engine, ObjectKind as Kind};
-use egui::{Id, Key, Modifiers, Response, Ui};
+use egui::{Event, Id, Key, Response, Ui};
+use shortcuts::Action as Binding;
 use theme::Icon;
 
 mod inspect;
@@ -155,10 +156,17 @@ fn preview(schema: &str, obj: &DbObject) -> Action {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shortcut {
+    None,
+    Copy,
+    Bound(Binding),
+}
+
 struct Entry {
     icon: Icon,
     title: &'static str,
-    shortcut: &'static str,
+    shortcut: Shortcut,
     command: Command,
 }
 enum Command {
@@ -172,7 +180,7 @@ enum Command {
 struct Menu(Vec<Entry>);
 
 impl Menu {
-    fn add(&mut self, icon: Icon, title: &'static str, shortcut: &'static str, action: Action) {
+    fn add(&mut self, icon: Icon, title: &'static str, shortcut: Shortcut, action: Action) {
         self.0.push(Entry {
             icon,
             title,
@@ -185,7 +193,7 @@ impl Menu {
             self.0.push(Entry {
                 icon,
                 title,
-                shortcut: "",
+                shortcut: Shortcut::None,
                 command: Command::Sub(items),
             });
         }
@@ -194,12 +202,16 @@ impl Menu {
         self.0.push(Entry {
             icon: Icon::List,
             title: "",
-            shortcut: "",
+            shortcut: Shortcut::None,
             command: Command::Divider,
         });
     }
     fn query(&mut self, icon: Icon, label: &'static str, sql: impl Into<String>) {
-        let key = if label == "Propriedades" { "F4" } else { "" };
+        let key = if label == "Propriedades" {
+            Shortcut::Bound(Binding::ExplorerProperties)
+        } else {
+            Shortcut::None
+        };
         self.add(
             icon,
             label,
@@ -221,7 +233,7 @@ impl Menu {
         self.0.push(Entry {
             icon: Icon::FileCode,
             title: "Abrir script",
-            shortcut: "",
+            shortcut: Shortcut::Bound(Binding::ExplorerOpenScript),
             command: Command::OpenScript,
         });
     }
@@ -229,7 +241,7 @@ impl Menu {
         self.add(
             icon,
             label,
-            "",
+            Shortcut::None,
             if ddl {
                 Action::Maintenance {
                     object: None,
@@ -269,7 +281,7 @@ impl Menu {
             self.add(
                 Icon::Pencil,
                 "Renomear…",
-                "F2",
+                Shortcut::Bound(Binding::ExplorerRename),
                 Action::Change(Change {
                     dialect,
                     object: None,
@@ -285,7 +297,7 @@ impl Menu {
         self.add(
             Icon::Trash2,
             "Excluir…",
-            "Del",
+            Shortcut::Bound(Binding::ExplorerDelete),
             Action::Change(Change {
                 dialect,
                 object: None,
@@ -313,14 +325,14 @@ impl Menu {
         filter.add(
             Icon::Search,
             "Buscar objetos",
-            "",
+            Shortcut::Bound(Binding::ExplorerSearch),
             Action::Filter(String::new()),
         );
         if !name.is_empty() {
             filter.add(
                 Icon::Filter,
                 "Filtrar por este nome",
-                "",
+                Shortcut::None,
                 Action::Filter(name.into()),
             );
         }
@@ -328,14 +340,14 @@ impl Menu {
         self.add(
             Icon::Copy,
             "Copiar nome",
-            "Ctrl+C",
+            Shortcut::Copy,
             Action::Copy(name.into()),
         );
         if let Some(q) = full {
             self.add(
                 Icon::Clipboard,
                 "Copiar nome qualificado",
-                "",
+                Shortcut::None,
                 Action::Copy(q.into()),
             );
         }
@@ -343,7 +355,7 @@ impl Menu {
             self.add(
                 Icon::FileText,
                 "Copiar informações",
-                "Ctrl+Shift+C",
+                Shortcut::Bound(Binding::ExplorerCopySql),
                 Action::Copy(s),
             );
         }
@@ -355,7 +367,7 @@ impl Menu {
             children.add(
                 design.icon,
                 design.title,
-                "",
+                Shortcut::None,
                 Action::Design(Box::new(design)),
             );
         }
@@ -410,7 +422,7 @@ FROM pg_catalog.pg_database WHERE datname = current_database();"#);
     tools.add(
         Icon::Users,
         "Gerenciador de sessões",
-        "",
+        Shortcut::None,
         Action::Sessions(None),
     );
     tools.query(Icon::KeyRound, "Bloqueios", LOCKS);
@@ -437,11 +449,16 @@ FROM pg_catalog.pg_database WHERE datname = current_database();"#);
     );
     tools.sub(Icon::Wrench, "Manutenção de todo o banco", maintenance);
     tools.divider();
-    tools.add(Icon::DatabaseBackup, "Gerar backup…", "", Action::Backup);
+    tools.add(
+        Icon::DatabaseBackup,
+        "Gerar backup…",
+        Shortcut::None,
+        Action::Backup,
+    );
     tools.add(
         Icon::ArchiveRestore,
         "Restaurar backup…",
-        "",
+        Shortcut::None,
         Action::Restore,
     );
     menu.sub(Icon::Wrench, "Ferramentas", tools);
@@ -449,19 +466,19 @@ FROM pg_catalog.pg_database WHERE datname = current_database();"#);
     menu.add(
         Icon::Search,
         "Buscar objetos",
-        "",
+        Shortcut::Bound(Binding::ExplorerSearch),
         Action::Filter(String::new()),
     );
     menu.add(
         Icon::Copy,
         "Copiar nome",
-        "Ctrl+C",
+        Shortcut::Copy,
         Action::Copy(name.into()),
     );
     menu.add(
         Icon::FileText,
         "Copiar informações",
-        "Ctrl+Shift+C",
+        Shortcut::Bound(Binding::ExplorerCopySql),
         Action::CopyProfile,
     );
     menu.ddl("DATABASE", name, &quote(name));
@@ -518,7 +535,7 @@ fn debug_action(menu: &mut Menu, schema: &str, obj: &DbObject) {
     menu.add(
         Icon::Bug,
         "Depurar…",
-        "",
+        Shortcut::None,
         Action::Debug(database::debug::Target {
             oid: obj.oid,
             schema: schema.into(),
@@ -541,7 +558,7 @@ fn object_menu(menu: &mut Menu, schema: &str, obj: &DbObject) {
         menu.add(
             Icon::Rows3,
             "Visualizar 200 linhas",
-            "",
+            Shortcut::None,
             preview(schema, obj),
         );
         menu.query(
@@ -554,7 +571,7 @@ fn object_menu(menu: &mut Menu, schema: &str, obj: &DbObject) {
             menu.add(
                 Icon::Pencil,
                 "Editar tabela…",
-                "",
+                Shortcut::None,
                 Action::Design(Box::new(Design::new("EDIT TABLE", Some(schema), Some(obj)))),
             );
         }
@@ -783,7 +800,7 @@ fn column_menu(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
         menu.add(
             Icon::Plus,
             "Criar índice",
-            "",
+            Shortcut::None,
             Action::Design(Box::new(spec)),
         );
     }
@@ -798,7 +815,7 @@ fn column_menu(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
                 } else {
                     "Criar chave estrangeira"
                 },
-                "",
+                Shortcut::None,
                 Action::Design(Box::new(spec)),
             );
         }
@@ -809,7 +826,7 @@ fn column_menu(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
         menu.add(
             Icon::Pencil,
             "Editar coluna…",
-            "",
+            Shortcut::None,
             Action::Design(Box::new(spec)),
         );
     }
@@ -845,7 +862,7 @@ fn column_menu(menu: &mut Menu, schema: &str, obj: &DbObject, col: &Column) {
         menu.add(
             Icon::Pencil,
             "Renomear…",
-            "F2",
+            Shortcut::Bound(Binding::ExplorerRename),
             Action::Change(Change {
                 dialect: Dialect::default(),
                 object: None,
@@ -929,7 +946,7 @@ fn folder_menu(menu: &mut Menu, group: Group<'_>) {
         }
     } else {
         match group.label {
-            "Administrar"|"Sessões"=>menu.add(Icon::Users, "Gerenciador de sessões", "", Action::Sessions(None)),
+            "Administrar"|"Sessões"=>menu.add(Icon::Users, "Gerenciador de sessões", Shortcut::None, Action::Sessions(None)),
             "Bloqueios"=>menu.query(Icon::KeyRound,"Bloqueios",LOCKS),
             "Armazenamento"=>menu.query(Icon::ChartColumn,"Tamanho das tabelas",SIZES),
             "Esquemas"=>menu.query(Icon::List,"Listar esquemas","SELECT schema_name, schema_owner FROM information_schema.schemata WHERE schema_name = current_schema();"),
@@ -943,14 +960,19 @@ fn folder_menu(menu: &mut Menu, group: Group<'_>) {
     menu.add(
         Icon::Search,
         "Buscar objetos",
-        "",
+        Shortcut::Bound(Binding::ExplorerSearch),
         Action::Filter(String::new()),
     );
 }
 
 fn item_menu(menu: &mut Menu, group: Group<'_>, name: &str) {
     if group.label == "Sessões" {
-        menu.add(Icon::Users, "Abrir sessão", "F4", session_item(name));
+        menu.add(
+            Icon::Users,
+            "Abrir sessão",
+            Shortcut::Bound(Binding::ExplorerProperties),
+            session_item(name),
+        );
         menu.common(name, None, None);
         return;
     }
@@ -1082,7 +1104,12 @@ fn build(target: Target<'_>) -> Menu {
     if matches!(target, Target::Database(_) | Target::Schema(_)) {
         let mut editor = Menu::default();
         editor.script(Icon::SquarePlus, "Nova consulta SQL", "", false);
-        editor.add(Icon::FolderOpen, "Abrir arquivo SQL…", "", Action::OpenFile);
+        editor.add(
+            Icon::FolderOpen,
+            "Abrir arquivo SQL…",
+            Shortcut::Bound(Binding::OpenFile),
+            Action::OpenFile,
+        );
         menu.sub(Icon::SquareTerminal, "Editor SQL", editor);
     } else {
         menu.script(Icon::SquareTerminal, "Nova consulta SQL", "", false);
@@ -1096,18 +1123,39 @@ fn build(target: Target<'_>) -> Menu {
         Target::Item(group, name) => item_menu(&mut menu, group, name),
     }
     menu.divider();
-    menu.add(Icon::RefreshCw, "Atualizar", "F5", Action::Refresh);
+    menu.add(
+        Icon::RefreshCw,
+        "Atualizar",
+        Shortcut::Bound(Binding::Refresh),
+        Action::Refresh,
+    );
     menu
 }
 
 impl Menu {
+    fn shortcut(self, key: Shortcut, target: Target<'_>, dialect: Dialect) -> Option<Action> {
+        // Restrict keyboard commands to entries offered for this object and dialect.
+        self.0.into_iter().find_map(|entry| match entry.command {
+            Command::Sub(sub) => sub.shortcut(key, target, dialect),
+            Command::One(action) if entry.shortcut == key => Some(action),
+            Command::OpenScript if entry.shortcut == key => target.script_action(dialect),
+            _ => None,
+        })
+    }
+
     fn show(self, ui: &mut Ui, target: Target<'_>, dialect: Dialect, action: &mut Option<Action>) {
         ui.set_min_width(217.);
         ui.spacing_mut().item_spacing = egui::vec2(6., 2.);
         ui.spacing_mut().interact_size.y = 21.;
         let p = ui::palette(ui);
+        let keys = shortcuts::bindings(ui.ctx());
         for entry in self.0 {
             let danger = entry.title == "Excluir…";
+            let hint = match entry.shortcut {
+                Shortcut::None => "",
+                Shortcut::Copy => "Ctrl+C",
+                Shortcut::Bound(key) => keys.hint(key),
+            };
             let label = (
                 theme::icon(entry.icon, 14., if danger { p.danger } else { p.muted }),
                 egui::RichText::new(entry.title).size(13.).color(if danger {
@@ -1124,17 +1172,16 @@ impl Menu {
                     ui.menu_button(label, |ui| sub.show(ui, target, dialect, action));
                 }
                 Command::OpenScript => {
-                    if ui.button(label).clicked() {
+                    if ui
+                        .add(egui::Button::new(label).shortcut_text(hint))
+                        .clicked()
+                    {
                         *action = target.script_action(dialect);
                         ui.close();
                     }
                 }
                 Command::One(cmd) => {
-                    let mut button = egui::Button::new(label);
-                    if !entry.shortcut.is_empty() {
-                        button = button.shortcut_text(entry.shortcut);
-                    }
-                    let mut resp = ui.add(button);
+                    let mut resp = ui.add(egui::Button::new(label).shortcut_text(hint));
                     if let Action::Editor { sql, .. } = &cmd
                         && !sql.is_empty()
                     {
@@ -1244,42 +1291,37 @@ impl Tree {
         if self.selected != Some(key) {
             return;
         }
+        self.focus_id = Some(resp.id);
         let popup = egui::Popup::context_menu(resp).id(Id::unique((self.scope, key)));
-        if resp.has_focus() && !popup.is_open() {
-            let shortcut = resp.ctx.input(|i| {
-                if i.key_pressed(Key::F4) {
-                    Some("F4")
-                } else if i.key_pressed(Key::Enter) && i.modifiers == Modifiers::NONE {
-                    Some("Open")
-                } else if i.key_pressed(Key::F2) {
-                    Some("F2")
-                } else if i.key_pressed(Key::Delete) && i.modifiers == Modifiers::NONE {
-                    Some("Del")
-                } else if self.pending_copy == Some(key)
-                    || (i.modifiers.command && i.modifiers.shift && i.key_pressed(Key::C))
-                {
-                    Some("Ctrl+Shift+C")
-                } else if i.events.iter().any(|e| matches!(e, egui::Event::Copy)) {
-                    Some("Ctrl+C")
-                } else {
-                    None
-                }
-            });
-            if shortcut == Some("F4") {
-                requested = target.inspect_for(self.dialect, Some("Propriedades"));
-            } else if shortcut == Some("Open") {
-                requested = target.inspect_for(self.dialect, None);
-            } else if shortcut == Some("Ctrl+Shift+C") && self.waiting_details(target, catalog) {
-                self.pending_copy = Some(key);
-            } else if let Some(key) = shortcut
-                && let Some(entry) = target
-                    .menu(self.dialect)
-                    .0
-                    .into_iter()
-                    .find(|e| e.shortcut == key)
-                && let Command::One(cmd) = entry.command
+        if resp.enabled()
+            && resp.has_focus()
+            && !egui::Popup::is_any_open(source.ctx())
+            && source.memory(|m| m.top_modal_layer().is_none())
+        {
+            let ctx = source.ctx();
+            let shortcut = if let Some(action) =
+                shortcuts::bindings(ctx).consume_group(ctx, shortcuts::Group::Explorer)
             {
-                requested = Some(cmd);
+                Shortcut::Bound(action)
+            } else if self.pending_copy == Some(key) {
+                Shortcut::Bound(Binding::ExplorerCopySql)
+            } else if ctx.input(|i| i.events.contains(&Event::Copy)) {
+                Shortcut::Copy
+            } else {
+                Shortcut::None
+            };
+            if shortcut == Shortcut::Bound(Binding::ExplorerProperties) {
+                requested = target.inspect_for(self.dialect, Some("Propriedades"));
+            } else if ctx.input(|i| i.events.iter().any(|e| {
+                matches!(e, Event::Key { key: Key::Enter, pressed: true, modifiers, .. } if modifiers.is_none())
+            })) {
+                requested = target.inspect_for(self.dialect, None);
+            } else if shortcut == Shortcut::Bound(Binding::ExplorerCopySql)
+                && self.waiting_details(target, catalog)
+            {
+                self.pending_copy = Some(key);
+            } else if shortcut != Shortcut::None {
+                requested = target.menu(self.dialect).shortcut(shortcut, target, self.dialect);
             }
         }
         if resp.double_clicked() {

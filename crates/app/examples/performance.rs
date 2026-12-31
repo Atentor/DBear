@@ -113,7 +113,7 @@ impl native::Application for Bench {
                 if self.app.active.is_none() {
                     self.app.cycle_tabs(false);
                 }
-                self.app.dialog = (self.samples.len() % 12 < 6).then_some(Dialog::Shortcuts);
+                self.app.dialog = (self.samples.len() % 12 < 6).then_some(Dialog::GettingStarted);
                 ctx.request_repaint();
             }
             _ => ctx.request_repaint_after(Duration::from_secs(1)),

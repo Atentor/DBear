@@ -10,3 +10,4 @@ database.workspace = true
 egui.workspace = true
 theme.workspace = true
 ui.workspace = true
+shortcuts.workspace = true

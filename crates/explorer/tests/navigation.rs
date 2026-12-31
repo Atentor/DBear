@@ -390,6 +390,115 @@ fn frame(
 }
 
 #[test]
+fn focus_is_bound_to_the_visible_row_widget_of_one_connection() {
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let catalog = catalog(1);
+    let mut trees = [tables_open(), tables_open()];
+    let render = |trees: &mut [Tree; 2], events| {
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Default::default(), vec2(700., 500.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| {
+            ui.columns(2, |columns| {
+                for (i, ui) in columns.iter_mut().enumerate() {
+                    ui.push_id(i, |ui| {
+                        trees[i].show(ui, "db", &catalog, "");
+                    });
+                }
+            });
+        })
+    };
+    let frame = render(&mut trees, vec![]);
+    let points: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "pedidos_00001" => {
+                Some(Rect::from_min_size(t.pos, t.galley.size()).center())
+            }
+            _ => None,
+        })
+        .collect();
+    frame.drop_without_applying_deltas();
+    assert_eq!(points.len(), 2);
+    for (i, point) in points.into_iter().enumerate() {
+        render(&mut trees, Frame::click_at(point, PointerButton::Primary))
+            .drop_without_applying_deltas();
+        assert!(trees[i].has_focus(&ctx));
+        assert!(!trees[1 - i].has_focus(&ctx));
+    }
+    trees[1].collapse_all();
+    assert!(!trees[1].has_focus(&ctx));
+}
+
+#[test]
+fn remapped_explorer_keys_follow_the_focused_object_and_leave_ddl_for_review() {
+    use egui::Key;
+    use shortcuts::{Action as Binding, Bindings};
+
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let catalog = catalog(3);
+    let mut tree = tables_open();
+    let mut keys = Bindings::default();
+    keys.set(Binding::ExplorerRename, vec!["Ctrl+F2".parse().unwrap()]);
+    keys.set(Binding::ExplorerDelete, vec!["Ctrl+F8".parse().unwrap()]);
+    keys.set(Binding::ExplorerProperties, vec!["Alt+F3".parse().unwrap()]);
+    keys.set(Binding::ExplorerOpenScript, vec!["F6".parse().unwrap()]);
+    keys.set(Binding::ExplorerSearch, vec!["F7".parse().unwrap()]);
+    shortcuts::install(&ctx, keys);
+    let mut now = 0.;
+    let mut draw = |events| {
+        now += 1.;
+        frame(&ctx, &mut tree, &catalog, now, 0., "", events)
+    };
+    let press = |key, modifiers| {
+        vec![Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }]
+    };
+    let screen = draw(vec![]);
+    assert!(draw(press(Key::F8, Modifiers::CTRL)).action.is_none());
+    draw(screen.click("pedidos_00002", PointerButton::Primary));
+    for key in [Key::F2, Key::F4, Key::Delete] {
+        assert!(draw(press(key, Modifiers::NONE)).action.is_none());
+    }
+    assert!(
+        matches!(draw(press(Key::F6, Modifiers::NONE)).action, Some(Action::OpenScript(spec)) if spec.title == "pedidos_00002")
+    );
+    assert!(
+        matches!(draw(press(Key::F7, Modifiers::NONE)).action, Some(Action::Filter(name)) if name.is_empty())
+    );
+    let properties = draw(press(Key::F3, Modifiers::ALT));
+    assert!(
+        matches!(properties.action, Some(Action::Inspect { spec, page: Some("Propriedades") }) if spec.title == "pedidos_00002")
+    );
+    let rename = draw(press(Key::F2, Modifiers::CTRL));
+    assert!(
+        matches!(rename.action, Some(Action::Change(change)) if change.new_name.as_deref() == Some("pedidos_00002"))
+    );
+    let delete = draw(press(Key::F8, Modifiers::CTRL));
+    assert!(
+        matches!(delete.action, Some(Action::Change(change)) if change.new_name.is_none() && change.target.contains("pedidos_00002"))
+    );
+    let focus = ctx.memory(|m| m.focused().unwrap());
+    ctx.memory_mut(|m| m.surrender_focus(focus));
+    assert!(draw(press(Key::F8, Modifiers::CTRL)).action.is_none());
+    draw(screen.click("pedidos_00002", PointerButton::Secondary));
+    let menu = draw(vec![]);
+    assert!(menu.has("Ctrl+F2") && menu.has("Ctrl+F8") && menu.has("Alt+F3"));
+    assert!(!menu.has("F2") && !menu.has("F4"));
+    assert!(draw(press(Key::F8, Modifiers::CTRL)).action.is_none());
+}
+
+#[test]
 fn virtual_scroll_keeps_height_identity_and_keyboard_focus() {
     let ctx = Context::default();
     theme::install(&ctx);

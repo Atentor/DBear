@@ -13,6 +13,11 @@ pub(super) enum Edit {
     Indent,
     Outdent,
     Duplicate,
+    DeleteLine,
+    MoveUp,
+    MoveDown,
+    Uppercase,
+    Lowercase,
     Newline,
 }
 
@@ -52,11 +57,19 @@ impl Edit {
             } else {
                 "\n"
             };
-        let lines = lines.strip_suffix('\r').unwrap_or(lines);
+        let lines = if last < text.len() {
+            lines.strip_suffix('\r').unwrap_or(lines)
+        } else {
+            lines
+        };
+        let body_end = first + lines.len();
         let mut out = String::with_capacity(text.len() + 128);
         out.push_str(text);
         match self {
-            Self::Indent if range.is_empty() => return None, // ordinary Tab is handled by egui
+            Self::Indent if range.is_empty() => {
+                out.insert(start, '\t');
+                range = start + 1..start + 1;
+            }
             Self::LineComment | Self::Indent | Self::Outdent => {
                 let edited = self.lines(lines, first, &mut range);
                 if edited == lines {
@@ -101,6 +114,80 @@ impl Edit {
                 } else {
                     out.insert_str(end, &text[range.clone()]);
                     range = end..end + range.len();
+                }
+            }
+            Self::DeleteLine => {
+                // On the final line also remove its preceding line break.
+                let at = if last == text.len() {
+                    first.saturating_sub(if text[..first].ends_with("\r\n") {
+                        2
+                    } else {
+                        1
+                    })
+                } else {
+                    first
+                };
+                out.replace_range(at..(last + 1).min(text.len()), "");
+                range = at..at;
+            }
+            Self::MoveUp | Self::MoveDown => {
+                // Swap the two bodies, leaving the separator between them.
+                // In particular, a final line need not end with a newline.
+                let new_first = if matches!(self, Self::MoveUp) {
+                    let lf = first.checked_sub(1)?;
+                    let prev = text[..lf].rfind('\n').map_or(0, |n| n + 1);
+                    let before = &text[prev..lf];
+                    let before = before.strip_suffix('\r').unwrap_or(before);
+                    let sep = &text[prev + before.len()..first];
+                    out.replace_range(prev..body_end, &format!("{lines}{sep}{before}"));
+                    prev
+                } else {
+                    let next = text.get(last + 1..)?;
+                    let after = next
+                        .split_once('\n')
+                        .map_or(next, |(body, _)| body.strip_suffix('\r').unwrap_or(body));
+                    let sep = &text[body_end..last + 1];
+                    out.replace_range(
+                        first..last + 1 + after.len(),
+                        &format!("{after}{sep}{lines}"),
+                    );
+                    first + after.len() + sep.len()
+                };
+                let new_end = if end > body_end {
+                    let at = new_first + lines.len();
+                    out[at..].find('\n').map_or(out.len(), |n| at + n + 1)
+                } else {
+                    new_first + (end - first)
+                };
+                range = new_first + (start - first)..new_end;
+            }
+            Self::Uppercase | Self::Lowercase => {
+                let transform = |s: &str| {
+                    if matches!(self, Self::Uppercase) {
+                        s.to_uppercase()
+                    } else {
+                        s.to_lowercase()
+                    }
+                };
+                // With no selection, change just the word under the caret.
+                let word_at_cursor = range.is_empty();
+                if word_at_cursor {
+                    let word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#');
+                    range = text[..start].trim_end_matches(word).len()
+                        ..text.len() - text[start..].trim_start_matches(word).len();
+                }
+                let original = &text[range.clone()];
+                let replacement = transform(original);
+                if replacement == original {
+                    return None;
+                }
+                out.replace_range(range.clone(), &replacement);
+                if word_at_cursor {
+                    // A Unicode case mapping can expand a single character.
+                    let caret = range.start + transform(&text[range.start..start]).len();
+                    range = caret..caret;
+                } else {
+                    range.end = range.start + replacement.len();
                 }
             }
             Self::Newline => {
@@ -244,7 +331,10 @@ mod tests {
             Some(("á\nx".into(), span(2, 2)))
         );
         assert_eq!(Edit::Outdent.apply("á", span(0, 1)), None);
-        assert_eq!(Edit::Indent.apply("á", span(1, 1)), None);
+        assert_eq!(
+            Edit::Indent.apply("á", span(1, 1)),
+            Some(("á\t".into(), span(2, 2)))
+        );
     }
 
     #[test]
@@ -277,6 +367,68 @@ mod tests {
             Edit::Duplicate.apply("a\r\né", span(4, 4)),
             Some(("a\r\né\r\né".into(), span(7, 7)))
         );
+    }
+
+    #[test]
+    fn move_swaps_complete_lines_preserving_utf8_selection_and_mixed_endings() {
+        let sql = "á\r\nβ\n🍉\r\n末";
+        let selected = span(8, 3);
+        assert_eq!(selected.slice_str(sql), "β\n🍉\r\n");
+        let (up, range) = Edit::MoveUp.apply(sql, selected).unwrap();
+        assert_eq!(up, "β\n🍉\r\ná\r\n末");
+        assert_eq!(range, span(5, 0));
+        assert_eq!(
+            Edit::MoveDown.apply(&up, range),
+            Some((sql.into(), selected))
+        );
+        let (down, range) = Edit::MoveDown.apply(sql, selected).unwrap();
+        assert_eq!(down, "á\r\n末\r\nβ\n🍉");
+        assert_eq!(range, span(9, 6));
+        assert!(Edit::MoveDown.apply(&down, range).is_none());
+        assert!(Edit::MoveUp.apply(sql, span(0, 0)).is_none());
+        assert_eq!(
+            Edit::MoveUp.apply("a\r\n🍉ç", span(4, 4)),
+            Some(("🍉ç\r\na".into(), span(1, 1)))
+        );
+    }
+
+    #[test]
+    fn delete_line_handles_the_final_line_and_ranges_ending_at_column_one() {
+        let sql = "á\r\nβ\r\n🍉";
+        assert_eq!(
+            Edit::DeleteLine.apply(sql, span(7, 7)),
+            Some(("á\r\nβ".into(), span(4, 4)))
+        );
+        assert_eq!(
+            Edit::DeleteLine.apply(sql, span(1, 6)),
+            Some(("🍉".into(), span(0, 0)))
+        );
+        assert_eq!(
+            Edit::DeleteLine.apply("a\n", span(2, 2)),
+            Some(("a".into(), span(1, 1)))
+        );
+        assert_eq!(
+            Edit::DeleteLine.apply("ç", span(1, 1)),
+            Some((String::new(), span(0, 0)))
+        );
+    }
+
+    #[test]
+    fn convert_case_keeps_reversed_selections_and_expands_the_word_at_the_caret() {
+        let sql = "áß_1 ç";
+        assert_eq!(
+            Edit::Uppercase.apply(sql, span(4, 0)),
+            Some(("ÁSS_1 ç".into(), span(5, 0)))
+        );
+        assert_eq!(
+            Edit::Uppercase.apply(sql, span(2, 2)),
+            Some(("ÁSS_1 ç".into(), span(3, 3)))
+        );
+        assert_eq!(
+            Edit::Lowercase.apply("İÇ", span(0, 2)),
+            Some(("i\u{307}ç".into(), span(0, 3)))
+        );
+        assert!(Edit::Lowercase.apply(sql, span(2, 2)).is_none());
     }
 
     #[test]

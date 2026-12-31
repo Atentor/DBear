@@ -1,6 +1,6 @@
 # Medição de fluidez do DBear
 
-No Windows x64, o DBear desenha a interface na CPU e usa o GDI para exibir os quadros. Esse é o único modo de renderização, tanto no console local quanto em TS/RDP. Confira a sessão e a indicação **GDI · CPU (software)** em **Ajuda → Renderização**.
+No Windows x64, o DBear desenha a interface na CPU e usa o GDI para exibir os quadros. Esse é o único modo de renderização, tanto no console local quanto em TS/RDP.
 
 Use uma compilação release e faça uma captura por cenário e por rodada. Execute os comandos na raiz do projeto. Quando a janela abrir, faça as ações em primeiro plano e feche o DBear normalmente. O PowerShell aguarda o encerramento antes de gerar o resumo.
 

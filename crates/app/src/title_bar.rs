@@ -4,6 +4,7 @@ use egui::{
     Align, Button, Color32, CursorIcon, Frame, Layout, Margin, Panel, PointerButton, Rect,
     ResizeDirection, RichText, Role, Sense, Ui, ViewportCommand, WidgetInfo, pos2, vec2,
 };
+use shortcuts::{Action, bindings};
 use theme::{Icon, bold};
 use ui::{bar, glyph, palette};
 
@@ -132,18 +133,25 @@ impl App {
                 MenuButton::new("Exibir").ui(ui, |ui| self.view_menu(ui));
                 MenuButton::new("Consulta").ui(ui, |ui| self.query_menu(ui));
                 MenuButton::new("Preferências").ui(ui, |ui| {
-                    if item(ui, "Fontes da IDE…", "", true) {
+                    if item(ui, "Fontes", "", true) {
                         self.dialog = Some(Dialog::Fonts(self.fonts, theme::FontArea::General));
+                    }
+                    if item(
+                        ui,
+                        "Atalhos",
+                        bindings(ui.ctx()).hint(Action::Preferences),
+                        true,
+                    ) {
+                        self.open_shortcuts();
                     }
                 });
                 MenuButton::new("Ajuda").ui(ui, |ui| {
-                    if item(ui, "Atalhos de teclado", "", true) {
-                        self.dialog = Some(Dialog::Shortcuts);
+                    if item(ui, "Primeiros passos", "", true) {
+                        self.dialog = Some(Dialog::GettingStarted);
                     }
-                    if let Some(info) = &self.renderer_info {
-                        ui.separator();
-                        ui.label(RichText::new("Renderização").strong());
-                        ui.label(info.as_str());
+                    ui.separator();
+                    if item(ui, "Sobre o DBear", "", true) {
+                        self.dialog = Some(Dialog::About);
                     }
                 });
                 let drag = ui.interact(
@@ -161,13 +169,19 @@ impl App {
     }
 
     fn file_menu(&mut self, ui: &mut Ui) {
-        if item(ui, "Nova conexão", "Ctrl+Shift+N", true) {
+        let keys = bindings(ui.ctx());
+        if item(ui, "Nova conexão", keys.hint(Action::NewConnection), true) {
             self.login(None);
         }
-        if item(ui, "Nova consulta", "Ctrl+N", true) {
+        if item(ui, "Nova consulta", keys.hint(Action::NewQuery), true) {
             self.new_tab(None, String::new(), self.selected);
         }
-        if item(ui, "Abrir arquivo SQL…", "Ctrl+O", !self.script_pending()) {
+        if item(
+            ui,
+            "Abrir arquivo SQL…",
+            keys.hint(Action::OpenFile),
+            !self.script_pending(),
+        ) {
             self.open_file();
         }
         ui.separator();
@@ -181,14 +195,23 @@ impl App {
         } else {
             "Salvar"
         };
-        if item(ui, save_label, "Ctrl+S", can_save) {
+        if item(ui, save_label, keys.hint(Action::Save), can_save) {
             self.save_active();
         }
-        if item(ui, "Salvar script como…", "Ctrl+Shift+S", can_save_as) {
+        if item(
+            ui,
+            "Salvar script como…",
+            keys.hint(Action::SaveAs),
+            can_save_as,
+        ) {
             self.save_file(true);
         }
-        if item(ui, "Fechar aba", "Ctrl+W", self.active.is_some())
-            && let Some(id) = self.active
+        if item(
+            ui,
+            "Fechar aba",
+            keys.hint(Action::CloseTab),
+            self.active.is_some(),
+        ) && let Some(id) = self.active
         {
             self.close_tab(id, false);
         }
@@ -199,7 +222,8 @@ impl App {
     }
 
     fn view_menu(&mut self, ui: &mut Ui) {
-        if item(ui, "Início", "", self.active.is_some()) {
+        let keys = bindings(ui.ctx());
+        if item(ui, "Início", keys.hint(Action::Home), self.active.is_some()) {
             self.activate(None);
         }
         let explorer = if self.sidebar {
@@ -207,13 +231,34 @@ impl App {
         } else {
             "Mostrar explorador"
         };
-        if item(ui, explorer, "Ctrl+B", true) {
+        if item(ui, explorer, keys.hint(Action::ToggleExplorer), true) {
             self.sidebar = !self.sidebar;
         }
-        if item(ui, "Próxima aba", "Ctrl+Tab", !self.tabs.is_empty()) {
+        if item(
+            ui,
+            "Próxima aba",
+            keys.hint(Action::NextTab),
+            !self.tabs.is_empty(),
+        ) {
             self.cycle_tabs(false);
         }
-        if item(ui, "Atualizar seção ou catálogo", "F5", true) {
+        if item(
+            ui,
+            "Aba anterior",
+            keys.hint(Action::PreviousTab),
+            !self.tabs.is_empty(),
+        ) {
+            self.cycle_tabs(true);
+        }
+        if item(ui, "Tela cheia", keys.hint(Action::Fullscreen), true) {
+            super::key_dispatch::toggle_fullscreen(ui.ctx());
+        }
+        if item(
+            ui,
+            "Atualizar seção ou catálogo",
+            self.refresh_hint(&keys),
+            true,
+        ) {
             self.refresh_current_view();
         }
         ui.separator();
@@ -224,7 +269,7 @@ impl App {
             } else {
                 "Tema escuro"
             },
-            "",
+            keys.hint(Action::ToggleTheme),
             true,
         ) {
             self.toggle_theme(ui.ctx());
@@ -232,13 +277,18 @@ impl App {
     }
 
     fn query_menu(&mut self, ui: &mut Ui) {
+        let keys = bindings(ui.ctx());
+        if let Some(tab) = self.tab_mut().filter(|tab| tab.script_editor()) {
+            ui.menu_button("Ferramentas do editor", |ui| tab.editor.tools_menu(ui));
+            ui.separator();
+        }
         if self.tab().is_some_and(Tab::object_script_page)
             && !self.tab().is_some_and(|t| t.oracle_editor.is_some())
         {
             if item(
                 ui,
                 "Aplicar alterações do objeto",
-                "Ctrl+Enter",
+                keys.hint(Action::Execute),
                 self.can_apply_object_script(),
             ) {
                 self.apply_object_script(None);
@@ -249,7 +299,7 @@ impl App {
             if item(
                 ui,
                 "Recompilar objeto",
-                "Ctrl+Enter",
+                keys.hint(Action::Execute),
                 self.can_recompile_oracle_object(),
             ) {
                 self.recompile_oracle_object();
@@ -257,15 +307,38 @@ impl App {
             return;
         } else {
             let can_run = self.tab().is_some_and(|t| t.sql_tab() && !t.running());
-            if item(ui, "Executar comando ou seleção", "Ctrl+Enter", can_run) {
+            if item(
+                ui,
+                "Executar comando ou seleção",
+                keys.hint(Action::Execute),
+                can_run,
+            ) {
                 self.execute(false);
             }
-            if item(ui, "Executar script completo", "Ctrl+Shift+Enter", can_run) {
+            if item(
+                ui,
+                "Executar script completo",
+                keys.hint(Action::ExecuteScript),
+                can_run,
+            ) {
                 self.execute(true);
+            }
+            if item(
+                ui,
+                Action::ExecuteSelectionOrScript.label(),
+                keys.hint(Action::ExecuteSelectionOrScript),
+                can_run,
+            ) {
+                self.execute_selection_or_script();
             }
         }
         let can_cancel = self.tab().is_some_and(|t| t.running() || t.debug_active());
-        if item(ui, "Cancelar operação", "Ctrl+.", can_cancel) {
+        if item(
+            ui,
+            "Cancelar operação",
+            keys.hint(Action::Cancel),
+            can_cancel,
+        ) {
             self.cancel();
         }
     }

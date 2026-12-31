@@ -4,30 +4,7 @@ use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, V
 use theme::{Icon, bold};
 use ui::{Kind, action, glyph, palette, text};
 
-pub const SHORTCUTS: [(&str, &str); 22] = [
-    ("Nova conexão", "Ctrl + Shift + N"),
-    ("Nova consulta", "Ctrl + N"),
-    ("Abrir arquivo SQL", "Ctrl + O"),
-    ("Salvar objeto, grade ou arquivo", "Ctrl + S"),
-    ("Mostrar sugestões SQL", "Ctrl + Espaço"),
-    ("Percorrer sugestões", "↑ ou ↓"),
-    ("Aceitar sugestão", "Tab ou Enter"),
-    ("Fechar sugestões", "Esc"),
-    ("Executar comando ou seleção", "Ctrl + Enter"),
-    ("Executar script completo", "Ctrl + Shift + Enter"),
-    ("Cancelar consulta", "Ctrl + ."),
-    ("Alternar abas", "Ctrl + Tab"),
-    ("Fechar aba", "Ctrl + W"),
-    ("Propriedades no Explorador", "F4"),
-    ("Renomear objeto", "F2"),
-    ("Excluir objeto", "Del"),
-    ("Atualizar seção ou catálogo", "F5"),
-    ("Depurar ou continuar na aba de depuração", "F5"),
-    ("Alternar breakpoint", "F9"),
-    ("Avançar sem entrar", "F10"),
-    ("Entrar na chamada", "F11"),
-    ("Parar depuração", "Shift + F5"),
-];
+use shortcuts::{Action, bindings};
 
 const SHORTCUT_CARDS: [(Icon, Option<QuickQuery>, &str); 3] = [
     (
@@ -150,7 +127,12 @@ impl App {
                     ui.add_space(18.);
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.;
-                        if ui::tool(ui, Icon::PanelLeft, "Alternar explorador  ·  Ctrl+B") {
+                        if ui::tool(
+                            ui,
+                            Icon::PanelLeft,
+                            &bindings(ui.ctx())
+                                .tooltip(Action::ToggleExplorer, "Alternar explorador"),
+                        ) {
                             self.sidebar = !self.sidebar;
                         }
                         if action(ui, Icon::SquarePlus, "Nova consulta", Kind::Plain).clicked() {
@@ -273,13 +255,25 @@ impl App {
                                 let key_font = bold(12.);
                                 let key_height =
                                     21_f32.max(ui::text_line_height(ui, key_font.clone()) + 4.);
-                                for (name, keys) in &SHORTCUTS[..4] {
+                                let shortcuts = bindings(ui.ctx());
+                                for command in [
+                                    Action::NewConnection,
+                                    Action::NewQuery,
+                                    Action::OpenFile,
+                                    Action::Save,
+                                ] {
+                                    let name = command.label();
+                                    let keys = shortcuts
+                                        .keys(command)
+                                        .first()
+                                        .map(ToString::to_string)
+                                        .unwrap_or_else(|| "—".into());
                                     let row_height =
                                         35_f32.max(key_height + 6.).max(body_height + 6.);
                                     let (r, response) =
                                         ui.allocate_exact_size(vec2(w, row_height), Sense::hover());
                                     let mut right = r.right_center();
-                                    for key in keys.rsplit(" + ") {
+                                    for key in keys.rsplit('+') {
                                         let galley = ui.painter().layout_no_wrap(
                                             key.into(),
                                             key_font.clone(),

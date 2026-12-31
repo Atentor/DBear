@@ -3,6 +3,7 @@ use egui::{
     Align, Button, EventFilter, Key, Layout, Modifiers, RichText, Stroke, TextEdit, Ui, UiBuilder,
     text::CCursorRange, text_edit::TextEditState, vec2,
 };
+use shortcuts::{Action, bindings};
 use theme::{Icon, Palette};
 
 fn field(ui: &mut Ui, id: Id, text: &mut String, hint: &str, width: f32, focus: bool) -> bool {
@@ -129,6 +130,7 @@ impl Tools {
         let narrow = width < 420.;
         let mut input_width = 0.;
         let s = &mut self.search;
+        let keys = bindings(ui.ctx());
         bar.horizontal(|ui| {
             let icon = if expanded {
                 Icon::ChevronDown
@@ -138,7 +140,7 @@ impl Tools {
             if tool(
                 ui,
                 icon,
-                "Mostrar ou ocultar substituição  ·  Ctrl+H",
+                &keys.tooltip(Action::Replace, "Mostrar ou ocultar substituição"),
                 false,
             ) {
                 self.panel = Some(if expanded {
@@ -203,11 +205,11 @@ impl Tools {
             let label = egui::Label::new(RichText::new(&status).color(color).size(12.)).truncate();
             ui.add_sized([if narrow { 38. } else { 66. }, 24.], label)
                 .on_hover_text(s.error.as_ref().unwrap_or(&status));
-            for (icon, tip, back) in [
-                (Icon::ArrowUp, "Anterior  ·  Shift+F3", true),
-                (Icon::ArrowDown, "Próxima  ·  F3", false),
+            for (icon, label, command, back) in [
+                (Icon::ArrowUp, "Anterior", Action::FindPrevious, true),
+                (Icon::ArrowDown, "Próxima", Action::FindNext, false),
             ] {
-                if tool(ui, icon, tip, false) {
+                if tool(ui, icon, &keys.tooltip(command, label), false) {
                     action = Some(Command::Step(back));
                 }
             }
@@ -231,7 +233,12 @@ impl Tools {
                 ui.add_enabled_ui(!s.hits.is_empty(), |ui| {
                     if ui
                         .button("Substituir")
-                        .on_hover_text("Substituir ocorrência atual  ·  Enter")
+                        .on_hover_text(
+                            keys.tooltip(
+                                Action::ReplaceNext,
+                                "Substituir ocorrência atual  ·  Enter",
+                            ),
+                        )
                         .clicked()
                     {
                         action = Some(Command::Replace(false));

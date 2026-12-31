@@ -21,6 +21,7 @@ use egui::{
 };
 use order::RowOrder;
 use selection::{Axis, Selection};
+use shortcuts::Action;
 use theme::{Icon, Palette, grid_font, icon_font};
 
 const ROW: f32 = 23.0;
@@ -49,6 +50,15 @@ pub struct GridFooter<'a> {
     pub leading: &'a mut dyn FnMut(&mut Ui),
     pub summary: &'a dyn Fn(&mut Ui),
     pub trailing: &'a dyn Fn(&mut Ui),
+}
+
+/// The inspector acts on a physical row, independently of the key assigned
+/// to the command or a double click on the object's name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RowAction {
+    Open,
+    Rename,
+    Delete,
 }
 
 struct HeaderStyle {
@@ -80,6 +90,7 @@ pub struct DataGrid {
     view_dirty: bool,
     sorting: Option<(usize, Direction)>,
     selected: Option<(usize, usize)>,
+    focus_id: Option<egui::Id>,
     detail_page: Option<usize>,
     selection: Selection,
     row_count: usize,
@@ -98,6 +109,16 @@ pub struct DataGrid {
 }
 
 impl DataGrid {
+    /// Only the grid body can receive row or SQL commands. A selected cell may
+    /// outlive focus, including while typing in the filter or a cell editor.
+    pub fn has_focus(&self, ctx: &egui::Context) -> bool {
+        self.editor.is_none()
+            && self.detail_page.is_none()
+            && self
+                .focus_id
+                .is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+    }
+
     pub fn set_row_number_width(&mut self, width: f32) {
         self.row_number_width = Some(width);
     }
@@ -146,7 +167,7 @@ impl DataGrid {
         &mut self,
         ui: &mut Ui,
         set: &ResultSet,
-        action: impl FnMut(usize, Key) -> bool,
+        action: impl FnMut(usize, RowAction) -> bool,
     ) {
         self.show_read_only(ui, set, false, action);
     }
@@ -156,7 +177,7 @@ impl DataGrid {
         &mut self,
         ui: &mut Ui,
         set: &ResultSet,
-        action: impl FnMut(usize, Key) -> bool,
+        action: impl FnMut(usize, RowAction) -> bool,
     ) {
         self.show_read_only(ui, set, true, action);
     }
@@ -166,7 +187,7 @@ impl DataGrid {
         ui: &mut Ui,
         set: &ResultSet,
         object_rows: bool,
-        mut action: impl FnMut(usize, Key) -> bool,
+        mut action: impl FnMut(usize, RowAction) -> bool,
     ) {
         let new_set = self.prepare(set);
         self.advance_order(ui.ctx(), set);
@@ -232,7 +253,7 @@ impl DataGrid {
         target: Option<&GridTarget>,
         new_set: bool,
         object_rows: bool,
-        action: &mut dyn FnMut(usize, Key) -> bool,
+        action: &mut dyn FnMut(usize, RowAction) -> bool,
     ) {
         let p = Palette::for_ui(ui);
         let cell_font = grid_font(ui, FontId::proportional(CELL_TEXT_SIZE));
@@ -297,13 +318,15 @@ impl DataGrid {
                 ui.make_persistent_id("grid-focus"),
                 Sense::focusable_noninteractive(),
             );
+            self.focus_id = Some(focus.id);
+            let keys = shortcuts::bindings(ui.ctx());
             let corner = ui
                 .interact(
                     header.with_max_x(area.left() + gutter_width),
                     focus.id.with("all"),
                     Sense::click(),
                 )
-                .on_hover_text("Selecionar tudo · Ctrl+A");
+                .on_hover_text(keys.tooltip(Action::GridSelectAll, "Selecionar tudo"));
             if corner.clicked() {
                 self.select_all();
                 focus.request_focus();
@@ -313,23 +336,10 @@ impl DataGrid {
                 && self.detail_page.is_none()
                 && self.editor.is_none()
                 && self.ordering.is_none()
+                && ui.memory(|m| m.top_modal_layer().is_none())
+                && !egui::Popup::is_any_open(ui.ctx())
             {
-                let handled = if target.is_none()
-                    && let Some((row, column)) = self.cell()
-                    && let Some(key) = ui.input(|i| {
-                        [Key::F2, Key::Delete, Key::Enter].into_iter().find(|&k| {
-                            i.modifiers.is_none()
-                                && i.key_pressed(k)
-                                && (column == 0 || k != Key::Enter)
-                        })
-                    }) {
-                    action(row, key)
-                } else {
-                    false
-                };
-                if !handled {
-                    self.keyboard(ui, focus.id, set, target);
-                }
+                self.keyboard(ui, focus.id, set, target, action);
             }
 
             if std::mem::take(&mut self.reveal)
@@ -458,7 +468,7 @@ impl DataGrid {
                             } else {
                                 Intent::Edit(false)
                             });
-                        } else if col != 0 || !action(source, Key::Enter) {
+                        } else if col != 0 || !action(source, RowAction::Open) {
                             self.detail_page = Some(0);
                         }
                     }
@@ -566,6 +576,18 @@ impl DataGrid {
             }
         });
         self.detail(ui, set, p);
+        // Local filtering is available in read-only inspectors as well as
+        // editable results. Rebuild the row order after drawing the viewport.
+        if matches!(self.intent, Some(Intent::Match | Intent::Clear)) {
+            self.exact = if matches!(self.intent.take(), Some(Intent::Match)) {
+                self.cell().map(|(r, c)| (c, set.rows[r][c].clone()))
+            } else {
+                None
+            };
+            self.search.clear();
+            self.reorder(set);
+            ui.ctx().request_repaint();
+        }
     }
 
     fn header(
@@ -802,13 +824,14 @@ impl DataGrid {
         self.reorder(set);
     }
 
-    fn keyboard(&mut self, ui: &Ui, id: egui::Id, set: &ResultSet, target: Option<&GridTarget>) {
-        if ui.input(|i| i.modifiers.command && i.key_pressed(Key::A)) {
-            self.select_all();
-        }
-        let Some((row, col)) = self.selected else {
-            return;
-        };
+    fn keyboard(
+        &mut self,
+        ui: &Ui,
+        id: egui::Id,
+        set: &ResultSet,
+        target: Option<&GridTarget>,
+        action: &mut dyn FnMut(usize, RowAction) -> bool,
+    ) {
         ui.memory_mut(|m| {
             m.set_focus_lock_filter(
                 id,
@@ -819,6 +842,12 @@ impl DataGrid {
                 },
             )
         });
+        if self.shortcuts(ui, set, target, action) {
+            return;
+        }
+        let Some((row, col)) = self.selected else {
+            return;
+        };
         let (r, c) = ui.input(|i| {
             let delta = |next, prev| i.key_pressed(next) as isize - i.key_pressed(prev) as isize;
             (
@@ -842,7 +871,6 @@ impl DataGrid {
             );
             self.reveal = true;
         }
-        self.shortcuts(ui, set, target);
     }
 
     fn detail(&mut self, ui: &Ui, set: &ResultSet, p: Palette) {
@@ -1169,6 +1197,107 @@ mod tests {
         );
         assert!(egui::Popup::is_any_open(&ctx));
         assert_eq!(grid.cell(), Some((0, 0)));
+    }
+
+    #[test]
+    fn read_only_grid_shortcuts_filter_nulls_copy_physical_rows_and_open_details() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut keys = shortcuts::Bindings::default();
+        for (cmd, key) in [
+            (Action::GridMatch, "F6"),
+            (Action::GridClearFilter, "F7"),
+            (Action::GridCopyRows, "F8"),
+            (Action::GridView, "F9"),
+        ] {
+            keys.set(cmd, vec![key.parse().unwrap()]);
+        }
+        shortcuts::install(&ctx, keys);
+        let set = ResultSet {
+            columns: vec!["Nome".into(), "Quantidade".into()],
+            rows: vec![
+                vec![Some("Ana".into()), Some("1".into())],
+                vec![Some("Lia".into()), None],
+            ],
+            ..Default::default()
+        };
+        let mut grid = DataGrid::default();
+        frame(&ctx, &mut grid, &set, vec![]);
+        grid.select((1, 1), false);
+        ctx.memory_mut(|m| m.request_focus(grid.focus_id.unwrap()));
+        let press = |grid: &mut DataGrid, key| {
+            frame(
+                &ctx,
+                grid,
+                &set,
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            )
+        };
+        press(&mut grid, Key::F6);
+        assert_eq!(grid.order.to_vec(), [1]);
+        grid.select((0, 1), false);
+        assert!(press(&mut grid, Key::F8).contains(&OutputCommand::CopyText("Lia\tNULL".into())));
+        press(&mut grid, Key::F7);
+        assert_eq!(grid.order.to_vec(), [0, 1]);
+        grid.select((0, 1), false);
+        press(&mut grid, Key::F9);
+        assert_eq!(grid.detail_page, Some(0));
+        assert!(!grid.has_focus(&ctx));
+        assert!(!grid.dirty());
+    }
+
+    #[test]
+    fn remapped_inspector_actions_receive_physical_rows_and_enter_still_opens() {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut keys = shortcuts::Bindings::default();
+        keys.set(Action::GridEdit, vec!["Alt+F2".parse().unwrap()]);
+        keys.set(Action::GridDelete, vec!["Ctrl+F8".parse().unwrap()]);
+        shortcuts::install(&ctx, keys);
+        let set = ResultSet {
+            columns: vec!["Nome".into()],
+            rows: vec![vec![Some("z".into())], vec![Some("a".into())]],
+            ..Default::default()
+        };
+        let mut grid = DataGrid::default();
+        frame(&ctx, &mut grid, &set, vec![]);
+        grid.sort(&set, 0);
+        grid.select((0, 0), false);
+        ctx.memory_mut(|m| m.request_focus(grid.focus_id.unwrap()));
+        for (key, modifiers, expected) in [
+            (Key::F2, Modifiers::NONE, None),
+            (Key::Delete, Modifiers::NONE, None),
+            (Key::F2, Modifiers::ALT, Some(RowAction::Rename)),
+            (Key::F8, Modifiers::CTRL, Some(RowAction::Delete)),
+            (Key::Enter, Modifiers::NONE, Some(RowAction::Open)),
+        ] {
+            let mut received = None;
+            let input = RawInput {
+                events: vec![Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    physical_key: None,
+                    repeat: false,
+                }],
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                grid.show_rows(ui, &set, |row, action| {
+                    received = Some((row, action));
+                    true
+                });
+            })
+            .drop_without_applying_deltas();
+            assert_eq!(received, expected.map(|action| (1, action)));
+            assert!(grid.detail_page.is_none());
+        }
     }
 
     #[test]

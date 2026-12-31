@@ -189,27 +189,14 @@ impl DataGrid {
         intent: Intent,
     ) -> Result<(), String> {
         let cell = self.cell();
-        match intent {
-            Intent::Revert => {
-                self.changes.revert(set);
-                self.reset_view(set);
-                self.review_save = false;
-                if !self.uncertain {
-                    self.status = Some(Ok("Alterações locais descartadas.".into()));
-                }
-                return Ok(());
+        if matches!(intent, Intent::Revert) {
+            self.changes.revert(set);
+            self.reset_view(set);
+            self.review_save = false;
+            if !self.uncertain {
+                self.status = Some(Ok("Alterações locais descartadas.".into()));
             }
-            Intent::Match | Intent::Clear => {
-                self.exact = if matches!(intent, Intent::Match) {
-                    cell.map(|(r, c)| (c, set.rows[r][c].clone()))
-                } else {
-                    None
-                };
-                self.search.clear();
-                self.reorder(set);
-                return Ok(());
-            }
-            _ => {}
+            return Ok(());
         }
         let target = target.ok_or("Resultado somente leitura.")?;
         self.status = None;
@@ -620,6 +607,82 @@ mod tests {
         let mut grid = DataGrid::default();
         grid.prepare(&set);
         (grid, set, target)
+    }
+
+    #[test]
+    fn remapped_keys_follow_grid_focus_and_only_stage_local_changes() {
+        use egui::{Context, Modifiers, RawInput};
+
+        let (mut grid, mut set, target) = sample();
+        let source = Ok(target);
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut keys = shortcuts::Bindings::default();
+        keys.set(Action::GridDelete, vec!["Ctrl+F8".parse().unwrap()]);
+        keys.set(Action::GridFilter, vec!["Ctrl+F7".parse().unwrap()]);
+        keys.set(Action::GridDuplicate, vec!["Ctrl+D".parse().unwrap()]);
+        keys.set(Action::GridExport, vec!["Ctrl+E".parse().unwrap()]);
+        shortcuts::install(&ctx, keys);
+        let frame = |grid: &mut DataGrid, set: &mut ResultSet, events| {
+            ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Default::default(), vec2(900., 400.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| grid.interactive(ui, set, Some(&source), false, "Teste", None),
+            )
+            .drop_without_applying_deltas();
+        };
+        let press = |key, modifiers| {
+            vec![Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            }]
+        };
+        grid.select((0, 1), false);
+        frame(&mut grid, &mut set, vec![]);
+        let focus = grid.focus_id.unwrap();
+        ctx.memory_mut(|m| m.request_focus(focus));
+        frame(&mut grid, &mut set, press(Key::Delete, Modifiers::NONE));
+        frame(
+            &mut grid,
+            &mut set,
+            press(Key::F8, Modifiers::CTRL | Modifiers::SHIFT),
+        );
+        assert!(!grid.dirty());
+        frame(&mut grid, &mut set, press(Key::F8, Modifiers::CTRL));
+        assert!(grid.changes.deleted(0));
+        assert!(grid.take_request().is_none());
+        // Marking and unmarking deletion rebuild the visible row order.
+        grid.select((0, 1), false);
+        frame(&mut grid, &mut set, press(Key::F8, Modifiers::CTRL));
+        assert!(!grid.dirty());
+        grid.select((0, 1), false);
+        frame(&mut grid, &mut set, press(Key::Delete, Modifiers::CTRL));
+        assert_eq!(set.rows[0][1], None);
+        assert!(!grid.changes.deleted(0));
+        frame(&mut grid, &mut set, press(Key::Z, Modifiers::CTRL));
+        assert_eq!(set.rows[0][1].as_deref(), Some("Ana"));
+        assert!(!grid.dirty());
+        frame(&mut grid, &mut set, press(Key::F7, Modifiers::CTRL));
+        assert!(!grid.has_focus(&ctx));
+        assert!(ctx.memory(|m| m.focused().is_some()));
+        frame(&mut grid, &mut set, press(Key::F8, Modifiers::CTRL));
+        assert!(!grid.dirty());
+        ctx.memory_mut(|m| m.request_focus(focus));
+        frame(&mut grid, &mut set, press(Key::E, Modifiers::CTRL));
+        assert!(matches!(
+            grid.take_request(),
+            Some(GridRequest::Export(CsvScope::Visible))
+        ));
+        frame(&mut grid, &mut set, press(Key::D, Modifiers::CTRL));
+        assert_eq!(set.rows.len(), 3);
+        assert_eq!(set.rows[2][1].as_deref(), Some("Ana"));
+        assert!(grid.dirty() && grid.take_request().is_none());
     }
 
     #[test]

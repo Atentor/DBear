@@ -1,12 +1,17 @@
-use crate::{home::SHORTCUTS, model::*};
+use crate::model::*;
 use database::TlsMode;
 use egui::{
-    Align, CentralPanel, Frame, Key, Layout, Margin, Modifiers, Panel, RichText, ScrollArea, Sense,
-    Ui, ViewportCommand, vec2,
+    Align, CentralPanel, Frame, Layout, Margin, Panel, RichText, ScrollArea, Sense, Ui,
+    ViewportCommand, vec2,
 };
+#[cfg(test)]
+use egui::{Key, Modifiers};
+use shortcuts::{Action, bindings};
 use theme::{Icon, bold};
 use ui::{Kind, action, bar, glyph, palette, tool};
 
+#[path = "key_dispatch.rs"]
+mod key_dispatch;
 #[path = "main_actions.rs"]
 mod main_actions;
 #[path = "title_bar.rs"]
@@ -202,6 +207,7 @@ pub(crate) fn direct_wheel_steps(input: &mut egui::RawInput) {
 
 impl App {
     pub(crate) fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        self.capture_shortcut(&mut input.events);
         direct_wheel_steps(input);
     }
 
@@ -240,8 +246,10 @@ impl App {
         });
         let closing = ctx.input(|i| i.viewport().close_requested());
         let debugging = self.tab().is_some_and(|tab| tab.debugger.is_some());
+        let panel_key = self.panel_shortcut(ctx);
         let handled = !closing
             && !debugging
+            && !panel_key
             && self.dialog.is_none()
             && ctx.memory(|m| m.top_modal_layer().is_none())
             && self.prioritize_navigation(ctx);
@@ -267,13 +275,23 @@ impl App {
         if self.tab_press.is_some() {
             // The mouse gesture may still become a drag. Do not let the
             // editor reinterpret the execute or close shortcut as an edit.
-            ctx.input_mut(|i| {
-                i.consume_key(Modifiers::COMMAND, Key::Enter);
-                i.consume_key(Modifiers::COMMAND, Key::W);
-            });
+            let keys = bindings(ctx);
+            for action in [
+                Action::Execute,
+                Action::ExecuteScript,
+                Action::ExecuteSelectionOrScript,
+                Action::CloseTab,
+                Action::CloseAll,
+            ] {
+                keys.consume(ctx, action);
+            }
             return;
         }
-        if handled || self.dialog.is_some() || ctx.memory(|m| m.top_modal_layer().is_some()) {
+        if handled
+            || panel_key
+            || self.dialog.is_some()
+            || ctx.memory(|m| m.top_modal_layer().is_some())
+        {
             return;
         }
         if let Some(debugger) = self.tab_mut().and_then(|tab| tab.debugger.as_mut())
@@ -284,37 +302,7 @@ impl App {
         if debugging && self.prioritize_navigation(ctx) {
             return;
         }
-        let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
-        let ctrl = Modifiers::COMMAND;
-        let shift = ctrl | Modifiers::SHIFT;
-        let in_editor_tool = self
-            .tab()
-            .is_some_and(|tab| tab.script_editor() && tab.editor.tools_focused(ctx));
-        if pressed(ctrl, Key::O) {
-            self.open_file();
-        } else if pressed(shift, Key::S) {
-            self.save_file(true);
-        } else if pressed(ctrl, Key::S) {
-            self.save_active();
-        } else if pressed(ctrl, Key::W) {
-            if let Some(id) = self.active {
-                self.close_tab(id, false);
-            }
-        } else if pressed(shift, Key::Enter) {
-            if !in_editor_tool {
-                self.execute(true);
-            }
-        } else if pressed(ctrl, Key::Enter) {
-            if !in_editor_tool {
-                self.execute(false);
-            }
-        } else if pressed(ctrl, Key::Period) {
-            self.cancel();
-        } else if pressed(ctrl, Key::B) {
-            self.sidebar = !self.sidebar;
-        } else if pressed(Modifiers::NONE, Key::F5) {
-            self.refresh_current_view();
-        }
+        self.dispatch_shortcut(ctx, debugging);
     }
 
     pub(crate) fn draw_ui(&mut self, ui: &mut Ui) {
@@ -345,20 +333,16 @@ impl App {
             self.early_tab_click = self.apply_tab_click(ctx);
             return self.tab_press.is_some();
         }
-        let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
-        let ctrl = Modifiers::COMMAND;
-        let shift = ctrl | Modifiers::SHIFT;
-        if pressed(shift, Key::N) {
+        let keys = bindings(ctx);
+        if keys.consume(ctx, Action::NewConnection) {
             self.login(None);
-        } else if pressed(ctrl, Key::N) {
+        } else if keys.consume(ctx, Action::NewQuery) {
             self.new_tab(None, String::new(), self.selected);
         } else {
             // A single input batch can contain multiple Ctrl+Tab presses
             // over RDP. Visit only the final editor, preserving every step.
-            let (forward, backward) = ctx.input_mut(|i| {
-                let backward = i.count_and_consume_key(shift, Key::Tab);
-                (i.count_and_consume_key(ctrl, Key::Tab), backward)
-            });
+            let backward = keys.count(ctx, Action::PreviousTab);
+            let forward = keys.count(ctx, Action::NextTab);
             if forward == 0 && backward == 0 {
                 self.early_tab_click = self.apply_tab_click(ctx);
                 // An unconfirmed press can still become a drag. Never run
@@ -1031,6 +1015,7 @@ impl App {
 
     fn navigator(&mut self, ui: &mut Ui) {
         let p = palette(ui);
+        let retry_hint = self.refresh_tooltip("Tentar atualizar o catálogo novamente");
         let mut nav = None;
         let header_height = 34_f32.max(ui::text_line_height(ui, bold(14.)) + 10.);
         let profile_line_extra = (ui::text_line_height(ui, bold(13.)) - 18.).max(0.);
@@ -1040,7 +1025,12 @@ impl App {
                 if !self.connections.is_empty() && tool(ui, Icon::Plus, "Nova conexão") {
                     self.login(None);
                 }
-                if self.selected.is_some() && tool(ui, Icon::RefreshCw, "Atualizar catálogo  ·  F5")
+                if self.selected.is_some()
+                    && tool(
+                        ui,
+                        Icon::RefreshCw,
+                        &self.refresh_tooltip("Atualizar catálogo"),
+                    )
                 {
                     nav = self.selected.map(Nav::Refresh);
                 }
@@ -1259,11 +1249,7 @@ impl App {
                                         .truncate(),
                                     )
                                     .on_hover_text(progress);
-                                } else if live.catalog_failed()
-                                    && ui
-                                        .link("Tentar atualizar o catálogo novamente · F5")
-                                        .clicked()
-                                {
+                                } else if live.catalog_failed() && ui.link(&retry_hint).clicked() {
                                     nav = Some(Nav::Refresh(id));
                                 }
                             }
@@ -1376,6 +1362,10 @@ impl App {
             return;
         };
         let (title, message, confirm) = match dialog {
+            Dialog::Keymap(_) => {
+                self.shortcut_dialog(ctx);
+                return;
+            }
             Dialog::Fonts(..) => {
                 self.font_dialog(ctx);
                 return;
@@ -1713,7 +1703,50 @@ impl App {
                 message.as_str(),
                 "Sair sem salvar",
             ),
-            Dialog::Shortcuts => ("Atalhos de teclado", "", "Fechar"),
+            Dialog::GettingStarted | Dialog::About => {
+                let guide = matches!(dialog, Dialog::GettingStarted);
+                let modal = ui::dialog(ctx, egui::Id::unique("help"), 440., |ui| {
+                    theme::color_profile(ui, None);
+                    ui.horizontal(|ui| {
+                        let (logo, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
+                        self.logo.paint(ui, logo.center(), 34.);
+                        ui.label(
+                            RichText::new(if guide {
+                                "Primeiros passos"
+                            } else {
+                                "Sobre o DBear"
+                            })
+                            .font(bold(20.)),
+                        );
+                    });
+                    if guide {
+                        ScrollArea::vertical().max_height(ui::dialog_body_height(ctx)).show(ui, |ui| {
+                            for (title, body) in [
+                                ("1. Crie uma conexão", "Em Arquivo → Nova conexão, escolha PostgreSQL ou Oracle e informe os dados de acesso."),
+                                ("2. Abra uma consulta", "Selecione o perfil no Explorador e escolha Arquivo → Nova consulta. Confira a conexão da aba antes de executar."),
+                                ("3. Execute o comando", "Escreva uma consulta e clique em Executar. Se houver texto selecionado, o DBear executa apenas a seleção. Os resultados aparecem abaixo do editor."),
+                            ] {
+                                ui.label(RichText::new(title).font(bold(14.)).color(palette(ui).accent));
+                                ui.label(body);
+                            }
+                        });
+                    } else {
+                        let version = option_env!("DBEAR_RELEASE_VERSION")
+                            .unwrap_or(env!("CARGO_PKG_VERSION"));
+                        ui.label(RichText::new(format!("Versão {version}")).font(bold(14.)));
+                        ui.label("IDE para PostgreSQL e Oracle");
+                    }
+                    ui.separator();
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        action(ui, Icon::Check, "Fechar", Kind::Primary).clicked()
+                    })
+                    .inner
+                });
+                if modal.inner || modal.should_close() {
+                    self.dialog = None;
+                }
+                return;
+            }
         };
         let connection = match dialog {
             Dialog::Disconnect(id) | Dialog::Forget(id) | Dialog::ForgetPassword(id) => Some(*id),
@@ -1729,40 +1762,11 @@ impl App {
         let modal = ui::dialog(ctx, egui::Id::unique("confirm"), 460., |ui| {
             theme::color_profile(ui, accent);
             ui.label(RichText::new(title).font(bold(20.)));
-            if message.is_empty() {
-                ScrollArea::vertical()
-                    .max_height(ui::dialog_body_height(ctx))
-                    .show(ui, |ui| {
-                        for (name, keys) in SHORTCUTS.into_iter().chain(sql_editor::shortcuts()) {
-                            ui.horizontal(|ui| {
-                                ui.label(name);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(RichText::new(keys).color(palette(ui).accent));
-                                });
-                            });
-                        }
-                    });
-            } else {
-                ui.label(message);
-            }
+            ui.label(message);
             ui.separator();
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                accept = action(
-                    ui,
-                    if message.is_empty() {
-                        Icon::Check
-                    } else {
-                        Icon::AlertTriangle
-                    },
-                    confirm,
-                    if message.is_empty() {
-                        Kind::Primary
-                    } else {
-                        Kind::Danger
-                    },
-                )
-                .clicked();
-                if !message.is_empty() && action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                accept = action(ui, Icon::AlertTriangle, confirm, Kind::Danger).clicked();
+                if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
                     ui.close();
                 }
             });
@@ -1935,17 +1939,32 @@ mod tests {
     }
 
     #[test]
-    fn help_shows_the_selected_renderer_and_menus_still_receive_pointer_updates() {
+    fn help_offers_a_guide_and_version_without_technical_details() {
         let mut app = App::new(&egui::Context::default(), Ok(Default::default()));
-        app.renderer_info = Some("Sessão remota (RDP) · GDI · CPU (software)\nDBear 2D".into());
         tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
         click_tab_focus_label(&mut app, "Ajuda");
         let output = tab_focus_frame(&mut app, vec![]);
-        assert!(output.shapes.iter().any(|s| {
-            matches!(&s.shape, Shape::Text(text) if text.galley.text().contains("GDI · CPU (software)"))
-        }));
+        let visible = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(text) if text.galley.text() == label))
+        };
+        assert!(visible("Primeiros passos") && visible("Sobre o DBear"));
+        assert!(!visible("Atalhos de teclado") && !visible("Renderização"));
         assert!(app.pointer.area.get().is_none());
         output.drop_without_applying_deltas();
+        click_tab_focus_label(&mut app, "Primeiros passos");
+        assert!(matches!(app.dialog, Some(Dialog::GettingStarted)));
+        tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
+        click_tab_focus_label(&mut app, "Fechar");
+        assert!(app.dialog.is_none());
+        click_tab_focus_label(&mut app, "Ajuda");
+        click_tab_focus_label(&mut app, "Sobre o DBear");
+        assert!(matches!(app.dialog, Some(Dialog::About)));
+        tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
+        click_tab_focus_label(&mut app, "Fechar");
+        assert!(app.dialog.is_none());
     }
 
     #[test]
@@ -2578,16 +2597,18 @@ mod tests {
                     None
                 })
                 .unwrap_or_else(|| panic!("Toolbar icon {icon:?} is clipped"));
-            let mut events = vec![Event::PointerMoved(pos)];
             for pressed in [true, false] {
-                events.push(Event::PointerButton {
-                    pos,
-                    button: PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                });
+                let events = vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ];
+                frame(app, events).drop_without_applying_deltas();
             }
-            frame(app, events).drop_without_applying_deltas();
             pos
         };
 
@@ -2620,6 +2641,33 @@ mod tests {
         app.dialog = None;
         click(&mut app, Icon::PanelLeft);
         assert!(!app.sidebar);
+        let sql = "SELECT*\nFROM TB_CLIENTES_FORNECEDORES A";
+        app.new_tab(None, sql.into(), Some(0));
+        app.tab_mut()
+            .unwrap()
+            .editor
+            .restore_selection([sql.len(); 2]);
+        click(&mut app, Icon::TextSelect);
+        frame(&mut app, vec![]).drop_without_applying_deltas();
+        assert_eq!(
+            app.tab().unwrap().editor.selection_indices(),
+            [0, sql.len()]
+        );
+        let script = "SELECT 1;\nSELECT 'ação';\nSELECT 3;";
+        app.new_tab(None, script.into(), Some(0));
+        app.tab_mut().unwrap().editor.restore_selection([19; 2]);
+        click(&mut app, Icon::TextSelect);
+        frame(&mut app, vec![]).drop_without_applying_deltas();
+        assert_eq!(app.tab().unwrap().editor.selection_indices(), [10, 24]);
+        assert_eq!(app.tab().unwrap().editor.current_sql(), "SELECT 'ação';");
+        app.new_tab(None, "SELECT 1".into(), Some(0));
+        click(&mut app, Icon::MessageSquareCode);
+        assert_eq!(app.tab().unwrap().editor.text.as_str(), "-- SELECT 1");
+        click(&mut app, Icon::MessageSquareCode);
+        assert_eq!(app.tab().unwrap().editor.text.as_str(), "SELECT 1");
+        click(&mut app, Icon::Ellipsis);
+        assert!(egui::Popup::is_any_open(&ctx));
+        egui::Popup::close_all(&ctx);
         let postgres = frame(&mut app, vec![]);
         let warning_icon = char::from(Icon::FileWarning).to_string();
         assert!(!postgres.shapes.iter().any(|shape| {

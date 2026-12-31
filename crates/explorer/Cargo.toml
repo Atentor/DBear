@@ -11,6 +11,7 @@ theme.workspace = true
 database.workspace = true
 serde.workspace = true
 ui.workspace = true
+shortcuts.workspace = true
 
 [dev-dependencies]
 restgo-postgres.workspace = true

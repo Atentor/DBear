@@ -1,6 +1,7 @@
 //! Tab-local editor commands, independent from the SQL connection.
 mod bar;
 mod markers;
+pub(super) mod native;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ use egui::{
     text::{CCursor, CCursorRange},
     text_edit::TextEditState,
 };
+use shortcuts::{Action, Bindings, bindings};
 use std::ops::Range;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -32,45 +34,50 @@ enum Command {
     Go,
     Jump,
     Inside,
+    Complete,
+    SelectStatement,
+    SelectLine,
+    ToggleBookmark,
+    StepBookmark(bool),
     Edit(Edit),
     Close,
 }
 
-const MENU: &[(Command, &str, &str)] = &[
-    (Command::Open(Panel::Find), "Localizar", "Ctrl+F"),
-    (Command::Open(Panel::Replace), "Substituir", "Ctrl+H"),
-    (Command::Open(Panel::Line), "Ir para linha", "Ctrl+L"),
-    (Command::Jump, "Ir para o par", "Ctrl+Shift+["),
-    (
-        Command::Inside,
-        "Selecionar entre delimitadores",
-        "Ctrl+Shift+]",
-    ),
-    (
-        Command::Edit(Edit::LineComment),
-        "Comentar ou descomentar linhas",
-        "Ctrl+/",
-    ),
-    (
-        Command::Edit(Edit::BlockComment),
-        "Comentar ou descomentar bloco",
-        "Ctrl+Shift+/",
-    ),
-    (
-        Command::Edit(Edit::Duplicate),
-        "Duplicar linha ou seleção",
-        "Ctrl+D",
-    ),
+const SEARCH: &[(Action, Command)] = &[
+    (Action::Find, Command::Open(Panel::Find)),
+    (Action::Replace, Command::Open(Panel::Replace)),
+    (Action::GoToLine, Command::Open(Panel::Line)),
+    (Action::FindNext, Command::Step(false)),
+    (Action::FindPrevious, Command::Step(true)),
+    (Action::ReplaceNext, Command::Replace(false)),
 ];
 
-pub fn shortcuts() -> impl Iterator<Item = (&'static str, &'static str)> {
-    MENU.iter().map(|&(_, label, keys)| (label, keys)).chain([
-        ("Abrir objeto no editor SQL", "Ctrl + clique"),
-        ("Próxima ocorrência", "F3 ou Ctrl+K"),
-        ("Ocorrência anterior", "Shift+F3 ou Ctrl+Shift+K"),
-        ("Aumentar ou reduzir recuo", "Tab ou Shift+Tab"),
-    ])
-}
+const CODE: &[(Action, Command)] = &[
+    (Action::Complete, Command::Complete),
+    (Action::SelectStatement, Command::SelectStatement),
+    (Action::JumpPair, Command::Jump),
+    (Action::SelectInside, Command::Inside),
+    (Action::LineComment, Command::Edit(Edit::LineComment)),
+    (Action::BlockComment, Command::Edit(Edit::BlockComment)),
+    (Action::Uppercase, Command::Edit(Edit::Uppercase)),
+    (Action::Lowercase, Command::Edit(Edit::Lowercase)),
+];
+
+const LINES: &[(Action, Command)] = &[
+    (Action::SelectLine, Command::SelectLine),
+    (Action::Duplicate, Command::Edit(Edit::Duplicate)),
+    (Action::DeleteLine, Command::Edit(Edit::DeleteLine)),
+    (Action::MoveLineUp, Command::Edit(Edit::MoveUp)),
+    (Action::MoveLineDown, Command::Edit(Edit::MoveDown)),
+    (Action::Indent, Command::Edit(Edit::Indent)),
+    (Action::Outdent, Command::Edit(Edit::Outdent)),
+];
+
+const BOOKMARKS: &[(Action, Command)] = &[
+    (Action::ToggleBookmark, Command::ToggleBookmark),
+    (Action::NextBookmark, Command::StepBookmark(false)),
+    (Action::PreviousBookmark, Command::StepBookmark(true)),
+];
 
 #[derive(Default)]
 pub(super) struct Tools {
@@ -80,9 +87,17 @@ pub(super) struct Tools {
     original: Option<Range<usize>>,
     line: String,
     jump_back: Option<(usize, usize)>,
+    pub(super) manual_completion: bool,
+    pub(super) bookmarks: std::collections::BTreeSet<usize>,
 }
 
 impl Tools {
+    pub(super) fn toggle_bookmark(&mut self, row: usize) {
+        if !self.bookmarks.remove(&row) {
+            self.bookmarks.insert(row);
+        }
+    }
+
     pub(super) fn needs_text_snapshot(&self) -> bool {
         self.panel.is_some() || self.jump_back.is_some()
     }
@@ -96,22 +111,43 @@ impl Tools {
 }
 
 impl SqlEditor {
+    pub fn request_tool(&mut self, action: Action) {
+        if let Some(&(_, command)) = SEARCH
+            .iter()
+            .chain(CODE)
+            .chain(LINES)
+            .chain(BOOKMARKS)
+            .find(|(candidate, _)| *candidate == action)
+        {
+            self.tools.pending = Some(command);
+        }
+    }
+
     pub fn open_search(&mut self) {
         self.tools.pending = Some(Command::Open(Panel::Find));
     }
 
     pub fn tools_menu(&mut self, ui: &mut Ui) {
-        ui.set_min_width(266.);
-        for &(command, label, keys) in MENU {
-            if ui
-                .add(egui::Button::new(label).shortcut_text(keys))
-                .clicked()
-            {
-                self.tools.pending = Some(command);
-                ui.close();
-                ui.ctx().request_repaint();
+        let keys = bindings(ui.ctx());
+        let mut list = |ui: &mut Ui, entries: &[(Action, Command)]| {
+            ui.set_min_width(266.);
+            for &(action, command) in entries {
+                let available = !matches!(command, Command::StepBookmark(_))
+                    || !self.tools.bookmarks.is_empty();
+                let item = egui::Button::new(action.label()).shortcut_text(keys.hint(action));
+                if ui.add_enabled(available, item).clicked() {
+                    self.tools.pending = Some(command);
+                    ui.close();
+                    ui.ctx().request_repaint();
+                }
             }
-        }
+        };
+        list(ui, SEARCH);
+        ui.separator();
+        list(ui, CODE);
+        ui.separator();
+        ui.menu_button("Linhas e recuo", |ui| list(ui, LINES));
+        ui.menu_button("Marcadores", |ui| list(ui, BOOKMARKS));
     }
 
     pub fn tools_focused(&self, ctx: &Context) -> bool {
@@ -151,17 +187,21 @@ impl SqlEditor {
         }
     }
 
-    fn shortcut(&mut self, ui: &Ui) -> Option<Command> {
+    fn shortcut(&mut self, ui: &Ui, keys: &Bindings) -> Option<Command> {
         let editing = ui.memory(|m| m.has_focus(self.id));
         let in_bar = self.tools_focused(ui.ctx());
-        if !editing && !in_bar && ui.memory(|m| m.focused().is_some()) {
+        if !editing && !in_bar {
             return None;
         }
         let replacing = ui.memory(|m| m.has_focus(self.id.with("replacement")));
         let mut command = None;
         let mut prior_edit = false;
+        let mut alt = None;
         ui.input_mut(|input| {
             input.events.retain(|event| {
+                if native::echo(alt.take(), event) {
+                    return false;
+                }
                 if command.is_none()
                     && matches!(event, Event::Text(_) | Event::Paste(_) | Event::Cut)
                 {
@@ -176,54 +216,56 @@ impl SqlEditor {
                 else {
                     return true;
                 };
-                if m.alt || command.is_some() {
+                if command.is_some() || (Key::ShiftLeft..=Key::SuperRight).contains(key) {
                     return true;
                 }
-                let ctrl = m.command || m.ctrl;
-                let action = match (*key, ctrl, m.shift) {
-                    (Key::F, true, false) => Command::Open(Panel::Find),
-                    (Key::H, true, false) => Command::Open(Panel::Replace),
-                    (Key::L, true, false) => Command::Open(Panel::Line),
-                    (Key::F3, false, back) | (Key::K, true, back) => Command::Step(back),
-                    (Key::Escape, false, _)
-                        if self.tools.panel.is_some() && self.completion.is_none() =>
-                    {
-                        Command::Close
-                    }
-                    (Key::Enter, false, _) if in_bar && self.tools.panel == Some(Panel::Line) => {
+                // The completion popup owns its navigational keys, even if
+                // the default Tab binding has been changed.
+                if self.completion.is_some()
+                    && m.is_none()
+                    && matches!(
+                        key,
+                        Key::Tab | Key::Enter | Key::Escape | Key::ArrowUp | Key::ArrowDown
+                    )
+                {
+                    return true;
+                }
+                let enter = *key == Key::Enter && !m.alt && !m.ctrl && !m.command;
+                let action = if *key == Key::Escape && m.is_none() && self.tools.panel.is_some() {
+                    Command::Close
+                } else if enter && in_bar {
+                    if self.tools.panel == Some(Panel::Line) {
                         Command::Go
+                    } else if replacing && !m.shift {
+                        Command::Replace(false)
+                    } else {
+                        Command::Step(m.shift)
                     }
-                    (Key::Enter, false, false) if replacing => Command::Replace(false),
-                    (Key::Enter, false, back) if in_bar => Command::Step(back),
-                    _ if !editing => return true,
-                    (Key::OpenBracket | Key::OpenCurlyBracket, true, true) => Command::Jump,
-                    (Key::CloseBracket | Key::CloseCurlyBracket, true, true) => Command::Inside,
-                    (Key::Slash | Key::Questionmark, true, true) => {
-                        Command::Edit(Edit::BlockComment)
-                    }
-                    (Key::Slash, true, false) => Command::Edit(Edit::LineComment),
-                    (Key::D, true, false) => Command::Edit(Edit::Duplicate),
-                    (Key::Tab, false, true) => Command::Edit(Edit::Outdent),
-                    (Key::Tab, false, false)
-                        if self.completion.is_none() && !self.selection.is_empty() =>
-                    {
-                        Command::Edit(Edit::Indent)
-                    }
-                    (Key::Enter, false, false) if self.completion.is_none() => {
-                        Command::Edit(Edit::Newline)
-                    }
-                    _ => {
-                        prior_edit = true;
-                        return true;
-                    }
+                } else if enter && !m.shift {
+                    Command::Edit(Edit::Newline)
+                } else if let Some((_, command)) = SEARCH
+                    .iter()
+                    .chain(
+                        [CODE, LINES, BOOKMARKS]
+                            .into_iter()
+                            .filter(|_| editing)
+                            .flatten(),
+                    )
+                    .find(|(action, _)| keys.matches(*action, *key, *m))
+                {
+                    *command
+                } else {
+                    prior_edit = true;
+                    return true;
                 };
                 command = Some(action);
+                alt = Some((*key, *m));
                 false
             })
         });
         // A single frame can contain e.g. Paste followed by Enter. Let
         // TextEdit commit the earlier changes before reading its cursor.
-        if editing && prior_edit && command.is_some() {
+        if editing && prior_edit && !matches!(command, None | Some(Command::Complete)) {
             self.tools.pending = command;
             ui.ctx().request_repaint();
             None
@@ -242,11 +284,12 @@ impl SqlEditor {
             let previous = std::mem::replace(&mut self.text, text.into()).into_string();
             undo.add_undo(&(self.selection, previous));
             state.set_undoer(undo);
-            Document::sync(
+            Document::sync_editor(
                 &mut self.highlighted,
                 &mut self.brackets,
                 self.engine,
                 &self.text,
+                &mut self.tools.bookmarks,
             );
         }
         self.selection = selection;
@@ -256,8 +299,50 @@ impl SqlEditor {
         state.store(ctx, self.id);
     }
 
-    pub(super) fn show_tools(&mut self, ui: &mut Ui) {
-        let mut action = self.tools.pending.take().or_else(|| self.shortcut(ui));
+    fn line_command(&mut self, ctx: &Context, action: Command) {
+        let Some(doc) = &self.highlighted else { return };
+        let row = doc.layout_cursor(self.selection.primary).row;
+        let range = match action {
+            Command::SelectLine => {
+                let start = doc.first_char(row);
+                let end = if row + 1 < doc.count() {
+                    doc.first_char(row + 1)
+                } else {
+                    doc.source_position(row + 1, usize::MAX).unwrap()
+                };
+                CCursorRange::two(CCursor::new(start), CCursor::new(end))
+            }
+            Command::ToggleBookmark => {
+                self.tools.toggle_bookmark(row);
+                return;
+            }
+            Command::StepBookmark(previous) => {
+                let marks = &self.tools.bookmarks;
+                let target = if previous {
+                    marks.range(..row).next_back().or_else(|| marks.last())
+                } else {
+                    marks.range(row + 1..).next().or_else(|| marks.first())
+                };
+                let Some(&line) = target else { return };
+                CCursorRange::one(CCursor::new(doc.first_char(line)))
+            }
+            _ => unreachable!(),
+        };
+        self.move_to(ctx, range, None);
+    }
+
+    pub(super) fn show_tools(&mut self, ui: &mut Ui, can_focus: bool, keys: Option<&Bindings>) {
+        let pending = self.tools.pending.take();
+        let mut action = if can_focus {
+            pending.or_else(|| keys.and_then(|keys| self.shortcut(ui, keys)))
+        } else {
+            None
+        };
+        if matches!(action, Some(Command::Replace(false)))
+            && self.tools.panel != Some(Panel::Replace)
+        {
+            action = Some(Command::Open(Panel::Replace));
+        }
         let ctx = &ui.ctx().clone();
         let cursor = self.selection.primary.index.0;
         let mut focus = false;
@@ -349,7 +434,14 @@ impl SqlEditor {
                 ctx.memory_mut(|m| m.request_focus(self.id));
                 ctx.request_repaint();
             }
-            Command::Jump | Command::Inside | Command::Edit(_) => {
+            Command::Jump
+            | Command::Inside
+            | Command::Complete
+            | Command::SelectStatement
+            | Command::SelectLine
+            | Command::ToggleBookmark
+            | Command::StepBookmark(_)
+            | Command::Edit(_) => {
                 self.focus = true;
                 ctx.memory_mut(|m| m.request_focus(self.id));
                 if matches!(action, Command::Jump | Command::Inside)
@@ -358,6 +450,23 @@ impl SqlEditor {
                     doc.finish_index(self.engine, &mut self.brackets);
                 }
                 match action {
+                    Command::Complete => self.tools.manual_completion = true,
+                    Command::SelectStatement => {
+                        if let Some(range) =
+                            crate::sql::statement_range(self.engine, &self.text, self.cursor_byte())
+                        {
+                            let start = self.text[..range.start].chars().count();
+                            let end = start + self.text[range].chars().count();
+                            self.move_to(
+                                ctx,
+                                CCursorRange::two(CCursor::new(start), CCursor::new(end)),
+                                None,
+                            );
+                        }
+                    }
+                    Command::SelectLine | Command::ToggleBookmark | Command::StepBookmark(_) => {
+                        self.line_command(ctx, action);
+                    }
                     Command::Jump => {
                         let target = self
                             .tools

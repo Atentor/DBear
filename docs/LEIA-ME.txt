@@ -8,11 +8,22 @@ https://github.com/Atentor/DBear/blob/main/docs/distribuicao-windows.md
 PostgreSQL e Oracle nativo já estão incluídos. Para Oracle 10g ou 11g,
 consulte o modo legado abaixo.
 
+Atalhos
+
+As teclas citadas neste guia usam o padrão do DBear. Em Preferências >
+Atalhos, procure o comando, clique em Alterar e pressione a combinação.
+Clique em Aplicar e depois em Salvar.
+
+Use Importar para ler a seção [KeyConfig] do INI do PL/SQL Developer,
+o CSV de atalhos do DBeaver ou as preferências JSON do pgAdmin.
+Use Exportar para salvar uma cópia dos seus atalhos em JSON do DBear.
+Confira a prévia antes de trocar de perfil. Em alguns perfis, F5 executa
+a seleção ou o script inteiro quando o foco está na consulta.
+
 Desempenho
 
 No Windows x64, o DBear desenha pela CPU e usa somente GDI para
 exibir a interface, inclusive em TS/RDP.
-Abra DBear.exe e confira GDI e CPU (software) em Ajuda > Renderização.
 O atalho de teste das versões anteriores é dispensável.
 
 O realce acompanha a troca de aba sob o mouse. Ao pressionar o botão

@@ -700,7 +700,7 @@ impl App {
             && !live.catalog.loaded(&scope)
         {
             if live.reader.failed {
-                self.notice = Some("Atualize o catálogo com F5 antes de continuar.".into());
+                self.notice = Some("Atualize o catálogo antes de continuar.".into());
             } else {
                 live.reader.action = Some((origin, action));
                 self.ctx.request_repaint();
@@ -710,7 +710,7 @@ impl App {
         if let Action::Inspect { spec, .. } | Action::OpenScript(spec) = &mut action {
             spec.resolve_index(&live.catalog);
             if !spec.refresh(&live.catalog) {
-                self.notice = Some("Objeto indisponível. Atualize o catálogo com F5.".into());
+                self.notice = Some("Objeto indisponível. Atualize o catálogo.".into());
                 return None;
             }
         }

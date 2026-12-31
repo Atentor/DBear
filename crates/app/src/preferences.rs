@@ -70,6 +70,7 @@ impl App {
         let pos = slot.unwrap_or(profiles.len());
         (
             Settings {
+                shortcuts: shortcuts::bindings(&self.ctx).to_map(true),
                 parameter_values: self.parameter_values.clone(),
                 dark: self.dark,
                 fonts: self.fonts,
@@ -350,6 +351,57 @@ mod tests {
     }
 
     #[test]
+    fn global_preferences_keep_the_default_accent_without_recoloring_the_workspace() {
+        for dark in [true, false] {
+            let ctx = egui::Context::default();
+            let mut app = App::new(
+                &ctx,
+                Ok(Settings {
+                    dark,
+                    ..Default::default()
+                }),
+            );
+            theme::set_profile_accent(&ctx, Some(1));
+            let profile = ctx.global_style().visuals.hyperlink_color;
+            let standard = theme::Palette::new(dark);
+            assert_ne!(profile, standard.accent);
+            for fonts in [true, false] {
+                if fonts {
+                    app.dialog = Some(Dialog::Fonts(app.fonts, theme::FontArea::General));
+                } else {
+                    app.open_shortcuts();
+                }
+                let mut render = || {
+                    ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(Rect::from_min_size(
+                                Default::default(),
+                                vec2(1024., 800.),
+                            )),
+                            ..Default::default()
+                        },
+                        |_| {
+                            if fonts {
+                                app.font_dialog(&ctx);
+                            } else {
+                                app.shortcut_dialog(&ctx);
+                            }
+                        },
+                    )
+                };
+                render().drop_without_applying_deltas();
+                let frame = render();
+                assert!(frame.shapes.iter().any(|s| matches!(
+                    &s.shape, Shape::Rect(r) if r.fill == standard.primary
+                )));
+                frame.drop_without_applying_deltas();
+                assert_eq!(ctx.global_style().visuals.hyperlink_color, profile);
+                app.dialog = None;
+            }
+        }
+    }
+
+    #[test]
     fn fonts_menu_saves_independent_choices_and_discards_cancelled_edits() {
         static SAVED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
         let ctx = egui::Context::default();
@@ -396,7 +448,7 @@ mod tests {
 
         for confirm in [false, true] {
             click(&mut app, "Preferências", 0);
-            click(&mut app, "Fontes da IDE…", 0);
+            click(&mut app, "Fontes", 0);
             assert!(
                 matches!(app.dialog, Some(Dialog::Fonts(..))),
                 "font dialog did not open"

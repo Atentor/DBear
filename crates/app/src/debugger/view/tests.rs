@@ -185,6 +185,88 @@ fn keyboard_commands_follow_the_current_pause_and_shift_f5_only_stops() {
 }
 
 #[test]
+fn remapped_debugger_key_does_not_override_a_focused_widget() {
+    use egui::{Id, Key, Modifiers};
+    let ctx = Context::default();
+    let (mut d, mut commands) = fixture(Engine::PostgreSql);
+    d.production = false;
+    let mut keys = shortcuts::Bindings::default();
+    keys.set(Action::DebugContinue, vec!["Ctrl+F8".parse().unwrap()]);
+    shortcuts::install(&ctx, keys);
+    let mut press = |key, modifiers, focused, expected| {
+        ctx.run_ui(
+            RawInput {
+                events: vec![Event::Key {
+                    key,
+                    modifiers,
+                    pressed: true,
+                    repeat: false,
+                    physical_key: None,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                let other = Id::unique("explorer");
+                if focused {
+                    ui.memory_mut(|m| m.request_focus(other));
+                } else {
+                    ui.memory_mut(|m| m.surrender_focus(other));
+                }
+                assert_eq!(d.shortcut(&ctx), expected);
+            },
+        )
+        .drop_without_applying_deltas();
+    };
+    press(Key::F5, Modifiers::NONE, false, false);
+    press(Key::F8, Modifiers::CTRL, true, false);
+    assert!(commands.try_recv().is_err());
+    press(Key::F8, Modifiers::CTRL, false, true);
+    assert!(matches!(commands.try_recv(), Ok(Command::Start(_))));
+}
+
+#[test]
+fn argument_field_keeps_text_shortcuts_but_function_key_still_requires_launch_review() {
+    use egui::{Key, Modifiers};
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let (mut d, mut commands) = fixture(Engine::PostgreSql);
+    let mut keys = shortcuts::Bindings::default();
+    keys.set(
+        Action::DebugContinue,
+        vec!["Ctrl+Delete".parse().unwrap(), "F5".parse().unwrap()],
+    );
+    shortcuts::install(&ctx, keys);
+    render(&ctx, &mut d, 950., vec![]);
+    let frame = render(&ctx, &mut d, 950., vec![]);
+    let field = position(&frame, "Valor sem aspas SQL");
+    render(&ctx, &mut d, 950., click(field));
+    assert!(d.view.focused_input.is_some());
+    let press = |d: &mut Debugger, key, modifiers, handled| {
+        ctx.run_ui(
+            RawInput {
+                events: vec![Event::Key {
+                    key,
+                    modifiers,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                }],
+                ..Default::default()
+            },
+            |ui| {
+                assert_eq!(d.shortcut(&ctx), handled);
+                d.show(ui);
+            },
+        )
+        .drop_without_applying_deltas();
+    };
+    press(&mut d, Key::Delete, Modifiers::CTRL, false);
+    assert!(!d.confirm);
+    press(&mut d, Key::F5, Modifiers::NONE, true);
+    assert!(d.confirm && commands.try_recv().is_err());
+}
+
+#[test]
 fn launch_dialog_requires_an_explicit_click_and_preserves_null() {
     let ctx = Context::default();
     theme::install(&ctx);

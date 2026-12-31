@@ -2,7 +2,7 @@
 //! routine can follow a saved profile through a workspace restore.
 use super::{App, Connection, Id, Tab};
 use database::{Engine, Profile, debug::*};
-use egui::{Context, Key, Modifiers};
+use egui::Context;
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
@@ -501,24 +501,28 @@ impl Debugger {
     }
 
     pub(crate) fn shortcut(&mut self, ctx: &Context) -> bool {
-        let pressed = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        use shortcuts::{Action, Group};
+
         if self.confirm {
             return true;
         }
-        if pressed(Modifiers::SHIFT, Key::F5) {
-            self.stop();
-        } else if pressed(Modifiers::NONE, Key::F5) {
-            self.primary();
-        } else if pressed(Modifiers::NONE, Key::F9) {
-            if let Some(line) = self.cursor_line() {
-                self.toggle_breakpoint(line);
-            }
-        } else if pressed(Modifiers::NONE, Key::F10) {
-            self.command(Command::StepOver);
-        } else if pressed(Modifiers::NONE, Key::F11) {
-            self.command(Command::StepInto);
-        } else {
+        if !self.view.accepts_shortcut(ctx)
+            || ctx.memory(|m| m.top_modal_layer().is_some())
+            || egui::Popup::is_any_open(ctx)
+        {
             return false;
+        }
+        match shortcuts::bindings(ctx).consume_group(ctx, Group::Debug) {
+            Some(Action::DebugStop) => self.stop(),
+            Some(Action::DebugContinue) => self.primary(),
+            Some(Action::DebugBreakpoint) => {
+                if let Some(line) = self.cursor_line() {
+                    self.toggle_breakpoint(line);
+                }
+            }
+            Some(Action::DebugStepOver) => self.command(Command::StepOver),
+            Some(Action::DebugStepInto) => self.command(Command::StepInto),
+            _ => return false,
         }
         ctx.request_repaint();
         true

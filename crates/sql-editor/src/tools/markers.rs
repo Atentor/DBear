@@ -3,6 +3,37 @@ use egui::{Rect, Shape, Stroke, StrokeKind, text::CharIndex, text_edit::TextEdit
 use theme::Palette;
 
 impl SqlEditor {
+    /// One hit target for the whole margin, including long scripts.
+    pub(crate) fn bookmark_target(
+        &mut self,
+        ui: &egui::Ui,
+        out: &TextEditOutput,
+        margin: Rect,
+    ) -> Option<usize> {
+        let target = ui.interact(
+            margin,
+            self.id.with("bookmarks"),
+            egui::Sense::click() - egui::Sense::FOCUSABLE,
+        );
+        let y = target.hover_pos()?.y - out.galley_pos.y;
+        let rows = &out.galley.rows;
+        let line = rows.partition_point(|row| row.rect().bottom() <= y);
+        if y < rows.get(line)?.rect().top() {
+            return None;
+        }
+        let keys = shortcuts::bindings(ui.ctx());
+        let action = shortcuts::Action::ToggleBookmark;
+        if target
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(keys.tooltip(action, action.label()))
+            .clicked()
+        {
+            self.tools.toggle_bookmark(line);
+            out.response.request_focus();
+        }
+        Some(line)
+    }
+
     // These shapes sit behind the glyphs. Moving the caret never invalidates
     // syntax colors or lays out the script again.
     pub(crate) fn markers(

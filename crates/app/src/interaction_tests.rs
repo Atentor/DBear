@@ -372,7 +372,7 @@ fn passive_regions_follow_physical_pixels_and_exclude_buttons_and_dialogs() {
             modifiers: egui::Modifiers::NONE,
         }],
     );
-    app.dialog = Some(Dialog::Shortcuts);
+    app.dialog = Some(Dialog::GettingStarted);
     frame(&mut app, vec![Event::PointerMoved(pos)]);
     assert!(app.pointer.area.get().is_none());
 }
