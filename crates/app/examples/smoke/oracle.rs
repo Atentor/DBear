@@ -165,6 +165,7 @@ impl native::Application for OracleSmoke {
                 // The catalog now loads groups on viewport demand. Show the
                 // tables branch before navigating to the newly created object.
                 let conn = &mut app.connections[0];
+                conn.open = true;
                 let live = conn.live.as_ref().unwrap();
                 let root = egui::Id::unique("server");
                 let db = root.with(("db", live.info.database.as_str()));

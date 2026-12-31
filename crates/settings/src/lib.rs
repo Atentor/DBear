@@ -1,9 +1,10 @@
 pub mod credentials;
 mod operations;
 mod protected;
+mod storage;
 mod workspace;
 pub use operations::{
-    OperationHistory, OperationKind, OperationRecord, OperationResult, OperationTarget,
+    OperationHistory, OperationId, OperationKind, OperationRecord, OperationResult, OperationTarget,
 };
 pub use workspace::WorkspaceFile;
 
@@ -37,7 +38,7 @@ pub enum Retention {
     Sensitive,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ParameterValue {
     Legacy(String),
@@ -48,13 +49,13 @@ pub enum ParameterValue {
     },
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
+#[derive(Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlLibrary {
     pub days: u16,
     pub entries: Vec<SavedSql>,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedSql {
     pub sql: String,
     pub timestamp: u64,
@@ -188,6 +189,10 @@ pub struct Settings {
         deserialize_with = "protected::deserialize_private"
     )]
     pub operation_history: OperationHistory,
+    #[serde(skip)]
+    pub operation_history_base: Option<OperationHistory>,
+    #[serde(skip)]
+    pub private_warning: Option<String>,
     pub dark: bool,
     pub fonts: FontPreferences,
     pub profiles: Vec<Profile>,
@@ -201,35 +206,18 @@ fn location() -> io::Result<PathBuf> {
     Ok(dirs.config_local_dir().join("settings.json"))
 }
 
+#[cfg(test)]
+use storage::private_path;
+#[cfg(all(test, windows))]
+use storage::{HISTORY, LEGACY_PARAMETERS, LIBRARIES, PARAMETERS, PRIVATE_RECOVERY, read_document};
+
 impl Settings {
     pub fn load() -> io::Result<Self> {
         Self::read(&location()?)
     }
 
-    fn read(path: &Path) -> io::Result<Self> {
-        match fs::read(path) {
-            Ok(bytes) => {
-                let data: serde_json::Value = serde_json::from_slice(&bytes)?;
-                let migrate = data.get("parameter_values").is_some();
-                let settings: Self = serde_json::from_value(data)?;
-                if migrate {
-                    settings.write(path).map_err(|err| {
-                        io::Error::other(format!("Não foi possível proteger os parâmetros antigos. A configuração original foi preservada. {err}"))
-                    })?;
-                }
-                Ok(settings)
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
-        }
-    }
-
     pub fn save(&self) -> io::Result<()> {
         self.write(&location()?)
-    }
-
-    fn write(&self, path: &Path) -> io::Result<()> {
-        write_atomic(path, &serde_json::to_vec_pretty(self)?)
     }
 }
 
@@ -252,7 +240,7 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn migrates_private_sql_and_rejects_corruption_without_replacing_settings() {
+    fn migrates_private_sql_and_preserves_unreadable_sections() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("settings.json");
         fs::write(
@@ -286,10 +274,80 @@ mod tests {
             "select 'sensitive02'"
         );
         assert!(!fs::read_to_string(&path).unwrap().contains("sensitive02"));
-        let broken = r#"{"protected_parameters":"00"}"#;
-        fs::write(&path, broken).unwrap();
-        assert!(Settings::read(&path).is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), broken);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let broken = serde_json::json!({
+            "profiles": [Profile {name: "Portável".into(), ..Default::default()}],
+            "protected_parameters": "00",
+            "sql_libraries": "11",
+            "operation_history": "22",
+        });
+        fs::write(&path, broken.to_string()).unwrap();
+        let mut settings = Settings::read(&path).unwrap();
+        assert!(settings.private_warning.is_some());
+        assert_eq!(settings.profiles[0].name, "Portável");
+        settings.dark = true;
+        settings.write(&path).unwrap();
+        let saved = read_document(&private_path(&path)).unwrap();
+        for field in [PARAMETERS, LIBRARIES, HISTORY] {
+            assert_eq!(saved[field], broken[field]);
+        }
+        assert_eq!(read_document(&path).unwrap()["dark"], true);
+        assert!(!saved.contains_key(PRIVATE_RECOVERY));
+
+        settings
+            .parameter_values
+            .entry("local".into())
+            .or_default()
+            .insert(
+                ":B".into(),
+                ParameterValue::Legacy("value-for-this-user".into()),
+            );
+        settings.write(&path).unwrap();
+        let updated = read_document(&private_path(&path)).unwrap();
+        assert_eq!(
+            updated[PRIVATE_RECOVERY],
+            serde_json::json!([
+                {"field": PARAMETERS, "value": "00"}
+            ])
+        );
+        assert!(
+            !fs::read_to_string(private_path(&path))
+                .unwrap()
+                .contains("value-for-this-user")
+        );
+        assert!(
+            Settings::read(&path)
+                .unwrap()
+                .parameter_values
+                .contains_key("local")
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_migration_preserves_legacy_values_and_loads_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let input = serde_json::json!({
+            "profiles": [Profile::default()],
+            "parameter_values": {"before": {":a":"old value"}}
+        });
+        fs::write(&path, input.to_string()).unwrap();
+        // Opening a directory as the lock file fails before any write.
+        let lock = path.with_extension("lock");
+        fs::create_dir(&lock).unwrap();
+        let loaded = Settings::read(&path).unwrap();
+        assert!(loaded.private_warning.is_some());
+        assert_eq!(loaded.profiles.len(), 1);
+        assert!(loaded.parameter_values["before"].contains_key(":a"));
+        assert_eq!(read_document(&path).unwrap(), *input.as_object().unwrap());
+
+        fs::remove_dir(&lock).unwrap();
+        assert!(Settings::read(&path).unwrap().private_warning.is_none());
+        let saved = read_document(&path).unwrap();
+        assert!(!saved.contains_key(LEGACY_PARAMETERS));
+        assert!(read_document(&private_path(&path)).unwrap()[PARAMETERS].is_string());
     }
 
     #[test]

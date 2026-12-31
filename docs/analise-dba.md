@@ -43,6 +43,8 @@ O filtro atua nas linhas já carregadas. **Recorte** indica que a coleta pode es
 
 Em **Tabelas e estatísticas**, selecione a tabela e abra **Manutenção → Atualizar estatísticas → Abrir SQL**. Confira a conexão, o schema e a instrução na nova aba. Abrir o editor não envia a alteração ao banco. As opções dependem do motor, do objeto e do perfil. Em um perfil de consulta, o painel oferece somente leituras.
 
+No Oracle, o bloco gerado para atualizar estatísticas de tabelas, índices ou partições exige uma sessão sem gravações pendentes. Se outras abas compartilham essa sessão com uma transação aberta, finalize a transação ou prepare a manutenção em uma sessão própria.
+
 ![Painel de manutenção de public.pedidos em uma conexão PostgreSQL de teste](central-manutencao.png)
 
 Em **Usuários e papéis**, **Associações** ou **Permissões por objeto**, use **Adicionar** em cada linha. **Revisar lote** inclui as instruções adicionadas naquele relatório, inclusive as de linhas que o filtro ocultou. Se uma nova coleta invalidar uma delas, confira e remova as desatualizadas antes da revisão.
@@ -50,6 +52,8 @@ Em **Usuários e papéis**, **Associações** ou **Permissões por objeto**, use
 #### Investigar atividade
 
 Em **Saúde e atividade**, **Bloqueadas** abre o monitor de sessões e **Ociosas em TX** abre as transações. Ao selecionar uma linha com identificador de sessão compatível, **Localizar sessão** procura o identificador no monitor atualizado. Confira a identidade da sessão antes de agir, pois o servidor pode reutilizar identificadores.
+
+No PostgreSQL, quando alguma sessão do banco tem estado indisponível para a coleta, **Ativas**, **Ociosas em TX** e **Bloqueadas** aparecem como indisponíveis. Nesse caso, o inventário indica cobertura parcial da atividade e o alerta de bloqueios aguarda uma contagem completa.
 
 ### Cobertura por item
 

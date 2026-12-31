@@ -77,6 +77,9 @@ struct Snapshot {
     // Older DBear versions still read the sequential counter.
     #[serde(default)]
     next_sql: usize,
+    // Ensure the next save replaces preview files even if no tab was edited.
+    #[serde(skip)]
+    migrated_admin_tabs: bool,
 }
 
 #[derive(PartialEq, Serialize, Deserialize)]
@@ -103,6 +106,9 @@ struct SavedTab {
     pinned: bool,
     profile: Option<usize>,
     content: Content,
+    // Older versions can read the empty SQL buffer and ignore the report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    admin_report: Option<database::admin::Report>,
     // Read drafts written by builds that stored them alongside Content::Object.
     #[serde(default, skip_serializing)]
     object_draft: Option<Box<SavedObjectDraft>>,
@@ -178,7 +184,26 @@ enum Content {
     Object(ObjectBookmark),
     Sessions(crate::sessions::SessionPreferences),
     InvalidObjects,
-    Admin(database::admin::Report),
+    #[serde(rename = "Admin", skip_serializing)]
+    LegacyAdmin(database::admin::Report),
+}
+
+impl Content {
+    fn empty_sql() -> Self {
+        Self::Sql {
+            text: String::new().into(),
+            original: None,
+            path: None,
+            selection: [0, 0],
+            collapsed: false,
+            messages: false,
+            refresh_after_success: false,
+            generated: false,
+            requires_review: false,
+            oracle_editor: None,
+            object: None,
+        }
+    }
 }
 
 impl Snapshot {
@@ -209,6 +234,7 @@ impl Snapshot {
         let mut tabs = Vec::new();
         for tab in &app.tabs {
             let profile = index(tab.connection);
+            let mut admin_report = None;
             let content = if tab.object.is_none() && tab.script_editor()
                 || tab.object.is_some() && tab.sql_changed()
             {
@@ -252,7 +278,8 @@ impl Snapshot {
             } else if let Some(center) = &tab.admin
                 && profile.is_some()
             {
-                Content::Admin(center.report())
+                admin_report = Some(center.report());
+                Content::empty_sql()
             } else {
                 // A standalone designer or inspector on a temporary profile
                 // cannot be resumed safely without its original catalog.
@@ -268,6 +295,7 @@ impl Snapshot {
                 pinned: tab.pinned,
                 profile,
                 content,
+                admin_report,
                 object_draft: None,
             });
         }
@@ -289,6 +317,7 @@ impl Snapshot {
                 .unwrap_or_default()
                 .max(app.tabs.len())
                 .saturating_add(1),
+            migrated_admin_tabs: false,
         }
     }
 
@@ -336,25 +365,34 @@ impl Snapshot {
             let connection = resolve(saved.profile);
             if saved.profile.is_some() && connection.is_none() {
                 missing = true;
-                if !matches!(saved.content, Content::Sql { .. }) {
+                if saved.admin_report.is_some() || !matches!(saved.content, Content::Sql { .. }) {
                     continue;
                 }
             }
             let name = saved.name.clone();
-            let tab = match &saved.content {
-                Content::Sql {
-                    text,
-                    original,
-                    path,
-                    selection,
-                    collapsed,
-                    refresh_after_success,
-                    generated,
-                    requires_review,
-                    oracle_editor,
-                    object,
-                    ..
-                } => {
+            let tab = match (&saved.content, saved.admin_report) {
+                (_, Some(report)) => {
+                    let Some(id) = connection else { continue };
+                    let tab = app.push_tab(name, String::new(), Some(id), None);
+                    tab.admin = Some(Box::new(super::admin::Center::reopen(report)));
+                    tab
+                }
+                (
+                    Content::Sql {
+                        text,
+                        original,
+                        path,
+                        selection,
+                        collapsed,
+                        refresh_after_success,
+                        generated,
+                        requires_review,
+                        oracle_editor,
+                        object,
+                        ..
+                    },
+                    None,
+                ) => {
                     sql_bytes += text.0.len();
                     let object = object.as_deref().and_then(|bookmark| {
                         app.connection(connection)
@@ -389,28 +427,25 @@ impl Snapshot {
                     }
                     tab
                 }
-                Content::Object(bookmark) => {
+                (Content::Object(bookmark), None) => {
                     let Some(connection_state) = app.connection(connection) else {
                         continue;
                     };
                     let object = ObjectState::restore(bookmark.clone(), &connection_state.profile);
                     app.push_tab(name, String::new(), connection, Some(object))
                 }
-                Content::Sessions(prefs) => {
+                (Content::Sessions(prefs), None) => {
                     let tab = app.push_tab(name, String::new(), connection, None);
                     tab.sessions = Some(crate::session_monitor::SessionMonitor::reopen(*prefs));
                     tab
                 }
-                Content::InvalidObjects => {
+                (Content::InvalidObjects, None) => {
                     let tab = app.push_tab(name, String::new(), connection, None);
                     tab.invalid_objects = Some(Box::default());
                     tab
                 }
-                Content::Admin(report) => {
-                    let Some(id) = connection else { continue };
-                    let tab = app.push_tab(name, String::new(), Some(id), None);
-                    tab.admin = Some(Box::new(super::admin::Center::reopen(*report)));
-                    tab
+                (Content::LegacyAdmin(_), None) => {
+                    unreachable!("workspace tabs are migrated on read")
                 }
             };
             tab.custom_name.clone_from(&saved.custom_name);
@@ -473,6 +508,11 @@ impl Workspace {
                     return Err(io::Error::other("Versão da área de trabalho incompatível."));
                 }
                 for tab in &mut snapshot.tabs {
+                    if let Content::LegacyAdmin(report) = tab.content {
+                        tab.admin_report = Some(report);
+                        tab.content = Content::empty_sql();
+                        snapshot.migrated_admin_tabs = true;
+                    }
                     if let (Content::Object(bookmark), Some(draft)) =
                         (&tab.content, tab.object_draft.take())
                     {

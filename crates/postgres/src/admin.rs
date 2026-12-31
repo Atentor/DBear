@@ -14,12 +14,20 @@ pub const EXTENSION: &str = "SELECT n.nspname FROM pg_catalog.pg_extension e JOI
 pub fn report(kind: Report) -> Option<&'static str> {
     Some(match kind {
         Report::Health => {
-            r#"SELECT now() AS "Coleta",pg_postmaster_start_time() AS "Início",
- (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE datname=current_database() AND state='active' AND pid<>pg_backend_pid()) AS "Ativas",
- (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE datname=current_database() AND state LIKE 'idle in transaction%') AS "Ociosas em transação",
- (SELECT count(*) FROM pg_catalog.pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock') AS "Bloqueadas",
- numbackends AS "Sessões", xact_commit+xact_rollback AS "Transações",blks_read AS "Leituras",temp_bytes AS "Temporários (B)",deadlocks AS "Deadlocks",stats_reset AS "Último reset", current_setting('max_connections') AS "Limite do servidor",blks_hit AS "Blocos em cache",tup_inserted AS "Inseridas",tup_updated AS "Alteradas",tup_deleted AS "Excluídas"
-FROM pg_catalog.pg_stat_database WHERE datname=current_database()"#
+            r#"WITH activity AS (
+    SELECT count(*) FILTER (WHERE state IS NULL OR state='disabled') AS unobserved,
+           count(*) FILTER (WHERE state='active' AND pid<>pg_backend_pid()) AS active,
+           count(*) FILTER (WHERE state LIKE 'idle in transaction%') AS idle_in_tx,
+           count(*) FILTER (WHERE wait_event_type='Lock') AS blocked
+    FROM pg_catalog.pg_stat_activity WHERE datname=current_database()
+)
+SELECT now() AS "Coleta",pg_postmaster_start_time() AS "Início",
+ CASE WHEN a.unobserved=0 THEN a.active END AS "Ativas",
+ CASE WHEN a.unobserved=0 THEN a.idle_in_tx END AS "Ociosas em transação",
+ CASE WHEN a.unobserved=0 THEN a.blocked END AS "Bloqueadas",
+ numbackends AS "Sessões", xact_commit+xact_rollback AS "Transações",blks_read AS "Leituras",temp_bytes AS "Temporários (B)",deadlocks AS "Deadlocks",stats_reset AS "Último reset", current_setting('max_connections') AS "Limite do servidor",blks_hit AS "Blocos em cache",tup_inserted AS "Inseridas",tup_updated AS "Alteradas",tup_deleted AS "Excluídas",
+ CASE WHEN a.unobserved=0 THEN 'Completa' ELSE 'Parcial · sessões sem estado disponível' END AS "Cobertura da atividade"
+FROM pg_catalog.pg_stat_database CROSS JOIN activity a WHERE datname=current_database()"#
         }
         Report::Top => {
             r#"SELECT dbid AS "Banco ID",userid AS "Usuário ID",queryid AS "Consulta ID",calls AS "Execuções",round(total_exec_time::numeric,3) AS "Tempo total (ms)", shared_blks_read AS "Leituras",rows AS "Linhas",left(query,1500) AS "SQL", toplevel AS "Principal",coalesce(to_jsonb(s)->>'stats_since',pg_postmaster_start_time()::text) AS "Início" FROM {extension}.pg_stat_statements s WHERE dbid=(SELECT oid FROM pg_catalog.pg_database WHERE datname=current_database()) AND queryid IS NOT NULL ORDER BY total_exec_time DESC LIMIT 300"#

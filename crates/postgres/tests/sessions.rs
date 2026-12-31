@@ -139,6 +139,30 @@ fn session_controls() {
             assert!(Instant::now() < until, "cadeia incompleta");
             std::thread::sleep(Duration::from_millis(30));
         }
+        let reporter = connect(false);
+        let health = restgo_postgres::admin::report(database::admin::Report::Health).unwrap();
+        let complete = exec(&reporter, health);
+        let role = format!("dbear_health_{}", std::process::id());
+        exec(&reporter, &format!("CREATE ROLE {role}"));
+        exec(&reporter, &format!("SET ROLE {role}"));
+        let partial = exec(&reporter, health);
+        exec(&reporter, "RESET ROLE");
+        exec(&reporter, &format!("DROP ROLE {role}"));
+        let complete = &complete.sets[0].rows[0];
+        let partial = &partial.sets[0].rows[0];
+        for (col, minimum) in [(2, 2), (3, 1), (4, 2)] {
+            assert!(complete[col].as_deref().unwrap().parse::<u64>().unwrap() >= minimum);
+            assert_eq!(partial[col], None);
+        }
+        assert_eq!(complete[5], partial[5], "total de sessões disponível");
+        assert_eq!(complete.last().unwrap().as_deref(), Some("Completa"));
+        assert!(
+            partial
+                .last()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|value| value.starts_with("Parcial"))
+        );
         exec(&a, "ROLLBACK");
         assert!(matches!(b.next(), Event::Finished(_)));
         exec(&b, "ROLLBACK");

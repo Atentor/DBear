@@ -708,8 +708,8 @@ impl Tab {
                 && matches!(&self.output, Output::Finished(result)
                     if result.sets.first().is_some_and(|set| !set.columns.is_empty()));
             let full_width = if has_script { 535. } else { 395. };
-            let narrow = ui.available_width()
-                < full_width + if has_server_tools { 185. } else { 0. };
+            let narrow =
+                ui.available_width() < full_width + if has_server_tools { 185. } else { 0. };
             for (page, icon, title) in [
                 (Page::Properties(o.detail), Icon::ListTree, "Propriedades"),
                 (Page::Data(o.offset), Icon::Table2, "Dados"),

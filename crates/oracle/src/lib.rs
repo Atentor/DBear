@@ -73,6 +73,8 @@ impl From<&str> for Failure {
     }
 }
 
+const STALE_READ_SNAPSHOT: &str = "A leitura encontrou uma versão anterior à alteração do objeto. Execute novamente após o término da alteração.";
+
 impl std::fmt::Display for Failure {
     fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -83,6 +85,9 @@ impl std::fmt::Display for Failure {
                     fmt,
                     "Tempo limite da chamada Oracle excedido. Confira o resultado antes de repetir. {err}"
                 )
+            }
+            Self::Oci(err) if err.oci_code() == Some(1466) => {
+                write!(fmt, "{STALE_READ_SNAPSHOT} {err}")
             }
             Self::Oci(err) => write!(fmt, "{err}"),
             Self::Driver(err) if matches!(err.kind(), ErrorKind::LegacyVerifierDisabled) => {
@@ -101,6 +106,9 @@ impl std::fmt::Display for Failure {
             }
             Self::Driver(err) if matches!(err.kind(), ErrorKind::InvalidServerProof) => {
                 fmt.write_str("Não foi possível validar a resposta de autenticação do servidor Oracle.")
+            }
+            Self::Driver(err) if err.db_error_code() == Some(1466) => {
+                write!(fmt, "{STALE_READ_SNAPSHOT} {err}")
             }
             Self::Driver(err) => {
                 if matches!(err.kind(), ErrorKind::CallTimeoutExceeded) {

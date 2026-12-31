@@ -9,6 +9,12 @@ fn num(r: &Row, col: usize) -> Option<f64> {
     r.get(col)?.as_ref()?.replace(',', ".").parse().ok()
 }
 
+pub(super) struct HealthSample {
+    pub age: u64,
+    pub active: Option<u64>,
+    pub blocked: Option<u64>,
+}
+
 #[derive(Default)]
 pub(super) struct Samples {
     top: HashMap<Vec<Option<String>>, [f64; 4]>,
@@ -118,13 +124,14 @@ impl Samples {
         }
     }
 
-    pub(super) fn last_health(&self) -> Option<(u64, u64, u64)> {
+    pub(super) fn last_health(&self) -> Option<HealthSample> {
         let (when, row) = self.previous.as_ref()?;
-        Some((
-            when.elapsed().as_secs(),
-            num(row, 2)? as u64,
-            num(row, 4)? as u64,
-        ))
+        let count = |i: usize| row.get(i)?.as_deref()?.parse().ok();
+        Some(HealthSample {
+            age: when.elapsed().as_secs(),
+            active: count(2),
+            blocked: count(4),
+        })
     }
     pub(super) fn details(set: &mut ResultSet, pg: bool) {
         let Some(values) = set.rows.pop() else { return };
@@ -143,6 +150,7 @@ impl Samples {
                         1 => "pg_postmaster_start_time()",
                         2..=4 => "pg_stat_activity",
                         11 => "max_connections",
+                        _ if name == "Cobertura da atividade" => "pg_stat_activity",
                         _ => "pg_stat_database",
                     }
                 } else {
@@ -163,6 +171,12 @@ impl Samples {
         use theme::Icon;
         let (_, row) = self.previous.as_ref()?;
         let p = ui::palette(ui);
+        if row.iter().skip(2).take(3).any(Option::is_none) {
+            ui.colored_label(
+                p.warning,
+                "Cobertura parcial da atividade. Há sessões sem estado disponível nesta coleta.",
+            );
+        }
         let width = ui.available_width();
         let count = if width >= 676. {
             6
@@ -203,7 +217,8 @@ impl Samples {
                     } else {
                         self.rates[i - 4].map(|r| format!("{r:.1}"))
                     };
-                    let text = value.as_deref().unwrap_or("—");
+                    let unavailable = if i < 3 { "Indisp." } else { "—" };
+                    let text = value.as_deref().unwrap_or(unavailable);
                     let (rect, button) = ui.allocate_exact_size(
                         vec2(w, if compact { 48. } else { 58. }),
                         egui::Sense::click(),
@@ -260,7 +275,12 @@ impl Samples {
                     }
                     if button
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
-                        .on_hover_text(format!("{name} · {text}\n{hint}"))
+                        .on_hover_text(format!(
+                            "{name} · {}\n{hint}",
+                            value
+                                .as_deref()
+                                .unwrap_or(if i < 3 { "Indisponível" } else { "—" })
+                        ))
                         .clicked()
                     {
                         choice = Some(match i {
@@ -320,6 +340,24 @@ impl Samples {
         choice
     }
 }
+#[test]
+fn health_sample_preserves_unknown_activity_and_measured_zero() {
+    let mut samples = Samples::default();
+    let mut set = ResultSet {
+        rows: vec![vec![None, None, None, None, None, Some("8".into())]],
+        ..Default::default()
+    };
+    samples.update(Report::Health, &mut set);
+    let partial = samples.last_health().unwrap();
+    assert_eq!((partial.active, partial.blocked), (None, None));
+
+    set.rows[0][2] = Some("0".into());
+    set.rows[0][4] = Some("2".into());
+    samples.update(Report::Health, &mut set);
+    let complete = samples.last_health().unwrap();
+    assert_eq!((complete.active, complete.blocked), (Some(0), Some(2)));
+}
+
 #[test]
 fn period_average_requires_matching_key_and_continuity() {
     let mut samples = Samples::default();

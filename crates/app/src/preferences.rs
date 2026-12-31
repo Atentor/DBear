@@ -92,6 +92,8 @@ impl App {
                 fonts: self.fonts,
                 profiles,
                 postgres_bin: self.postgres_bin.clone(),
+                private_warning: None,
+                operation_history_base: None,
             },
             pos,
         )
@@ -106,8 +108,8 @@ impl App {
             self.notice = Some("As configurações estão indisponíveis.".into());
             return;
         };
-        let (settings, _) = self.snapshot(None);
-        self.ledger.saving();
+        let (mut settings, _) = self.snapshot(None);
+        settings.operation_history_base = self.ledger.saving(&settings.operation_history);
         self.writes.running = Some(Job::start(&self.ctx, move || {
             write(&settings).map_err(|e| format!("Não foi possível salvar as configurações. {e}"))
         }));

@@ -191,10 +191,29 @@ fn restart_restores_the_active_dba_center_offline_on_its_original_profile() {
     use crate::model::admin::Center;
     use database::admin::Report;
 
+    // v0.1.15 accepts the original variants and ignores additive tab fields.
+    #[derive(Deserialize)]
+    struct LegacyWorkspace {
+        tabs: Vec<LegacyTab>,
+    }
+    #[derive(Deserialize)]
+    struct LegacyTab {
+        profile: Option<usize>,
+        content: LegacyContent,
+    }
+    #[derive(Deserialize)]
+    enum LegacyContent {
+        Sql {
+            text: String,
+            original: Option<String>,
+        },
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let file = WorkspaceFile::at(dir.path().join("workspace.dat"));
     let mut app = launch(&file, profiles());
     app.new_tab(None, "SELECT 1".into(), Some(0));
+    app.tab_mut().unwrap().editor.text = "SELECT 'rascunho'".into();
     let tab = app.push_tab("Central DBA · Compras".into(), String::new(), Some(1), None);
     tab.admin = Some(Box::new(Center::reopen(Report::Tables)));
     let id = tab.id;
@@ -202,11 +221,34 @@ fn restart_restores_the_active_dba_center_offline_on_its_original_profile() {
     app.flush_workspace().unwrap();
     drop(app);
 
+    let bytes = file.read().unwrap().unwrap();
+    let legacy: LegacyWorkspace = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(legacy.tabs.len(), 2);
+    assert_eq!(legacy.tabs[0].profile, Some(0));
+    assert_eq!(legacy.tabs[1].profile, Some(1));
+    let LegacyContent::Sql { text, original } = &legacy.tabs[0].content;
+    assert_eq!(text, "SELECT 'rascunho'");
+    assert_eq!(original.as_deref(), Some("SELECT 1"));
+    let LegacyContent::Sql { text, original } = &legacy.tabs[1].content;
+    assert!(text.is_empty() && original.is_none());
+
+    // A preview already wrote the incompatible variant. Reopening it and
+    // saving normally should repair the file, even without user edits.
+    let mut preview: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    preview["tabs"][1]["content"] = serde_json::json!({ "Admin": "Tables" });
+    preview["tabs"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("admin_report");
+    file.write(&serde_json::to_vec(&preview).unwrap()).unwrap();
+
     let mut reordered = profiles();
     reordered.reverse();
     let mut restored = launch(&file, reordered.clone());
     frame(&mut restored);
     assert_eq!(restored.tabs.len(), 2);
+    assert_eq!(restored.tabs[0].editor.text, "SELECT 'rascunho'");
+    assert_eq!(restored.tabs[0].original.as_str(), "SELECT 1");
     let tab = restored.tab().unwrap();
     assert_eq!(tab.id, restored.tabs[1].id);
     assert_eq!(tab.name, "Central DBA · Compras");
@@ -223,6 +265,8 @@ fn restart_restores_the_active_dba_center_offline_on_its_original_profile() {
     );
     restored.flush_workspace().unwrap();
     drop(restored);
+    let repaired = file.read().unwrap().unwrap();
+    assert!(serde_json::from_slice::<LegacyWorkspace>(&repaired).is_ok());
 
     reordered[0].database = "outro".into();
     let changed = launch(&file, reordered);

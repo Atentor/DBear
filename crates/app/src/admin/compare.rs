@@ -311,20 +311,24 @@ impl App {
                                     .iter()
                                     .find(|t| t.connection == Some(c.id) && t.admin.is_some())
                                     .and_then(|t| t.admin.as_ref())
-                                    && let Some((when, active, blocked)) =
-                                        center.samples.last_health()
+                                    && let Some(health) = center.samples.last_health()
                                 {
-                                    let color = if when > 60 || blocked > 0 {
-                                        ui::palette(ui).warning
-                                    } else {
-                                        ui::palette(ui).muted
-                                    };
-                                    ui.colored_label(
-                                        color,
-                                        format!(
-                                            "{active} ativas · {blocked} bloqueadas · {when} s"
+                                    let p = ui::palette(ui);
+                                    let age = health.age;
+                                    let (text, color) = match (health.active, health.blocked) {
+                                        (Some(active), Some(blocked)) => (
+                                            format!(
+                                                "{active} ativas · {blocked} bloqueadas · {age} s"
+                                            ),
+                                            if age > 60 || blocked > 0 {
+                                                p.warning
+                                            } else {
+                                                p.muted
+                                            },
                                         ),
-                                    );
+                                        _ => (format!("Atividade parcial · {age} s"), p.warning),
+                                    };
+                                    ui.colored_label(color, text);
                                 } else {
                                     ui.weak("Sem coleta");
                                 }

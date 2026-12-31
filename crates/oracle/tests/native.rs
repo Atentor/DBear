@@ -26,7 +26,23 @@ fn read_only_editor_guards_sql_and_releases_its_transaction() {
             delivery,
         })
     };
-    db.sql("CREATE TABLE DBEAR_RO_EDITOR (ID NUMBER)");
+    db.sql("CREATE TABLE DBEAR_RO_EDITOR (ID NUMBER) SEGMENT CREATION IMMEDIATE");
+    // Oracle can reject a read-only snapshot taken just after the fixture DDL
+    // with ORA-01466, even in SQL*Plus. Wait until this fixture can be read;
+    // allocate its segment up front so the first insert does not change it.
+    let fixture_select = "SELECT id FROM DBEAR_RO_EDITOR";
+    let start = std::time::Instant::now();
+    loop {
+        match guarded(fixture_select) {
+            Event::Finished(result) if result.sets[0].rows.is_empty() => break,
+            Event::Error(error)
+                if error.contains("ORA-01466") && start.elapsed() < Duration::from_secs(15) =>
+            {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            event => panic!("read-only fixture: {event:?}"),
+        }
+    }
     for sql in [
         "INSERT INTO DBEAR_RO_EDITOR VALUES (1)",
         "SELECT 1 FROM dual; DROP TABLE DBEAR_RO_EDITOR",
@@ -69,8 +85,10 @@ fn read_only_editor_guards_sql_and_releases_its_transaction() {
         matches!(db.run(Command::LoadLobs(lob.id)), Event::LobsLoaded { cells, .. }
         if cells[0].value == "consulta")
     );
+    let after_lob = guarded(fixture_select);
     assert!(
-        matches!(guarded("SELECT id FROM DBEAR_RO_EDITOR"), Event::Finished(r) if r.sets[0].rows.is_empty())
+        matches!(&after_lob, Event::Finished(r) if r.sets[0].rows.is_empty()),
+        "{after_lob:?}"
     );
     db.sql("DROP TABLE DBEAR_RO_EDITOR PURGE");
 }

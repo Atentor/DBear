@@ -866,6 +866,17 @@ struct Task {
     sql: String,
 }
 
+const ORACLE_STATS_DETAIL: &str =
+    "Exige sessão sem transação aberta. Confira a carga e o impacto nos planos de execução.";
+
+fn oracle_statistics(call: &str) -> String {
+    // DBMS_STATS can commit earlier work. Check for pending changes in the
+    // same block so the protection travels with the generated SQL.
+    format!(
+        "BEGIN\n    IF SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(FALSE) IS NOT NULL THEN\n        SYS.DBMS_STANDARD.RAISE_APPLICATION_ERROR(-20081, 'Há uma transação aberta. Execute COMMIT ou ROLLBACK antes de atualizar estatísticas.');\n    END IF;\n    SYS.DBMS_STATS.{call};\nEND;\n/"
+    )
+}
+
 fn tasks(target: &Target<'_>, report: Report, row: &Row) -> Vec<Task> {
     let mut items = Vec::new();
     if !target.accepts(report, row) {
@@ -906,10 +917,10 @@ fn tasks(target: &Target<'_>, report: Report, row: &Row) -> Vec<Task> {
                 add(
                     &mut items,
                     "Atualizar estatísticas",
-                    stats,
-                    format!(
-                        "BEGIN\n    SYS.DBMS_STATS.GATHER_TABLE_STATS(\n        ownname => {dbms_owner}, tabname => {dbms_name}, cascade => TRUE);\nEND;\n/"
-                    ),
+                    ORACLE_STATS_DETAIL,
+                    oracle_statistics(&format!(
+                        "GATHER_TABLE_STATS(\n        ownname => {dbms_owner}, tabname => {dbms_name}, cascade => TRUE)"
+                    )),
                 );
             }
             let query = if pg {
@@ -1003,10 +1014,10 @@ fn tasks(target: &Target<'_>, report: Report, row: &Row) -> Vec<Task> {
                 add(
                     &mut items,
                     "Atualizar estatísticas",
-                    stats,
-                    format!(
-                        "BEGIN\n    SYS.DBMS_STATS.GATHER_INDEX_STATS(ownname => {dbms_owner}, indname => {dbms_name});\nEND;\n/"
-                    ),
+                    ORACLE_STATS_DETAIL,
+                    oracle_statistics(&format!(
+                        "GATHER_INDEX_STATS(ownname => {dbms_owner}, indname => {dbms_name})"
+                    )),
                 );
                 add(
                     &mut items,
@@ -1051,10 +1062,10 @@ fn tasks(target: &Target<'_>, report: Report, row: &Row) -> Vec<Task> {
                 add(
                     &mut items,
                     "Atualizar estatísticas",
-                    stats,
-                    format!(
-                        "BEGIN\n    SYS.DBMS_STATS.GATHER_TABLE_STATS(\n        ownname => {dbms_owner}, tabname => {dbms_name}, partname => {part},\n        granularity => 'PARTITION', cascade => TRUE);\nEND;\n/"
-                    ),
+                    ORACLE_STATS_DETAIL,
+                    oracle_statistics(&format!(
+                        "GATHER_TABLE_STATS(\n        ownname => {dbms_owner}, tabname => {dbms_name}, partname => {part},\n        granularity => 'PARTITION', cascade => TRUE)"
+                    )),
                 );
             }
         }
@@ -1144,6 +1155,25 @@ fn quoted_identifiers_and_values() {
 }
 
 #[cfg(test)]
+pub(super) fn oracle_table_statistics(context: &SessionContext, name: &str) -> String {
+    let target = Target {
+        context,
+        version: 0,
+        read_only: false,
+        role_bytes: 30,
+    };
+    tasks(
+        &target,
+        Report::Tables,
+        &vec![Some(context.schema.clone()), Some(name.to_owned())],
+    )
+    .into_iter()
+    .find(|task| task.name == "Atualizar estatísticas")
+    .unwrap()
+    .sql
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use database::WorkspaceContext;
@@ -1224,6 +1254,27 @@ mod tests {
                 },
             ),
         ]
+    }
+
+    #[test]
+    fn oracle_statistics_forms_check_before_calling_dbms_stats() {
+        let context = scope(Engine::Oracle);
+        let t = target(&context);
+        for (report, source) in samples(&t)
+            .into_iter()
+            .filter(|(r, _)| matches!(r, Report::Tables | Report::Indexes | Report::Partitions))
+        {
+            let task = tasks(&t, report, &source)
+                .into_iter()
+                .find(|task| task.name == "Atualizar estatísticas")
+                .unwrap();
+            let guard = task
+                .sql
+                .find("SYS.DBMS_TRANSACTION.LOCAL_TRANSACTION_ID(FALSE)")
+                .unwrap();
+            assert!(guard < task.sql.find("SYS.DBMS_STATS.GATHER_").unwrap());
+            assert_eq!(database::oracle_statements(&task.sql).len(), 1);
+        }
     }
 
     #[test]

@@ -3,23 +3,40 @@
 use super::{Event, SessionContext};
 use crate::model::{App, Live, Output, Tab, TxRequest, activity};
 use settings::{
-    OperationHistory, OperationKind as Kind, OperationRecord as Record, OperationResult as State,
-    OperationTarget,
+    OperationHistory, OperationId, OperationKind as Kind, OperationRecord as Record,
+    OperationResult as State, OperationTarget,
 };
-use std::collections::VecDeque;
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Mutex,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 #[derive(Default)]
 pub(crate) struct Ledger {
     records: VecDeque<Record>,
     serial: u64,
+    origin: Option<[u64; 2]>,
     retain: bool,
     unresolved_only: bool,
     errors_only: bool,
-    review: Option<(u64, bool)>,
-    discard: Option<u64>,
+    review: Option<(OperationId, bool)>,
+    discard: Option<HashSet<OperationId>>,
     dirty: bool,
-    writing: bool,
+    writing: Option<OperationHistory>,
+    saved: OperationHistory,
     failed: bool,
+}
+
+fn operation_origin() -> [u64; 2] {
+    static LAST: Mutex<u64> = Mutex::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let mut last = LAST.lock().unwrap();
+    *last = now.max(*last + 1);
+    [u64::from(std::process::id()), *last]
 }
 
 fn stamp(ms: u64) -> String {
@@ -137,6 +154,7 @@ fn checklist(operation: Kind) -> &'static str {
 impl Ledger {
     pub(crate) fn load(history: OperationHistory) -> Self {
         let mut ledger = Self {
+            saved: history.clone(),
             records: history.records,
             retain: history.retain,
             ..Default::default()
@@ -166,13 +184,20 @@ impl Ledger {
         }
     }
 
-    pub(crate) fn saving(&mut self) {
-        self.writing = std::mem::take(&mut self.dirty) || self.failed;
+    pub(crate) fn saving(&mut self, snapshot: &OperationHistory) -> Option<OperationHistory> {
+        if !std::mem::take(&mut self.dirty) && !self.failed {
+            return None;
+        }
+        self.writing = Some(snapshot.clone());
+        Some(self.saved.clone())
     }
 
     pub(crate) fn saved(&mut self, success: bool) {
-        if std::mem::take(&mut self.writing) {
+        if let Some(snapshot) = self.writing.take() {
             self.failed = !success;
+            if success {
+                self.saved = snapshot;
+            }
         }
     }
 
@@ -222,6 +247,7 @@ impl Ledger {
             object: None,
         };
         self.records.push_front(Record {
+            origin: Some(*self.origin.get_or_insert_with(operation_origin)),
             serial: self.serial,
             timestamp: activity::now(),
             session,
@@ -301,7 +327,7 @@ impl Ledger {
             && let Some(r) = self
                 .records
                 .iter_mut()
-                .find(|r| r.serial == id && r.pending())
+                .find(|r| r.id() == id && r.pending())
         {
             r.checked_at = Some(activity::now());
             self.dirty = true;
@@ -310,11 +336,11 @@ impl Ledger {
         }
     }
 
-    fn reopen(&mut self, id: u64) {
+    fn reopen(&mut self, id: OperationId) {
         if let Some(r) = self
             .records
             .iter_mut()
-            .find(|r| r.serial == id && r.result == State::Unknown)
+            .find(|r| r.id() == id && r.result == State::Unknown)
         {
             r.checked_at = None;
             self.dirty = true;
@@ -326,10 +352,21 @@ impl Ledger {
         self.dirty |= self.retain;
     }
 
+    fn confirm_discard(&mut self) {
+        self.discard = Some(
+            self.records
+                .iter()
+                .filter(|r| r.pending())
+                .map(Record::id)
+                .collect(),
+        );
+    }
+
     fn discard_pending(&mut self) {
         // Only the set covered by the explicit confirmation can be discarded.
-        if let Some(through) = self.discard.take() {
-            self.records.retain(|r| !r.pending() || r.serial > through);
+        if let Some(confirmed) = self.discard.take() {
+            self.records
+                .retain(|r| !r.pending() || !confirmed.contains(&r.id()));
             self.review = None;
             self.dirty = true;
         }
@@ -394,13 +431,13 @@ impl Ledger {
                     self.dirty = true;
                 }
             });
-        } else if self.writing {
+        } else if self.writing.is_some() {
             ui.weak("Salvando registro local…");
         }
     }
 
-    fn check(&mut self, ui: &mut egui::Ui, id: u64, mut checked: bool) {
-        let Some(row) = self.records.iter().find(|r| r.serial == id && r.pending()) else {
+    fn check(&mut self, ui: &mut egui::Ui, id: OperationId, mut checked: bool) {
+        let Some(row) = self.records.iter().find(|r| r.id() == id && r.pending()) else {
             self.review = None;
             return;
         };
@@ -445,7 +482,7 @@ impl Ledger {
                 self.clear_history();
             }
             if n > 0 && ui.button("Descartar pendências…").clicked() {
-                self.discard = Some(self.serial);
+                self.confirm_discard();
             }
         });
         if n > 0 {
@@ -467,13 +504,13 @@ impl Ledger {
                         continue;
                     }
                     found = true;
-                    ui.push_id(row.serial, |ui| {
+                    ui.push_id(row.id(), |ui| {
                         ui.horizontal(|ui| {
                             if row.pending() && ui.button("Conferir…").clicked() {
-                                self.review = Some((row.serial, false));
+                                self.review = Some((row.id(), false));
                             }
                             if row.checked_at.is_some() && ui.button("Reabrir").clicked() {
-                                reopen = Some(row.serial);
+                                reopen = Some(row.id());
                             }
                             ui.colored_label(
                                 if warning { p.warning } else { p.accent },
@@ -561,12 +598,12 @@ mod tests {
         assert_eq!(list.pending(), 1);
         list.discard_pending();
         assert_eq!(list.pending(), 1);
-        list.discard = Some(list.serial);
+        list.confirm_discard();
         list.add(&scope, Kind::Restore, false);
         list.discard_pending();
         assert_eq!(list.pending(), 1);
         assert_eq!(list.records[0].operation, Kind::Restore);
-        list.discard = Some(list.serial);
+        list.confirm_discard();
         list.discard_pending();
         assert!(list.snapshot().records.is_empty());
     }
@@ -578,7 +615,7 @@ mod tests {
         list.add(&scope, Kind::Restore, false);
         list.add(&scope, Kind::Backup, true);
         list.add(&scope, Kind::PumpImport, false);
-        let key = list.records[0].serial;
+        let key = list.records[0].id();
         list.review = Some((key, false));
         list.resolve();
         assert_eq!(list.pending(), 2);
@@ -695,7 +732,7 @@ mod tests {
         assert_eq!(row.target.user, "operator");
         assert_eq!(row.target.role.as_deref(), Some("reviewer"));
         assert_eq!(row.target.object.as_deref(), Some("books.titles · ID 17"));
-        restored.ledger.review = Some((row.serial, true));
+        restored.ledger.review = Some((row.id(), true));
         restored.ledger.resolve();
         restored.persist_operations();
         wait_for_settings(&mut restored);
@@ -741,7 +778,7 @@ mod tests {
         app.dialog = Some(crate::model::Dialog::Fleet);
         for reviewing in [false, true] {
             if reviewing {
-                app.ledger.review = Some((app.ledger.serial, false));
+                app.ledger.review = Some((app.ledger.records[0].id(), false));
             }
             for (width, height) in [(800., 550.), (1280., 820.)] {
                 ctx.run_ui(

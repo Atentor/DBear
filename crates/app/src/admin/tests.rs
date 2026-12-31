@@ -359,20 +359,21 @@ fn integration(engine: Engine) {
     });
     let table = format!("DBEAR_TX_{}", std::process::id());
     // Keep at least one populated dictionary entry in the result, including a LONG default on Oracle.
-    let execute = |s: &Session, sql: &str| {
+    let response = |s: &Session, sql: &str| {
         s.send(Command::Execute(sql.into())).unwrap();
         let start = Instant::now();
         loop {
             if let Some(event) = s.try_recv() {
-                match event {
-                    Event::Finished(result) => break result,
-                    Event::Error(e) | Event::Disconnected(e) => panic!("{sql} · {e}"),
-                    _ => panic!("unexpected response to {sql}"),
-                }
+                break event;
             }
             assert!(start.elapsed() < Duration::from_secs(30));
             std::thread::sleep(Duration::from_millis(2));
         }
+    };
+    let execute = |s: &Session, sql: &str| match response(s, sql) {
+        Event::Finished(result) => result,
+        Event::Error(e) | Event::Disconnected(e) => panic!("{sql} · {e}"),
+        _ => panic!("unexpected response to {sql}"),
     };
     execute(
         &app.connections[0].live.as_ref().unwrap().session,
@@ -465,11 +466,22 @@ fn integration(engine: Engine) {
             .clone()
             .unwrap()
     };
+    let statistics = (!pg).then(|| actions::oracle_table_statistics(source, &table));
+    if let Some(sql) = &statistics {
+        let blocked = response(session(0), sql);
+        assert!(
+            matches!(&blocked, Event::Error(e) if e.contains("ORA-20081")),
+            "{blocked:?}"
+        );
+    }
     assert_eq!(count(1), "0");
     run(1, "ROLLBACK");
     assert_eq!(count(0), "1");
     run(0, "ROLLBACK");
     assert_eq!(count(0), "0");
+    if let Some(sql) = &statistics {
+        run(0, sql);
+    }
     let source = source.clone();
     run(1, &format!("ALTER TABLE {table} ADD changed_elsewhere INT"));
     let sql = if pg {

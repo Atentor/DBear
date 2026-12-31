@@ -31,7 +31,13 @@ pub(super) fn deserialize<'de, D: Deserializer<'de>, T: DeserializeOwned + Defau
     deserializer: D,
 ) -> Result<T, D::Error> {
     use serde::de::Error;
-    let value = serde_json::Value::deserialize(deserializer)?;
+    decode(serde_json::Value::deserialize(deserializer)?).map_err(Error::custom)
+}
+
+pub(super) fn decode<T: DeserializeOwned + Default>(
+    value: serde_json::Value,
+) -> serde_json::Result<T> {
+    use serde::de::Error;
     if value.is_null() {
         return Ok(T::default());
     }
@@ -67,11 +73,21 @@ pub(super) fn deserialize_private<'de, D: Deserializer<'de>, T: DeserializeOwned
     deserializer: D,
 ) -> Result<T, D::Error> {
     use serde::de::Error;
-    let value = serde_json::Value::deserialize(deserializer)?;
+    decode_private(serde_json::Value::deserialize(deserializer)?).map_err(Error::custom)
+}
+
+pub(super) fn decode_private<T: DeserializeOwned + Default>(
+    value: serde_json::Value,
+) -> serde_json::Result<T> {
+    use serde::de::Error;
     if !value.is_string() && !value.is_null() {
         return Err(Error::custom(
             "O registro operacional deve estar protegido pelo usuário do Windows.",
         ));
     }
-    deserialize(value).map_err(Error::custom)
+    decode(value)
+}
+
+pub(super) fn encode<T: Serialize>(value: &T) -> serde_json::Result<serde_json::Value> {
+    serialize(value, serde_json::value::Serializer)
 }

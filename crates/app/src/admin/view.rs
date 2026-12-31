@@ -393,8 +393,11 @@ impl Center {
                     .max_height(max_height)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        self.operations
-                            .show(ui, owner, self.samples.last_health().map(|s| s.2))
+                        self.operations.show(
+                            ui,
+                            owner,
+                            self.samples.last_health().and_then(|sample| sample.blocked),
+                        )
                     });
             }
         }
@@ -412,6 +415,11 @@ impl Center {
         }
         if matches!(self.report, Report::Top | Report::Replica | Report::Audit) {
             ui.small(Actions::hint(self.report, engine));
+        }
+        if engine == Engine::PostgreSql
+            && matches!(self.report, Report::Tx | Report::Wait | Report::Progress)
+        {
+            ui.small("A visibilidade da atividade de outras sessões depende das permissões do papel da coleta.");
         }
         true
     }

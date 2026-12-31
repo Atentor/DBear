@@ -828,7 +828,7 @@ impl App {
             catalog_poll_start: 0,
             dialog: None,
             settings_writer: notice.is_none().then_some(writer),
-            notice: notice.or(key_warning),
+            notice: notice.or(settings.private_warning).or(key_warning),
             confirmation: (pending > 0).then(|| {
                 (
                     format!(
@@ -1439,7 +1439,9 @@ impl App {
             }
         }
         login.oracle_client_lookup.poll(ctx, &login.form.profile);
-        let client = self.oracle_client_installer.setup(&login.oracle_client_lookup, &login.form);
+        let client = self
+            .oracle_client_installer
+            .setup(&login.oracle_client_lookup, &login.form);
         let action = login.form.show(
             ctx,
             login.pending.is_some() || login.unlock.is_some() || login.check.is_some(),
