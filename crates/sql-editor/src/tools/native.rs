@@ -4,32 +4,29 @@
 use egui::{Event, Key, Modifiers, Ui};
 use shortcuts::{Action, Bindings};
 
-const CTRL: Modifiers = Modifiers {
-    ctrl: true,
-    command: true,
-    ..Modifiers::NONE
-};
-
+// TextEdit accepts command+Up/Down and Alt+Left/Right on all platforms.
+// On macOS a synthetic Ctrl+Home/End or Ctrl+arrow hits its Emacs keymap.
 const NATIVE: &[(Action, Key, Modifiers)] = &[
-    (Action::Undo, Key::Z, CTRL),
-    (Action::Redo, Key::Y, CTRL),
-    (Action::SelectAll, Key::A, CTRL),
-    (Action::StartDocument, Key::Home, CTRL),
-    (Action::EndDocument, Key::End, CTRL),
+    (Action::Undo, Key::Z, Modifiers::COMMAND),
+    (Action::Redo, Key::Y, Modifiers::COMMAND),
+    (Action::SelectAll, Key::A, Modifiers::COMMAND),
+    (Action::StartDocument, Key::ArrowUp, Modifiers::COMMAND),
+    (Action::EndDocument, Key::ArrowDown, Modifiers::COMMAND),
     (Action::StartLine, Key::Home, Modifiers::NONE),
     (Action::EndLine, Key::End, Modifiers::NONE),
-    (Action::DeleteNextWord, Key::Delete, CTRL),
-    (Action::DeletePreviousWord, Key::Backspace, CTRL),
-    (Action::WordLeft, Key::ArrowLeft, CTRL),
-    (Action::WordRight, Key::ArrowRight, CTRL),
+    (Action::DeleteNextWord, Key::Delete, Modifiers::ALT),
+    (Action::DeletePreviousWord, Key::Backspace, Modifiers::ALT),
+    (Action::WordLeft, Key::ArrowLeft, Modifiers::ALT),
+    (Action::WordRight, Key::ArrowRight, Modifiers::ALT),
 ];
 
-fn reserved(key: Key, m: Modifiers) -> bool {
+fn reserved(key: Key, m: Modifiers, mac: bool) -> bool {
     // Prevent unassigned native bindings from leaking through TextEdit.
     // In particular its Ctrl+H/K/U/W aliases can silently delete SQL.
     let ctrl = m.command || m.ctrl;
     match key {
         Key::A | Key::H | Key::K | Key::U | Key::W | Key::Y | Key::Z => ctrl,
+        Key::B | Key::E | Key::F | Key::N | Key::P => mac && m.ctrl && !m.shift,
         Key::Delete | Key::Backspace => ctrl || m.alt,
         Key::Home | Key::End => !m.shift,
         Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown => {
@@ -47,6 +44,7 @@ pub(super) fn echo(alt: Option<(Key, Modifiers)>, event: &Event) -> bool {
 }
 
 pub(crate) fn translate(ui: &Ui, keys: &Bindings) -> bool {
+    let mac = ui.ctx().os().is_mac();
     let mut translated = false;
     let mut alt = None;
     ui.input_mut(|input| {
@@ -73,7 +71,7 @@ pub(crate) fn translate(ui: &Ui, keys: &Bindings) -> bool {
                 translated = true;
                 true
             } else {
-                !reserved(*key, *modifiers)
+                !reserved(*key, *modifiers, mac)
             }
         });
     });
@@ -81,9 +79,10 @@ pub(crate) fn translate(ui: &Ui, keys: &Bindings) -> bool {
 }
 
 pub(crate) fn consume_translated(ui: &Ui) {
+    let mac = ui.ctx().os().is_mac();
     ui.input_mut(|input| {
         input.events.retain(|event| {
-            !matches!(event, Event::Key { key, modifiers, pressed: true, .. } if reserved(*key, *modifiers))
+            !matches!(event, Event::Key { key, modifiers, pressed: true, .. } if reserved(*key, *modifiers, mac))
         });
     });
 }

@@ -112,6 +112,29 @@ fn alt_shortcuts_consume_their_text_echo_but_keep_other_input() {
 }
 
 #[test]
+fn macos_navigation_respects_the_configured_shortcuts() {
+    let (ctx, mut ed) = setup("select alpha\nselect omega");
+    ctx.set_os(egui::os::OperatingSystem::Mac);
+    remap(&ctx, &[(Action::Find, "Ctrl+F8")]);
+
+    let control = Modifiers::CTRL;
+    let command = Modifiers::MAC_CMD | Modifiers::COMMAND;
+    for modifier in [control, command] {
+        frame(&ctx, &mut ed, vec![key(Key::End, modifier)]);
+        assert_eq!(ed.cursor(), (2, 13));
+        frame(&ctx, &mut ed, vec![key(Key::ArrowLeft, modifier)]);
+        assert_eq!(ed.cursor(), (2, 8));
+        frame(&ctx, &mut ed, vec![key(Key::ArrowRight, modifier)]);
+        assert_eq!(ed.cursor(), (2, 13));
+        frame(&ctx, &mut ed, vec![key(Key::Home, modifier)]);
+        assert_eq!(ed.cursor(), (1, 1));
+        frame(&ctx, &mut ed, vec![key(Key::F, modifier)]);
+        assert_eq!(ed.cursor(), (1, 1));
+        assert!(ed.tools.panel.is_none());
+    }
+}
+
+#[test]
 fn redirected_native_shortcuts_keep_undo_history_and_disarm_egui_aliases() {
     let original = "select preço, água";
     let (ctx, mut ed) = setup(original);
