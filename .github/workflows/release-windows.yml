@@ -183,6 +183,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: '0'
       DBEAR_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
       MACOSX_DEPLOYMENT_TARGET: '12.0'
+      DBEAR_UPDATE_PUBLIC_KEY: ${{ vars.DBEAR_UPDATE_PUBLIC_KEY }}
       PACKAGE: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -246,6 +247,8 @@ jobs:
           cargo test --locked -p restgo-postgres --test native --test backup -- --ignored --test-threads=1
       - name: Gerar o pacote nativo
         run: bash scripts/package-unix.sh
+      - name: Testar a instalação automática com o pacote gerado
+        run: DBEAR_TEST_PACKAGE="$PWD/dist/$PACKAGE" cargo test --locked -p dbear --bin DBear installs_native_release_package -- --ignored
       - name: Abrir o pacote no X11 e no Wayland
         if: runner.os == 'Linux'
         run: xvfb-run -a bash scripts/test-unix-package.sh "dist/$PACKAGE"
@@ -276,6 +279,26 @@ jobs:
         with:
           name: DBear-unsigned.exe
           path: package
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: DBear-*
+          merge-multiple: true
+          path: native
+      - name: Assinar pacotes Linux e macOS
+        working-directory: native
+        env:
+          DBEAR_RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          DBEAR_UPDATE_PRIVATE_KEY: ${{ secrets.DBEAR_UPDATE_PRIVATE_KEY }}
+        run: |
+          foreach ($name in @('DBear-linux-x86_64.AppImage','DBear-macos-arm64.dmg','DBear-macos-x86_64.dmg')) {
+            node ../scripts/update-signature.mjs sign-package $name
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: package-signatures
+          path: native/*.sig
+          if-no-files-found: error
       - name: Confirmar o executável recebido da compilação
         env:
           BUILD_SHA256: ${{ needs.build.outputs.sha256 }}
@@ -316,6 +339,9 @@ jobs:
         with:
           pattern: DBear-macos-*
           merge-multiple: true
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: package-signatures
       - name: Publicar versões estáveis e separar as pré-releases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -334,4 +360,4 @@ jobs:
           gh release create --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "DBear $GITHUB_REF_NAME" --generate-notes "${options[@]}" \
             --notes "$notes" \
-            -- "$GITHUB_REF_NAME" DBear.exe DBear-linux-x86_64.AppImage DBear-macos-arm64.dmg DBear-macos-x86_64.dmg
+            -- "$GITHUB_REF_NAME" DBear.exe DBear-linux-x86_64.AppImage DBear-macos-arm64.dmg DBear-macos-x86_64.dmg *.sig

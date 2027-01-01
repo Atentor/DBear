@@ -247,7 +247,11 @@ impl App {
     }
 
     pub(crate) fn on_exit(&mut self) {
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(
+            all(windows, target_arch = "x86_64"),
+            target_os = "linux",
+            target_os = "macos"
+        ))]
         self.updater.take();
         if !self.exit {
             let _ = self.flush_workspace();
@@ -303,7 +307,11 @@ impl App {
         if interacted || self.layout != old_layout {
             self.schedule_workspace();
         }
-        #[cfg(all(windows, target_arch = "x86_64"))]
+        #[cfg(any(
+            all(windows, target_arch = "x86_64"),
+            target_os = "linux",
+            target_os = "macos"
+        ))]
         if let Some(updater) = &mut self.updater {
             updater.poll(ctx);
         }
@@ -990,7 +998,11 @@ impl App {
                 if self.script_pending() {
                     ui::busy(ui);
                 }
-                #[cfg(all(windows, target_arch = "x86_64"))]
+                #[cfg(any(
+                    all(windows, target_arch = "x86_64"),
+                    target_os = "linux",
+                    target_os = "macos"
+                ))]
                 if let Some(updater) = &mut self.updater {
                     updater.status(ui);
                     if ui.available_width() >= 195. {

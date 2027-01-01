@@ -5,7 +5,7 @@ import {
   randomUUID, sign, verify,
 } from 'node:crypto';
 import {
-  closeSync, fstatSync, fsyncSync, lstatSync, openSync, readSync,
+  readFileSync, writeFileSync, closeSync, fstatSync, fsyncSync, lstatSync, openSync, readSync,
   renameSync, statSync, unlinkSync, writeSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -137,6 +137,15 @@ try {
   const [command, file, ...extra] = process.argv.slice(2);
   if (command === 'test-key' && file === undefined) {
     testKey();
+  } else if (command === 'sign-package') {
+    const tag = process.env.DBEAR_RELEASE_TAG;
+    check(/^DBear-(linux-x86_64\.AppImage|macos-(arm64|x86_64)\.dmg)$/.test(file), 'Invalid package.');
+    const digest = createHash('sha256').update(readFileSync(file)).digest('hex');
+    const message = Buffer.from(['DBear package v1', tag, file, digest, ''].join('\n'));
+    const pub = readPublicKey();
+    const signature = sign(null, message, readPrivateKey(pub));
+    check(verify(null, message, pub, signature), 'Invalid package signature.');
+    writeFileSync(file + '.sig', signature);
   } else {
     check((command === 'sign' || command === 'verify') && file && !extra.length,
       'Use sign <file>, verify <file> or test-key.');

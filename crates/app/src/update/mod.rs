@@ -1,8 +1,17 @@
-//! Only tagged Windows releases update themselves. No database or profile data
-//! is passed to the worker, and installing never closes the active workspace.
+#[cfg(unix)]
+#[path = "unix.rs"]
 mod download;
+#[cfg(windows)]
+mod download;
+#[cfg(unix)]
+#[path = "version.rs"]
 mod feed;
+#[cfg(windows)]
+mod feed;
+mod http;
+#[cfg(windows)]
 mod install;
+#[cfg(windows)]
 mod trust;
 
 use egui::{Context, Label, RichText, Sense, Ui};
@@ -15,6 +24,7 @@ use std::{
 
 const INTERVAL: Duration = Duration::from_secs(4 * 60 * 60);
 const RETRY: Duration = Duration::from_secs(30 * 60);
+#[cfg(windows)]
 const MAX_EXE: u64 = 256 * 1024 * 1024;
 
 enum Status {
@@ -39,6 +49,9 @@ fn release_version() -> Option<Version> {
     if cfg!(any(test, debug_assertions)) {
         return None;
     }
+    #[cfg(unix)]
+    download::public_key()?;
+    #[cfg(windows)]
     trust::public_key()?;
     feed::stable_version(option_env!("DBEAR_RELEASE_VERSION")?)
 }
@@ -46,7 +59,11 @@ fn release_version() -> Option<Version> {
 impl Updater {
     pub(crate) fn for_release() -> Option<Self> {
         let current = release_version()?;
+        #[cfg(unix)]
+        let target = download::target()?;
+        #[cfg(windows)]
         let target = std::env::current_exe().ok()?;
+        #[cfg(windows)]
         if !target
             .file_name()?
             .to_str()?
@@ -56,6 +73,9 @@ impl Updater {
         }
         Some(Self {
             current,
+            #[cfg(unix)]
+            status: Status::Checking,
+            #[cfg(windows)]
             status: if install::paused(&target) {
                 Status::Paused
             } else {
@@ -195,6 +215,7 @@ impl Updater {
     dead_code,
     reason = "The desktop smoke example omits the CLI entry point"
 )]
+#[cfg(windows)]
 pub(crate) fn rollback() {
     use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
     let dialog = || MessageDialog::new().set_title("DBear · Restaurar versão anterior");

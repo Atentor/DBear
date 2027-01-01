@@ -28,7 +28,7 @@ Baixe o pacote da sua plataforma na [página de versões do DBear](https://githu
 | macOS Apple Silicon | `DBear-macos-arm64.dmg` | Abra o DMG e arraste DBear para Aplicativos. |
 | macOS Intel | `DBear-macos-x86_64.dmg` | Abra o DMG e arraste DBear para Aplicativos. |
 
-O AppImage é compilado no Ubuntu 22.04. Os diálogos de arquivos usam o portal de desktop XDG da sessão gráfica. Os DMGs têm como alvo macOS 12 ou superior e usam assinatura ad hoc. O Gatekeeper pode pedir autorização em **Privacidade e Segurança** na primeira abertura. Para atualizar no Linux ou macOS, feche a IDE e substitua o aplicativo pelo da nova versão.
+O AppImage é compilado no Ubuntu 22.04. Os diálogos de arquivos usam o portal de desktop XDG da sessão gráfica. Os DMGs têm como alvo macOS 12 ou superior e usam assinatura ad hoc. O Gatekeeper pode pedir autorização em **Privacidade e Segurança** na primeira abertura. No Linux e no macOS, quem usa a versão 0.3.1 ou anterior precisa instalar manualmente a primeira versão com atualização automática. A partir dela, mantenha o AppImage ou o DBear.app em uma pasta com permissão de escrita. A IDE verifica a assinatura do pacote antes de instalá-lo e usa a nova versão na próxima abertura.
 
 **Salvar senha** usa o Secret Service da sessão gráfica no Linux e as Chaves do macOS. É possível conectar digitando a senha quando o cofre está indisponível. O DBear recupera as abas e os rascunhos pelo arquivo local `workspace.dat`, acessível apenas ao usuário pelas permissões Unix. O histórico SQL, os valores de parâmetros e o registro de operações ficam em memória nessas plataformas. Salvar capturas protegidas de comparações em arquivo depende da DPAPI no Windows.
 

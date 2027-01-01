@@ -25,6 +25,10 @@ data-grid.workspace = true
 restgo-postgres.workspace = true
 dbear-oracle = { path = "../oracle" }
 sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
+ring = "0.17.14"
+semver = "1"
+sha2 = "0.11"
+ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 rfd = "0.17"
 zeroize = "1"
 tempfile = "3"
@@ -43,10 +47,6 @@ softbuffer = { version = "0.4.8", default-features = false, features = ["wayland
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-ring = "0.17.14"
-semver = "1"
-sha2 = "0.11"
-ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Performance",

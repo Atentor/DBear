@@ -1,3 +1,4 @@
+use super::http::get;
 use super::{
     MAX_EXE,
     feed::{self, Format},
@@ -10,7 +11,6 @@ use std::{
     io::{self, Cursor, Read},
     path::Path,
     sync::Mutex,
-    time::Duration,
 };
 
 const RELEASES: &str = "https://api.github.com/repos/Atentor/DBear/releases?per_page=30";
@@ -21,30 +21,6 @@ pub(super) fn sha256(bytes: &[u8]) -> String {
         write!(hex, "{byte:02x}").unwrap();
     }
     hex
-}
-
-fn get(url: &str, limit: u64) -> Result<Vec<u8>, String> {
-    let api = url == RELEASES;
-    let agent = ureq::Agent::config_builder()
-        .https_only(true)
-        .max_redirects(if api { 0 } else { 5 })
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(if api { 20 } else { 180 })))
-        .user_agent("DBear (Atentor/DBear)")
-        .build()
-        .new_agent();
-    let mut response = agent.get(url).call().map_err(
-        |_| "Não foi possível acessar o GitHub. A verificação será repetida automaticamente.",
-    )?;
-    if response.status() != 200 {
-        return Err("Resposta inesperada do GitHub.".into());
-    }
-    response
-        .body_mut()
-        .with_config()
-        .limit(limit)
-        .read_to_vec()
-        .map_err(|_| "Falha ao baixar os dados da atualização.".into())
 }
 
 pub(super) fn check(

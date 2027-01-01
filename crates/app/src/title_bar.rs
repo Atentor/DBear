@@ -154,6 +154,11 @@ impl App {
                     if item(ui, "Primeiros passos", "", true) {
                         self.dialog = Some(Dialog::GettingStarted);
                     }
+                    if item(ui, "Relatar bug ou enviar sugestão", "", true) {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(
+                            "https://github.com/Atentor/DBear/issues",
+                        ));
+                    }
                     ui.separator();
                     if item(ui, "Sobre o DBear", "", true) {
                         self.dialog = Some(Dialog::About);

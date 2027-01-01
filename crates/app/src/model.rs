@@ -53,7 +53,11 @@ mod transfer;
 pub use activity::{Activity, HistoryEntry, Transaction, TxRequest};
 #[path = "script_file.rs"]
 mod script_file;
-#[cfg(all(windows, target_arch = "x86_64"))]
+#[cfg(any(
+    all(windows, target_arch = "x86_64"),
+    target_os = "linux",
+    target_os = "macos"
+))]
 #[path = "update/mod.rs"]
 pub(crate) mod update;
 #[path = "workbench.rs"]
@@ -672,7 +676,11 @@ pub struct App {
     pending_session: Option<admin::NewSession>,
     pub(crate) ctx: egui::Context,
     pub(crate) pointer: std::rc::Rc<PassivePointer>,
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(
+        all(windows, target_arch = "x86_64"),
+        target_os = "linux",
+        target_os = "macos"
+    ))]
     pub(crate) updater: Option<update::Updater>,
     pub(crate) logo: crate::brand::Logo,
     pub connections: Vec<Connection>,
@@ -806,7 +814,11 @@ impl App {
             tunnels: Default::default(),
             ledger,
             pending_session: None,
-            #[cfg(all(windows, target_arch = "x86_64"))]
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                target_os = "linux",
+                target_os = "macos"
+            ))]
             updater: update::Updater::for_release(),
             logo: crate::brand::Logo::new(ctx),
             script_task: None,
