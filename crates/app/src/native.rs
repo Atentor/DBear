@@ -1,4 +1,4 @@
-//! Filter redundant input before scheduling a GDI redraw.
+//! Filter redundant input before scheduling a redraw.
 //! Window cursor events carry the absolute positions used for hit testing.
 //! DBear doesn't need a second stream of relative device motion events.
 use crate::model::{App, PassivePointer};
@@ -22,7 +22,7 @@ pub(crate) struct UserEvent {
     cumulative_pass_nr: u64,
 }
 
-/// Production and the scripted UI checks share the same event loop and GDI surface.
+/// Production and the scripted UI checks share the same event loop and surface.
 pub(crate) trait Application {
     fn app(&mut self) -> &mut App;
 
@@ -51,7 +51,15 @@ pub(crate) fn run<A: Application>(
     viewport: egui::ViewportBuilder,
     create: impl FnOnce(&egui::Context) -> A,
 ) -> Result {
-    let mut events = EventLoop::with_user_event().build()?;
+    let mut builder = EventLoop::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        // The default Quit item calls NSApplication.terminate directly,
+        // bypassing the transaction and workspace review in the DBear menu.
+        builder.with_default_menu(false);
+    }
+    let mut events = builder.build()?;
     software::run(&mut events, viewport, create)
 }
 
@@ -169,7 +177,7 @@ impl<T: ApplicationHandler<UserEvent>> ApplicationHandler<UserEvent> for Desktop
         let _trace = ui_diagnostics::native_callback();
         let previous = self.hover.area.get();
         self.inner.about_to_wait(events);
-        // GDI may have drawn an app-initiated frame in this callback.
+        // The renderer may have drawn an app-initiated frame in this callback.
         if previous != self.hover.area.get()
             && self.pointer.pending.is_some()
             && let Some(id) = self.window.get()

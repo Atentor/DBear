@@ -1,4 +1,4 @@
-//! Draw egui meshes directly into a top-down Windows RGB bitmap.
+//! Draw egui meshes directly into a top-down RGB bitmap.
 use egui::{
     ClippedPrimitive, Color32, ColorImage, ImageData, Mesh, Pos2, Rect, TextureFilter, TextureId,
     TextureOptions, TextureWrapMode, TexturesDelta, Vec2,

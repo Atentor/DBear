@@ -6,7 +6,7 @@ O alvo é um PC com processador de segunda geração, como o Core i3-2100, 4 GB 
 
 ## Resposta da interface
 
-O DBear usa o GDI do Windows para exibir a interface em sessões locais e remotas. A IDE ignora a preferência de desempenho de versões anteriores e deixa de gravá-la ao salvar as configurações. A escolha do driver Oracle continua independente.
+Os três sistemas usam o mesmo rasterizador por CPU e o mesmo filtro de eventos. No Windows, o GDI apresenta a imagem em sessões locais e remotas. No Linux e no macOS, a apresentação usa softbuffer. O DBear copia a faixa alterada quando consegue reaproveitar o conteúdo anterior do buffer e copia a imagem inteira quando recebe um buffer novo. A IDE ignora a preferência de desempenho de versões anteriores e deixa de gravá-la ao salvar as configurações. A escolha do driver Oracle continua independente.
 
 - A entrada, a saída e a troca de alvo atualizam o realce sem aguardar o repouso do mouse. Isso vale para controles, perfis, linhas do Explorador e células da grade. O filtro guarda a posição mais recente enquanto o movimento mantém o mesmo alvo.
 - Cliques, teclas e rolagem recebem a última posição antes da ação. Arrastes, modificadores, menus, sugestões SQL e diálogos recebem os movimentos diretamente. As dicas aparecem após um segundo sobre o alvo.
@@ -16,7 +16,7 @@ O DBear usa o GDI do Windows para exibir a interface em sessões locais e remota
 
 ### GDI no Windows x64
 
-A interface do DBear requer Windows e usa exclusivamente GDI. A CPU desenha texto, ícones e formas na memória do processo. O GDI copia os pixels para a janela. O Windows controla a composição da área de trabalho e o envio pelo RDP.
+No Windows, a interface do DBear usa GDI. A CPU desenha texto, ícones e formas na memória do processo. O GDI copia os pixels para a janela. O Windows controla a composição da área de trabalho e o envio pelo RDP.
 
 Em atualizações da IDE, o desenho compara as malhas do quadro atual com as do anterior. Só recompõe a região afetada e apresenta a faixa de linhas correspondente. Um quadro idêntico dispensa a cópia. A IDE mantém uma imagem completa para atender às repinturas solicitadas pelo Windows. Mudanças de tamanho, escala, cor de fundo ou textura podem exigir reconstrução completa. Enquanto a janela está minimizada, as notificações dos bancos e o salvamento continuam sendo processados.
 

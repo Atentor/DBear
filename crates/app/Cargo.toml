@@ -29,9 +29,17 @@ rfd = "0.17"
 zeroize = "1"
 tempfile = "3"
 
-[target.'cfg(windows)'.dependencies]
 winit = { version = "0.30.13", default-features = false, features = ["rwh_06"] }
 egui-winit = { version = "0.38.1", default-features = false, features = ["clipboard", "links"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+egui-winit = { version = "0.38.1", default-features = false, features = ["wayland", "x11"] }
+winit = { version = "0.30.13", default-features = false, features = ["wayland-dlopen"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+softbuffer = { version = "0.4.8", default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
+
+[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi"] }
 
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]

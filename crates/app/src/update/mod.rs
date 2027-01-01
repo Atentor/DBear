@@ -40,7 +40,7 @@ fn release_version() -> Option<Version> {
         return None;
     }
     trust::public_key()?;
-    Version::parse(option_env!("DBEAR_RELEASE_VERSION")?).ok()
+    feed::stable_version(option_env!("DBEAR_RELEASE_VERSION")?)
 }
 
 impl Updater {

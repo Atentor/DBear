@@ -12,11 +12,27 @@ IDE desktop para **PostgreSQL e Oracle**. Abra perfis dos dois bancos simultanea
 
 - Abra **Consulta → Central DBA** para conferir saúde, sessões, Top SQL, esperas, parâmetros, permissões, armazenamento, replicação, jobs e recuperação. A consulta usa uma sessão auxiliar. **Ver SQL** abre a consulta no editor do perfil.
 - Em [Navegação e manutenção](docs/analise-dba.md#navegação-e-manutenção), veja como filtrar uma tabela, abrir os índices relacionados, inspecionar um objeto e preparar SQL para revisão.
-- Em **Consulta → Inventário de conexões**, confira respostas incertas e as últimas coletas. A opção **Túneis SSH** requer OpenSSH do Windows e a chave do bastion já cadastrada em `known_hosts`.
+- Em **Consulta → Inventário de conexões**, confira respostas incertas e as últimas coletas. A opção **Túneis SSH** requer o cliente OpenSSH do sistema e a chave do bastion já cadastrada em `known_hosts`.
 - Use **Consulta → Comparar resultados e ambientes** para comparar capturas do mesmo motor por chave. Arquivos de captura ficam protegidos pelo usuário do Windows. A geração de SQL exige um destino conectado.
 - O **cadeado do Explorador** alterna o modo **Somente leitura na IDE** do perfil selecionado. Nesse modo, o editor aceita apenas consultas de leitura e as ferramentas de gravação ficam bloqueadas. No PostgreSQL, execute um `SELECT` por vez. A preferência fica salva no perfil. As permissões da conta e o acesso por outros aplicativos continuam sob controle do servidor.
 - Por padrão, as consultas de um perfil compartilham a transação. **Consulta → Nova aba em sessão própria** abre uma conexão temporária para trabalho independente. Confira os participantes em **Transação, sessões e savepoints**.
 - No diálogo de parâmetros, use **Sensível** ou **Não lembrar** para evitar guardar o conteúdo do campo. Os valores comuns e o histórico pessoal opcional usam proteção do usuário no Windows. Revise scripts com literais e resultados antes de compartilhar arquivos.
+
+## Executar no Linux e no macOS
+
+Baixe o pacote da sua plataforma na [página de versões do DBear](https://github.com/Atentor/DBear/releases). Os drivers de PostgreSQL e Oracle nativo estão incluídos nos quatro pacotes.
+
+| Plataforma | Arquivo | Como abrir |
+|---|---|---|
+| Linux x86-64 com Wayland ou X11 | `DBear-linux-x86_64.AppImage` | Execute `chmod +x DBear-linux-x86_64.AppImage` e depois `./DBear-linux-x86_64.AppImage`. Em ambientes sem FUSE, use `./DBear-linux-x86_64.AppImage --appimage-extract-and-run`. |
+| macOS Apple Silicon | `DBear-macos-arm64.dmg` | Abra o DMG e arraste DBear para Aplicativos. |
+| macOS Intel | `DBear-macos-x86_64.dmg` | Abra o DMG e arraste DBear para Aplicativos. |
+
+O AppImage é compilado no Ubuntu 22.04. Os diálogos de arquivos usam o portal de desktop XDG da sessão gráfica. Os DMGs têm como alvo macOS 12 ou superior e usam assinatura ad hoc. O Gatekeeper pode pedir autorização em **Privacidade e Segurança** na primeira abertura. Para atualizar no Linux ou macOS, feche a IDE e substitua o aplicativo pelo da nova versão.
+
+**Salvar senha** usa o Secret Service da sessão gráfica no Linux e as Chaves do macOS. É possível conectar digitando a senha quando o cofre está indisponível. O DBear recupera as abas e os rascunhos pelo arquivo local `workspace.dat`, acessível apenas ao usuário pelas permissões Unix. O histórico SQL, os valores de parâmetros e o registro de operações ficam em memória nessas plataformas. Salvar capturas protegidas de comparações em arquivo depende da DPAPI no Windows.
+
+Para os backups PostgreSQL, instale os utilitários `pg_dump` e `pg_restore` compatíveis com a versão do servidor. Para **Oracle Legado (OCI)**, instale o Instant Client do sistema e da arquitetura do DBear conforme o [guia de conexão](docs/oracle-legado.md).
 
 ## Executar no Windows
 
@@ -50,7 +66,7 @@ No editor, o DBear pode exibir as linhas antes de concluir a validação das col
 
 ### Compilar localmente
 
-Para compilar, use Rust estável 1.95 ou mais recente com o alvo MSVC, as ferramentas de compilação C++ do Visual Studio para Windows e CMake para as dependências nativas do driver. Na raiz deste repositório, execute `cargo run --locked` para desenvolvimento.
+Para compilar no Windows, use Rust estável 1.95 ou mais recente com o alvo MSVC, as ferramentas de compilação C++ do Visual Studio para Windows e CMake para as dependências nativas do driver. Na raiz deste repositório, execute `cargo run --locked` para desenvolvimento.
 
 Para gerar o executável local otimizado, use PowerShell.
 
@@ -67,20 +83,24 @@ Em **Preferências → Fontes**, escolha a interface, a grade ou o editor de scr
 
 A compilação gera os ícones do Windows e as imagens da interface a partir de [`assets/Logo.png`](assets/Logo.png). A logo e os ícones Lucide ficam incorporados ao executável. Ao redistribuir o aplicativo, inclua os [avisos de terceiros](THIRD_PARTY_NOTICES.md).
 
-### Publicar uma versão para Windows x64
+### Compilar no Linux ou macOS
 
-[Configure as chaves do projeto e a aprovação do ambiente](docs/distribuicao-windows.md#configuração-do-repositório) antes do primeiro envio. Crie uma tag nova no commit revisado que contém o [workflow de release](.github/workflows/release-windows.yml) e o código da versão. No exemplo, a próxima versão é `v0.2.0`.
+Use Rust estável, um compilador C/C++ e CMake. No Ubuntu, instale também `build-essential`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev` e `libxcb-shm0-dev`. No macOS, use as ferramentas de linha de comando do Xcode. Execute `cargo run --locked` na raiz do repositório. Para testar uma compilação otimizada, use `cargo run --release --locked`.
+
+## Publicar uma versão para Windows, Linux e macOS
+
+[Configure as chaves do projeto e a aprovação do ambiente](docs/distribuicao-windows.md#configuração-do-repositório) antes do primeiro envio. Crie uma tag nova no commit revisado que contém o [workflow de release](.github/workflows/release-windows.yml) e o código da versão. Os comandos abaixo usam `v0.2.2` como exemplo. Escolha uma versão inédita.
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.2
+git push origin v0.2.2
 ```
 
 Use uma versão crescente no formato `vX.Y.Z` ou `X.Y.Z`, com cada número entre 0 e 65535. A tag define a versão do executável, sem precisar editar o `Cargo.toml`. Use uma única tag por versão.
 
-Depois dos testes do Windows, PostgreSQL e Oracle, confira o commit da tag e aprove uma vez o ambiente `windows-signing` em **Actions → Review deployments**. O workflow assina `DBear.exe` com Ed25519, verifica a assinatura e publica somente o executável em [Releases](https://github.com/Atentor/DBear/releases). **Uma tag sem sufixo já publica a versão como estável** e a disponibiliza ao atualizador.
+O GitHub Actions compila os quatro pacotes a partir do commit da tag, executa a suíte de testes e abre os pacotes Unix para verificar o primeiro quadro da IDE. Após os testes e a aprovação do ambiente `windows-signing`, o workflow assina o executável Windows com a chave Ed25519 do projeto e publica os quatro arquivos juntos no [GitHub Releases](https://github.com/Atentor/DBear/releases). Uma tag estável também alimenta o atualizador do Windows.
 
-Para homologar antes da distribuição automática, envie uma tag com sufixo, como `v0.2.0-rc.1`. O workflow publica uma pré-release que o atualizador ignora. Para [gerar um executável manual de uma tag existente](docs/distribuicao-windows.md#gerar-o-executável-manual-de-uma-tag-existente), execute **Run workflow** em `main`. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
+Para homologar antes da distribuição automática, envie uma tag com sufixo, como `v0.2.2-rc.1`. O workflow publica uma pré-release que o atualizador ignora. Para [gerar um executável manual de uma tag existente](docs/distribuicao-windows.md#gerar-o-executável-manual-de-uma-tag-existente), execute **Run workflow** em `main`. As tags `postgresql-tools-*` são reservadas aos utilitários de backup e não disparam o workflow.
 
 ## Continuar de onde parou
 

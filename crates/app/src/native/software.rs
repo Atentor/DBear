@@ -1,6 +1,10 @@
-//! Single-window GDI renderer for Windows, including TS/RDP sessions.
+//! Event-driven software renderer with a native presentation surface.
+#[cfg(windows)]
 #[path = "software/gdi.rs"]
 mod gdi;
+#[cfg(not(windows))]
+#[path = "software/portable.rs"]
+mod portable;
 #[path = "software/raster.rs"]
 mod raster;
 
@@ -72,7 +76,9 @@ struct Driver<'a, F, A: Application> {
 }
 
 struct Surface<A: Application> {
-    window: Window,
+    window: Rc<Window>,
+    #[cfg(not(windows))]
+    presenter: portable::Presenter,
     input: egui_winit::State,
     app: A,
     raster: raster::Raster,
@@ -115,7 +121,16 @@ impl<A: Application, F: FnOnce(&Context) -> A> ApplicationHandler<UserEvent> for
             ));
         }
         let window = match egui_winit::create_window(&self.ctx, events, &self.viewport) {
-            Ok(window) => window,
+            Ok(window) => Rc::new(window),
+            Err(error) => {
+                self.result = Err(error.into());
+                events.exit();
+                return;
+            }
+        };
+        #[cfg(not(windows))]
+        let presenter = match portable::Presenter::new(window.clone()) {
+            Ok(presenter) => presenter,
             Err(error) => {
                 self.result = Err(error.into());
                 events.exit();
@@ -137,6 +152,8 @@ impl<A: Application, F: FnOnce(&Context) -> A> ApplicationHandler<UserEvent> for
         window.request_redraw();
         self.surface = Some(Surface {
             window,
+            #[cfg(not(windows))]
+            presenter,
             input,
             app,
             raster: raster::Raster::default(),
@@ -307,8 +324,15 @@ impl<A: Application> Surface<A> {
                 .render_damage(size, scale, clear, meshes, &output.textures_delta);
         output.textures_delta.clear();
         let rows = if self.refresh_all { 0..size[1] } else { rows };
-        if !rows.is_empty() {
-            self.refresh_all = !gdi::present(&self.window, size, pixels, rows)?;
+        if !rows.is_empty() && size[0] > 0 {
+            #[cfg(windows)]
+            let presented = gdi::present(&self.window, size, pixels, rows)?;
+            #[cfg(not(windows))]
+            let presented = {
+                self.presenter.present(size, pixels, rows)?;
+                true
+            };
+            self.refresh_all = !presented;
         }
         self.first_frame = false;
         self.app.frame_finished();

@@ -14,7 +14,6 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
-#[cfg(windows)]
 use winit::{
     event::{ElementState, Ime, MouseButton, WindowEvent},
     keyboard::{Key, NamedKey},
@@ -408,7 +407,6 @@ pub(crate) fn editor_changed() {
     }
 }
 
-#[cfg(windows)]
 pub(crate) fn window_event(event: &WindowEvent) {
     if !enabled() {
         return;
@@ -613,17 +611,13 @@ impl Drop for NativeCallback {
     }
 }
 
-#[cfg(windows)]
-const ADAPTER: &str = "DBear 2D";
-
-#[cfg(windows)]
 pub(crate) fn renderer_ready(window: &winit::window::Window) {
     if enabled() {
         let size = window.inner_size();
         send(Record::Renderer {
             renderer: "software",
-            backend: "GDI".into(),
-            adapter: ADAPTER.into(),
+            backend: if cfg!(windows) { "GDI" } else { "softbuffer" }.into(),
+            adapter: "DBear 2D".into(),
             device_type: Some("Cpu".into()),
             vendor: String::new(),
             driver: String::new(),

@@ -52,6 +52,7 @@ impl Operation {
         {
             dirs.push(dir.join("pgsql").join("bin"));
         }
+        #[cfg(windows)]
         if let Some(root) = env::var_os("ProgramFiles") {
             let pg = PathBuf::from(root).join("PostgreSQL");
             dirs.push(pg.join(server_major.to_string()).join("bin"));
@@ -67,6 +68,28 @@ impl Operation {
                         .into_iter()
                         .map(|v| pg.join(v.to_string()).join("bin")),
                 );
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            dirs.push(PathBuf::from(format!(
+                "/usr/lib/postgresql/{server_major}/bin"
+            )));
+            dirs.push(PathBuf::from(format!("/usr/pgsql-{server_major}/bin")));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            dirs.push(PathBuf::from(format!(
+                "/Library/PostgreSQL/{server_major}/bin"
+            )));
+            dirs.push(PathBuf::from(format!(
+                "/Applications/Postgres.app/Contents/Versions/{server_major}/bin"
+            )));
+            for prefix in ["/opt/homebrew", "/usr/local"] {
+                dirs.push(PathBuf::from(format!(
+                    "{prefix}/opt/postgresql@{server_major}/bin"
+                )));
+                dirs.push(PathBuf::from(format!("{prefix}/opt/libpq/bin")));
             }
         }
         if let Some(path) = env::var_os("PATH") {

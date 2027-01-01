@@ -84,7 +84,7 @@ impl ConnectionForm {
             } else {
                 profile.tls
             },
-            remember_password: cfg!(windows) && remember && saved_profile.is_some(),
+            remember_password: remember && saved_profile.is_some(),
             saved_profile,
             aliases: Vec::new(),
             profile,
@@ -524,12 +524,11 @@ impl ConnectionForm {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.remember, "Salvar perfil");
-            #[cfg(windows)]
             ui.add_enabled(
                 self.remember,
                 egui::Checkbox::new(&mut self.remember_password, "Salvar senha"),
             )
-            .on_hover_text("Guarda a senha no Gerenciador de Credenciais do Windows após conectar. Testar não salva alterações.");
+            .on_hover_text("Guarda a senha no cofre de senhas do sistema após conectar. Testar não salva alterações.");
             ui.checkbox(&mut self.profile.production, "Produção")
                 .on_hover_text("Destaca o perfil e pede confirmação antes de enviar SQL do editor.");
             ui.checkbox(&mut self.profile.autocommit, "Autocommit")
@@ -537,7 +536,7 @@ impl ConnectionForm {
             ui.checkbox(&mut self.profile.read_only, "Somente leitura na IDE")
                 .on_hover_text("Permite consultar dados e bloqueia comandos de escrita nesta IDE. O mesmo controle fica no cadeado do Explorador.");
         });
-        if cfg!(windows) && self.saved_profile.is_some() && !self.remember_password {
+        if self.saved_profile.is_some() && !self.remember_password {
             ui.colored_label(
                 palette(ui).muted,
                 "Ao conectar, a senha salva será removida.",
@@ -706,7 +705,11 @@ impl ConnectionForm {
         let (resp, toggle) = labeled_input(
             ui,
             if saved {
-                "Senha · salva no Windows"
+                if cfg!(windows) {
+                    "Senha · salva no Windows"
+                } else {
+                    "Senha · salva no cofre"
+                }
             } else {
                 "Senha"
             },
@@ -1454,7 +1457,7 @@ mod tests {
         assert!(profile.credential_id.is_none() && !form.using_saved_password());
         assert!(profile.ca_file.is_empty() && form.status.is_none());
         form.set_tls(TlsMode::VerifyFull);
-        assert_eq!(form.remember_password, cfg!(windows));
+        assert!(form.remember_password);
         assert!(form.using_saved_password());
         assert_eq!(form.validated().unwrap().ca_file, "root.pem");
     }
@@ -1491,7 +1494,7 @@ mod tests {
         form.saved_password_unavailable("indisponível".into());
         assert!(!form.using_saved_password());
         assert!(form.validated().unwrap().credential_id.is_none());
-        assert_eq!(form.remember_password, cfg!(windows));
+        assert!(form.remember_password);
     }
     #[test]
     fn validates_address_and_preserves_identifier_case() {

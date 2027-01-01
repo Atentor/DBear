@@ -210,8 +210,38 @@ pub(crate) fn direct_wheel_steps(input: &mut egui::RawInput) {
     input.events.insert(first, start);
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn route_macos_quit(input: &mut egui::RawInput) {
+    let mut close = false;
+    input.events.retain(|event| {
+        if let egui::Event::Key {
+            key: egui::Key::Q,
+            modifiers,
+            pressed,
+            repeat,
+            ..
+        } = event
+            && modifiers.matches_exact(egui::Modifiers::MAC_CMD)
+        {
+            close |= *pressed && !*repeat;
+            return false;
+        }
+        true
+    });
+    if close {
+        input
+            .viewports
+            .entry(input.viewport_id)
+            .or_default()
+            .events
+            .push(egui::ViewportEvent::Close);
+    }
+}
+
 impl App {
     pub(crate) fn raw_input_hook(&mut self, _: &egui::Context, input: &mut egui::RawInput) {
+        #[cfg(target_os = "macos")]
+        route_macos_quit(input);
         self.capture_shortcut(&mut input.events);
         direct_wheel_steps(input);
     }
@@ -1785,7 +1815,7 @@ impl App {
             }
             Dialog::ForgetPassword(_) => (
                 "Esquecer senha?",
-                "A senha deste perfil será removida do Gerenciador de Credenciais do Windows. O perfil será mantido.",
+                "A senha deste perfil será removida do cofre de senhas do sistema. O perfil será mantido.",
                 "Esquecer senha",
             ),
             Dialog::Forget(_) => (
@@ -1878,6 +1908,35 @@ pub fn short(s: &str, limit: usize) -> String {
 mod tests {
     use super::*;
     use egui::{Event, PointerButton, RawInput, Rect, Shape};
+
+    #[test]
+    fn macos_quit_requests_normal_close_and_preserves_other_commands() {
+        let key = |modifiers| Event::Key {
+            key: Key::Q,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let cmd = Modifiers::MAC_CMD | Modifiers::COMMAND;
+        let keep = vec![
+            Event::Copy,
+            Event::Cut,
+            Event::Paste("SQL".into()),
+            key(Modifiers::CTRL),
+            key(cmd | Modifiers::SHIFT),
+        ];
+        let mut input = RawInput {
+            events: keep.clone(),
+            ..Default::default()
+        };
+        route_macos_quit(&mut input);
+        assert!(!input.viewport().close_requested());
+        input.events.push(key(cmd));
+        route_macos_quit(&mut input);
+        assert!(input.viewport().close_requested());
+        assert_eq!(input.events, keep);
+    }
 
     #[test]
     fn hover_region_excludes_nested_buttons_and_their_hit_radius() {
@@ -2387,7 +2446,12 @@ mod tests {
             }),
         );
         app.sidebar = true;
-        app.layout.explorer_width = 284.;
+        // Segoe UI also fits this endpoint in a narrower Explorer. Exercise
+        // the stock width on desktops that use the bundled proportional font.
+        #[cfg(windows)]
+        {
+            app.layout.explorer_width = 284.;
+        }
         app.connections[0].connecting =
             Some(crate::provider::Session::with_catalog(database::Catalog {
                 default_schema: "vendas".into(),
@@ -2412,10 +2476,16 @@ mod tests {
                         return None;
                     };
                     let rect = Rect::from_min_size(text.pos, text.galley.size());
-                    (text.galley.text() == label
-                        && !text.galley.elided
-                        && shape.clip_rect.contains_rect(rect))
-                    .then_some(rect)
+                    if text.galley.text() == label {
+                        assert!(
+                            !text.galley.elided && shape.clip_rect.contains_rect(rect),
+                            "Linha {label:?} cortada (retângulo {rect:?}, recorte {:?}).",
+                            shape.clip_rect
+                        );
+                        Some(rect)
+                    } else {
+                        None
+                    }
                 })
                 .unwrap_or_else(|| panic!("Linha da conexão fora do Explorador: {label}"))
         };

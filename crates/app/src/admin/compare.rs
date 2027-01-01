@@ -271,7 +271,6 @@ impl App {
             ui.heading("Inventário de conexões");
             let top = ui.cursor().min.y;
             self.ledger.show(ui);
-            #[cfg(windows)]
             self.tunnels.show(ui);
             let used = ui.cursor().min.y - top;
             ui.label("Somente leitura · nenhuma conexão é iniciada pela coleta. Abra a Central DBA para atualizar os indicadores de um perfil.");
@@ -390,7 +389,11 @@ impl App {
         let modal = ui::dialog(ctx, egui::Id::unique("compare"), 820., |ui| {
             let p = ui::palette(ui);
             ui.heading("Comparar resultados e ambientes");
-            ui.label("Capture a origem, abra o destino e volte a esta janela. Salvar inclui todos os valores no arquivo protegido deste usuário do Windows.");
+            ui.label("Capture a origem, abra o destino e volte a esta janela.");
+            #[cfg(windows)]
+            ui.label(
+                "Salvar inclui todos os valores no arquivo protegido deste usuário do Windows.",
+            );
             #[cfg(windows)]
             if state.archive_buttons(ui, &mut self.snapshot) {
                 return;

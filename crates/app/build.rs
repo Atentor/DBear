@@ -4,11 +4,7 @@ use image::{
     imageops::{FilterType, resize},
 };
 use std::{env, error::Error, fs, path::PathBuf};
-use version::stable_version;
 use winresource::{VersionInfo, WindowsResource};
-
-#[path = "src/update/version.rs"]
-mod version;
 
 fn main() -> Result<(), Box<dyn Error>> {
     // A workstation-only instruction set can silently break portable releases.
@@ -26,8 +22,14 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     const LOGO: &str = "../../assets/Logo.png";
     println!("cargo:rerun-if-changed={LOGO}");
-    println!("cargo:rerun-if-changed=src/update/version.rs");
     println!("cargo:rerun-if-env-changed=DBEAR_RELEASE_TAG");
+    let release = env::var("DBEAR_RELEASE_TAG")
+        .ok()
+        .map(|tag| semver::Version::parse(tag.strip_prefix('v').unwrap_or(&tag)))
+        .transpose()?;
+    if let Some(version) = &release {
+        println!("cargo:rustc-env=DBEAR_RELEASE_VERSION={version}");
+    }
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let logo = image::open(LOGO)?.into_rgba8();
     assert_eq!(logo.width(), logo.height(), "Logo.png deve ser quadrada");
@@ -56,11 +58,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         let icon = out.join("DBear.ico");
         IcoEncoder::new(fs::File::create(&icon)?).encode_images(&frames)?;
         let mut resource = WindowsResource::new();
-        if let Ok(tag) = env::var("DBEAR_RELEASE_TAG")
-            && let Some(version) = stable_version(&tag)
-        {
-            println!("cargo:rustc-env=DBEAR_RELEASE_VERSION={version}");
+        if let Some(version) = release {
             // Windows stores each of the four version components in 16 bits.
+            for component in [version.major, version.minor, version.patch] {
+                u16::try_from(component)?;
+            }
             let packed = (version.major << 48) | (version.minor << 32) | (version.patch << 16);
             let text = version.to_string();
             resource

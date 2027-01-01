@@ -2,7 +2,6 @@
 //! process. Neither profiles nor restored workspaces start network forwards.
 use std::{
     net::{Ipv4Addr, TcpListener},
-    os::windows::process::CommandExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -78,10 +77,18 @@ impl Form {
         {
             return Err("Confira o usuário, as portas e os hosts DNS ou IPv4. A porta local deve ser pelo menos 1024.".into());
         }
-        let system = std::env::var_os("SystemRoot").ok_or("Diretório do Windows indisponível.")?;
-        let mut command = Command::new(PathBuf::from(system).join("System32/OpenSSH/ssh.exe"));
+        #[cfg(windows)]
+        let mut command = {
+            use std::os::windows::process::CommandExt;
+            let system =
+                std::env::var_os("SystemRoot").ok_or("Diretório do Windows indisponível.")?;
+            let mut cmd = Command::new(PathBuf::from(system).join("System32/OpenSSH/ssh.exe"));
+            cmd.creation_flags(0x08000000);
+            cmd
+        };
+        #[cfg(unix)]
+        let mut command = Command::new("/usr/bin/ssh");
         command
-            .creation_flags(0x08000000)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -136,7 +143,7 @@ impl Form {
         let worker = command
             .arg(&self.host)
             .spawn()
-            .map_err(|e| format!("Não foi possível iniciar o cliente OpenSSH do Windows. {e}"))?;
+            .map_err(|e| format!("Não foi possível iniciar o cliente OpenSSH do sistema. {e}"))?;
         Ok(Forward {
             binding: format!(
                 "127.0.0.1:{} → {}:{} via {}@{}:{}",
@@ -157,7 +164,7 @@ impl Tunnels {
             false
         });
         ui.collapsing(format!("Túneis SSH ({})",self.active.len()),|ui|{
-            ui.weak("OpenSSH do Windows · use uma chave já confiável em known_hosts e uma identidade local ou no agente. Não lê o arquivo config do SSH.");
+            ui.weak("OpenSSH do sistema · use uma chave já confiável em known_hosts e uma identidade local ou no agente. Não lê o arquivo config do SSH.");
             ui.horizontal_wrapped(|ui|{
                 ui.label("Bastion");
                 let f=&mut self.form;

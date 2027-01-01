@@ -3,7 +3,7 @@ use semver::Version;
 use serde::Deserialize;
 #[path = "version.rs"]
 mod version;
-use version::stable_version;
+pub(super) use version::stable_version;
 
 pub(super) const ZIP_CHECKSUM: &str = "DBear-portable.zip.sha256";
 

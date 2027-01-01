@@ -1,6 +1,6 @@
 # Distribuição do DBear para Windows x64
 
-O [workflow de release](../.github/workflows/release-windows.yml) testa o commit da tag no Windows e executa as integrações com PostgreSQL e Oracle. Para uma tag nova, a aprovação do ambiente `windows-signing` autoriza a assinatura e a publicação de `DBear.exe`. **Confira o commit antes de aprovar.** Uma tag estável disponibiliza o executável para atualização automática assim que a publicação termina.
+O [workflow de release](../.github/workflows/release-windows.yml) testa o commit da tag no Windows e executa as integrações com PostgreSQL e Oracle. Para uma tag nova, a aprovação do ambiente `windows-signing` autoriza a assinatura e a publicação conjunta de `DBear.exe`, do AppImage Linux e dos DMGs macOS para Intel e Apple Silicon. **Confira o commit antes de aprovar.** Uma tag estável disponibiliza o executável para atualização automática assim que a publicação termina.
 
 | Ação | Resultado |
 |---|---|
@@ -33,7 +33,7 @@ A assinatura do projeto autentica o executável. O atualizador também confere o
 
 ## Gerar o executável manual de uma tag existente
 
-1. Em [Actions → Release do DBear para Windows](https://github.com/Atentor/DBear/actions/workflows/release-windows.yml), clique em **Run workflow** na branch padrão `main`.
+1. Em [Actions → Release do DBear](https://github.com/Atentor/DBear/actions/workflows/release-windows.yml), clique em **Run workflow** na branch padrão `main`.
 2. Informe a tag existente, por exemplo `v0.1.3`. O workflow usa o mesmo commit da tag nos testes e na compilação, sem mover a tag.
 3. Aguarde a conclusão dos testes do Windows, PostgreSQL e Oracle. Baixe o artefato `DBear.exe` no resumo da execução. Compare `Get-FileHash .\DBear.exe -Algorithm SHA256` com o hash da compilação exibido no resumo.
 

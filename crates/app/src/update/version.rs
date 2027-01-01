@@ -1,6 +1,6 @@
 use semver::Version;
 
-// The Windows build and the updater must agree on which tags fit FILEVERSION.
+// The updater accepts stable tags that fit the Windows FILEVERSION fields.
 pub(crate) fn stable_version(tag: &str) -> Option<Version> {
     let version = Version::parse(tag.strip_prefix('v').unwrap_or(tag)).ok()?;
     let parts = [version.major, version.minor, version.patch];

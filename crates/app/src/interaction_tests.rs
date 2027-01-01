@@ -571,22 +571,37 @@ fn a_wheel_notch_moves_the_full_line_distance_without_a_tail() {
 #[test]
 #[ignore = "requires a Windows desktop, runs in its own process"]
 fn gdi_window_captures_one_workspace() {
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+
+    let mut builder = winit::event_loop::EventLoop::with_user_event();
+    builder.with_any_thread(true);
+    capture_window(&mut builder.build().unwrap());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires an X11 display or Wayland compositor, runs in its own process"]
+fn linux_window_captures_one_workspace() {
+    use winit::platform::x11::EventLoopBuilderExtX11;
+
+    let mut builder = winit::event_loop::EventLoop::with_user_event();
+    // Both Unix backends share this event-loop option.
+    builder.with_any_thread(true);
+    capture_window(&mut builder.build().unwrap());
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn capture_window(events: &mut winit::event_loop::EventLoop<crate::native::UserEvent>) {
     use std::sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     };
-    use winit::platform::windows::EventLoopBuilderExtWindows;
-
-    let mut events = winit::event_loop::EventLoop::with_user_event()
-        .with_any_thread(true)
-        .build()
-        .unwrap();
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([960., 640.])
         .with_active(false);
     let mut starts = 0;
     let captured = Arc::new(AtomicBool::new(false));
-    crate::native::software::run(&mut events, viewport, |ctx| {
+    crate::native::software::run(events, viewport, |ctx| {
         starts += 1;
         let mut app = App::new(ctx, Ok(Default::default()));
         app.settings_writer = None;
@@ -686,10 +701,7 @@ fn typing_and_hover() {
             if time < 0.1 {
                 assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().starts_with("pedidos_"))));
             }
-            #[cfg(windows)]
             let meshes = crate::native::software::tessellate(&ctx, shapes, out.pixels_per_point);
-            #[cfg(not(windows))]
-            let meshes = ctx.tessellate(shapes, out.pixels_per_point);
             out.drop_without_applying_deltas();
             (start.elapsed().as_secs_f64() * 1000., meshes.len())
         };

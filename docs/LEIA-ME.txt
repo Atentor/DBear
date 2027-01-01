@@ -34,7 +34,7 @@ Abra Consulta > Central DBA para revisar o estado do servidor. Na aba
 Saúde e atividade, atualize duas vezes para medir taxas. Em Inventário
 de conexões você encontra as coletas, os túneis SSH e o registro local de
 operações. Confira as pendências de resultado incerto antes de repetir
-uma ação. Os túneis exigem o cliente OpenSSH do Windows e uma chave de
+uma ação. Os túneis exigem o cliente OpenSSH do sistema e uma chave de
 servidor conhecida. Encerrar o DBear encerra os túneis abertos por ele.
 
 Na Central DBA, procure Tabelas e estatísticas na lista de relatórios.

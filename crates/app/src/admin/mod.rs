@@ -14,11 +14,9 @@ mod jobs;
 mod row;
 pub(crate) use row::RowReview;
 mod ledger;
-#[cfg(windows)]
 mod tunnels;
 pub(crate) use check::{Check, Expected};
 pub(crate) use ledger::Ledger;
-#[cfg(windows)]
 pub(crate) use tunnels::Tunnels;
 mod operations;
 mod samples;

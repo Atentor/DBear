@@ -321,7 +321,11 @@ impl App {
             });
             ui.weak("O Windows protege o histórico local. Favoritos ficam salvos até a remoção. Literais digitados no SQL também são salvos.");
         } else {
-            ui.weak("Histórico em memória. Para guardar favoritos, salve o perfil no Windows.");
+            ui.weak(if cfg!(windows) {
+                "Histórico em memória. Para guardar favoritos, salve o perfil."
+            } else {
+                "Histórico disponível durante esta sessão."
+            });
             if ui.button("Limpar histórico desta conexão").clicked() {
                 self.history.retain(|r| r.connection != connection);
             }

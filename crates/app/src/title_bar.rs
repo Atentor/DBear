@@ -19,7 +19,9 @@ impl App {
                 i.viewport().fullscreen == Some(true),
             )
         });
-        let inset = if maximized || fullscreen {
+        // AppKit handles edge resizing for resizable borderless NSWindows.
+        // winit's programmatic drag_resize_window is unavailable on macOS.
+        let inset = if cfg!(target_os = "macos") || maximized || fullscreen {
             0
         } else {
             FRAME_INSET
@@ -222,7 +224,12 @@ impl App {
             self.close_tab(id, false);
         }
         ui.separator();
-        if item(ui, "Sair", "Alt+F4", true) {
+        let quit_key = if cfg!(target_os = "macos") {
+            "Cmd+Q"
+        } else {
+            "Alt+F4"
+        };
+        if item(ui, "Sair", quit_key, true) {
             ui.ctx().send_viewport_cmd(ViewportCommand::Close);
         }
     }

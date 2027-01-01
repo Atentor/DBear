@@ -20,19 +20,17 @@ const LIBRARY: &str = "libclntsh.dylib";
 const LIBRARY: &str = "libclntsh.so";
 
 fn local_dir(path: &Path) -> bool {
-    if !path.is_absolute() {
-        return false;
-    }
     #[cfg(windows)]
     {
         use std::path::{Component, Prefix};
-        matches!(
-            path.components().next(),
-            Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
-        )
+        path.is_absolute()
+            && matches!(
+                path.components().next(),
+                Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))
+            )
     }
     #[cfg(not(windows))]
-    true
+    path.is_absolute()
 }
 
 fn library_dir(dir: &Path) -> Result<PathBuf, String> {
@@ -62,22 +60,88 @@ fn locate(explicit: &str) -> Result<PathBuf, String> {
     if !explicit.trim().is_empty() {
         let dir = Path::new(explicit.trim());
         #[cfg(windows)]
-        if local_dir(dir) && !dir.join(LIBRARY).is_file() && dir.join("bin").join(LIBRARY).is_file()
-        {
-            return library_dir(&dir.join("bin"));
+        let home_lib = dir.join("bin");
+        #[cfg(not(windows))]
+        let home_lib = dir.join("lib");
+        if local_dir(dir) && !dir.join(LIBRARY).is_file() && home_lib.join(LIBRARY).is_file() {
+            return library_dir(&home_lib);
         }
         return library_dir(dir);
     }
     let path = env::var_os("PATH").unwrap_or_default();
-    let candidates = env::split_paths(&path);
     #[cfg(windows)]
     let candidates = env::var_os("ORACLE_HOME")
         .map(PathBuf::from)
         .map(|p| p.join("bin"))
         .into_iter()
-        .chain(candidates)
+        .chain(env::split_paths(&path))
         .chain(std::iter::once_with(registered_and_private_clients).flatten());
+    #[cfg(not(windows))]
+    let candidates = unix_client_directories().into_iter();
+    #[cfg(target_os = "linux")]
+    let candidates = candidates.chain(std::iter::once_with(linker_cache_clients).flatten());
+    #[cfg(not(windows))]
+    let candidates = candidates.chain(env::split_paths(&path));
     first_client(candidates)
+}
+
+#[cfg(not(windows))]
+fn unix_client_directories() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = env::var_os("ORACLE_HOME") {
+        dirs.push(PathBuf::from(home).join("lib"));
+    }
+    #[cfg(not(target_os = "macos"))]
+    let variables = ["LD_LIBRARY_PATH"].as_slice();
+    #[cfg(target_os = "macos")]
+    let variables = ["DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"].as_slice();
+    for variable in variables {
+        if let Some(paths) = env::var_os(variable) {
+            dirs.extend(env::split_paths(&paths));
+        }
+    }
+    // Oracle RPMs put the Basic library below a versioned client64 directory.
+    #[cfg(target_os = "linux")]
+    if let Ok(entries) = Path::new("/usr/lib/oracle").read_dir() {
+        let mut versions: Vec<_> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let version = entry
+                    .file_name()
+                    .to_str()?
+                    .split('.')
+                    .map(str::parse::<u32>)
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok()?;
+                Some((version, entry.path().join("client64/lib")))
+            })
+            .collect();
+        versions.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        dirs.extend(versions.into_iter().map(|(_, path)| path));
+    }
+    dirs.extend(["/usr/local/lib", "/usr/lib"].map(PathBuf::from));
+    dirs
+}
+
+#[cfg(target_os = "linux")]
+fn linker_cache_clients() -> Vec<PathBuf> {
+    let Ok(output) = std::process::Command::new("/sbin/ldconfig")
+        .arg("-p")
+        .output()
+    else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (name, path) = line.trim().split_once(" => ")?;
+            let suffix = name.split_whitespace().next()?.strip_prefix(LIBRARY)?;
+            if suffix.is_empty() || suffix.starts_with('.') {
+                return Path::new(path).parent().map(Path::to_owned);
+            }
+            None
+        })
+        .collect()
 }
 
 fn first_client(mut candidates: impl Iterator<Item = PathBuf>) -> Result<PathBuf, String> {
@@ -192,9 +256,14 @@ pub(super) fn initialize(profile: &Profile) -> Result<(), String> {
     #[cfg(windows)]
     let mut environment = ClientEnvironment::prepare(&dir)?;
     let initialized = init.init().map_err(|err| {
+        #[cfg(windows)]
+        let hint = "Confira a versão de 64 bits, as dependências do Visual C++ e se o pacote Basic está completo.";
+        #[cfg(target_os = "macos")]
+        let hint = "Confira se o pacote Basic está completo e corresponde à arquitetura do DBear (Intel ou Apple Silicon).";
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let hint = "Confira a arquitetura e as dependências do pacote Basic. Configure a pasta no carregador de bibliotecas (ldconfig ou LD_LIBRARY_PATH) antes de abrir o DBear.";
         format!(
-            "{ORACLE_CLIENT_LOAD_ERROR_PREFIX}{}. Confira a versão de 64 bits, \
-             as dependências do Visual C++ e se o pacote Basic está completo. {err}",
+            "{ORACLE_CLIENT_LOAD_ERROR_PREFIX}{}. {hint} {err}",
             dir.display()
         )
     })?;
@@ -341,6 +410,17 @@ mod tests {
             assert_eq!(
                 locate(home.path().to_str().unwrap()).unwrap(),
                 library_dir(&home.path().join("bin")).unwrap()
+            );
+        }
+        #[cfg(unix)]
+        {
+            let home = tempfile::tempdir().unwrap();
+            let lib = home.path().join("lib");
+            std::fs::create_dir(&lib).unwrap();
+            std::fs::copy(client.path().join(LIBRARY), lib.join(LIBRARY)).unwrap();
+            assert_eq!(
+                locate(home.path().to_str().unwrap()).unwrap(),
+                lib.canonicalize().unwrap()
             );
         }
         assert_eq!(

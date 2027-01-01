@@ -1,13 +1,19 @@
 //! Saved profiles carry only an opaque reference. Passwords stay in the OS vault.
 pub use native::{check, delete, load, save};
 
-#[cfg(windows)]
 mod native {
+    #[cfg(target_os = "macos")]
+    use apple_native_keyring_store::keychain::Store;
     use database::Profile;
     use keyring_core::{Entry, Error, api::CredentialStoreApi};
     use sha2::{Digest, Sha256};
-    use std::{collections::HashMap, fmt::Write};
+    #[cfg(windows)]
+    use std::collections::HashMap;
+    use std::fmt::Write;
+    #[cfg(windows)]
     use windows_native_keyring_store::Store;
+    #[cfg(target_os = "linux")]
+    use zbus_secret_service_keyring_store::Store;
 
     const MISSING: &str = "Senha salva não encontrada para esta conexão. Digite a senha novamente.";
 
@@ -64,12 +70,21 @@ mod native {
         Ok(name)
     }
 
+    #[cfg(windows)]
     fn entry(profile: &Profile, id: &str) -> Result<Entry, String> {
         let name = target(profile, id)?;
         let options = HashMap::from([("target", name.as_str()), ("persistence", "local")]);
         Store::new()
             .and_then(|store| store.build("RestGO DBAdmin", &profile.user, Some(&options)))
             .map_err(|_| "Gerenciador de Credenciais do Windows indisponível.".into())
+    }
+
+    #[cfg(unix)]
+    fn entry(profile: &Profile, id: &str) -> Result<Entry, String> {
+        let name = target(profile, id)?;
+        Store::new()
+            .and_then(|store| store.build("DBear", &name, None))
+            .map_err(|_| "Cofre de senhas do sistema indisponível.".into())
     }
 
     /// Create a new entry so the prior one can be kept until the profile is committed.
@@ -83,10 +98,8 @@ mod native {
         entry(profile, &id)?
             .set_password(password)
             .map_err(|e| match e {
-                Error::TooLong(..) => {
-                    "A senha excede o limite do Gerenciador de Credenciais do Windows."
-                }
-                _ => "Não foi possível salvar a senha no Gerenciador de Credenciais do Windows.",
+                Error::TooLong(..) => "A senha excede o limite do cofre de senhas do sistema.",
+                _ => "Não foi possível salvar a senha no cofre de senhas do sistema.",
             })?;
         Ok(id)
     }
@@ -94,7 +107,7 @@ mod native {
     fn read_error(error: Error) -> String {
         match error {
             Error::NoEntry => MISSING.into(),
-            _ => "Não foi possível ler a senha salva no Windows. Digite a senha novamente.".into(),
+            _ => "Não foi possível ler a senha salva no sistema. Digite a senha novamente.".into(),
         }
     }
 
@@ -102,7 +115,7 @@ mod native {
     pub fn check(profile: &Profile) -> Result<(), String> {
         let id = profile.credential_id.as_deref().ok_or(MISSING)?;
         entry(profile, id)?
-            .get_attributes()
+            .get_credential()
             .map(|_| ())
             .map_err(read_error)
     }
@@ -118,9 +131,7 @@ mod native {
         };
         match entry(profile, id)?.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
-            Err(_) => Err(
-                "Não foi possível remover a senha do Gerenciador de Credenciais do Windows.".into(),
-            ),
+            Err(_) => Err("Não foi possível remover a senha do cofre de senhas do sistema.".into()),
         }
     }
 
@@ -145,7 +156,10 @@ mod native {
             let mut p = Profile {
                 engine: database::Engine::Oracle,
                 ca_file: String::new(),
-                oracle_wallet_dir: r"C:\Wallet".into(),
+                oracle_wallet_dir: std::env::temp_dir()
+                    .join("Wallet")
+                    .to_string_lossy()
+                    .into_owned(),
                 ..sample()
             };
             let key = target(&p, "reference").unwrap();
@@ -257,8 +271,8 @@ mod native {
         }
 
         #[test]
-        #[ignore = "Creates and removes temporary credentials in Windows Credential Manager"]
-        fn windows_vault_round_trip() {
+        #[ignore = "Creates and removes temporary credentials in the OS vault"]
+        fn system_vault_round_trip() {
             struct Temporary(Profile);
             impl Drop for Temporary {
                 fn drop(&mut self) {
@@ -274,10 +288,12 @@ mod native {
             reopened.name = "Outro nome".into();
             check(&reopened).unwrap();
             assert_eq!(load(&reopened).unwrap(), secret);
+            #[cfg(windows)]
             let attrs = entry(&reopened, reopened.credential_id.as_deref().unwrap())
                 .unwrap()
                 .get_attributes()
                 .unwrap();
+            #[cfg(windows)]
             assert_eq!(attrs["persistence"], "Local");
             let mut other = reopened.clone();
             for mode in [TlsMode::Require, TlsMode::Disable] {
@@ -326,32 +342,6 @@ mod native {
             }
             delete(&oci.0).unwrap();
             assert_eq!(check(&oci.0).unwrap_err(), MISSING);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-mod native {
-    use database::Profile;
-    const UNAVAILABLE: &str = "O armazenamento de senhas está disponível apenas no Windows.";
-
-    pub fn save(_: &Profile, _: &str) -> Result<String, String> {
-        Err(UNAVAILABLE.into())
-    }
-
-    pub fn load(_: &Profile) -> Result<String, String> {
-        Err(UNAVAILABLE.into())
-    }
-
-    pub fn check(_: &Profile) -> Result<(), String> {
-        Err(UNAVAILABLE.into())
-    }
-
-    pub fn delete(profile: &Profile) -> Result<(), String> {
-        if profile.credential_id.is_none() {
-            Ok(())
-        } else {
-            Err(UNAVAILABLE.into())
         }
     }
 }

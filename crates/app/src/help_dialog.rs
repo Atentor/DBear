@@ -67,7 +67,11 @@ pub(super) fn about(ui: &mut Ui) {
     ui.add_space(4.);
     heading(ui, "Stack principal");
     ui.label("Rust, egui e winit");
-    ui.label("Renderização 2D pela CPU com GDI no Windows x64.");
+    ui.label(if cfg!(windows) {
+        "Renderização 2D pela CPU com GDI."
+    } else {
+        "Renderização 2D pela CPU com softbuffer."
+    });
 
     ui.add_space(4.);
     heading(ui, "Bancos compatíveis");
@@ -89,7 +93,7 @@ pub(super) fn credits(ui: &mut Ui) {
     developer(ui);
     heading(ui, "Componentes de código aberto");
     for (name, description) in [
-        ("egui e winit", "Interface e integração com o Windows"),
+        ("egui e winit", "Interface e integração com o sistema"),
         ("tokio-postgres", "Driver PostgreSQL"),
         ("rust-oracledb, rust-oracle e ODPI-C", "Drivers Oracle"),
         ("Lucide e Feather", "Ícones da interface"),

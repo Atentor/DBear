@@ -1,4 +1,4 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod backup;
 mod brand;
@@ -10,7 +10,6 @@ mod home;
 mod interaction_tests;
 mod invalid_objects;
 mod model;
-#[cfg(windows)]
 mod native;
 mod object;
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -22,10 +21,6 @@ mod sessions;
 mod ui_diagnostics;
 mod workspace;
 
-#[cfg(all(not(windows), not(test)))]
-compile_error!("A interface do DBear usa GDI e requer Windows.");
-
-#[cfg(windows)]
 fn main() -> native::Result {
     #[cfg(all(windows, target_arch = "x86_64"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--rollback")) {

@@ -1,5 +1,32 @@
 # Avisos de terceiros
 
+## Apresentação gráfica e cofre de senhas
+
+No Linux e no macOS, o DBear usa [softbuffer](https://github.com/rust-windowing/softbuffer) para apresentar os pixels da interface. Para salvar senhas, usa [ZBus Secret Service](https://github.com/open-source-cooperative/zbus-secret-service-keyring-store) no Linux e [Apple native keyring store](https://github.com/open-source-cooperative/apple-native-keyring-store) no macOS. Estes componentes são distribuídos sob a licença MIT.
+
+```text
+Copyright 2022 Kirill Chibisov (softbuffer)
+Copyright (c) 2016 keyring Developers (credential stores)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL
+THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## Oracle Database driver for Rust
 
 O DBear incorpora uma [revisão local](vendor/oracledb/DBEAR.md) de [rust-oracledb](https://github.com/oracle/rust-oracledb) sob a [Universal Permissive License, versão 1.0](https://oss.oracle.com/licenses/upl). A extensão de compatibilidade com o verificador 10G é mantida pelo DBear.

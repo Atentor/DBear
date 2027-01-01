@@ -127,7 +127,9 @@ impl Worker {
             return Err("Preparação cancelada.".into());
         }
         if !cfg!(all(windows, target_arch = "x86_64")) {
-            return Err("Escolha a pasta bin do PostgreSQL neste sistema.".into());
+            return Err(format!(
+                "Instale os utilitários do PostgreSQL {major} e selecione a pasta que contém pg_dump e pg_restore."
+            ));
         }
         let root = std::env::var_os("LOCALAPPDATA").ok_or("Pasta local indisponível.")?;
         self.wait(Download::in_dir(

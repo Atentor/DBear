@@ -668,7 +668,6 @@ pub enum Dialog {
 pub struct App {
     snapshot: Option<admin::Snapshot>,
     pub(crate) ledger: admin::Ledger,
-    #[cfg(windows)]
     tunnels: admin::Tunnels,
     pending_session: Option<admin::NewSession>,
     pub(crate) ctx: egui::Context,
@@ -804,7 +803,6 @@ impl App {
             ctx: ctx.clone(),
             pointer: Default::default(),
             snapshot: None,
-            #[cfg(windows)]
             tunnels: Default::default(),
             ledger,
             pending_session: None,
@@ -1464,7 +1462,7 @@ impl App {
             }
             Some(ConnectAction::PickOracleClient) => {
                 if let Some(path) = rfd::FileDialog::new()
-                    .set_title("Pasta confiável do Oracle Instant Client x64 com oci.dll")
+                    .set_title("Pasta do Oracle Client ou Instant Client")
                     .pick_folder()
                 {
                     login

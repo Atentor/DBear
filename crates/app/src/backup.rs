@@ -570,7 +570,7 @@ impl BackupDialog {
             &format!("Pasta bin · {}", self.operation.tool()),
             self.bin.as_deref(),
             if self.preparing_tools() {
-                "Automático · PostgreSQL para Windows x64"
+                "Localizando utilitários do PostgreSQL…"
             } else {
                 "Selecione a pasta bin do PostgreSQL"
             },

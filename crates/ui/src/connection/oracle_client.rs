@@ -69,7 +69,7 @@ impl ConnectionForm {
             "Pasta do cliente Oracle (opcional)",
             TextEdit::singleline(&mut self.profile.oracle_client_dir)
                 .hint_text("Detectar automaticamente"),
-            Some((Icon::FolderOpen, "Selecionar pasta com oci.dll")),
+            Some((Icon::FolderOpen, "Selecionar pasta do Oracle Client")),
         );
         let changed = dir.changed();
         if changed {
@@ -100,6 +100,28 @@ impl ConnectionForm {
             }
             (Some(Err(error)), _) => {
                 ui.colored_label(p.warning, error);
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if automatic {
+                    let url = match (std::env::consts::OS, std::env::consts::ARCH) {
+                        ("linux", "x86_64") => {
+                            "https://www.oracle.com/database/technologies/instant-client/linux-x86-64-downloads.html"
+                        }
+                        ("linux", "aarch64") => {
+                            "https://www.oracle.com/database/technologies/instant-client/linux-arm-aarch64-downloads.html"
+                        }
+                        ("macos", "x86_64") => {
+                            "https://www.oracle.com/database/technologies/instant-client/macos-intel-x86-downloads.html"
+                        }
+                        ("macos", "aarch64") => {
+                            "https://www.oracle.com/database/technologies/instant-client/macos-arm64-downloads.html"
+                        }
+                        _ => {
+                            "https://www.oracle.com/database/technologies/instant-client/downloads.html"
+                        }
+                    };
+                    ui.hyperlink_to("Baixar Instant Client Basic no site da Oracle", url)
+                        .on_hover_text("Siga as instruções da Oracle para seu sistema e selecione a pasta instalada.");
+                }
                 if !automatic
                     && action(ui, Icon::RefreshCw, "Usar detecção automática", Kind::Plain)
                         .clicked()
