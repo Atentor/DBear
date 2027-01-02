@@ -19,11 +19,20 @@ const GSS_S_CONTINUE_NEEDED: u32 = 1;
 const KRB5: &[u8] = b"\x2a\x86\x48\x86\xf7\x12\x01\x02\x02";
 const KRB5_NT_PRINCIPAL_NAME: &[u8] = b"\x2a\x86\x48\x86\xf7\x12\x01\x02\x02\x01";
 
+// Apple's GSS.framework preserves MIT's 2-byte struct packing on Intel
+// (Heimdal lib/gssapi/gssapi/gssapi.h). On Apple Silicon and Linux the
+// pointer after the 32-bit OID length has its normal C alignment.
 #[repr(C)]
+#[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), repr(packed(2)))]
 struct Oid {
     length: u32,
     elements: *const u8,
 }
+
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+const _: () = assert!(std::mem::offset_of!(Oid, elements) == 4 && size_of::<Oid>() == 12);
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+const _: () = assert!(std::mem::offset_of!(Oid, elements) == 8 && size_of::<Oid>() == 16);
 
 impl Oid {
     fn new(bytes: &'static [u8]) -> Self {
@@ -35,6 +44,7 @@ impl Oid {
 }
 
 #[repr(C)]
+#[cfg_attr(all(target_os = "macos", target_arch = "x86_64"), repr(packed(2)))]
 #[derive(Default)]
 struct Buffer {
     length: usize,
