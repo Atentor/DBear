@@ -97,10 +97,9 @@ impl ObjectState {
 
     fn awaiting_catalog(&self, conn: &Connection) -> bool {
         self.missing
-            || conn
-                .live
-                .as_ref()
-                .is_none_or(|live| live.loading || self.spec.target(&live.catalog).is_none())
+            || conn.live.as_ref().is_none_or(|live| {
+                live.replacing_catalog() || self.spec.target(&live.catalog).is_none()
+            })
     }
 
     pub(crate) fn data_page(&self) -> bool {
@@ -1563,14 +1562,18 @@ mod tests {
         frame(&mut app);
         assert_eq!(app.tabs[0].name, "produto");
         assert!(matches!(app.tabs[0].output, Output::Idle));
-        app.activate(inspector);
+        app.new_tab(None, String::new(), None);
+        app.connections[0].start_names_read_for_test(&ctx);
+        app.step_tabs(1, 0);
+        assert_eq!(app.active, inspector);
+        assert!(app.connections[0].live.as_ref().unwrap().loading);
         frame(&mut app);
         assert!(matches!(
             &app.tabs[0].output, Output::Waiting { sql, .. }
             if sql == "SELECT *\nFROM \"vendas\".\"produto\"\nLIMIT 201 OFFSET 0;"
         ));
         app.open_object(0, ObjectSpec::relation(&catalog, 10).unwrap(), None);
-        assert_eq!(app.tabs.len(), 1);
+        assert_eq!(app.tabs.len(), 2);
         app.cancel();
         frame(&mut app);
         assert!(matches!(app.tabs[0].output, Output::Idle));

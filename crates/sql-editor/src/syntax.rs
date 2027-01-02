@@ -74,6 +74,37 @@ impl Role {
                 {
                     return Self::DataType;
                 }
+                "BEFORE"
+                | "AFTER"
+                | "INSTEAD"
+                | "REFERENCING"
+                | "COMPOUND"
+                | "FOLLOWS"
+                | "PRECEDES"
+                | "STATEMENT"
+                | "INSERTING"
+                | "UPDATING"
+                | "DELETING"
+                | "AUTONOMOUS_TRANSACTION"
+                | "EXCEPTION_INIT"
+                | "OVERRIDING"
+                | "CONSTRUCTOR"
+                | "FINAL"
+                | "INSTANTIABLE"
+                | "STATIC"
+                | "OBJECT"
+                | "UNDER"
+                    if engine == Engine::Oracle =>
+                {
+                    return Self::Keyword;
+                }
+                "FOUND" | "NOTFOUND" | "ISOPEN" | "ROWCOUNT" | "BULK_ROWCOUNT"
+                | "BULK_EXCEPTIONS"
+                    if engine == Engine::Oracle && previous == "%" =>
+                {
+                    return Self::Keyword;
+                }
+                "SQLCODE" | "SQLERRM" if engine == Engine::Oracle => return Self::Function,
                 _ if engine == Engine::Oracle && dialect::oracle_type(word) => {
                     return Self::DataType;
                 }
@@ -216,6 +247,87 @@ impl<'a> Query<'a> {
     }
 }
 
+// Editor features must agree on which dollar-quoted literals contain code.
+// Return just the body, including a routine still missing its closing tag.
+pub(super) fn routine_range(text: &str, start: usize, raw: &str) -> Option<Range<usize>> {
+    routine_info(text, start, raw).map(|(range, _)| range)
+}
+
+// LANGUAGE SQL uses the SQL lexer but does not accept PL/pgSQL templates.
+pub(super) fn routine_info(text: &str, start: usize, raw: &str) -> Option<(Range<usize>, bool)> {
+    let n = raw.strip_prefix('$')?.find('$')? + 2;
+    let scope = sql::command_range(Engine::PostgreSql, text, start);
+    let tokens: Vec<_> = sql::tokens(Engine::PostgreSql, &text[scope]).collect();
+    let (index, sql_only) = routine(&tokens)?;
+    if !std::ptr::eq(tokens[index].1, raw) {
+        return None;
+    }
+    let body = raw[n..].strip_suffix(&raw[..n]).unwrap_or(&raw[n..]);
+    Some((start + n..start + n + body.len(), sql_only))
+}
+// Accept language clauses on either side of the body, including DO's implicit plpgsql.
+pub(super) fn routine_body(tokens: &[(Kind, &str)]) -> Option<usize> {
+    routine(tokens).map(|(index, _)| index)
+}
+
+fn routine(tokens: &[(Kind, &str)]) -> Option<(usize, bool)> {
+    if !tokens
+        .iter()
+        .any(|(kind, raw)| *kind == Kind::Literal && raw.starts_with('$'))
+    {
+        return None;
+    }
+    let mut words = tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, _))| !matches!(kind, Kind::Space | Kind::Comment))
+        .map(|(i, &(_, raw))| (i, raw));
+    let (_, first) = words.next()?;
+    let anonymous = first.eq_ignore_ascii_case("do");
+    if first.eq_ignore_ascii_case("create") {
+        let (_, mut object) = words.next()?;
+        if object.eq_ignore_ascii_case("or") {
+            if !words.next()?.1.eq_ignore_ascii_case("replace") {
+                return None;
+            }
+            object = words.next()?.1;
+        }
+        if !object.eq_ignore_ascii_case("function") && !object.eq_ignore_ascii_case("procedure") {
+            return None;
+        }
+    } else if !anonymous {
+        return None;
+    }
+    let mut body = None;
+    let mut sql_only = false;
+    let mut depth = 0usize;
+    while let Some((i, raw)) = words.next() {
+        match raw {
+            "(" => depth += 1,
+            ")" => depth = depth.saturating_sub(1),
+            _ if depth != 0 => (),
+            _ if raw.eq_ignore_ascii_case("language") => {
+                let lang = words.next()?.1.trim_matches(['\'', '"']);
+                if !lang.eq_ignore_ascii_case("sql") && !lang.eq_ignore_ascii_case("plpgsql") {
+                    return None;
+                }
+                sql_only |= lang.eq_ignore_ascii_case("sql");
+            }
+            _ if !anonymous && raw.eq_ignore_ascii_case("as") => {
+                let (index, literal) = words.next()?;
+                if literal.starts_with('$') && tokens[index].0 == Kind::Literal {
+                    body = Some(index);
+                }
+            }
+            _ if anonymous && raw.starts_with('$') && tokens[i].0 == Kind::Literal => {
+                body = Some(i)
+            }
+            _ => (),
+        }
+    }
+    Some((body?, sql_only))
+}
+
 fn classify(engine: Engine, tokens: &[(Kind, &str)]) -> Vec<Role> {
     use Kind::*;
     let mut roles = vec![Role::Text; tokens.len()];
@@ -339,17 +451,46 @@ impl Colors {
     pub(super) fn parse(engine: Engine, text: &str) -> Self {
         let tokens: Vec<_> = sql::tokens(engine, text).collect();
         let roles = classify(engine, &tokens);
+        let mut roles = roles.into_iter();
+        let mut spans = Vec::with_capacity(tokens.len());
         let mut offset = 0;
-        Self(
-            tokens
-                .into_iter()
-                .zip(roles)
-                .map(|((_, raw), role)| {
+        for statement in tokens.split_inclusive(|(_, raw)| *raw == ";") {
+            let body = if engine == Engine::PostgreSql {
+                routine_body(statement)
+            } else {
+                None
+            };
+            for (i, &(_, raw)) in statement.iter().enumerate() {
+                let role = roles.next().unwrap();
+                if Some(i) == body {
+                    // Keep the execution scanner's literal atomic. Only paint its contents as code.
+                    let delimiter = &raw[..raw[1..].find('$').unwrap() + 2];
+                    let rest = &raw[delimiter.len()..];
+                    let code = rest.strip_suffix(delimiter).unwrap_or(rest);
+                    offset += delimiter.len();
+                    spans.push((offset, Role::String));
+                    let inner: Vec<_> = sql::tokens(engine, code).collect();
+                    for (&(kind, part), mut color) in inner.iter().zip(classify(engine, &inner)) {
+                        if kind == Kind::Word
+                            && matches!(color, Role::Column)
+                            && dialect::procedural_keyword(part)
+                        {
+                            color = Role::Keyword;
+                        }
+                        offset += part.len();
+                        spans.push((offset, color));
+                    }
+                    if code.len() != rest.len() {
+                        offset += delimiter.len();
+                        spans.push((offset, Role::String));
+                    }
+                } else {
                     offset += raw.len();
-                    (offset, role)
-                })
-                .collect(),
-        )
+                    spans.push((offset, role));
+                }
+            }
+        }
+        Self(spans)
     }
 
     pub(super) fn layout(

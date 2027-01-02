@@ -3559,6 +3559,7 @@ dependencies = [
  "egui",
  "regex",
  "shortcuts",
+ "sqlparser",
  "theme",
 ]
 

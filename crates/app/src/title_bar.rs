@@ -135,6 +135,12 @@ impl App {
                 MenuButton::new("Exibir").ui(ui, |ui| self.view_menu(ui));
                 MenuButton::new("Consulta").ui(ui, |ui| self.query_menu(ui));
                 MenuButton::new("Preferências").ui(ui, |ui| {
+                    if item(ui, "Configurações", "", true) {
+                        self.dialog = Some(Dialog::Settings {
+                            auto_indent: self.auto_indent,
+                            auto_pairs: self.auto_pairs,
+                        });
+                    }
                     if item(ui, "Fontes", "", true) {
                         self.dialog = Some(Dialog::Fonts(self.fonts, theme::FontArea::General));
                     }

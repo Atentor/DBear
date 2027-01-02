@@ -315,6 +315,16 @@ impl Document {
         true
     }
 
+    // A whole-script rewrite has few unchanged boundaries. Use the same
+    // asynchronous index as a cold open, keeping line/bookmark updates.
+    pub(super) fn defer_large_replacement(&mut self, index: &mut Brackets, len: usize) {
+        if len >= DEFERRED_INDEX {
+            self.index_ready = false;
+            self.pending_index = None;
+            *index = Brackets::default();
+        }
+    }
+
     pub(super) fn poll_index(&mut self, ctx: &egui::Context, engine: Engine, index: &mut Brackets) {
         if self.index_ready {
             return;

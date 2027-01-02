@@ -228,15 +228,22 @@ pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Rang
     let mut parens = 0_usize;
     let mut block = AtomicBlock::default();
     let mut statement = Statement::Start;
+    let mut continuing = false;
     for (kind, token) in postgres_tokens(sql) {
         let offset = end;
         end += token.len();
         if kind == Kind::Space
+            && !continuing
             && parens == 0
             && block.depth == 0
             && let Some((before, after)) = blank_lines(token)
-            && !statement.continues(&sql[end..])
         {
+            // Every blank line in a run of comments and whitespace sees
+            // the same next token. Scan ahead only once per run.
+            if statement.continues(&sql[end..]) {
+                continuing = true;
+                continue;
+            }
             if cursor <= offset + before {
                 return start..offset + before;
             }
@@ -251,6 +258,7 @@ pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Rang
         if matches!(kind, Kind::Space | Kind::Comment) {
             continue;
         }
+        continuing = false;
         if parens == 0 && block.depth == 0 {
             statement.consume(token);
         }
@@ -385,6 +393,21 @@ mod tests {
         assert_eq!(at(sql, "UPDATE"), "UPDATE a SET x=1");
         assert_eq!(at(sql, "DELETE"), "DELETE FROM b WHERE k=1");
         assert_eq!(at(sql, "COMMIT"), "COMMIT");
+    }
+
+    #[test]
+    fn long_comment_runs_keep_the_predicate_and_stop_at_the_next_command() {
+        let comments = "\r\n\r\n-- filtro\n\n/* WHERE */".repeat(4096);
+        let update = format!("UPDATE t SET n=1{comments}\n\nWHERE id=2");
+        let sql = format!("{update}\n\n-- separate\n\nSELECT 3;");
+        for cursor in [0, update.len() / 2, update.len() - 1] {
+            assert_eq!(
+                command_range(Engine::PostgreSql, &sql, cursor),
+                0..update.len()
+            );
+        }
+        assert_eq!(at(&sql, "SELECT"), "SELECT 3;");
+        assert_eq!(at(&sql, "-- separate"), "");
     }
 
     #[test]

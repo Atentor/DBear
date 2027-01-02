@@ -83,6 +83,190 @@ fn ctrl_click<'a>(
 }
 
 #[test]
+fn completion_follows_connection_until_objects_arrive() {
+    let ctx = test_context();
+    let mut editor = SqlEditor::default();
+    editor.request_focus();
+    let draw = |editor: &mut SqlEditor, cat: Option<&Catalog>, events: Vec<Event>| {
+        let output = ctx.run_ui(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                editor.show_with_catalog(ui, cat);
+            },
+        );
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        output.drop_without_applying_deltas();
+        labels
+    };
+    draw(&mut editor, None, vec![]);
+    draw(&mut editor, None, vec![Event::Text("sel".into())]);
+    assert!(!editor.demand.completing());
+    draw(&mut editor, None, vec![Event::Text("ect * from t".into())]);
+    let offline = |editor: &mut SqlEditor| {
+        draw(editor, None, vec![])
+            .into_iter()
+            .find(|s| s.starts_with("Desconectado."))
+            .unwrap()
+    };
+    assert_eq!(
+        offline(&mut editor),
+        "Desconectado. Pressione F5 para reconectar."
+    );
+    let mut keys = shortcuts::Bindings::default();
+    keys.set(shortcuts::Action::Refresh, vec!["Ctrl+F5".parse().unwrap()]);
+    shortcuts::install(&ctx, keys.clone());
+    assert_eq!(
+        offline(&mut editor),
+        "Desconectado. Pressione Ctrl+F5 para reconectar."
+    );
+    keys.set(
+        shortcuts::Action::ExecuteScript,
+        vec!["Ctrl+F5".parse().unwrap()],
+    );
+    shortcuts::install(&ctx, keys.clone());
+    assert_eq!(
+        offline(&mut editor),
+        "Desconectado. Clique em Atualizar para reconectar."
+    );
+    keys.set(shortcuts::Action::Refresh, vec![]);
+    shortcuts::install(&ctx, keys);
+    assert_eq!(
+        offline(&mut editor),
+        "Desconectado. Clique em Atualizar para reconectar."
+    );
+    editor.connecting = true;
+    assert!(draw(&mut editor, None, vec![]).contains(&"Conectando…".to_owned()));
+    assert_eq!(editor.take_catalog_request(), None);
+    editor.connecting = false;
+    let partial = Catalog {
+        partial: Some(Default::default()),
+        ..Default::default()
+    };
+    assert!(draw(&mut editor, Some(&partial), vec![]).contains(&"Carregando catálogo…".to_owned()));
+    assert_eq!(editor.take_catalog_request(), Some(CatalogRequest::Objects));
+    editor.catalog_updated();
+    draw(&mut editor, Some(&catalog()), vec![]);
+    assert!(!editor.demand.completing());
+    assert!(
+        editor.completion.as_ref().unwrap().items[0]
+            .insert
+            .starts_with("tbvideos")
+    );
+}
+
+#[test]
+fn manual_completion_offline_can_be_cancelled_before_connection() {
+    let ctx = test_context();
+    let mut editor = SqlEditor::new("select * from t a");
+    editor.restore_selection(["select * from t".len(); 2]);
+    editor.request_focus();
+    for events in [vec![], vec![key(Key::Space, Modifiers::CTRL)], vec![]] {
+        ctx.run_ui(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                editor.show(ui);
+            },
+        )
+        .drop_without_applying_deltas();
+    }
+    assert_eq!(editor.demand.before_connection, Some(true));
+    ctx.run_ui(
+        RawInput {
+            events: vec![key(Key::Escape, Modifiers::NONE)],
+            ..Default::default()
+        },
+        |ui| editor.show(ui),
+    )
+    .drop_without_applying_deltas();
+    frame(&ctx, &mut editor, &catalog(), vec![]);
+    assert!(!editor.demand.completing() && editor.completion.is_none());
+}
+
+#[test]
+fn editing_from_before_alias_shows_loading_then_preserves_alias() {
+    let ctx = test_context();
+    let mut editor = SqlEditor::default();
+    let prefix = "select count(a.*), b.nome from logs a join users b on a.id = b.id\nwhere a.ativo = true and a.validade >= now()\ngroup by 2\n\nselect *\nfrom ";
+    let suffix = " a\nwhere a.id = 1;";
+    editor.text = format!("{prefix}{suffix}").into();
+    editor.restore_selection([prefix.len(); 2]);
+    editor.request_focus();
+    let mut cat = Catalog {
+        partial: Some(Default::default()),
+        ..Default::default()
+    };
+    frame(&ctx, &mut editor, &cat, vec![]);
+    frame(&ctx, &mut editor, &cat, vec![Event::Text("t".into())]);
+    assert_eq!(editor.take_catalog_request(), Some(CatalogRequest::Objects));
+    let loading = |editor: &mut SqlEditor, cat: &Catalog| {
+        frame(&ctx, editor, cat, vec![]).0.iter().any(
+            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Carregando catálogo…"),
+        )
+    };
+    assert!(loading(&mut editor, &cat));
+    cat = catalog();
+    editor.catalog_replaced();
+    assert!(!loading(&mut editor, &cat));
+    assert_eq!(
+        editor.completion.as_ref().unwrap().items[0].insert,
+        "tbvideos"
+    );
+    frame(
+        &ctx,
+        &mut editor,
+        &cat,
+        vec![key(Key::Tab, Modifiers::NONE)],
+    );
+    assert_eq!(editor.text, format!("{prefix}tbvideos{suffix}"));
+}
+
+#[test]
+fn pending_completion_reports_failure_and_escape_prevents_late_popup() {
+    let ctx = test_context();
+    let mut editor = SqlEditor::default();
+    editor.request_focus();
+    let cat = Catalog {
+        partial: Some(Default::default()),
+        ..Default::default()
+    };
+    frame(&ctx, &mut editor, &cat, vec![]);
+    frame(
+        &ctx,
+        &mut editor,
+        &cat,
+        vec![Event::Text("select * from t".into())],
+    );
+    assert_eq!(editor.take_catalog_request(), Some(CatalogRequest::Objects));
+    editor.catalog_failed = true;
+    let shapes = frame(&ctx, &mut editor, &cat, vec![]).0;
+    assert!(shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+        if t.galley.text().starts_with("Catálogo indisponível"))));
+    frame(
+        &ctx,
+        &mut editor,
+        &cat,
+        vec![key(Key::Escape, Modifiers::NONE)],
+    );
+    editor.catalog_failed = false;
+    editor.catalog_updated();
+    frame(&ctx, &mut editor, &catalog(), vec![]);
+    assert!(!editor.demand.completing() && editor.completion.is_none());
+}
+
+#[test]
 fn completion_requests_names_then_only_its_relation_and_resumes_once() {
     let ctx = test_context();
     let mut editor = SqlEditor::default();

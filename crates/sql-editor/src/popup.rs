@@ -23,6 +23,8 @@ pub(super) fn anchor(out: &TextEditOutput, cursor: CCursorRange) -> Rect {
 
 #[derive(Default)]
 pub(super) struct Input {
+    pub typed_bytes: usize,
+    pub block_space: bool,
     pub on_popup: bool,
     pub scroll: bool,
     pub resumed: Option<bool>,
@@ -55,9 +57,23 @@ impl SqlEditor {
             if input.pointer.any_pressed() && !keys.on_popup {
                 self.dismiss_completion();
             }
+            let mut simple_text = true;
             input.events.retain(|event| {
-                if matches!(event, Event::Text(_)) {
+                if matches!(
+                    event,
+                    Event::Paste(_)
+                        | Event::Cut
+                        | Event::Ime(_)
+                        | Event::PointerButton { pressed: true, .. }
+                ) {
+                    simple_text = false;
+                }
+                if let Event::Text(text) = event {
                     keys.typing = true;
+                    keys.block_space |= self.auto_pairs && text.contains(' ');
+                    if self.auto_indent || self.auto_pairs {
+                        keys.typed_bytes += text.len();
+                    }
                 }
                 let Event::Key {
                     key,
@@ -71,8 +87,24 @@ impl SqlEditor {
                 if matches!(key, Key::Backspace | Key::Delete) {
                     keys.typing = true;
                 }
+                if matches!(
+                    key,
+                    Key::ArrowLeft
+                        | Key::ArrowRight
+                        | Key::ArrowUp
+                        | Key::ArrowDown
+                        | Key::Home
+                        | Key::End
+                        | Key::Delete
+                        | Key::Backspace
+                ) {
+                    simple_text = false;
+                }
                 if *key == Key::Escape && modifiers.is_none() && self.completion.is_none() {
                     self.dismiss_completion();
+                    if self.block_fields.take().is_some() {
+                        return false;
+                    }
                 }
                 if self.completion.is_none() || !modifiers.is_none() {
                     return true;
@@ -86,6 +118,7 @@ impl SqlEditor {
                 }
                 false
             });
+            keys.block_space &= simple_text;
         });
         keys
     }
@@ -132,27 +165,48 @@ impl SqlEditor {
             refresh = true;
         }
         if refresh {
-            self.completion = self.suggest(catalog, keys.manual || keys.resumed.unwrap_or(false));
+            let manual = keys.manual || keys.resumed.unwrap_or(false);
+            if self.auto_pairs && !manual && self.at_block_opener() {
+                return;
+            }
+            self.completion = self.suggest(catalog, manual);
         }
-        let Some(list) = &mut self.completion else {
-            return;
+        let disconnected;
+        let status = match catalog {
+            _ if !self.demand.completing() => None,
+            None if self.connecting => Some("Conectando…"),
+            None => {
+                let bindings = shortcuts::bindings(ui.ctx());
+                Some(match bindings.query_refresh_hint() {
+                    "" => "Desconectado. Clique em Atualizar para reconectar.",
+                    key => {
+                        disconnected = format!("Desconectado. Pressione {key} para reconectar.");
+                        disconnected.as_str()
+                    }
+                })
+            }
+            Some(_) if self.catalog_failed => {
+                Some("Catálogo indisponível. Atualize no Explorador.")
+            }
+            Some(_) => Some("Carregando catálogo…"),
         };
+        if self.completion.is_none() && status.is_none() {
+            return;
+        }
         let caret = anchor(&out, self.selection);
         if !refresh && !keys.scroll && !caret.intersects(out.text_clip_rect) {
             self.dismiss_completion();
             return;
         }
-        ui.memory_mut(|m| {
-            m.set_focus_lock_filter(
-                self.id,
-                EventFilter {
-                    escape: true,
-                    tab: true,
-                    horizontal_arrows: true,
-                    vertical_arrows: true,
-                },
-            )
-        });
+        let Some(list) = &mut self.completion else {
+            completion_popup(ui, &out, caret).show(|ui| {
+                ui.weak(status.unwrap());
+            });
+            return;
+        };
+        if keys.movement != 0 {
+            list.manual = true;
+        }
         list.selected =
             (list.selected as isize + keys.movement).rem_euclid(list.items.len() as isize) as usize;
         let clicked = !keys.accept
@@ -161,9 +215,26 @@ impl SqlEditor {
                 &out,
                 caret,
                 refresh || keys.scroll || keys.movement != 0,
+                status,
             );
         if keys.accept || clicked {
             self.accept(ui, out, catalog);
+        }
+    }
+
+    pub(super) fn lock_completion_keys(&self, ui: &Ui) {
+        if self.completion.is_some() || self.block_fields.is_some() {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    self.id,
+                    EventFilter {
+                        escape: true,
+                        tab: true,
+                        horizontal_arrows: true,
+                        vertical_arrows: true,
+                    },
+                )
+            });
         }
     }
 
@@ -214,6 +285,12 @@ impl SqlEditor {
         state.cursor.set_char_range(Some(self.selection));
         state.store(ui.ctx(), self.id);
         self.reveal_cursor = true;
+        if item.kind == Kind::Keyword
+            && !(self.auto_pairs && self.expand_block(ui.ctx(), 0))
+            && self.auto_indent
+        {
+            self.try_indent(ui.ctx(), 0);
+        }
         if item.insert.ends_with('.') {
             self.completion = self.suggest(catalog, false);
         }
@@ -221,113 +298,131 @@ impl SqlEditor {
     }
 }
 
+fn completion_popup(ui: &Ui, out: &TextEditOutput, caret: Rect) -> Popup<'static> {
+    let p = Palette::for_ui(ui);
+    let frame = Frame::NONE
+        .fill(p.surface)
+        .inner_margin(4)
+        .corner_radius(6)
+        .stroke(Stroke::new(1., p.line));
+    Popup::from_response(&out.response)
+        .id(out.response.id.with("completion"))
+        .anchor(caret)
+        .gap(3.)
+        .frame(frame)
+        .style(ui.style().as_ref().clone())
+}
+
 impl Completion {
-    fn popup(&mut self, ui: &Ui, out: &TextEditOutput, caret: Rect, reveal: bool) -> bool {
-        let ctx = &out.response.ctx;
-        let width = (ctx.content_rect().width() - 24.).clamp(100., 370.);
+    fn popup(
+        &mut self,
+        ui: &Ui,
+        out: &TextEditOutput,
+        caret: Rect,
+        reveal: bool,
+        status: Option<&str>,
+    ) -> bool {
+        let width = (ui.ctx().content_rect().width() - 24.).clamp(100., 370.);
         let p = Palette::for_ui(ui);
         let font = theme::editor_text_font(ui, FONT_SIZE);
         let row_height = ROW + (font.size - FONT_SIZE).max(0.0);
-        let frame = Frame::NONE
-            .fill(p.surface)
-            .inner_margin(4)
-            .corner_radius(6)
-            .stroke(Stroke::new(1., p.line));
         let mut clicked = false;
-        Popup::from_response(&out.response)
-            .id(out.response.id.with("completion"))
-            .anchor(caret)
-            .gap(3.)
-            .frame(frame)
-            .style(ui.style().as_ref().clone())
-            .width(width)
-            .show(|ui| {
-                ui.set_width(width);
-                ui.spacing_mut().item_spacing.y = 0.;
-                let height = self.items.len().min(VISIBLE) as f32 * row_height;
-                ui.set_height(height + if self.limited { 20. } else { 0. });
-                let mut scroll = ScrollArea::vertical()
-                    .animated(false)
-                    .max_height(height)
-                    .min_scrolled_height(0.);
-                if reveal {
-                    scroll = scroll.vertical_scroll_offset(
-                        self.selected.saturating_sub(VISIBLE - 1) as f32 * row_height,
-                    );
-                }
-                let icons = ui.fonts(|f| f.families().contains(&theme::icon_font(14.).family));
-                scroll.show_rows(ui, row_height, self.items.len(), |ui, rows| {
-                    for i in rows {
-                        let item = &self.items[i];
-                        let (rect, response) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), row_height),
-                            Sense::click(),
-                        );
-                        if response.hovered() && ui.input(|input| input.pointer.is_moving()) {
-                            self.selected = i;
-                        }
-                        if response.clicked() {
-                            self.selected = i;
-                            clicked = true;
-                        }
-                        if i == self.selected {
-                            ui.painter().rect_filled(rect, 4., p.tint);
-                        }
-                        let icon = match item.kind {
-                            Kind::Table => Icon::Table2,
-                            Kind::View => Icon::Layers,
-                            Kind::Column => Icon::Columns2,
-                            Kind::Keyword => Icon::SquareTerminal,
-                            Kind::Function => Icon::SquareFunction,
-                            Kind::Schema => Icon::Database,
-                            Kind::Alias => Icon::Braces,
-                        };
-                        if icons {
-                            ui.painter().text(
-                                rect.left_center() + vec2(15., 0.),
-                                Align2::CENTER_CENTER,
-                                char::from(icon),
-                                theme::icon_font(14.),
-                                p.accent,
-                            );
-                        }
-                        let mut main = rect.shrink2(vec2(8., 0.));
-                        if icons {
-                            main.min.x += 21.;
-                        }
-                        let mut detail = main;
-                        detail.min.x += detail.width() * 0.58;
-                        let label = ui.painter_at(detail).text(
-                            detail.right_center(),
-                            Align2::RIGHT_CENTER,
-                            &item.detail,
-                            FontId::proportional(12.),
-                            p.muted,
-                        );
-                        main.max.x = label.left().max(detail.left()) - 10.;
-                        let title = ui.painter_at(main).text(
-                            main.left_center(),
-                            Align2::LEFT_CENTER,
-                            &item.insert,
-                            font.clone(),
-                            p.text,
-                        );
-                        if title.width() > main.width() || label.width() > detail.width() {
-                            response.on_hover_text(format!("{}\n{}", item.insert, item.detail));
-                        }
-                    }
-                });
-                if self.limited {
-                    let keys = shortcuts::bindings(ui.ctx());
-                    let key = keys.hint(shortcuts::Action::Complete);
-                    let tip = if key.is_empty() {
-                        "Digite mais para filtrar as sugestões".to_owned()
+        completion_popup(ui, out, caret).width(width).show(|ui| {
+            ui.set_width(width);
+            ui.spacing_mut().item_spacing.y = 0.;
+            let height = self.items.len().min(VISIBLE) as f32 * row_height;
+            ui.set_height(
+                height
+                    + if self.limited || status.is_some() {
+                        20.
                     } else {
-                        format!("Digite mais ou use {key} para ver todas")
+                        0.
+                    },
+            );
+            let mut scroll = ScrollArea::vertical()
+                .animated(false)
+                .max_height(height)
+                .min_scrolled_height(0.);
+            if reveal {
+                scroll = scroll.vertical_scroll_offset(
+                    self.selected.saturating_sub(VISIBLE - 1) as f32 * row_height,
+                );
+            }
+            let icons = ui.fonts(|f| f.families().contains(&theme::icon_font(14.).family));
+            scroll.show_rows(ui, row_height, self.items.len(), |ui, rows| {
+                for i in rows {
+                    let item = &self.items[i];
+                    let (rect, response) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), row_height),
+                        Sense::click(),
+                    );
+                    if response.hovered() && ui.input(|input| input.pointer.is_moving()) {
+                        self.selected = i;
+                    }
+                    if response.clicked() {
+                        self.selected = i;
+                        clicked = true;
+                    }
+                    if i == self.selected {
+                        ui.painter().rect_filled(rect, 4., p.tint);
+                    }
+                    let icon = match item.kind {
+                        Kind::Table => Icon::Table2,
+                        Kind::View => Icon::Layers,
+                        Kind::Column => Icon::Columns2,
+                        Kind::Keyword => Icon::SquareTerminal,
+                        Kind::Function => Icon::SquareFunction,
+                        Kind::Schema => Icon::Database,
+                        Kind::Alias => Icon::Braces,
                     };
-                    ui.add(egui::Label::new(egui::RichText::new(tip).weak().size(11.)).truncate());
+                    if icons {
+                        ui.painter().text(
+                            rect.left_center() + vec2(15., 0.),
+                            Align2::CENTER_CENTER,
+                            char::from(icon),
+                            theme::icon_font(14.),
+                            p.accent,
+                        );
+                    }
+                    let mut main = rect.shrink2(vec2(8., 0.));
+                    if icons {
+                        main.min.x += 21.;
+                    }
+                    let mut detail = main;
+                    detail.min.x += detail.width() * 0.58;
+                    let label = ui.painter_at(detail).text(
+                        detail.right_center(),
+                        Align2::RIGHT_CENTER,
+                        &item.detail,
+                        FontId::proportional(12.),
+                        p.muted,
+                    );
+                    main.max.x = label.left().max(detail.left()) - 10.;
+                    let title = ui.painter_at(main).text(
+                        main.left_center(),
+                        Align2::LEFT_CENTER,
+                        &item.insert,
+                        font.clone(),
+                        p.text,
+                    );
+                    if title.width() > main.width() || label.width() > detail.width() {
+                        response.on_hover_text(format!("{}\n{}", item.insert, item.detail));
+                    }
                 }
             });
+            if let Some(status) = status {
+                ui.weak(status);
+            } else if self.limited {
+                let keys = shortcuts::bindings(ui.ctx());
+                let key = keys.hint(shortcuts::Action::Complete);
+                let tip = if key.is_empty() {
+                    "Digite mais para filtrar as sugestões".to_owned()
+                } else {
+                    format!("Digite mais ou use {key} para ver todas")
+                };
+                ui.add(egui::Label::new(egui::RichText::new(tip).weak().size(11.)).truncate());
+            }
+        });
         clicked
     }
 }

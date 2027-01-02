@@ -149,15 +149,8 @@ impl App {
 
     /// Do not advertise a refresh key that executes SQL in the current view.
     pub(super) fn refresh_hint<'a>(&self, keys: &'a shortcuts::Bindings) -> &'a str {
-        if self.tab().is_some_and(|t| {
-            t.sql_tab()
-                && keys.keys(Action::Refresh).iter().any(|k| {
-                    Action::ALL
-                        .iter()
-                        .any(|a| a.query_execution() && keys.keys(*a).contains(k))
-                })
-        }) {
-            ""
+        if self.tab().is_some_and(|t| t.sql_tab()) {
+            keys.query_refresh_hint()
         } else {
             keys.hint(Action::Refresh)
         }

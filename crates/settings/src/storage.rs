@@ -20,6 +20,8 @@ struct PublicSettings<'a> {
     #[serde(skip_serializing_if = "Shortcuts::is_empty")]
     shortcuts: &'a Shortcuts,
     dark: bool,
+    auto_indent: bool,
+    auto_pairs: bool,
     fonts: FontPreferences,
     profiles: &'a [Profile],
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -69,6 +71,8 @@ impl Settings {
                 setup_completed: self.setup_completed,
                 shortcuts: &self.shortcuts,
                 dark: self.dark,
+                auto_indent: self.auto_indent,
+                auto_pairs: self.auto_pairs,
                 fonts: self.fonts,
                 profiles: &self.profiles,
                 postgres_bin: &self.postgres_bin,

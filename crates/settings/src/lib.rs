@@ -164,7 +164,7 @@ pub struct FontPreferences {
     pub editor_style: FontStyle,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -194,10 +194,32 @@ pub struct Settings {
     #[serde(skip)]
     pub private_warning: Option<String>,
     pub dark: bool,
+    pub auto_indent: bool,
+    pub auto_pairs: bool,
     pub fonts: FontPreferences,
     pub profiles: Vec<Profile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgres_bin: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            setup_completed: false,
+            shortcuts: Default::default(),
+            parameter_values: Default::default(),
+            sql_libraries: Default::default(),
+            operation_history: Default::default(),
+            operation_history_base: None,
+            private_warning: None,
+            dark: false,
+            auto_indent: true,
+            auto_pairs: true,
+            fonts: Default::default(),
+            profiles: Vec::new(),
+            postgres_bin: None,
+        }
+    }
 }
 
 fn location() -> io::Result<PathBuf> {
@@ -237,6 +259,22 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_assists_default_on_and_persist_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        fs::write(&path, r#"{"dark":true}"#).unwrap();
+        let mut settings = Settings::read(&path).unwrap();
+        assert!(settings.auto_indent && settings.auto_pairs);
+        for flags in [(true, false), (true, true), (false, true), (false, false)] {
+            (settings.auto_indent, settings.auto_pairs) = flags;
+            settings.write(&path).unwrap();
+            settings = Settings::read(&path).unwrap();
+            assert_eq!((settings.auto_indent, settings.auto_pairs), flags);
+            assert!(settings.dark);
+        }
+    }
 
     #[cfg(windows)]
     #[test]

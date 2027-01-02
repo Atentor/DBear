@@ -10,6 +10,7 @@ database.workspace = true
 egui.workspace = true
 regex = "1"
 shortcuts.workspace = true
+sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
 theme.workspace = true
 
 [dev-dependencies]

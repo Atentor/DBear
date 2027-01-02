@@ -52,6 +52,12 @@ fn description(scope: &CatalogScope) -> String {
 }
 
 impl Live {
+    // Incremental reads leave already resolved objects usable. A full reload
+    // can replace their identity or projection, so wait for its result.
+    pub(crate) fn replacing_catalog(&self) -> bool {
+        self.loading && (!self.reader.active() || self.reader.refresh.is_some())
+    }
+
     pub(crate) fn catalog_progress(&self) -> Option<String> {
         let reader = &self.reader;
         let scope = reader.outstanding.as_ref()?;

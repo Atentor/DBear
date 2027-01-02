@@ -50,7 +50,74 @@ pub(super) struct Writes {
     forgetting: Option<(Id, bool, Job<()>)>,
 }
 
+pub(super) fn editor_options(ui: &mut egui::Ui, auto_indent: &mut bool, auto_pairs: &mut bool) {
+    use egui::RichText;
+    let p = ui::palette(ui);
+    ui.checkbox(auto_indent, "Indentação automática do script");
+    ui.label(
+                RichText::new(
+                    "Ajusta recuos, espaços e quebras de linha ao digitar SQL, inclusive em blocos IF e LOOP de PL/SQL e PL/pgSQL.",
+                )
+                .color(p.muted),
+            );
+    ui.checkbox(auto_pairs, "Autocompletar pares e blocos");
+    ui.label(
+                RichText::new(
+                    r#"Completa (), [], {}, '' e "" ao digitar. Em blocos, digite IF e pressione espaço ou Enter para inserir THEN e END IF."#,
+                )
+                .color(p.muted),
+            );
+}
+
 impl App {
+    pub(crate) fn settings_dialog(&mut self, ctx: &egui::Context) {
+        use egui::{Align, Frame, Layout, RichText};
+        use theme::{Icon, bold};
+        use ui::{Kind, action, palette};
+
+        let Some(Dialog::Settings {
+            auto_indent,
+            auto_pairs,
+        }) = &mut self.dialog
+        else {
+            return;
+        };
+        let modal = ui::dialog(ctx, egui::Id::unique("settings"), 420., |ui| {
+            theme::color_profile(ui, None);
+            let p = palette(ui);
+            ui.horizontal(|ui| {
+                Frame::new()
+                    .fill(p.tint)
+                    .corner_radius(7)
+                    .inner_margin(7)
+                    .show(ui, |ui| {
+                        ui.label(theme::icon(Icon::Settings2, 19., p.accent));
+                    });
+                ui.label(RichText::new("Configurações").font(bold(20.)));
+            });
+            editor_options(ui, auto_indent, auto_pairs);
+            ui.separator();
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let save = action(ui, Icon::Check, "Salvar", Kind::Primary).clicked();
+                if action(ui, Icon::X, "Cancelar", Kind::Plain).clicked() {
+                    ui.close();
+                }
+                save
+            })
+            .inner
+        });
+        if modal.inner {
+            let options = (*auto_indent, *auto_pairs);
+            self.dialog = None;
+            if options != (self.auto_indent, self.auto_pairs) {
+                (self.auto_indent, self.auto_pairs) = options;
+                self.persist();
+            }
+        } else if modal.should_close() {
+            self.dialog = None;
+        }
+    }
+
     pub(crate) fn writing_preferences(&self) -> bool {
         self.writes.running.is_some()
             || self.writes.forgetting.is_some()
@@ -89,6 +156,8 @@ impl App {
                 sql_libraries,
                 operation_history: self.ledger.snapshot(),
                 dark: self.dark,
+                auto_indent: self.auto_indent,
+                auto_pairs: self.auto_pairs,
                 fonts: self.fonts,
                 profiles,
                 postgres_bin: self.postgres_bin.clone(),
@@ -486,6 +555,44 @@ mod tests {
                 frame.drop_without_applying_deltas();
                 assert_eq!(ctx.global_style().visuals.hyperlink_color, profile);
                 app.dialog = None;
+            }
+        }
+    }
+
+    #[test]
+    fn settings_menu_saves_independent_editor_options_and_discards_cancelled_edits() {
+        use crate::model::dialog_test::click;
+        static SAVED: std::sync::Mutex<Vec<u8>> = std::sync::Mutex::new(Vec::new());
+        let mut app = App::new(&egui::Context::default(), Ok(Settings::default()));
+        app.settings_writer = Some(|settings| {
+            *SAVED.lock().unwrap() = serde_json::to_vec(settings)?;
+            Ok(())
+        });
+        let indent = "Indentação automática do script";
+        let pairs = "Autocompletar pares e blocos";
+        for (option, save, expected) in [
+            (indent, false, (true, true)),
+            (pairs, true, (true, false)),
+            (indent, true, (false, false)),
+            (pairs, false, (false, false)),
+            (pairs, true, (false, true)),
+        ] {
+            let initial = (app.auto_indent, app.auto_pairs);
+            SAVED.lock().unwrap().clear();
+            click(&mut app, "Preferências");
+            click(&mut app, "Configurações");
+            click(&mut app, option);
+            assert_eq!((app.auto_indent, app.auto_pairs), initial);
+            click(&mut app, if save { "Salvar" } else { "Cancelar" });
+            assert!(app.dialog.is_none());
+            assert_eq!((app.auto_indent, app.auto_pairs), expected);
+            finish(&mut app);
+            if save {
+                let settings = serde_json::from_slice(&SAVED.lock().unwrap()).unwrap();
+                let reopened = App::new(&egui::Context::default(), Ok(settings));
+                assert_eq!((reopened.auto_indent, reopened.auto_pairs), expected);
+            } else {
+                assert!(SAVED.lock().unwrap().is_empty());
             }
         }
     }

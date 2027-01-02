@@ -213,12 +213,7 @@ pub fn checked_statements(sql: &str) -> Result<Vec<&str>, String> {
         };
         let upper = head.to_ascii_uppercase();
         let directive = match upper.as_str() {
-            "SET" => !code.next().is_some_and(|(_, word)| {
-                matches!(
-                    word.to_ascii_uppercase().as_str(),
-                    "ROLE" | "CONSTRAINT" | "CONSTRAINTS" | "TRANSACTION"
-                )
-            }),
+            "SET" => client_setting(code.next()),
             "BEGIN" | "DECLARE" | "<" => {
                 // Refuse a trailing COMMIT, DDL or other SQL concatenated to
                 // an anonymous block without its required slash separator.
@@ -241,6 +236,32 @@ pub fn checked_statements(sql: &str) -> Result<Vec<&str>, String> {
         result.push(sql[cmd.source.start..cmd.end].trim_matches(space));
     }
     Ok(result)
+}
+
+fn client_setting(next: Option<(Kind, &str)>) -> bool {
+    !next.is_some_and(|(_, word)| {
+        matches!(
+            word.to_ascii_uppercase().as_str(),
+            "ROLE" | "CONSTRAINT" | "CONSTRAINTS" | "TRANSACTION"
+        )
+    })
+}
+
+/// A formatter must leave line-oriented client scripts alone. Unlike
+/// execution preflight this also accepts unfinished procedural blocks.
+pub fn has_sqlplus_directive(sql: &str) -> bool {
+    commands(sql).any(|cmd| {
+        let Some(first) = cmd.first else { return false };
+        let mut code = tokens(&sql[first..cmd.end])
+            .filter(|(kind, _)| !matches!(kind, Kind::Space | Kind::Comment));
+        let Some((_, head)) = code.next() else {
+            return false;
+        };
+        match head.to_ascii_uppercase().as_str() {
+            "SET" => client_setting(code.next()),
+            word => sqlplus(word),
+        }
+    })
 }
 
 #[rustfmt::skip]

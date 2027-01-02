@@ -10,13 +10,15 @@ enum Step {
     Theme,
     Fonts,
     Keys,
+    Editor,
     Connection,
 }
 
-const STEPS: [(Step, &str); 4] = [
+const STEPS: [(Step, &str); 5] = [
     (Step::Theme, "Tema"),
     (Step::Fonts, "Fontes"),
     (Step::Keys, "Atalhos"),
+    (Step::Editor, "Editor"),
     (Step::Connection, "Conexão"),
 ];
 
@@ -26,6 +28,8 @@ pub(crate) struct Setup {
     fonts: FontPreferences,
     area: FontArea,
     keys: shortcut_dialog::Draft,
+    auto_indent: bool,
+    auto_pairs: bool,
     connect: bool,
 }
 
@@ -48,6 +52,8 @@ impl App {
             fonts: self.fonts,
             area: FontArea::General,
             keys: shortcut_dialog::Draft::new(&self.ctx),
+            auto_indent: self.auto_indent,
+            auto_pairs: self.auto_pairs,
             connect: false,
         })));
     }
@@ -82,6 +88,8 @@ impl App {
             };
             self.dark = setup.dark;
             self.fonts = setup.fonts;
+            self.auto_indent = setup.auto_indent;
+            self.auto_pairs = setup.auto_pairs;
             self.setup_completed = true;
             theme::apply(ctx, self.dark);
             theme::set_font_preferences(ctx, self.fonts);
@@ -142,7 +150,7 @@ impl Setup {
                     font_dialog::font_controls(ui, &mut self.fonts, &mut self.area,
                         height - header.response.rect.height() - ui.spacing().item_spacing.y);
                 }
-                Step::Theme | Step::Connection => {
+                Step::Theme | Step::Editor | Step::Connection => {
                     egui::ScrollArea::vertical().max_height(height).show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
                         if step == Step::Theme {
@@ -156,9 +164,26 @@ impl Setup {
                                     }
                                 }
                             });
+                        } else if step == Step::Editor {
+                            heading(ui, Icon::Settings2, "Editor de scripts");
+                            ui.colored_label(p.muted, "Você pode mudar estas opções depois em Preferências → Configurações.");
+                            ui.add_space(6.);
+                            super::preferences::editor_options(ui, &mut self.auto_indent, &mut self.auto_pairs);
+                            ui.add_space(6.);
+                            ui.colored_label(p.muted, "Após digitar LOOP e pressionar Enter");
+                            let indent = if self.auto_indent { "    " } else { "" };
+                            let preview = if self.auto_pairs {
+                                format!("LOOP\n{indent}│\nEND LOOP;")
+                            } else {
+                                format!("LOOP\n{indent}│")
+                            };
+                            egui::Frame::new().fill(p.subtle).corner_radius(6).inner_margin(10).show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.label(sql_editor::highlight_with_font(database::Engine::Oracle, &preview, self.dark, theme::editor_font()));
+                            });
                         } else {
                             heading(ui, Icon::Database, "Deseja se conectar a um banco de dados?");
-                            ui.colored_label(p.muted, "Ao concluir, o DBear salva o tema, as fontes e os atalhos escolhidos.");
+                            ui.colored_label(p.muted, "Ao concluir, o DBear salva todas as preferências escolhidas.");
                             ui.add_space(6.);
                             for (yes, icon, title, hint) in [
                                 (true, Icon::DatabasePlus, "Sim, configurar uma conexão", "Abrir o formulário de conexão com PostgreSQL ou Oracle."),

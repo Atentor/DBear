@@ -179,3 +179,101 @@ fn oracle_comments_literals_types_parameters_and_aliases() {
         }
     }
 }
+
+#[test]
+fn postgres_routine_colors_are_scoped_to_code() {
+    let sql = "CREATE OR REPLACE FUNCTION public.f() RETURNS text LANGUAGE plpgsql AS $function$
+DECLARE novo TEXT;
+BEGIN
+  LOOP
+    -- comentário
+    novo := md5(random()::text);
+    EXIT;
+  END LOOP;
+  RETURN 'ação';
+END;
+$function$;
+CREATE PROCEDURE p() AS $$ BEGIN SELECT 42; END $$ LANGUAGE plpgsql;
+DO $block$ BEGIN RAISE NOTICE $msg$SELECT literal$msg$; END $block$;
+SELECT $$BEGIN literal$$;
+CREATE FUNCTION py() RETURNS void AS $$return None$$ LANGUAGE plpython3u;";
+    for dark in [false, true] {
+        let color = colors(sql, dark);
+        for keyword in [
+            "DECLARE",
+            "BEGIN",
+            "LOOP",
+            "EXIT",
+            "RETURN '",
+            "SELECT 42",
+            "RAISE",
+        ] {
+            assert_eq!(color(keyword), color("CREATE"), "{keyword}");
+        }
+        assert_eq!(color("TEXT"), color("text LANGUAGE"));
+        assert_eq!(color("md5"), color("random"));
+        for token in ["novo", "md5", "42", "-- comentário", "DECLARE", "TEXT"] {
+            assert_ne!(color(token), color("'ação'"), "{token}");
+        }
+        for literal in [
+            "SELECT literal",
+            "BEGIN literal",
+            "return None",
+            "$function$",
+        ] {
+            assert_eq!(color(literal), color("'ação'"));
+        }
+        let unfinished = colors("DO $$ BEGIN SELECT 1;", dark);
+        assert_eq!(unfinished("BEGIN"), color("CREATE"));
+    }
+}
+
+#[test]
+fn oracle_plsql_object_bodies_keep_their_syntax_colors() {
+    let sql = "CREATE OR REPLACE PACKAGE BODY pkg AS
+  FUNCTION f(x NUMBER) RETURN NUMBER IS BEGIN RETURN abs(x); END;
+  PROCEDURE p IS BEGIN UPDATE t SET n = f(n);
+    IF SQL%ROWCOUNT = 0 THEN dbms_output.put_line(q'[sem linhas]'); END IF;
+    EXCEPTION WHEN OTHERS THEN dbms_output.put_line(SQLERRM);
+  END;
+END;
+/
+CREATE TRIGGER trg BEFORE INSERT OR UPDATE ON t FOR EACH ROW
+BEGIN IF INSERTING THEN :NEW.n := 1; ELSE :NEW.n := :OLD.n; END IF; END;
+/
+CREATE TYPE BODY obj AS MEMBER FUNCTION val RETURN NUMBER IS BEGIN RETURN 1; END; END;";
+    for dark in [false, true] {
+        let job = crate::highlight_for(database::Engine::Oracle, sql, dark);
+        assert_eq!(job.text, sql);
+        let color = |s: &str| {
+            job.format_at_byte(egui::text::ByteIndex(sql.find(s).unwrap()))
+                .color
+        };
+        for keyword in [
+            "PACKAGE",
+            "BODY",
+            "FUNCTION",
+            "PROCEDURE",
+            "BEGIN",
+            "RETURN",
+            "ROWCOUNT",
+            "EXCEPTION",
+            "TRIGGER",
+            "BEFORE",
+            "INSERTING",
+            "TYPE",
+            "MEMBER",
+        ] {
+            assert_eq!(color(keyword), color("CREATE"), "{keyword}");
+        }
+        assert_eq!(color("SQLERRM"), color("abs"));
+        assert_eq!(color(":NEW"), color(":OLD"));
+        assert_eq!(color("q'"), color("sem linhas"));
+        let groups = ["CREATE", "NUMBER", "abs", ":NEW", "q'", "0"];
+        for (i, group) in groups.iter().enumerate() {
+            for other in &groups[..i] {
+                assert_ne!(color(group), color(other), "{group} and {other}");
+            }
+        }
+    }
+}

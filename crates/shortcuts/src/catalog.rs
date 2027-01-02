@@ -67,6 +67,7 @@ commands! {
     }
     Editor "Editor SQL" {
         Complete "Mostrar sugestões SQL" ["Ctrl+Space"]
+        FormatSql "Indentar seleção ou script SQL" ["Ctrl+Alt+F"]
         Find "Localizar" ["Ctrl+F"]
         Replace "Substituir" ["Ctrl+H"]
         FindNext "Próxima ocorrência" ["F3", "Ctrl+K"]

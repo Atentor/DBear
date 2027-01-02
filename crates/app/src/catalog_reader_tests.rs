@@ -3,6 +3,12 @@ use database::TlsMode;
 use std::env;
 
 impl Connection {
+    pub(crate) fn start_names_read_for_test(&mut self, ctx: &egui::Context) {
+        let live = self.live.as_mut().unwrap();
+        live.reader.session = Some(Session::fixture(live.session.engine, Probe::default()));
+        self.begin_metadata(CatalogScope::Names, ctx).unwrap();
+    }
+
     pub(crate) fn open_tables_for_test(&mut self, schema_name: &str) {
         let root = egui::Id::unique("server");
         let db = root.with(("db", self.live.as_ref().unwrap().info.database.as_str()));
@@ -588,6 +594,7 @@ fn oracle_f5_is_atomic_coalesced_and_recoverable_after_timeout() {
         app.refresh(0);
         app.poll();
         assert!(!current(&app).busy());
+        assert!(current(&app).replacing_catalog());
         worker
             .replies
             .borrow_mut()

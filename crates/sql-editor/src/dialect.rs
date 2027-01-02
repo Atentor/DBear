@@ -102,6 +102,49 @@ pub fn keyword(engine: Engine, raw: &str) -> bool {
         .is_ok()
 }
 
+// PL/pgSQL vocabulary used by the editor without reserving these names
+// in plain SELECTs or changing relation detection and completion.
+pub(super) fn procedural_keyword(raw: &str) -> bool {
+    raw.len() <= 20
+        && matches!(
+            raw.to_ascii_uppercase().as_str(),
+            "LOOP"
+                | "EXIT"
+                | "RETURN"
+                | "ELSIF"
+                | "ELSEIF"
+                | "WHILE"
+                | "CONTINUE"
+                | "PERFORM"
+                | "FOREACH"
+                | "NOTICE"
+                | "OTHERS"
+                | "CONSTANT"
+                | "REVERSE"
+                | "GET"
+                | "DIAGNOSTICS"
+                | "STACKED"
+                | "STRICT"
+                | "QUERY"
+                | "SLICE"
+                | "ASSERT"
+                | "CURSOR"
+                | "OPEN"
+                | "CLOSE"
+                | "MOVE"
+                | "ALIAS"
+                | "ROWTYPE"
+                | "SQLSTATE"
+                | "WARNING"
+                | "INFO"
+                | "DEBUG"
+                | "LOG"
+                | "DETAIL"
+                | "HINT"
+                | "ERRCODE"
+                | "MESSAGE"
+        )
+}
 pub fn oracle_type(upper: &str) -> bool {
     ORACLE_TYPES.binary_search(&upper).is_ok()
 }

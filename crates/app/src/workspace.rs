@@ -101,6 +101,35 @@ fn scroll_dragged_tabs(ui: &Ui, content: Rect, pointer: egui::Pos2) {
         .request_repaint_after(std::time::Duration::from_millis(16));
 }
 
+fn tab_tooltip(ui: &mut Ui, tab: &Tab, connection: Option<&Connection>) {
+    let path = tab
+        .object
+        .as_ref()
+        .map_or(tab.display_name(), |o| o.spec.path.as_str());
+    let Some(c) = connection else {
+        ui.label(format!("Sem conexão  ·  {path}"));
+        return;
+    };
+    ui.label(format!(
+        "{}  ·  {}  ·  {path}",
+        c.profile.name,
+        c.context_label()
+    ));
+    if c.connecting.is_some() {
+        ui.label("Conectando…");
+    } else if let Some(live) = &c.live
+        && live.loading
+    {
+        ui.horizontal(|ui| {
+            ui::busy(ui);
+            ui.label("Carregando catálogo…");
+        });
+        if let Some(progress) = live.catalog_progress() {
+            ui.weak(progress);
+        }
+    }
+}
+
 fn tab_icon(tab: &Tab) -> Icon {
     if tab.admin.is_some() {
         Icon::ChartColumn
@@ -476,20 +505,8 @@ impl App {
                                     ui.close();
                                 }
                             });
-                            let path = tab
-                                .object
-                                .as_ref()
-                                .map_or(tab.display_name(), |o| o.spec.path.as_str());
                             resp.on_hover_ui(|ui| {
-                                if let Some(c) = self.connection(tab.connection) {
-                                    ui.label(format!(
-                                        "{}  ·  {}  ·  {path}",
-                                        c.profile.name,
-                                        c.context_label()
-                                    ));
-                                } else {
-                                    ui.label(format!("Sem conexão  ·  {path}"));
-                                }
+                                tab_tooltip(ui, tab, self.connection(tab.connection))
                             });
                         }
                         if overflow {
@@ -580,10 +597,12 @@ impl App {
                         let accent = connection.and_then(|c| c.profile.accent);
                         let p = theme::Palette::for_profile(ui.visuals().dark_mode, accent);
                         let color = if accent.is_some() { p.accent } else { p.text };
-                        let response = ui.selectable_label(
-                            self.active == Some(tab.id),
-                            RichText::new(entry).color(color),
-                        );
+                        let response = ui
+                            .selectable_label(
+                                self.active == Some(tab.id),
+                                RichText::new(entry).color(color),
+                            )
+                            .on_hover_ui(|ui| tab_tooltip(ui, tab, connection));
                         self.tab_targets.push((
                             response.id,
                             tab.id,
@@ -818,9 +837,12 @@ impl App {
             .map(|c| (c.profile.engine, c.profile.oracle_legacy))
             .unwrap_or_default();
         tab.editor.set_dialect(engine, legacy);
-        let catalog = profile
-            .and_then(|c| c.live.as_ref())
-            .map(|live| &live.catalog);
+        tab.editor.auto_indent = self.auto_indent;
+        tab.editor.auto_pairs = self.auto_pairs;
+        let live = profile.and_then(|c| c.live.as_ref());
+        tab.editor.connecting = profile.is_some_and(|c| c.connecting.is_some());
+        tab.editor.catalog_failed = live.is_some_and(Live::catalog_failed);
+        let catalog = live.map(|live| &live.catalog);
         let editor_enabled = self.dialog.is_none() && !(tab.object_script_page() && tab.running());
         if editor_enabled && tab.object_script_page() {
             tab.find_in_editor(ui);
@@ -839,6 +861,10 @@ impl App {
                 tab.editor.show_with_gutter(ui, catalog, gutter_width)
             })
             .inner;
+        if let Some(message) = tab.editor.take_indent_feedback() {
+            self.confirmation = Some((message.into(), std::time::Instant::now()));
+            ui.ctx().request_repaint();
+        }
         if revision.is_some_and(|old| !old.ptr_eq(&tab.editor.text.revision())) {
             ui_diagnostics::editor_changed();
         }
@@ -1315,6 +1341,40 @@ mod tests {
             button: PointerButton::Primary,
             modifiers: egui::Modifiers::NONE,
         }
+    }
+
+    #[test]
+    fn tab_tooltip_tracks_catalog_loading_only_for_its_connection() {
+        let ctx = Context::default();
+        let mut app = App::new(
+            &ctx,
+            Ok(settings::Settings {
+                profiles: vec![Default::default()],
+                ..Default::default()
+            }),
+        );
+        app.connections[0].connecting =
+            Some(crate::provider::Session::with_catalog(Default::default()));
+        app.poll();
+        app.new_tab(None, String::new(), Some(0));
+        app.new_tab(None, String::new(), None);
+        let shows_loading = |app: &App, index: usize| {
+            let tab = &app.tabs[index];
+            let output = ctx.run_ui(RawInput::default(), |ui| {
+                tab_tooltip(ui, tab, app.connection(tab.connection));
+            });
+            let found = output.shapes.iter().any(|s| {
+                matches!(&s.shape,
+                Shape::Text(t) if t.galley.text() == "Carregando catálogo…")
+            });
+            output.drop_without_applying_deltas();
+            found
+        };
+        app.connections[0].start_names_read_for_test(&ctx);
+        assert!(shows_loading(&app, 0));
+        assert!(!shows_loading(&app, 1));
+        app.connections[0].live.as_mut().unwrap().loading = false;
+        assert!(!shows_loading(&app, 0));
     }
 
     #[test]

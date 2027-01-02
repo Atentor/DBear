@@ -3,10 +3,7 @@ pub(super) mod context;
 pub(super) mod join;
 
 use self::context::{Context, Source, Target};
-use crate::{
-    dialect,
-    metadata::{Demand, Retry},
-};
+use crate::{dialect, metadata::Demand};
 use database::{Catalog, DbObject, Engine, ObjectKind, Schema};
 use std::{ops::Range, sync::Arc};
 
@@ -40,6 +37,7 @@ pub(super) struct Item {
 }
 
 pub(super) struct Completion {
+    pub manual: bool,
     pub replace: Range<usize>,
     pub items: Vec<Item>,
     pub selected: usize,
@@ -620,9 +618,7 @@ impl Completion {
         {
             return None;
         }
-        if let Some(catalog) = catalog {
-            demand.request(catalog, &ctx, Retry::Complete(manual));
-        }
+        demand.request(engine, catalog, &ctx, manual);
         let schemas = catalog.map_or(&[][..], |c| c.schemas.as_slice());
         let default_schema = catalog.map_or("", |c| c.default_schema.as_str());
         let mut matches = Matches {
@@ -664,6 +660,7 @@ impl Completion {
             items.append(&mut bucket);
         }
         Some(Self {
+            manual,
             replace: ctx.replace,
             items,
             selected: 0,

@@ -39,6 +39,7 @@ enum Command {
     SelectLine,
     ToggleBookmark,
     StepBookmark(bool),
+    Format,
     Edit(Edit),
     Close,
 }
@@ -54,6 +55,7 @@ const SEARCH: &[(Action, Command)] = &[
 
 const CODE: &[(Action, Command)] = &[
     (Action::Complete, Command::Complete),
+    (Action::FormatSql, Command::Format),
     (Action::SelectStatement, Command::SelectStatement),
     (Action::JumpPair, Command::Jump),
     (Action::SelectInside, Command::Inside),
@@ -127,6 +129,10 @@ impl SqlEditor {
         self.tools.pending = Some(Command::Open(Panel::Find));
     }
 
+    pub fn request_indent(&mut self) {
+        self.tools.pending = Some(Command::Format);
+    }
+
     pub fn tools_menu(&mut self, ui: &mut Ui) {
         let keys = bindings(ui.ctx());
         let mut list = |ui: &mut Ui, entries: &[(Action, Command)]| {
@@ -164,6 +170,7 @@ impl SqlEditor {
     }
 
     pub(super) fn text_changed(&mut self) {
+        self.pending_indent = None;
         self.diagnostics.clear();
         self.undo.text_changed();
         self.dismiss_completion();
@@ -196,6 +203,7 @@ impl SqlEditor {
         let replacing = ui.memory(|m| m.has_focus(self.id.with("replacement")));
         let mut command = None;
         let mut prior_edit = false;
+        let mut consumed_tab = false;
         let mut alt = None;
         ui.input_mut(|input| {
             input.events.retain(|event| {
@@ -219,10 +227,11 @@ impl SqlEditor {
                 if command.is_some() || (Key::ShiftLeft..=Key::SuperRight).contains(key) {
                     return true;
                 }
-                // The completion popup owns its navigational keys, even if
-                // the default Tab binding has been changed.
-                if self.completion.is_some()
+                // Tab steps through generated fields. Explicitly requested
+                // suggestions still take precedence, as does list navigation.
+                if let Some(list) = &self.completion
                     && m.is_none()
+                    && !(*key == Key::Tab && !list.manual && self.in_generated_field())
                     && matches!(
                         key,
                         Key::Tab | Key::Enter | Key::Escape | Key::ArrowUp | Key::ArrowDown
@@ -259,10 +268,16 @@ impl SqlEditor {
                     return true;
                 };
                 command = Some(action);
+                consumed_tab = *key == Key::Tab && m.is_none();
                 alt = Some((*key, *m));
                 false
             })
         });
+        // egui may schedule focus traversal before the first frame with
+        // TextEdit's Tab lock. A handled Tab must not focus the next popup.
+        if consumed_tab {
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        }
         // A single frame can contain e.g. Paste followed by Enter. Let
         // TextEdit commit the earlier changes before reading its cursor.
         if editing && prior_edit && !matches!(command, None | Some(Command::Complete)) {
@@ -441,6 +456,7 @@ impl SqlEditor {
             | Command::SelectLine
             | Command::ToggleBookmark
             | Command::StepBookmark(_)
+            | Command::Format
             | Command::Edit(_) => {
                 self.focus = true;
                 ctx.memory_mut(|m| m.request_focus(self.id));
@@ -484,13 +500,28 @@ impl SqlEditor {
                             self.move_to(ctx, range, None);
                         }
                     }
+                    Command::Format => self.start_indent(ctx),
                     Command::Edit(edit) => {
-                        if let Some((text, range)) = edit.apply_for(
-                            self.engine,
-                            &self.text,
-                            self.selection,
-                            self.highlighted.as_ref(),
-                        ) {
+                        if self.auto_pairs
+                            && matches!(edit, Edit::Newline | Edit::Indent)
+                            && (self.advance_block(ctx, matches!(edit, Edit::Indent))
+                                || self.expand_block(ctx, 0))
+                        {
+                            ctx.request_repaint();
+                            return;
+                        }
+                        let changes = (self.auto_indent && matches!(edit, Edit::Newline))
+                            .then(|| self.indent_newline())
+                            .flatten()
+                            .or_else(|| {
+                                edit.apply_for(
+                                    self.engine,
+                                    &self.text,
+                                    self.selection,
+                                    self.highlighted.as_ref(),
+                                )
+                            });
+                        if let Some((text, range)) = changes {
                             self.move_to(ctx, range, Some(text));
                             self.text_changed();
                         }

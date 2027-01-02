@@ -48,7 +48,7 @@ Em **Nova conexão → Oracle → Legado (OCI)**, o DBear procura um cliente Ora
 
 O DBear abre o [assistente](docs/assistente.png) ao iniciar se você ainda não o concluiu e não tem uma conexão configurada. Se já tiver um perfil salvo, mesmo desconectado, o assistente só abre pelo menu **Ajuda → Assistente de configuração**.
 
-Escolha o tema, ajuste as fontes e configure ou importe os atalhos. Use **Voltar** para revisar as escolhas. **Cancelar** descarta as alterações. Na última etapa, escolha **Sim, configurar uma conexão** para abrir o formulário de PostgreSQL ou Oracle, ou **Agora não** para continuar sem criar uma conexão. Nos dois casos, clique em **Concluir** para salvar as preferências.
+Escolha o tema, ajuste as fontes e configure ou importe os atalhos. Na etapa **Editor**, escolha se deseja indentar o script automaticamente e autocompletar pares e blocos. Use **Voltar** para revisar as escolhas. **Cancelar** descarta as alterações. Na última etapa, escolha **Sim, configurar uma conexão** para abrir o formulário de PostgreSQL ou Oracle, ou **Agora não** para continuar sem criar uma conexão. Nos dois casos, clique em **Concluir** para salvar as preferências.
 
 ### Atualizações automáticas
 
@@ -441,6 +441,62 @@ Nos temas claro e escuro, o editor diferencia tabelas, colunas, apelidos, tipos,
 Em `SELECT * FROM tbvideos a`, segure **Ctrl** e passe o mouse sobre `tbvideos`. Quando o nome ficar sublinhado, clique para abrir a mesma aba de propriedades do duplo clique no Explorador. Se faltarem informações, o DBear busca só o objeto clicado na conexão da consulta, mesmo enquanto o Explorador carrega a lista. O script e os resultados são preservados. Se houver tabelas de mesmo nome em esquemas diferentes, indique o esquema, como em `public.tbvideos`.
 
 Use a **lupa** na barra da consulta ou clique com o botão direito no script para abrir as ferramentas de edição. Com o cursor junto a um parêntese ou colchete, o editor destaca as duas pontas e marca em vermelho um delimitador sem par. Aspas e comentários protegem os símbolos que fazem parte do texto. **Enter** mantém o recuo da linha e cria um nível adicional após `(` ou `[`.
+
+Use **Ctrl + Alt + F** ou clique na **varinha** ao lado da lupa para indentar a seleção ou, sem seleção, o script inteiro. Para alterar o atalho, procure **Indentar seleção ou script SQL** em **Preferências → Atalhos**. A indentação ajusta espaços, quebras de linha e recuos sem trocar maiúsculas e minúsculas. Use **Ctrl + Z** para desfazer. Para scripts acima de 4 MiB, selecione um trecho de até 4 MiB por vez.
+
+Em documentos acima de 16 KiB, a formatação manual roda em segundo plano. Um relógio ocupa o lugar da varinha durante a análise. Pressione **Esc** para descartar o resultado. Se você alterar o texto, mover a seleção ou trocar de aba durante o processamento, a IDE também descarta o resultado. Se a análise atingir os limites de memória ou profundidade do formatador, o texto permanece intacto. Nesse caso, selecione um trecho menor.
+
+Durante a digitação, o editor limita o trabalho de indentação automática a comandos de até 16 KiB e a uma janela de análise de até 64 KiB. Em documentos maiores, o PostgreSQL pode usar o índice de comandos para restringir a análise. No Oracle, os pontos e vírgulas internos de blocos PL/SQL não delimitam comandos independentes, por isso o editor dispensa a indentação automática acima de 64 KiB. Acima de 1 MiB, a indentação automática e a inserção de pares e blocos são suspensas em ambos os bancos. A edição normal e a formatação manual continuam disponíveis.
+
+A opção **Autocompletar pares e blocos** vem ativada por padrão em **Preferências → Configurações**. Ao digitar a abertura de `()`, `[]`, `{}`, `''` ou `""`, o editor insere o fechamento e deixa o cursor no meio. Se você selecionar `preço + frete` e digitar `(`, o editor envolve o trecho em `(preço + frete)`. Digitar o fechamento já presente avança o cursor. **Backspace** entre as duas pontas de um par vazio apaga ambas.
+
+Em uma nova linha de um bloco de PL/SQL ou PL/pgSQL, digite `IF` e pressione **Espaço**, **Tab** ou **Enter**. O editor insere `THEN` e `END IF;` e posiciona o cursor antes de `THEN`. Digite a condição, por exemplo `tentativas >= 3`, e pressione **Tab** ou **Enter** para ir à linha já aberta dentro do bloco.
+
+O editor também completa laços como `WHILE … LOOP`, `FOR … LOOP`, `FOREACH … IN ARRAY` no PostgreSQL e `LOOP … END LOOP;`, condicionais `CASE … END CASE;` e blocos `BEGIN … END;` ou `DECLARE … BEGIN … END;`. Se você digitar `if` em minúsculas, ele usa `then` e `end if;`. O corpo ganha um nível extra de recuo apenas com **Indentação automática do script** ativada.
+
+Em um `FOR` gerado pelo editor, digite `i`, pressione **Tab**, digite `1..5` e pressione **Tab** de novo para entrar no laço. Em `DECLARE`, **Enter** cria outra linha para declarações e **Tab** leva ao corpo de `BEGIN`. Use **Esc** para sair da navegação sem apagar o texto. Se houver uma lista de sugestões, o primeiro **Esc** fecha a lista. Dentro de um campo gerado, **Tab** dá prioridade ao campo, exceto quando você abre a lista manualmente ou escolhe uma sugestão com as setas.
+
+Antes de criar um bloco, o editor verifica comentários, textos entre aspas e fechamentos existentes, inclusive `END nome;` em rotinas Oracle. No PostgreSQL, o editor distingue o `BEGIN` de transação, os corpos PL/pgSQL e as rotinas com `LANGUAGE SQL`. Se a busca pelo fechamento ultrapassar 16 KiB sem encontrar um limite seguro, o editor mantém o que você digitou.
+
+A opção **Indentação automática do script** também vem ativada por padrão. Para desativar uma das opções, desmarque-a em **Preferências → Configurações** e clique em **Salvar**. O editor espera você concluir a palavra-chave com espaço, **Enter** ou uma sugestão, para distinguir `AND` do início de um nome como `android`. Ao digitar `;`, ele também ajusta o fim do comando.
+
+Na formatação manual e automática, o editor alinha o fim de palavras como `FROM`, `WHERE` e `AND` com o fim de `SELECT`. Em `GROUP BY` e `ORDER BY`, a primeira palavra segue esse alinhamento. Se você quebrar a linha após uma vírgula, o editor alinha as colunas da lista.
+
+```sql
+SELECT id,
+       nome
+  FROM clientes
+ WHERE ativo = 1
+   AND cidade = :cidade
+ ORDER BY nome;
+```
+
+Em consultas com CTEs e subconsultas, cada nível tem seu próprio alinhamento. O editor mantém o `ORDER BY` de uma janela dentro de `OVER (...)` e o `AND` de um intervalo junto de `BETWEEN`. Em um `MERGE`, as ações de cada `WHEN` ficam um nível abaixo da condição.
+
+```sql
+MERGE INTO clientes c
+USING novos_clientes n
+   ON (c.id = n.id)
+ WHEN MATCHED THEN
+    UPDATE
+       SET nome = n.nome
+ WHEN NOT MATCHED THEN
+    INSERT (id, nome)
+    VALUES (n.id, n.nome);
+```
+
+O formatador confere os tokens antes de aplicar a mudança. Ele preserva comentários, parâmetros e textos literais, inclusive SQL dinâmico. Em corpos SQL e PL/pgSQL reconhecidos entre delimitadores como `$$`, a conferência também ocorre dentro do corpo. Na formatação manual e ao concluir o comando com `;`, o editor compara ainda as árvores sintáticas de consultas compatíveis de até 64 KiB e 1.024 tokens de código, com limite de recursão. Blocos procedurais, comandos incompletos e extensões que o analisador não reconhece usam a conferência de tokens. Se uma conferência detectar alteração, o editor mantém o texto original. A formatação é local e não executa o script.
+
+Em blocos de PL/SQL e PL/pgSQL, pressione **Enter** após `LOOP` ou `THEN` para avançar um nível de recuo. O editor alinha `END IF` com o `IF` correspondente e `END LOOP` com o início do laço. Neste trecho de uma rotina, a variável `tentativas` começa em zero.
+
+```sql
+LOOP
+    tentativas := tentativas + 1;
+    IF tentativas >= 3 THEN
+        EXIT;
+    END IF;
+END LOOP;
+```
 
 **Localizar e substituir** funciona por aba. Selecione uma palavra antes de abrir a busca para preencher o campo. Use **Enter** ou **Shift + Enter** para percorrer as ocorrências. A seta à esquerda mostra o campo de substituição. Use **Tab** para alternar entre os campos e **Esc** para voltar ao script. Com o foco na grade, **Ctrl + F** continua filtrando as linhas carregadas.
 

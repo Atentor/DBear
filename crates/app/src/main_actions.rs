@@ -123,6 +123,27 @@ impl App {
             {
                 tab.editor.open_search();
             }
+            if let Some(tab) = self.tab_mut().filter(|tab| tab.script_editor()) {
+                let too_large = tab.editor.indent_too_large();
+                let pending = tab.editor.indent_pending();
+                let hint = if pending {
+                    "Indentando script… Pressione Esc para cancelar"
+                } else if too_large {
+                    "Selecione até 4 MiB de SQL para indentar"
+                } else {
+                    "Indentar seleção ou script inteiro"
+                };
+                if button(
+                    ui,
+                    if pending { Icon::Clock } else { Icon::Wand },
+                    None,
+                    &keys.tooltip(Action::FormatSql, hint),
+                    !pending && !too_large && !tab.running() && !tab.editor.text.is_empty(),
+                    Kind::Plain,
+                ) {
+                    tab.editor.request_indent();
+                }
+            }
             self.sql_history(ui);
             if !object_editor || inline_script {
                 self.transaction_actions(ui);

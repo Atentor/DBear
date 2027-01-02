@@ -1,4 +1,5 @@
 use super::*;
+mod blocks;
 use egui::{Modifiers, RawInput, Rect, Shape, vec2};
 
 fn key(key: Key, modifiers: Modifiers) -> Event {
@@ -40,6 +41,278 @@ fn setup(sql: &str) -> (Context, SqlEditor) {
     editor.request_focus();
     frame(&ctx, &mut editor, vec![]);
     (ctx, editor)
+}
+
+#[test]
+fn auto_indent_tracks_the_caret_and_only_formats_the_active_command() {
+    for engine in [database::Engine::PostgreSql, database::Engine::Oracle] {
+        let untouched = "SELECT   'á' FROM outra;\n";
+        let (ctx, mut ed) = setup(&format!("{untouched}select  ação,id "));
+        ed.set_engine(engine);
+        ed.auto_indent = true;
+        ed.restore_selection([usize::MAX; 2]);
+        for c in "from itens where id=1 and ".chars() {
+            frame(&ctx, &mut ed, vec![Event::Text(c.to_string())]);
+        }
+        let expected = format!("{untouched}select ação, id\n  from itens\n where id = 1\n   and ");
+        assert_eq!(ed.text, expected);
+        assert_eq!(ed.selection_indices(), [expected.chars().count(); 2]);
+        frame(&ctx, &mut ed, vec![Event::Text("x=2;".into())]);
+        assert_eq!(ed.text, format!("{expected}x = 2;"));
+        frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+        assert_eq!(ed.text, format!("{expected}x=2;"));
+    }
+}
+
+#[test]
+fn auto_indent_aligns_clauses_progressively_without_moving_the_caret_off_the_query() {
+    let (ctx, mut ed) = setup("");
+    ed.auto_indent = true;
+    let mut expected = String::new();
+    for (typed, added) in [
+        ("select count(a.*), b.nome", "select count(a.*), b.nome"),
+        (" from ", "\n  from "),
+        ("pg_tokens a join ", "pg_tokens a\n  join "),
+        (
+            "tbusuar b on a.id=b.id where ",
+            "tbusuar b on a.id = b.id\n where ",
+        ),
+        ("a.ativo=true and ", "a.ativo = true\n   and "),
+        ("a.validade>=now() group ", "a.validade >= now()\n group "),
+        ("by 2 order ", "by 2\n order "),
+        ("by 1;", "by 1;"),
+    ] {
+        for ch in typed.chars() {
+            frame(&ctx, &mut ed, vec![Event::Text(ch.to_string())]);
+            assert_eq!(ed.selection_indices(), [ed.text.chars().count(); 2]);
+            assert!(!ed.text.contains("\n\n"), "{}", ed.text);
+        }
+        expected.push_str(added);
+        assert_eq!(ed.text, expected);
+    }
+    ed.request_indent();
+    frame(&ctx, &mut ed, vec![]);
+    assert_eq!(ed.text, expected);
+}
+
+#[test]
+fn auto_indent_waits_for_a_word_boundary_and_skips_protected_text() {
+    for tail in [
+        "'WHERE", "/* FROM", "-- AND", "\"FROM", "$q$WHERE", ":FROM", "a.WHERE", "android",
+        "id_from",
+    ] {
+        let sql = format!("select   a,b from t where {tail}");
+        let (ctx, mut ed) = setup(&sql);
+        ed.auto_indent = true;
+        ed.restore_selection([usize::MAX; 2]);
+        frame(&ctx, &mut ed, vec![Event::Text(" ".into())]);
+        assert_eq!(ed.text, format!("{sql} "), "{tail}");
+    }
+    let (ctx, mut ed) = setup("select   a,b ");
+    ed.auto_indent = true;
+    ed.restore_selection([usize::MAX; 2]);
+    frame(&ctx, &mut ed, vec![Event::Text("from".into())]);
+    assert_eq!(ed.text, "select   a,b from");
+    frame(&ctx, &mut ed, vec![Event::Text("_cache".into())]);
+    frame(&ctx, &mut ed, vec![Event::Paste(" from t where ".into())]);
+    assert_eq!(ed.text, "select   a,b from_cache from t where ");
+}
+
+#[test]
+fn auto_indent_keeps_room_to_type_before_the_next_clause_or_terminator() {
+    for (start, suffix, word) in [
+        ("select á FROM", ";", "clientes"),
+        ("select * from t WHERE", "\nORDER BY id", "ativo"),
+        ("select * from t WHERE", ";", "ativo"),
+    ] {
+        let (ctx, mut ed) = setup(&format!("{start}{suffix}"));
+        ed.auto_indent = true;
+        ed.restore_selection([start.chars().count(); 2]);
+        frame(&ctx, &mut ed, vec![Event::Text(" ".into())]);
+        frame(&ctx, &mut ed, vec![Event::Text(word.into())]);
+        assert!(
+            ed.text.ends_with(&format!(" {word}{suffix}")),
+            "{}",
+            ed.text
+        );
+    }
+    let (ctx, mut ed) = setup("select   id from");
+    ed.auto_indent = true;
+    ed.restore_selection([usize::MAX; 2]);
+    frame(
+        &ctx,
+        &mut ed,
+        vec![Event::Text(" ".into()), Event::Text("t".into())],
+    );
+    assert_eq!(ed.text, "select id\n  from t");
+}
+
+#[test]
+fn auto_indent_on_keyword_completion_and_inside_sql_routines() {
+    let (ctx, mut ed) = setup("select id ");
+    ed.auto_indent = true;
+    ed.restore_selection([usize::MAX; 2]);
+    frame(&ctx, &mut ed, vec![Event::Text("fro".into())]);
+    frame(&ctx, &mut ed, vec![key(Key::Tab, Modifiers::NONE)]);
+    assert_eq!(ed.text, "select id\n  from");
+    frame(&ctx, &mut ed, vec![Event::Text(" itens".into())]);
+    assert_eq!(ed.text, "select id\n  from itens");
+
+    let prefix = "DO $f$BEGIN SELECT a,b FROM t WHERE";
+    let (ctx, mut ed) = setup(&format!("{prefix}; END;$f$;"));
+    ed.auto_indent = true;
+    ed.restore_selection([prefix.len(); 2]);
+    frame(&ctx, &mut ed, vec![Event::Text(" ".into())]);
+    frame(&ctx, &mut ed, vec![Event::Text("ativo".into())]);
+    assert!(ed.text.contains("\n     WHERE ativo;"), "{}", ed.text);
+
+    let prefix = "DO $$BEGIN ";
+    let part = "SELECT a,b FROM t";
+    let (ctx, mut ed) = setup(&format!("{prefix}{part}; END;$$;"));
+    ed.restore_selection([prefix.len(), prefix.len() + part.len()]);
+    ed.request_indent();
+    frame(&ctx, &mut ed, vec![]);
+    assert_eq!(ed.text, "DO $$BEGIN SELECT a, b\n  FROM t; END;$$;");
+}
+
+#[test]
+fn format_shortcut_indents_sql_without_auto_indent() {
+    let (ctx, mut ed) = setup("select a,b from t");
+    ed.auto_indent = false;
+    frame(&ctx, &mut ed, vec![key(Key::F, CTRL | Modifiers::ALT)]);
+    assert_eq!(ed.text, "select a, b\n  from t");
+}
+
+#[test]
+fn automatic_merge_matches_manual_layout_and_keeps_the_following_command() {
+    let sql = "MERGE INTO dest d USING src s ON (s.id=d.id) WHEN MATCHED THEN UPDATE SET n=s.n WHEN NOT MATCHED THEN INSERT (id,n) VALUES (s.id,s.n);";
+    for engine in [database::Engine::PostgreSql, database::Engine::Oracle] {
+        let suffix = "\n\nSELECT   x FROM other;";
+        let (ctx, mut editor) = setup(suffix);
+        editor.set_engine(engine);
+        editor.restore_selection([0; 2]);
+        editor.auto_indent = true;
+        for piece in sql.split_inclusive(' ') {
+            frame(&ctx, &mut editor, vec![Event::Text(piece.into())]);
+            assert!(editor.text.ends_with(suffix));
+        }
+        let expected = crate::indent::format_sql(engine, sql, "\n");
+        assert!(expected.contains("\n WHEN MATCHED THEN\n    UPDATE\n       SET n = s.n"));
+        assert_eq!(editor.text, format!("{expected}{suffix}"));
+        assert_eq!(editor.selection_indices(), [expected.chars().count(); 2]);
+    }
+}
+
+#[test]
+fn manual_format_is_deferred_undoable_and_cancellable_for_large_buffers() {
+    let source = "select a,b from t;\n".repeat(1100);
+    let (ctx, mut editor) = setup(&source);
+    editor.request_indent();
+    frame(&ctx, &mut editor, vec![]);
+    assert!(editor.indent_pending());
+    assert_eq!(editor.text, source);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while editor.indent_pending() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        frame(&ctx, &mut editor, vec![]);
+    }
+    assert_eq!(editor.text, "select a, b\n  from t;\n".repeat(1100));
+    frame(&ctx, &mut editor, vec![key(Key::Z, CTRL)]);
+    assert_eq!(editor.text, source);
+    editor.request_indent();
+    frame(&ctx, &mut editor, vec![]);
+    assert!(editor.indent_pending());
+    frame(&ctx, &mut editor, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert!(!editor.indent_pending());
+    assert_eq!(editor.text, source);
+}
+
+#[test]
+fn auto_indent_respects_copy_payloads_and_oracle_unit_boundaries() {
+    let sql = "COPY t FROM STDIN;\nselect  id from t where";
+    let (ctx, mut editor) = setup(sql);
+    editor.auto_indent = true;
+    editor.restore_selection([sql.len(); 2]);
+    frame(&ctx, &mut editor, vec![Event::Text(" ".into())]);
+    assert_eq!(editor.text, format!("{sql} "));
+    editor.auto_pairs = true;
+    frame(&ctx, &mut editor, vec![Event::Text("(".into())]);
+    assert_eq!(editor.text, format!("{sql} ("));
+
+    let before = "BEGIN n:=1;\n/\nSELECT   y FROM other;\n";
+    let (ctx, mut editor) = setup(&format!("{before}select   x from t where"));
+    editor.set_engine(database::Engine::Oracle);
+    editor.auto_indent = true;
+    editor.restore_selection([usize::MAX; 2]);
+    frame(&ctx, &mut editor, vec![Event::Text(" ".into())]);
+    assert_eq!(editor.text, format!("{before}select x\n  from t\n where "));
+}
+
+#[test]
+fn typing_skips_oversized_commands_but_can_format_a_short_indexed_query() {
+    let prefix = "select  id from t;\n".repeat(3700);
+    let (ctx, mut ed) = setup(&format!("{prefix}select  a from t where"));
+    ed.auto_indent = true;
+    ed.restore_selection([usize::MAX; 2]);
+    frame(&ctx, &mut ed, vec![Event::Text(" ".into())]);
+    assert_eq!(ed.text, format!("{prefix}select a\n  from t\n where "));
+    let dense = format!("select {}id from t where", "a,\n".repeat(5500));
+    let (ctx, mut ed) = setup(&dense);
+    ed.auto_indent = true;
+    ed.restore_selection([usize::MAX; 2]);
+    frame(&ctx, &mut ed, vec![Event::Text(" ".into())]);
+    assert_eq!(ed.text, format!("{dense} "));
+}
+
+#[test]
+fn manual_alignment_keeps_the_caret_on_the_clause_start() {
+    let (ctx, mut ed) = setup("select ação from t where ativo");
+    ed.restore_selection(["select ação ".chars().count(); 2]);
+    ed.request_indent();
+    frame(&ctx, &mut ed, vec![]);
+    assert_eq!(ed.text, "select ação\n  from t\n where ativo");
+    assert_eq!(
+        ed.selection_indices(),
+        ["select ação\n  ".chars().count(); 2]
+    );
+}
+
+#[test]
+fn manual_indent_never_treats_part_of_a_literal_as_a_statement() {
+    let sql = "SELECT 'a  FROM b' FROM t";
+    let (ctx, mut ed) = setup(sql);
+    ed.restore_selection([8, 17]);
+    ed.request_indent();
+    frame(&ctx, &mut ed, vec![]);
+    assert_eq!(ed.text, sql);
+}
+
+#[test]
+fn enter_and_manual_indent_are_undoable_and_keep_unicode_selections() {
+    let (ctx, mut ed) = setup("select   ação from");
+    ed.auto_indent = true;
+    ed.restore_selection([usize::MAX; 2]);
+    frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(ed.text, "select ação\n  from\n  ");
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, "select   ação from");
+
+    let prefix = "select   '🍉';\r\n";
+    let sql = format!("{prefix}select ação,id from t");
+    let (ctx, mut ed) = setup(&sql);
+    let selection = [sql.chars().count(), prefix.chars().count()];
+    ed.restore_selection(selection);
+    ed.request_indent();
+    frame(&ctx, &mut ed, vec![]);
+    assert_eq!(ed.text, format!("{prefix}select ação, id\r\n  from t"));
+    assert_eq!(
+        ed.selection_indices(),
+        [ed.text.chars().count(), selection[1]]
+    );
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, sql);
+    assert_eq!(ed.selection_indices(), selection);
 }
 
 fn remap(ctx: &Context, map: &[(Action, &str)]) {
@@ -551,4 +824,305 @@ fn commands_follow_pending_input_and_scoped_replacements_stay_local() {
     ed.tools.pending = Some(Command::Replace(true));
     frame(&ctx, &mut ed, vec![]);
     assert_eq!(ed.text, "  select \n  select 1");
+}
+
+#[test]
+fn auto_pairs_insert_skip_and_erase_as_one_undoable_edit() {
+    for (left, right) in [('(', ')'), ('[', ']'), ('{', '}'), ('\'', '\''), ('"', '"')] {
+        let (ctx, mut ed) = setup("á;");
+        ed.restore_selection([1; 2]);
+        ed.auto_pairs = true;
+        let typed = || vec![Event::Text(left.to_string())];
+        frame(&ctx, &mut ed, typed());
+        assert_eq!(ed.text, format!("á{left}{right};"));
+        assert_eq!(ed.selection_indices(), [2; 2]);
+        frame(&ctx, &mut ed, vec![key(Key::Backspace, Modifiers::NONE)]);
+        assert_eq!(ed.text, "á;");
+        assert_eq!(ed.selection_indices(), [1; 2]);
+        frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+        assert_eq!(ed.text, format!("á{left}{right};"));
+        frame(&ctx, &mut ed, vec![Event::Text("ação".into())]);
+        frame(&ctx, &mut ed, vec![Event::Text(right.to_string())]);
+        assert_eq!(ed.text, format!("á{left}ação{right};"));
+        assert_eq!(ed.selection_indices(), [7; 2]);
+    }
+}
+
+#[test]
+fn auto_pairs_wrap_reversed_selection_and_leave_pastes_and_search_alone() {
+    let (ctx, mut ed) = setup("select maçã");
+    ed.auto_pairs = true;
+    ed.restore_selection([11, 7]);
+    frame(&ctx, &mut ed, vec![Event::Text("(".into())]);
+    assert_eq!(ed.text, "select (maçã)");
+    assert_eq!(ed.selection_indices(), [12, 8]);
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, "select maçã");
+    assert_eq!(ed.selection_indices(), [11, 7]);
+    frame(&ctx, &mut ed, vec![Event::Paste("(".into())]);
+    assert_eq!(ed.text, "select (");
+    ed.open_search();
+    frame(&ctx, &mut ed, vec![]);
+    frame(&ctx, &mut ed, vec![Event::Text("(".into())]);
+    assert_eq!(ed.text, "select (");
+    assert_eq!(ed.tools.search.query, "(");
+}
+
+#[test]
+fn auto_pairs_understand_protected_text_sql_escapes_and_routine_bodies() {
+    for (engine, before, after, expected) in [
+        (database::Engine::PostgreSql, "-- nota", "", "("),
+        (database::Engine::PostgreSql, "/* nota", " */", "("),
+        (database::Engine::PostgreSql, "select 'texto", "'", "("),
+        (database::Engine::PostgreSql, "select 'texto", "", "("),
+        (database::Engine::PostgreSql, "select $$texto", "$$", "("),
+        (database::Engine::PostgreSql, "select \"nome", "\"", "("),
+        (
+            database::Engine::PostgreSql,
+            "DO $$BEGIN PERFORM f",
+            "; END;$$;",
+            "()",
+        ),
+        (
+            database::Engine::Oracle,
+            "select q'[texto",
+            "]' from dual",
+            "(",
+        ),
+        (database::Engine::Oracle, "BEGIN p", "; END;", "()"),
+    ] {
+        let (ctx, mut ed) = setup(&format!("{before}{after}"));
+        ed.set_engine(engine);
+        ed.auto_pairs = true;
+        ed.restore_selection([before.len(); 2]);
+        frame(&ctx, &mut ed, vec![Event::Text("(".into())]);
+        assert_eq!(ed.text, format!("{before}{expected}{after}"));
+    }
+    for sql in ["'D''Ávila'", "q'[valor]'", "f(g(1))", "\"campo\""] {
+        let (ctx, mut ed) = setup("");
+        ed.auto_pairs = true;
+        ed.set_engine(database::Engine::Oracle);
+        for ch in sql.chars() {
+            frame(&ctx, &mut ed, vec![Event::Text(ch.to_string())]);
+        }
+        assert_eq!(ed.text, sql);
+        assert_eq!(ed.selection_indices(), [sql.chars().count(); 2]);
+    }
+}
+
+#[test]
+fn auto_pairs_and_indentation_work_together() {
+    let (ctx, mut ed) = setup("SELECT id FROM t WHERE");
+    ed.restore_selection([usize::MAX; 2]);
+    ed.auto_pairs = true;
+    ed.auto_indent = true;
+    frame(&ctx, &mut ed, vec![Event::Text("(".into())]);
+    assert_eq!(ed.text, "SELECT id\n  FROM t\n WHERE ()");
+    frame(
+        &ctx,
+        &mut ed,
+        vec![Event::Text("ativo".into()), Event::Text(")".into())],
+    );
+    assert_eq!(ed.text, "SELECT id\n  FROM t\n WHERE (ativo)");
+}
+
+#[test]
+fn auto_indent_follows_nested_blocks_across_enter_and_semicolons() {
+    use database::Engine::*;
+    for (engine, header) in [(Oracle, ""), (PostgreSql, "DO $proc$\n"), (PostgreSql, "")] {
+        let (ctx, mut ed) = setup(header);
+        ed.set_engine(engine);
+        ed.restore_selection([usize::MAX; 2]);
+        ed.auto_indent = true;
+        let mut expected = header.to_string();
+        for (line, level, next) in [
+            ("DECLARE", 0, 1),
+            ("n INTEGER;", 1, 1),
+            ("BEGIN", 0, 1),
+            ("FOR i IN 1 .. 10 LOOP", 1, 2),
+            ("IF i > 5 THEN", 2, 3),
+            ("EXIT;", 3, 3),
+            ("ELSIF i = 2 THEN", 2, 3),
+            ("CONTINUE;", 3, 3),
+            ("ELSE", 2, 3),
+            ("n := i;", 3, 3),
+            ("END IF;", 2, 2),
+            ("END LOOP;", 1, 1),
+            ("EXCEPTION", 0, 1),
+            ("WHEN OTHERS THEN", 1, 2),
+            ("RAISE;", 2, 2),
+            ("END;", 0, 0),
+        ] {
+            frame(&ctx, &mut ed, vec![Event::Text(line.into())]);
+            frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+            expected.push_str(&"    ".repeat(level));
+            expected.push_str(line);
+            expected.push('\n');
+            let current = format!("{expected}{}", "    ".repeat(next));
+            assert_eq!(ed.text, current, "{engine:?} {header} {line}");
+            assert_eq!(ed.selection_indices(), [current.chars().count(); 2]);
+        }
+    }
+}
+
+#[test]
+fn auto_indent_opens_space_between_branches_keeps_suffix_and_undo() {
+    let original = "BEGIN\r\n    IF condição THEN END IF;\r\nEND;\r\n/\r\nSELECT   1 FROM dual;";
+    let (ctx, mut ed) = setup(original);
+    ed.set_engine(database::Engine::Oracle);
+    ed.auto_indent = true;
+    let caret = "BEGIN\r\n    IF condição THEN".chars().count();
+    ed.restore_selection([caret; 2]);
+    frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(
+        ed.text,
+        "BEGIN\r\n    IF condição THEN\r\n        \r\n    END IF;\r\nEND;\r\n/\r\nSELECT   1 FROM dual;"
+    );
+    assert_eq!(ed.selection_indices(), [caret + 10; 2]);
+    frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+    assert_eq!(ed.text, original);
+    assert_eq!(ed.selection_indices(), [caret; 2]);
+}
+
+#[test]
+fn auto_indent_enters_case_handlers_and_unfinished_routine_bodies() {
+    use database::Engine::*;
+    for (engine, before, expected) in [
+        (
+            Oracle,
+            "BEGIN WHILE n>0 LOOP",
+            "BEGIN\n    WHILE n > 0 LOOP\n        ",
+        ),
+        (
+            Oracle,
+            "BEGIN LOOP -- comentário",
+            "BEGIN\n    LOOP -- comentário\n        ",
+        ),
+        (
+            Oracle,
+            "BEGIN CASE n WHEN 1 THEN",
+            "BEGIN\n    CASE n\n        WHEN 1 THEN\n            ",
+        ),
+        (
+            PostgreSql,
+            "DO $$\nBEGIN FOREACH x IN ARRAY itens LOOP",
+            "DO $$\nBEGIN\n    FOREACH x IN ARRAY itens LOOP\n        ",
+        ),
+        (PostgreSql, "SELECT CASE", "SELECT CASE\n    "),
+        (PostgreSql, "SELECT 'IF a THEN", "SELECT 'IF a THEN\n"),
+        (
+            PostgreSql,
+            "DO $$\nBEGIN PERFORM 'LOOP",
+            "DO $$\nBEGIN PERFORM 'LOOP\n",
+        ),
+        (PostgreSql, "BEGIN;", "BEGIN;\n"),
+        (
+            PostgreSql,
+            "SELECT  1;\nSELECT 'LOOP';",
+            "SELECT  1;\nSELECT 'LOOP';\n",
+        ),
+    ] {
+        let (ctx, mut ed) = setup(before);
+        ed.set_engine(engine);
+        ed.restore_selection([usize::MAX; 2]);
+        ed.auto_indent = true;
+        frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(ed.text, expected, "{before}");
+    }
+}
+
+#[test]
+fn auto_indent_while_typing_branches_does_not_consume_neighboring_queries() {
+    let previous = "SELECT   a,b FROM t;\n";
+    for engine in [database::Engine::PostgreSql, database::Engine::Oracle] {
+        let (ctx, mut ed) = setup(previous);
+        ed.set_engine(engine);
+        ed.auto_indent = true;
+        ed.restore_selection([usize::MAX; 2]);
+        for c in "IF x=1 THEN LOOP EXIT; END LOOP; ELSE NULL; END IF;".chars() {
+            frame(&ctx, &mut ed, vec![Event::Text(c.to_string())]);
+        }
+        let expected = format!(
+            "{previous}IF x = 1 THEN\n    LOOP\n        EXIT;\n    END LOOP;\nELSE\n    NULL;\nEND IF;"
+        );
+        assert_eq!(ed.text, expected, "{engine:?}");
+        assert_eq!(ed.selection_indices(), [expected.chars().count(); 2]);
+        frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert_eq!(ed.text, format!("{expected}\n"));
+    }
+}
+
+#[test]
+fn auto_indent_case_closer_belongs_to_the_case_not_the_last_when() {
+    let sql = "BEGIN CASE x WHEN 1 THEN END CASE; END;";
+    let (ctx, mut ed) = setup(sql);
+    ed.set_engine(database::Engine::Oracle);
+    ed.auto_indent = true;
+    ed.restore_selection(["BEGIN CASE x WHEN 1 THEN".len(); 2]);
+    frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+    assert_eq!(
+        ed.text,
+        "BEGIN\n    CASE x\n        WHEN 1 THEN\n            \n    END CASE; END;"
+    );
+}
+
+#[test]
+fn auto_indent_builds_predicate_on_the_connectors_line_as_you_type() {
+    for (word, key_end, line_before) in [
+        ("and", false, false),
+        ("and", true, false),
+        ("AND", true, true),
+        ("or", true, false),
+    ] {
+        let before =
+            "select   * from anterior\n\nselect *\nfrom tbusuar a\nwhere a.bb_email = 'ada'";
+        let after = "\n\n\nselect  * from pg_tokens a";
+        let (ctx, mut ed) = setup(&format!("{before}{after}"));
+        ed.auto_indent = true;
+        ed.auto_pairs = true;
+        ed.restore_selection([before.len(); 2]);
+        let enter = || key(Key::Enter, Modifiers::NONE);
+        let space = || Event::Text(" ".into());
+        frame(
+            &ctx,
+            &mut ed,
+            vec![if line_before { enter() } else { space() }],
+        );
+        for ch in word.chars() {
+            frame(&ctx, &mut ed, vec![Event::Text(ch.to_string())]);
+        }
+        frame(&ctx, &mut ed, vec![if key_end { enter() } else { space() }]);
+        let expected = format!(
+            "select   * from anterior\n\nselect *\n  from tbusuar a\n where a.bb_email = 'ada'\n{word:>6} "
+        );
+        assert_eq!(
+            ed.text,
+            format!("{expected}{after}"),
+            "{word} enter={key_end}"
+        );
+        assert_eq!(ed.selection_indices(), [expected.len(); 2]);
+        for ch in "a.id_asaas = 'a';".chars() {
+            frame(&ctx, &mut ed, vec![Event::Text(ch.to_string())]);
+            assert!(ed.text.starts_with(&expected), "{}", ed.text);
+        }
+        assert_eq!(ed.text, format!("{expected}a.id_asaas = 'a';{after}"));
+    }
+}
+
+#[test]
+fn confirming_and_keeps_the_rest_of_the_query_unchanged() {
+    for engine in [database::Engine::PostgreSql, database::Engine::Oracle] {
+        let prefix = "select id from t where x=1 AND";
+        let suffix = "a.id=2\r\norder   by id;";
+        let (ctx, mut ed) = setup(&format!("{prefix}  {suffix}"));
+        ed.set_engine(engine);
+        ed.auto_indent = true;
+        ed.restore_selection([prefix.len(); 2]);
+        frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+        let expected = "select id\r\n  from t\r\n where x = 1\r\n   AND ";
+        assert_eq!(ed.text, format!("{expected}{suffix}"));
+        assert_eq!(ed.selection_indices(), [expected.len(); 2]);
+        frame(&ctx, &mut ed, vec![key(Key::Z, CTRL)]);
+        assert_eq!(ed.text, format!("{prefix}  {suffix}"));
+    }
 }

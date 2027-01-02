@@ -1493,6 +1493,10 @@ impl App {
                 self.shortcut_dialog(ctx);
                 return;
             }
+            Dialog::Settings { .. } => {
+                self.settings_dialog(ctx);
+                return;
+            }
             Dialog::Fonts(..) => {
                 self.font_dialog(ctx);
                 return;
@@ -2816,6 +2820,63 @@ mod tests {
     }
 
     #[test]
+    fn auto_pairs_preference_reaches_the_editor_independently_of_indentation() {
+        for enabled in [false, true] {
+            let mut app = App::new(
+                &egui::Context::default(),
+                Ok(settings::Settings {
+                    auto_pairs: enabled,
+                    auto_indent: !enabled,
+                    ..Default::default()
+                }),
+            );
+            app.new_tab(None, String::new(), None);
+            tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
+            for text in ["SELECT ", "(", "id"] {
+                tab_focus_frame(&mut app, vec![Event::Text(text.into())])
+                    .drop_without_applying_deltas();
+            }
+            assert_eq!(
+                app.tab().unwrap().editor.text,
+                if enabled { "SELECT (id)" } else { "SELECT (id" }
+            );
+        }
+    }
+
+    #[test]
+    fn auto_indent_preference_reaches_the_active_query_on_a_word_boundary() {
+        for enabled in [false, true] {
+            let mut app = App::new(
+                &egui::Context::default(),
+                Ok(settings::Settings {
+                    auto_indent: enabled,
+                    ..Default::default()
+                }),
+            );
+            let sql = "SELECT id FROM";
+            app.new_tab(None, sql.into(), None);
+            app.tab_mut()
+                .unwrap()
+                .editor
+                .restore_selection([sql.len(); 2]);
+            tab_focus_frame(&mut app, vec![]).drop_without_applying_deltas();
+            tab_focus_frame(&mut app, vec![Event::Text(" ".into())]).drop_without_applying_deltas();
+            let expected = if enabled {
+                "SELECT id\n  FROM "
+            } else {
+                "SELECT id FROM "
+            };
+            assert_eq!(app.tab().unwrap().editor.text, expected);
+            tab_focus_frame(&mut app, vec![Event::Text("clientes".into())])
+                .drop_without_applying_deltas();
+            assert_eq!(
+                app.tab().unwrap().editor.text.as_str(),
+                format!("{expected}clientes")
+            );
+        }
+    }
+
+    #[test]
     fn main_actions_fit_the_small_window_and_use_existing_confirmations() {
         let ctx = egui::Context::default();
         let mut app = App::new(
@@ -2890,6 +2951,14 @@ mod tests {
 
         click(&mut app, Icon::Play);
         assert!(app.dialog.is_none() && app.active.is_none());
+        app.new_tab(None, "SELECT id FROM clientes WHERE id = 1".into(), Some(0));
+        click(&mut app, Icon::Wand);
+        frame(&mut app, vec![]).drop_without_applying_deltas();
+        assert_eq!(
+            app.tab().unwrap().editor.text,
+            "SELECT id\n  FROM clientes\n WHERE id = 1"
+        );
+        assert!(app.dialog.is_none());
         app.new_tab(None, "SELECT 1".into(), Some(0));
         click(&mut app, Icon::History);
         assert!(egui::Popup::is_any_open(&ctx));

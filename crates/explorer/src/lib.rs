@@ -153,6 +153,92 @@ fn section_icon(label: &str) -> Option<Icon> {
     })
 }
 
+fn search_label(
+    text: &str,
+    needle: &str,
+    font: FontId,
+    color: Color32,
+    accent: Color32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob {
+        break_on_newline: false,
+        ..Default::default()
+    };
+    let normal = egui::TextFormat::simple(font, color);
+    let marked = egui::TextFormat {
+        background: accent.gamma_multiply(0.22),
+        ..normal.clone()
+    };
+    if needle.is_empty() {
+        job.append(text, 0., normal);
+        return job;
+    }
+    let folded = text.to_lowercase();
+    // Lowercasing can change byte lengths (e.g. İ). Map matches back to whole glyphs.
+    let mut boundaries = Vec::new();
+    if !text.is_ascii() {
+        for (index, ch) in text.char_indices() {
+            for lower in ch.to_lowercase() {
+                boundaries.extend(std::iter::repeat_n(index, lower.len_utf8()));
+            }
+        }
+        boundaries.push(text.len());
+    }
+    let mut cursor = 0;
+    for (at, _) in folded.match_indices(needle) {
+        let end = at + needle.len();
+        let (start, end) = if boundaries.is_empty() {
+            (at, end)
+        } else {
+            let last = boundaries[end - 1];
+            (
+                boundaries[at],
+                last + text[last..].chars().next().unwrap().len_utf8(),
+            )
+        };
+        if start < cursor {
+            continue;
+        }
+        if cursor < start {
+            job.append(&text[cursor..start], 0., normal.clone());
+        }
+        job.append(&text[start..end], 0., marked.clone());
+        cursor = end;
+    }
+    if cursor < text.len() {
+        job.append(&text[cursor..], 0., normal);
+    }
+    job
+}
+#[test]
+fn explorer_marks_only_matching_name_fragments() {
+    for dark in [true, false] {
+        let p = theme::Palette::for_profile(dark, Some(2));
+        for (label, needle, expected) in [
+            ("pg_gerar_faturas()", "gerar", vec!["gerar"]),
+            ("GERAR_gerar", "gerar", vec!["GERAR", "gerar"]),
+            ("İ_Árvore", "árvore", vec!["Árvore"]),
+            ("Funções", "gerar", vec![]),
+            ("gerar_log", "", vec![]),
+        ] {
+            let job = search_label(label, needle, FontId::proportional(13.), p.text, p.accent);
+            assert_eq!(job.text, label);
+            for section in &job.sections {
+                assert_eq!(section.format.color, p.text);
+                if section.format.background != Color32::TRANSPARENT {
+                    assert_eq!(section.format.background, p.accent.gamma_multiply(0.22));
+                }
+            }
+            let marked: Vec<_> = job
+                .sections
+                .iter()
+                .filter(|s| s.format.background != Color32::TRANSPARENT)
+                .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
+                .collect();
+            assert_eq!(marked, expected);
+        }
+    }
+}
 // A distinct scissor per label/suffix breaks batching, even if no pixels
 // would be clipped. Keep the scroll area's clip for text that already fits.
 fn row_text(
@@ -160,11 +246,16 @@ fn row_text(
     clip: Rect,
     pos: Pos2,
     anchor: Align2,
-    text: &str,
+    (text, needle): (&str, &str),
     font: FontId,
     color: Color32,
 ) -> Rect {
-    let galley = ui.painter().layout_no_wrap(text.into(), font, color);
+    let galley = if needle.is_empty() {
+        ui.painter().layout_no_wrap(text.into(), font, color)
+    } else {
+        ui.painter()
+            .layout_job(search_label(text, needle, font, color, palette(ui).accent))
+    };
     let rect = anchor.anchor_size(pos, galley.size());
     if clip.contains_rect(galley.mesh_bounds.translate(rect.min.to_vec2())) {
         ui.painter().galley(rect.min, galley, color);
@@ -228,7 +319,7 @@ impl Tree {
                 Rect::from_min_max(r.right_top() - vec2(max_width, 0.), r.right_bottom()),
                 r.right_center() - vec2(6., 0.),
                 Align2::RIGHT_CENTER,
-                suffix,
+                (suffix, ""),
                 FontId::proportional(12.),
                 p.muted,
             )
@@ -240,7 +331,7 @@ impl Tree {
             Rect::from_min_max(r.min, egui::pos2(right, r.max.y)),
             at + vec2(28., 0.),
             Align2::LEFT_CENTER,
-            label,
+            (label, &self.search.active),
             if depth == 0 {
                 theme::bold(13.)
             } else {

@@ -7,11 +7,14 @@ mod completion_tests;
 mod diagnostics;
 mod dialect;
 mod edit;
+mod format_edit;
 #[cfg(test)]
 mod highlight_tests;
+mod indent;
 mod layout;
 mod metadata;
 mod navigation;
+mod pairs;
 mod popup;
 mod relations;
 mod script;
@@ -134,6 +137,11 @@ impl fmt::Display for EditorText {
 
 pub struct SqlEditor {
     pub text: EditorText,
+    pub auto_indent: bool,
+    pending_indent: Option<format_edit::Pending>,
+    indent_feedback: Option<&'static str>,
+    pub auto_pairs: bool,
+    block_fields: Option<format_edit::Fields>,
     engine: Engine,
     oracle_legacy: bool,
     id: Id,
@@ -149,6 +157,8 @@ pub struct SqlEditor {
     tools: tools::Tools,
     completion: Option<completion::Completion>,
     demand: metadata::Demand,
+    pub connecting: bool,
+    pub catalog_failed: bool,
     link_gesture: navigation::Gesture,
     complete_after: Option<f64>,
     reveal_cursor: bool,
@@ -170,6 +180,11 @@ impl SqlEditor {
         let text = text.into();
         Self {
             text,
+            auto_indent: false,
+            pending_indent: None,
+            indent_feedback: None,
+            auto_pairs: false,
+            block_fields: None,
             engine: Engine::default(),
             oracle_legacy: false,
             id: Id::unique(("sql-editor", NEXT_ID.fetch_add(1, Ordering::Relaxed))),
@@ -185,6 +200,8 @@ impl SqlEditor {
             tools: Default::default(),
             completion: None,
             demand: Default::default(),
+            connecting: false,
+            catalog_failed: false,
             link_gesture: Default::default(),
             complete_after: None,
             reveal_cursor: false,
@@ -203,6 +220,8 @@ impl SqlEditor {
     pub fn set_dialect(&mut self, engine: Engine, oracle_legacy: bool) {
         let oracle_legacy = engine == Engine::Oracle && oracle_legacy;
         if self.engine != engine || self.oracle_legacy != oracle_legacy {
+            self.pending_indent = None;
+            self.block_fields = None;
             self.engine = engine;
             self.oracle_legacy = oracle_legacy;
             self.tools.search.engine = engine;
@@ -261,6 +280,7 @@ impl SqlEditor {
 
     /// Restore the selection even before this tab has been displayed.
     pub fn restore_selection(&mut self, indices: [usize; 2]) {
+        self.block_fields = None;
         self.demand = Default::default();
         self.link_gesture = Default::default();
         let extent = indices[0].max(indices[1]);
@@ -285,6 +305,8 @@ impl SqlEditor {
 
     /// Hide transient interaction state while retaining the prepared view.
     pub fn deactivate_view(&mut self) {
+        self.pending_indent = None;
+        self.block_fields = None;
         self.passive_text_rect = None;
         self.dismiss_completion();
         self.demand = Default::default();
@@ -397,6 +419,9 @@ impl SqlEditor {
         self.passive_text_rect = None;
         self.undo.prepare(ui.ctx(), self.id, &self.text);
         self.prepare_view(ui.ctx(), catalog);
+        if !self.auto_pairs {
+            self.block_fields = None;
+        }
         let palette = Palette::for_ui(ui);
         let font = theme::editor_text_font(ui, FONT_SIZE);
         self.show_diagnostic(ui);
@@ -417,7 +442,11 @@ impl SqlEditor {
                     .any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
             }))
         .then(|| shortcuts::bindings(ui.ctx()));
+        self.poll_indent(ui.ctx(), can_focus);
         self.show_tools(ui, can_focus, keys.as_deref());
+        if self.auto_pairs && can_focus && ui.memory(|m| m.has_focus(self.id)) {
+            self.pair_input(ui);
+        }
         let (_, area) = ui.allocate_space(ui.available_size());
         let gutter = self
             .line_number_width(ui)
@@ -540,7 +569,7 @@ impl SqlEditor {
             out.response.request_focus();
         }
         let escape = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        if catalog.is_none() || !can_focus || !out.response.has_focus() || escape {
+        if !can_focus || !out.response.has_focus() || escape {
             self.link_gesture = Default::default();
             self.demand = Default::default();
         } else if ui.input(|i| i.pointer.any_pressed())
@@ -549,6 +578,10 @@ impl SqlEditor {
             })
         {
             self.demand = Default::default();
+        }
+        if catalog.is_none() {
+            self.link_gesture = Default::default();
+            self.demand.disconnect();
         }
         let link = catalog
             .filter(|_| can_focus && !escape)
@@ -722,7 +755,20 @@ impl SqlEditor {
                     && !i.pointer.any_down()
                     && i.pointer.hover_pos().is_some_and(|p| text_rect.contains(p))
             });
-        self.show_completion(ui, out, input, previous, catalog);
+        if self.block_fields.is_some() && !self.in_generated_field() {
+            self.block_fields = None;
+        }
+        if input.typed_bytes > 0
+            && out.response.changed()
+            && out.response.has_focus()
+            && (input.block_space && self.expand_block(ui.ctx(), input.typed_bytes)
+                || self.auto_indent && self.try_indent(ui.ctx(), input.typed_bytes))
+        {
+            ui.ctx().request_discard("layout after SQL edit");
+        } else {
+            self.show_completion(ui, out, input, previous, catalog);
+        }
+        self.lock_completion_keys(ui);
         if self.view_revision.as_ptr() != Arc::as_ptr(&self.text.0)
             && self
                 .highlighted
@@ -733,6 +779,7 @@ impl SqlEditor {
         }
         if passive
             && self.completion.is_none()
+            && !self.demand.completing()
             && self.complete_after.is_none()
             && ui.output(|o| o.cursor_icon == egui::CursorIcon::Text)
         {

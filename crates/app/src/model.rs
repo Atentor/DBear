@@ -639,6 +639,10 @@ pub enum Dialog {
     About,
     Credits,
     Keymap(Box<shortcut_dialog::Draft>),
+    Settings {
+        auto_indent: bool,
+        auto_pairs: bool,
+    },
     Fonts(FontPreferences, theme::FontArea),
     Discard(Id),
     StopDebug(Id),
@@ -705,6 +709,8 @@ pub struct App {
     pub dark: bool,
     setup_completed: bool,
     pub(crate) fonts: FontPreferences,
+    pub(crate) auto_indent: bool,
+    pub(crate) auto_pairs: bool,
     pub(crate) postgres_bin: Option<PathBuf>,
     unbound_filter: String,
     pub sidebar: bool,
@@ -855,6 +861,8 @@ impl App {
             dark: settings.dark,
             setup_completed: settings.setup_completed,
             fonts: settings.fonts,
+            auto_indent: settings.auto_indent,
+            auto_pairs: settings.auto_pairs,
             postgres_bin: settings.postgres_bin,
             unbound_filter: String::new(),
             sidebar: true,
@@ -2335,7 +2343,7 @@ impl App {
                             .iter_mut()
                             .filter(|t| t.connection == Some(conn.id))
                         {
-                            tab.editor.dismiss_completion();
+                            tab.editor.catalog_replaced();
                             tab.sync_object(&cat);
                         }
                         live.catalog = cat;

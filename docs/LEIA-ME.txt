@@ -13,7 +13,8 @@ Assistente de configuração
 Se ainda não concluiu o assistente e não há perfis salvos, o DBear
 abre o assistente ao iniciar. Para abri-lo manualmente, escolha
 Ajuda > Assistente de configuração. Ajuste o tema, as fontes e os
-atalhos. Na última etapa, clique em Concluir para salvar, mesmo que
+atalhos. Na etapa Editor, escolha se deseja ativar a indentação automática
+e o preenchimento de pares e blocos. Clique em Concluir para salvar, mesmo que
 prefira criar uma conexão mais tarde.
 
 Reconexão automática
@@ -60,6 +61,75 @@ O cadeado no Explorador alterna o modo Somente leitura na IDE no perfil
 selecionado. O editor aceita apenas consultas de leitura e as ferramentas
 de gravação ficam bloqueadas. No PostgreSQL, execute um SELECT por vez.
 Os privilégios da conta continuam sob controle do servidor.
+
+Edição do script
+
+Pressione Ctrl+Alt+F ou clique na varinha ao lado da lupa para indentar
+o texto selecionado ou o script inteiro se não houver seleção. Use Ctrl+Z
+para desfazer.
+
+Em documentos acima de 16 KiB, a varinha vira um relógio enquanto a
+formatação manual roda em segundo plano. Esc descarta o resultado.
+Alterar o texto, mover a seleção ou trocar de aba também o descarta.
+Se a indentação automática for suspensa por tamanho ou complexidade,
+você pode selecionar um trecho menor e pressionar Ctrl+Alt+F.
+
+A opção Indentação automática do script vem marcada por padrão. Para
+desativá-la, desmarque-a em Preferências > Configurações e salve.
+Ao concluir uma palavra-chave com espaço ou Enter,
+o editor ajusta os recuos, os espaços e as quebras de linha do comando.
+Na indentação manual e automática, o editor alinha as cláusulas pela
+última letra da primeira palavra, como neste exemplo.
+
+SELECT id, nome
+  FROM clientes
+ WHERE ativo = 1
+   AND cidade = :cidade
+ ORDER BY nome;
+
+Subconsultas e CTEs têm alinhamento próprio. Em MERGE, as ações ficam
+abaixo de cada WHEN. O editor preserva comentários e SQL dinâmico entre
+aspas. A formatação confere o texto localmente, sem executar o script.
+Se detectar uma alteração nos tokens de código, mantém o texto original.
+
+Em blocos de PL/SQL e PL/pgSQL, pressione Enter após LOOP ou THEN para
+avançar um nível de recuo. O editor alinha END IF com o IF correspondente
+e END LOOP com o início do laço. Neste trecho de uma rotina, a variável
+tentativas começa em zero.
+
+LOOP
+    tentativas := tentativas + 1;
+    IF tentativas >= 3 THEN
+        EXIT;
+    END IF;
+END LOOP;
+
+Autocompletar pares e blocos também vem marcado por padrão.
+O editor fecha parênteses, colchetes, chaves e aspas simples ou duplas.
+Selecione um trecho e digite ( para envolvê-lo em parênteses. Pressione
+Backspace entre as pontas de um par vazio para apagar as duas de uma vez.
+
+Para criar o IF do exemplo, digite IF em uma nova linha do laço e
+pressione Espaço, Tab ou Enter. O editor insere THEN e fecha o bloco com
+END IF. Com o cursor antes de THEN, digite tentativas >= 3 e pressione
+Tab ou Enter para ir à linha já aberta para o comando EXIT.
+
+Em PL/SQL e PL/pgSQL, o editor também completa laços WHILE, FOR e LOOP,
+condicionais CASE e blocos BEGIN ou DECLARE. Se você digitar if em
+minúsculas, ele usa then e end if. O recuo extra do corpo depende da
+opção Indentação automática do script.
+
+Em um FOR criado pelo editor, digite i, pressione Tab, digite 1..5 e
+pressione Tab novamente para entrar no laço. No PostgreSQL, use Tab também
+para preencher FOREACH ... IN ARRAY. Em DECLARE, Enter permite continuar
+declarando variáveis e Tab leva ao corpo de BEGIN. Esc encerra a navegação
+sem apagar o texto. Se a lista de sugestões estiver aberta, o primeiro Esc
+fecha a lista.
+
+O editor procura fechamentos existentes antes de criar outro bloco. A
+busca respeita comentários, textos entre aspas e blocos aninhados. No
+PostgreSQL, o editor preserva o BEGIN de transação e evita inserir blocos
+de PL/pgSQL em rotinas com LANGUAGE SQL.
 
 Atalhos
 

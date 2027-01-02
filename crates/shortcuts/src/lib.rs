@@ -80,6 +80,19 @@ impl Bindings {
         &self.0[action as usize].hint
     }
 
+    /// Query execution can override Refresh in imported shortcut profiles.
+    pub fn query_refresh_hint(&self) -> &str {
+        if self.keys(Action::Refresh).iter().any(|key| {
+            Action::ALL
+                .iter()
+                .any(|a| a.query_execution() && self.keys(*a).contains(key))
+        }) {
+            ""
+        } else {
+            self.hint(Action::Refresh)
+        }
+    }
+
     pub fn tooltip(&self, action: Action, label: &str) -> String {
         match self.hint(action) {
             "" => label.to_owned(),
