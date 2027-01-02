@@ -14,9 +14,43 @@ pub(crate) fn query_for(spec: &explorer::ObjectSpec) -> String {
     let oid = spec.diagram.expect("relation with a diagram");
     match spec.engine() {
         database::Engine::PostgreSql => query(oid),
+        database::Engine::MySql => mysql_query(spec, &oid.to_string()),
         database::Engine::Oracle if spec.oracle_legacy() => legacy_query(&oid.to_string()),
         database::Engine::Oracle => oracle_query(oid, &oid.to_string()),
     }
+}
+
+// KEY_COLUMN_USAGE already pairs each referencing and referenced column.
+// Each seed is a UI navigation id, scoped to the original database.
+fn mysql_query(spec: &explorer::ObjectSpec, seeds: &str) -> String {
+    let schema = database::mysql_sql::literal(spec.owner().expect("MySQL table owner"));
+    let root = spec.diagram.expect("diagram root");
+    let fk = format!(
+        r#"SELECT table_name AS src, column_name AS src_col, referenced_table_name AS dst,
+           referenced_column_name AS dst_col, constraint_name AS fk_name
+    FROM information_schema.key_column_usage
+    WHERE table_schema={schema} AND referenced_table_schema={schema}
+      AND (CRC32(CONCAT(table_schema,CHAR(0),table_name)) IN ({seeds})
+           OR CRC32(CONCAT(referenced_table_schema,CHAR(0),referenced_table_name)) IN ({seeds}))"#
+    );
+    // 5.7 accepts derived tables, but not WITH.
+    let (prefix, links) = if spec.mysql_version() >= 80000 {
+        (format!("WITH fk AS ({fk})\n"), "fk".to_owned())
+    } else {
+        (String::new(), format!("({fk})"))
+    };
+    format!(
+        r#"{prefix}SELECT CRC32(CONCAT(c.table_schema,CHAR(0),c.table_name)) AS id, c.table_schema, c.table_name,
+       c.column_name AS column_key, c.column_name, c.column_type, IF(c.column_key='PRI','t','f') AS is_pk,
+       CRC32(CONCAT(c.table_schema,CHAR(0),fk.dst)) AS dst_id, fk.dst_col, fk.fk_name
+FROM (
+    SELECT table_name AS name FROM information_schema.tables
+    WHERE table_schema={schema} AND CRC32(CONCAT(table_schema,CHAR(0),table_name))={root}
+    UNION SELECT src FROM {links} f1 UNION SELECT dst FROM {links} f2
+) r JOIN information_schema.columns c ON c.table_schema={schema} AND c.table_name=r.name
+LEFT JOIN {links} fk ON fk.src=c.table_name AND fk.src_col=c.column_name
+ORDER BY id <> {root}, c.table_name, c.ordinal_position, fk.fk_name"#
+    )
 }
 
 // 10g/11g expand repeated joins to the dictionary views very aggressively.

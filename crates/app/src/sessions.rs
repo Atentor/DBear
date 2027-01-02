@@ -74,6 +74,7 @@ pub(crate) struct SessionsView {
     section: Section,
     locks: locks::Locks,
     plans: plans::Plans,
+    pub(crate) engine: database::Engine,
     pub(crate) read_only: bool,
     pub(crate) context: String,
     updated: Option<std::time::Instant>,
@@ -95,6 +96,7 @@ impl Default for SessionsView {
             section: Section::Sessions,
             locks: locks::Locks::default(),
             plans: plans::Plans::default(),
+            engine: database::Engine::default(),
             read_only: false,
             context: String::new(),
             updated: None,
@@ -258,7 +260,13 @@ impl SessionsView {
             == Some(&target)
         {
             let source = target.oracle.as_ref().map_or_else(
-                || format!("Estimativa do monitor · PID {}", target.pid),
+                || {
+                    if self.engine == database::Engine::MySql {
+                        format!("Plano em execução · Conexão {}", target.pid)
+                    } else {
+                        format!("Estimativa do monitor · PID {}", target.pid)
+                    }
+                },
                 |key| {
                     format!(
                         "Cursor · SID {} · SQL_ID {} · child {}",
@@ -427,6 +435,7 @@ impl SessionsView {
             if let Some(choice) = inspector_view(
                 ui,
                 row,
+                self.engine,
                 &mut self.page,
                 self.plan.as_ref().map(|(_, s)| s.as_str()),
                 ready,
@@ -468,7 +477,8 @@ impl SessionsView {
             }
             Some(Intent::CopyRow(headers)) => {
                 if let Some(row) = row {
-                    ui.ctx().copy_text(grid::copy_row(row, headers));
+                    ui.ctx()
+                        .copy_text(grid::copy_row(row, headers, self.engine));
                 }
             }
             Some(Intent::Control(action)) if controls => {
@@ -519,7 +529,13 @@ impl SessionsView {
                 }
                 ui.label(format!(
                     "{} {}   ·   {}   ·   {}",
-                    if row.oracle.is_some() { "SID" } else { "PID" },
+                    if row.oracle.is_some() {
+                        "SID"
+                    } else if self.engine == database::Engine::MySql {
+                        "Conexão"
+                    } else {
+                        "PID"
+                    },
                     row.pid,
                     row.user.as_deref().unwrap_or("—"),
                     row.database.as_deref().unwrap_or("—")
@@ -584,17 +600,14 @@ impl egui::cache::ComputerMut<(database::Engine, &str, bool, &FontId), egui::tex
 fn inspector_view(
     ui: &mut Ui,
     row: Option<&SessionActivity>,
+    engine: database::Engine,
     page: &mut InspectorPage,
     plan: Option<&str>,
     ready: bool,
 ) -> Option<Intent> {
     let p = palette(ui);
     let oracle = row.is_some_and(|r| r.oracle.is_some());
-    let engine = if oracle {
-        database::Engine::Oracle
-    } else {
-        database::Engine::PostgreSql
-    };
+    let mysql = engine == database::Engine::MySql;
     let wide = ui.available_width() >= 730.;
     let mut intent = None;
     if wide {
@@ -608,7 +621,7 @@ fn inspector_view(
                 bar(ui, 31., 9., p.subtle, |ui| {
                     ui.label(RichText::new("Detalhes da sessão").font(bold(13.)));
                 });
-                properties(ui, row);
+                properties(ui, row, mysql);
             });
     }
     if wide && *page == InspectorPage::Details {
@@ -672,7 +685,7 @@ fn inspector_view(
                         });
                 });
         }
-        InspectorPage::Details => properties(ui, row),
+        InspectorPage::Details => properties(ui, row, mysql),
         InspectorPage::Plan => {
             let available = row.and_then(SessionActivity::plan_target).is_some();
             bar(ui, 32., 6., p.surface, |ui| {
@@ -681,6 +694,8 @@ fn inspector_view(
                     Icon::ListTree,
                     if oracle {
                         "Consultar plano do cursor"
+                    } else if mysql {
+                        "Consultar plano em execução"
                     } else {
                         "Gerar plano estimado"
                     },
@@ -700,7 +715,7 @@ fn inspector_view(
                     if let Some(plan) = plan {
                         ui.add(egui::Label::new(RichText::new(plan).monospace().size(13.)).extend().selectable(true));
                     } else if available {
-                        ui.label(RichText::new(if oracle { "Plano do cursor da consulta atual no Oracle." } else { "Estimativa do PostgreSQL com os parâmetros do monitor." }).color(p.muted));
+                        ui.label(RichText::new(if oracle { "Plano do cursor da consulta atual no Oracle." } else if mysql { "EXPLAIN FOR CONNECTION consulta o plano ativo sem executar o SQL da sessão." } else { "Estimativa do PostgreSQL com os parâmetros do monitor." }).color(p.muted));
                     } else {
                         ui.label(RichText::new(if oracle {"Selecione outra sessão com SQL_ID e cursor filho identificados."} else {"Selecione uma consulta de outra sessão do mesmo usuário e banco de dados."}).color(p.muted));
                     }
@@ -711,7 +726,7 @@ fn inspector_view(
     intent
 }
 
-fn properties(ui: &mut Ui, row: Option<&SessionActivity>) {
+fn properties(ui: &mut Ui, row: Option<&SessionActivity>, mysql: bool) {
     let p = palette(ui);
     ScrollArea::vertical()
         .id_salt("session-details")
@@ -743,6 +758,8 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>) {
                             (
                                 if row.oracle.is_some() {
                                     "SID, SERIAL#"
+                                } else if mysql {
+                                    "Conexão"
                                 } else {
                                     "PID"
                                 },
@@ -786,11 +803,29 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>) {
                         ],
                     ),
                     (
-                        "Horários",
+                        if mysql {
+                            "Performance Schema"
+                        } else {
+                            "Horários"
+                        },
                         &[
-                            ("Início da sessão", row.backend_start.as_deref()),
+                            (
+                                if mysql {
+                                    "THREAD_ID"
+                                } else {
+                                    "Início da sessão"
+                                },
+                                row.backend_start.as_deref(),
+                            ),
                             ("Início da transação", row.xact_start.as_deref()),
-                            ("Início da consulta", row.query_start.as_deref()),
+                            (
+                                if mysql {
+                                    "EVENT_ID"
+                                } else {
+                                    "Início da consulta"
+                                },
+                                row.query_start.as_deref(),
+                            ),
                             ("Mudança de estado", row.state_change.as_deref()),
                         ],
                     ),

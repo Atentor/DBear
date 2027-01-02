@@ -43,7 +43,7 @@ pub(super) fn getting_started(ui: &mut Ui) {
     for (title, body) in [
         (
             "1. Crie uma conexão",
-            "Em Arquivo → Nova conexão, escolha PostgreSQL ou Oracle e informe os dados de acesso.",
+            "Em Arquivo → Nova conexão, escolha PostgreSQL, Oracle ou MySQL e informe os dados de acesso.",
         ),
         (
             "2. Abra uma consulta",
@@ -77,6 +77,7 @@ pub(super) fn about(ui: &mut Ui) {
     heading(ui, "Bancos compatíveis");
     ui.label("PostgreSQL");
     ui.label("Oracle Database");
+    ui.label("MySQL");
     ui.label("O modo Oracle Legado (OCI) requer um Oracle Client compatível.");
 
     ui.add_space(4.);
@@ -89,12 +90,14 @@ pub(super) fn about(ui: &mut Ui) {
 }
 
 pub(super) fn credits(ui: &mut Ui) {
-    ui.spacing_mut().item_spacing.y = 6.;
+    ui.spacing_mut().item_spacing.y = 5.;
+    ui.spacing_mut().interact_size.y = 20.;
     developer(ui);
     heading(ui, "Componentes de código aberto");
     for (name, description) in [
         ("egui e winit", "Interface e integração com o sistema"),
         ("tokio-postgres", "Driver PostgreSQL"),
+        ("rust-mysql-simple", "Driver MySQL"),
         ("rust-oracledb, rust-oracle e ODPI-C", "Drivers Oracle"),
         ("Lucide e Feather", "Ícones da interface"),
         ("JetBrains Mono e JetBrains Mono NL", "Fontes do editor"),

@@ -1,4 +1,4 @@
-//! PL/SQL, PL/pgSQL, and SQL CASE layout. A frame remembers the indentation
+//! PL/SQL, PL/pgSQL, MySQL and SQL CASE layout. A frame remembers the indentation
 //! of its opener independently of how deeply its current arm is indented.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -105,9 +105,11 @@ impl Blocks {
         word: &str,
         next: &str,
         parens: usize,
-        oracle: bool,
+        engine: database::Engine,
     ) -> Layout {
         use Kind::*;
+        let oracle = engine == database::Engine::Oracle;
+        let mysql = engine == database::Engine::MySql;
         let mut layout = Layout::default();
         // An unmatched CASE in an unfinished parenthesized expression must
         // not own an END or ELSE belonging to the containing block.
@@ -126,6 +128,7 @@ impl Blocks {
         match (word, enclosing) {
             // Suffixes are part of a previous END, never fresh openers.
             ("IF" | "LOOP" | "CASE", _) if was_end => (),
+            ("WHILE" | "REPEAT", _) if mysql && was_end => (),
             ("CASE", _) => {
                 let kind = if head && parens == 0 {
                     CaseStatement
@@ -212,7 +215,7 @@ impl Blocks {
                 *level += 1;
                 layout.after = true;
             }
-            ("DECLARE", _) if head || self.header == Some(Header::Trigger) => {
+            ("DECLARE", _) if !mysql && (head || self.header == Some(Header::Trigger)) => {
                 self.header = None;
                 self.frames.push(open(Declarations, *level));
                 layout.line(*level, true);
@@ -244,6 +247,18 @@ impl Blocks {
                 layout.after = true;
             }
             ("FOR" | "FOREACH" | "WHILE", _) if head => self.frames.push(open(LoopHeader, *level)),
+            ("DO", Some(LoopHeader)) if mysql => {
+                self.frames.pop();
+                self.frames.push(open(Loop, base));
+                *level = base + 1;
+                layout.after = true;
+            }
+            ("REPEAT", _) if mysql && head => {
+                self.frames.push(open(Loop, *level));
+                *level += 1;
+                layout.after = true;
+            }
+            ("UNTIL", Some(Loop)) if mysql => layout.before = Some(base),
             ("IN", Some(LoopHeader))
                 if next.eq_ignore_ascii_case("select") || next.eq_ignore_ascii_case("with") =>
             {

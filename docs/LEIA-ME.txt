@@ -5,7 +5,7 @@ DBear.exe pela primeira vez, confira a origem do pacote e siga as instruções
 de verificação da versão oficial em
 https://github.com/Atentor/DBear/blob/main/docs/distribuicao-windows.md
 
-PostgreSQL e Oracle nativo já estão incluídos. Para Oracle 10g ou 11g,
+PostgreSQL, MySQL e Oracle nativo já estão incluídos. Para Oracle 10g ou 11g,
 consulte o modo legado abaixo.
 
 Assistente de configuração
@@ -202,8 +202,8 @@ e abra o programa novamente.
 
 Primeira conexão
 
-1. Clique em Nova conexão e escolha PostgreSQL ou Oracle.
-2. Informe o host, a porta, o usuário e a senha. No PostgreSQL, preencha
+1. Clique em Nova conexão e escolha PostgreSQL, MySQL ou Oracle.
+2. Informe o host, a porta, o usuário e a senha. No PostgreSQL e no MySQL, informe
    o banco de dados. No Oracle, use o Service Name ou SID indicado pelo administrador.
 3. Mantenha a verificação de certificado e host. Para Oracle nativo, use
    a porta do listener TCPS. Se o servidor usar uma CA privada, indique o certificado
@@ -212,6 +212,18 @@ Primeira conexão
    Gerenciador de Credenciais do Windows. Os perfis ficam na conta local do
    Windows e não acompanham o executável.
 5. Marque Produção para destacar o perfil e confirmar o SQL antes de enviá-lo.
+
+MySQL
+
+Use a porta 3306 ou a porta configurada pelo administrador. O banco
+selecionado também é o schema. Para listar os bancos acessíveis, marque
+Exibir todos os bancos de dados e clique em Listar bancos. Se a conta
+exigir certificado de cliente, abra Certificado de cliente (mTLS) e
+escolha o certificado e a chave PEM sem senha.
+
+Execute SELECT VERSION(), DATABASE(), CURRENT_USER() para conferir o
+destino. Consulte mysql.md para exemplos de scripts com DELIMITER,
+parâmetros, edição de tabelas InnoDB, monitoramento e limites por versão.
 
 Verificador de senha Oracle 10G (0x939)
 
@@ -278,7 +290,7 @@ WHERE. No modo manual, até um SELECT no editor abre uma transação. Para
 executar uma função que grava dados em todas as linhas, revise a aba inteira
 e use Ctrl + Shift + Enter.
 
-No Oracle, resolva as transações pendentes antes de usar DDL. Mesmo com o
+No MySQL e no Oracle, resolva as transações pendentes antes de usar DDL. Mesmo com o
 autocommit desligado, um DDL que falhe pode confirmar alterações anteriores.
 Confira o SQL gerado e o destino antes de salvar uma alteração.
 Na saída, escolha Confirmar, Reverter ou Voltar para cada transação aberta.
@@ -298,6 +310,10 @@ O Oracle Data Pump permite escolher o escopo e revisar o remapeamento
 conforme os privilégios do usuário. O arquivo .dmp e o log ficam no
 servidor. É preciso ter acesso ao objeto DIRECTORY.
 Para o PostgreSQL, o DBear pode baixar e conferir pg_dump e pg_restore.
+Para o MySQL, use Gerar backup ou Restaurar backup. Escolha a pasta bin
+dos clientes oficiais mysql e mysqldump ou use o download no assistente.
+O arquivo .sql executa comandos com suas permissões e pode alterar
+outros bancos. Revise a origem e o conteúdo antes de restaurar.
 
 O driver Oracle nativo está em versão beta. Valide seu ambiente em
 homologação antes da adoção em produção.

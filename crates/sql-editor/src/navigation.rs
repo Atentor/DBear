@@ -110,7 +110,9 @@ fn find<'a>(
         .schemas
         .iter()
         .filter(|s| {
-            s.name != default && (catalog.engine == Engine::PostgreSql || s.name == "PUBLIC")
+            s.name != default
+                && (catalog.engine == Engine::PostgreSql
+                    || (catalog.engine == Engine::Oracle && s.name == "PUBLIC"))
         })
         .flat_map(in_schema);
     match (fallback.next(), fallback.next()) {
@@ -176,6 +178,7 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Resolution
         "TYPE" | "DOMAIN" | "::" => Some(Kind::DataType),
         "PACKAGE" => Some(Kind::Package),
         "TRIGGER" => Some(Kind::Trigger),
+        "EVENT" if engine == Engine::MySql => Some(Kind::Event),
         "SYNONYM" => Some(Kind::Synonym),
         _ => None,
     };
@@ -211,7 +214,10 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Resolution
             }
             match lookup(s.schema.as_deref(), &s.name) {
                 Resolution::Link((schema, table)) => {
-                    if let Some(column) = table.columns.iter().find(|col| col.name == name) {
+                    if let Some(column) = table.columns.iter().find(|col| {
+                        col.name == name
+                            || engine == Engine::MySql && col.name.eq_ignore_ascii_case(&name)
+                    }) {
                         if result
                             .replace(ObjectLink::Column(schema, table, column))
                             .is_some()
@@ -251,7 +257,10 @@ fn link_context<'t>(catalog: &Catalog, text: &'t str, byte: usize) -> Option<Con
     let cursor = byte + text.get(byte..)?.chars().next()?.len_utf8();
     let ctx = Context::parse(catalog.engine, text, cursor)?;
     let raw = &text[ctx.replace.clone()];
-    if !ctx.replace.contains(&byte) || (raw.starts_with('"') && !raw.ends_with('"')) {
+    if !ctx.replace.contains(&byte)
+        || (raw.starts_with('"') && !raw.ends_with('"'))
+        || (raw.starts_with('`') && !raw.ends_with('`'))
+    {
         return None;
     }
     Some(ctx)

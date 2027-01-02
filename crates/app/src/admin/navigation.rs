@@ -41,7 +41,7 @@ pub(super) fn open_columns(report: Report, engine: Engine) -> &'static [usize] {
         Report::Tables | Report::Access => &[1],
         Report::Indexes => &[1, 2],
         Report::Dependencies => &[1, 4],
-        Report::Partitions if engine == Engine::Oracle => &[1, 2],
+        Report::Partitions if engine != Engine::PostgreSql => &[1, 2],
         Report::Partitions => &[1, 3],
         Report::DefaultAccess if engine == Engine::PostgreSql => &[1, 2],
         Report::Structure | Report::Constraints => &[0, 1],
@@ -61,6 +61,7 @@ fn kind(s: &str, pg: bool) -> Option<Match> {
         "FUNCTION" if pg => Match::Routine(String::new()), // trigger function
         "FUNCTION" => Match::Exact(Function),
         "PROCEDURE" => Match::Exact(Procedure),
+        "EVENT" => Match::Exact(Event),
         "PACKAGE" => Match::Exact(Package),
         "PACKAGE BODY" => Match::Exact(PackageBody),
         "TYPE" => Match::Exact(DataType),
@@ -102,6 +103,11 @@ pub(super) fn target(
     let mut default = None;
     let primary = match report {
         Report::Tables if local(0) => object(1, Match::Relation)?,
+        Report::Indexes if local(0) && engine == Engine::MySql => {
+            // Index names (notably PRIMARY) are local to each MySQL table.
+            child = Some(Child::Item("Índices", value(1)?.into()));
+            object(2, Match::Exact(Kind::Table))?
+        }
         Report::Indexes if local(0) => {
             if pg || local(11) {
                 related = object(2, Match::Relation);
@@ -122,7 +128,10 @@ pub(super) fn target(
             object(0, Match::Relation)?
         }
         Report::Constraints => {
-            let fk = matches!(value(if pg { 2 } else { 4 })?, "f" | "R");
+            let fk = matches!(
+                value(if engine == Engine::Oracle { 4 } else { 2 })?,
+                "f" | "R" | "FOREIGN KEY"
+            );
             child = Some(Child::Item(
                 if fk {
                     "Chaves estrangeiras"
@@ -136,7 +145,7 @@ pub(super) fn target(
         Report::Dependencies => {
             let ty = value(0)?;
             if local(3)
-                && (pg || matches!(row.get(6), Some(None)))
+                && (engine != Engine::Oracle || matches!(row.get(6), Some(None)))
                 && let Some(k) = value(5).and_then(|v| kind(v, pg))
             {
                 related = object(4, k);
@@ -162,7 +171,7 @@ pub(super) fn target(
             default = Some("Permissões");
             object(
                 1,
-                if pg {
+                if engine != Engine::Oracle {
                     Match::Relation
                 } else {
                     Match::OracleGrant
@@ -197,7 +206,7 @@ impl Target {
             (Report::Indexes, 2)
             | (Report::Structure | Report::Constraints, 0)
             | (Report::DefaultAccess, 1) => "Tabela",
-            (Report::Partitions, 1) if engine == Engine::Oracle => "Tabela",
+            (Report::Partitions, 1) if engine != Engine::PostgreSql => "Tabela",
             (Report::Partitions, 3) => "Tabela pai",
             (Report::Dependencies, 4) => "Referência",
             _ => return Some((self, None)),
@@ -222,12 +231,15 @@ impl Target {
             Report::Structure | Report::Constraints | Report::DefaultAccess => {
                 &["Tabela", "Dados", "DDL", "Impacto"]
             }
+            Report::Indexes if self.owner.engine == Engine::MySql => {
+                &["Tabela", "Colunas", "DDL", "Impacto"]
+            }
             Report::Indexes if self.related.is_some() => &["Tabela", "Colunas", "DDL", "Impacto"],
             Report::Indexes => &["Colunas", "DDL", "Impacto"],
             Report::Partitions if self.related.is_some() => {
                 &["Tabela pai", "Dados", "DDL", "Impacto"]
             }
-            Report::Partitions if self.owner.engine == Engine::Oracle => {
+            Report::Partitions if self.owner.engine != Engine::PostgreSql => {
                 &["Tabela", "Dados", "DDL", "Impacto"]
             }
             Report::Partitions => &["Dados", "DDL", "Impacto"],
@@ -239,9 +251,7 @@ impl Target {
                 "Impacto",
                 "Permissões",
             ],
-            Report::Access if self.owner.engine == Engine::PostgreSql => {
-                &["Dados", "DDL", "Impacto"]
-            }
+            Report::Access if self.owner.engine != Engine::Oracle => &["Dados", "DDL", "Impacto"],
             Report::Dependencies if self.related.is_some() => &["Referência", "DDL", "Impacto"],
             Report::Code if self.owner.engine == Engine::Oracle => {
                 &["Fonte", "DDL", "Erros", "Impacto"]
@@ -260,7 +270,9 @@ impl Target {
         }
         self.child = None;
         let requested = match page {
-            "Tabela" if self.report != Report::Indexes => None,
+            "Tabela" if self.report != Report::Indexes || self.owner.engine == Engine::MySql => {
+                None
+            }
             "Tabela" | "Tabela pai" | "Referência" => {
                 self.object = self.related.take()?;
                 None
@@ -628,6 +640,22 @@ pub(super) fn integration(app: &mut App, table: &str) {
     let item = target(Report::Structure, owner.engine, set, row, owner).unwrap();
     let mut parent = None;
     for page in [None, Some("Tabela"), Some("Dados")] {
+        // The first inspector read also delivers the CREATE invalidation from
+        // the setup session. Wait until the refreshed catalog is published.
+        let refresh = std::time::Instant::now();
+        while app
+            .connection(Some(id))
+            .unwrap()
+            .live
+            .as_ref()
+            .unwrap()
+            .reconciling_oracle()
+        {
+            app.poll();
+            assert!(app.notice.is_none(), "catalog: {:?}", app.notice);
+            assert!(refresh.elapsed() < std::time::Duration::from_secs(35));
+            std::thread::sleep(std::time::Duration::from_millis(3));
+        }
         app.navigate_admin(id, item.clone(), page);
         let start = std::time::Instant::now();
         loop {

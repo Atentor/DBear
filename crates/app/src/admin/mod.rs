@@ -92,6 +92,11 @@ impl Reader {
             })
     }
     fn send(&mut self, sql: &str) -> Result<(), String> {
+        let sql = if self.limited && self.session.engine == Engine::MySql {
+            dbear_mysql::admin::HEALTH_LIMITED
+        } else {
+            sql
+        };
         self.started = Some(Instant::now());
         self.stage = Stage::Load;
         self.submit(sql)
@@ -156,6 +161,18 @@ impl Reader {
                 Event::Disconnected(e) => {
                     self.disconnected = self.stage != Stage::Connect;
                     return Err(e);
+                }
+                Event::Error(e)
+                    if self.stage == Stage::Load
+                        && self.session.engine == Engine::MySql
+                        && self.report == Some(Report::Health)
+                        && !self.limited
+                        && ["MySQL 1044 ", "MySQL 1142 ", "MySQL 1146 "]
+                            .iter()
+                            .any(|code| e.contains(code)) =>
+                {
+                    self.limited = true;
+                    self.send(dbear_mysql::admin::HEALTH_LIMITED)?;
                 }
                 Event::Error(e) => return Err(e),
                 _ => return Err("Resposta inesperada da sessão auxiliar.".into()),
@@ -384,7 +401,10 @@ impl Center {
                             | Report::Addm
                             | Report::SqlMonitor
                     );
-                if r.limited {
+                if r.limited && c.profile.engine == Engine::MySql {
+                    self.sql = dbear_mysql::admin::HEALTH_LIMITED.to_owned();
+                    samples::Samples::mysql_limited(&mut set);
+                } else if r.limited {
                     self.sql = restgo_postgres::admin::SETTINGS_LIMITED.to_owned();
                 }
                 self.samples.update(self.report, &mut set);
@@ -393,7 +413,7 @@ impl Center {
                         .collect(self.report, c.profile.engine, &set, self.partial);
                 }
                 if self.report == Report::Health {
-                    samples::Samples::details(&mut set, c.profile.engine == Engine::PostgreSql);
+                    samples::Samples::details(&mut set, c.profile.engine);
                 }
                 if self.source_columns == set.columns {
                     self.grid.refresh_same_columns();
@@ -529,6 +549,22 @@ impl App {
                         && c.profile.engine == Engine::PostgreSql
                     {
                         format!("Verifique a extensão pg_cron e a permissão de leitura. {error}")
+                    } else if c.profile.engine == Engine::MySql
+                        && matches!(
+                            center.report,
+                            Report::Health
+                                | Report::Wait
+                                | Report::Top
+                                | Report::Settings
+                                | Report::Progress
+                                | Report::Spfile
+                                | Report::Replica
+                                | Report::Audit
+                        )
+                    {
+                        format!(
+                            "Confira a instrumentação e o acesso às tabelas do Performance Schema. {error}"
+                        )
                     } else {
                         error
                     },

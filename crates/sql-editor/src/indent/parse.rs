@@ -4,7 +4,7 @@ use crate::sql::{self, Kind};
 use database::Engine;
 use sqlparser::{
     ast::Statement,
-    dialect::{Dialect, OracleDialect, PostgreSqlDialect},
+    dialect::{Dialect, MySqlDialect, OracleDialect, PostgreSqlDialect},
     parser::Parser,
     tokenizer::{Token, Tokenizer},
 };
@@ -49,6 +49,7 @@ pub(super) fn consistent(engine: Engine, before: &str, after: &str) -> bool {
     let dialect: &dyn Dialect = match engine {
         Engine::PostgreSql => &PostgreSqlDialect {},
         Engine::Oracle => &OracleDialect {},
+        Engine::MySql => &MySqlDialect {},
     };
     let Some(original) = tree(dialect, before) else {
         return true;
@@ -63,7 +64,7 @@ mod tests {
     #[test]
     fn reject_different_or_unparseable_results_for_recognized_queries() {
         let sql = "WITH x AS (SELECT id FROM t) SELECT id FROM x WHERE id > 0";
-        for engine in [Engine::Oracle, Engine::PostgreSql] {
+        for engine in Engine::ALL {
             assert!(consistent(engine, sql, &sql.replace(" FROM", "\n  FROM")));
             assert!(!consistent(engine, sql, &sql.replace('>', "<")));
             assert!(!consistent(engine, sql, "SELECT ("));

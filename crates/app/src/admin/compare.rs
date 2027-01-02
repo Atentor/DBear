@@ -110,6 +110,37 @@ fn column(row: &Row, target: &Snapshot) -> Option<String> {
     {
         return None;
     }
+    if target.engine == Engine::MySql {
+        if !matches!(
+            ty,
+            "tinyint"
+                | "smallint"
+                | "mediumint"
+                | "int"
+                | "bigint"
+                | "float"
+                | "double"
+                | "date"
+                | "datetime"
+                | "time"
+                | "year"
+                | "json"
+                | "blob"
+                | "longblob"
+        ) || [5, 6, 9, 10, 11]
+            .into_iter()
+            .any(|i| !value(i).unwrap_or_default().is_empty())
+        {
+            return None;
+        }
+        use database::mysql_sql::quote_ident as quote;
+        return Some(format!(
+            "ALTER TABLE {}.{} ADD COLUMN {} {ty} NULL;",
+            quote(&target.context.schema),
+            quote(table),
+            quote(col)
+        ));
+    }
     let pg = target.engine == Engine::PostgreSql;
     if pg {
         if !matches!(

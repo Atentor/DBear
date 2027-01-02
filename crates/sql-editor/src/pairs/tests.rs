@@ -41,6 +41,7 @@ fn complete_sql_is_identical_in_one_frame_or_separate_keystrokes() {
         (PostgreSql, r#"f('D''Ávila', "A""B", g(1))"#),
         (Oracle, "f(N'Á', q'<ação>', nq'[D'Ávila]')"),
         (Oracle, "p(q'!a(b)!', q'{\"nome\"}', q'(x)')"),
+        (Engine::MySql, "f(`id`, 'a;ç', @n)"),
     ] {
         for grouped in [false, true] {
             let (ctx, mut ed) = setup(engine, "");

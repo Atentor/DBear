@@ -15,6 +15,7 @@ pub struct JoinSource {
 }
 
 pub struct JoinSite {
+    engine: Engine,
     pub sources: Vec<JoinSource>,
     alias: String,
     at: usize,
@@ -24,10 +25,6 @@ pub struct JoinSite {
 
 const USAGE: &str =
     "Posicione o cursor após a tabela, o apelido ou a palavra JOIN. Use uma tabela física no FROM.";
-
-fn quoted(raw: &str) -> String {
-    format!("\"{}\"", raw.replace('"', "\"\""))
-}
 
 impl SqlEditor {
     pub fn join_site(&self, default_schema: &str) -> Result<JoinSite, String> {
@@ -130,6 +127,7 @@ impl JoinSite {
             return Err("Use uma consulta com até 128 fontes para sugerir JOINs.".into());
         }
         Ok(Self {
+            engine,
             sources,
             alias: next_alias(engine, &full.sources),
             at: text[..pos].chars().count(),
@@ -155,6 +153,10 @@ impl JoinSite {
         {
             return None;
         }
+        let quoted = |raw: &str| match self.engine {
+            Engine::MySql => database::mysql_sql::quote_ident(raw),
+            _ => format!("\"{}\"", raw.replace('"', "\"\"")),
+        };
         let mut sql = format!(
             "{}{}.{} {} ON ",
             self.prefix,
@@ -189,6 +191,17 @@ impl JoinSite {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mysql_join_quotes_keys_and_preserves_mixed_case_names() {
+        let sql = "SELECT * FROM `Order` AS a";
+        let site = JoinSite::parse(Engine::MySql, sql, sql.len(), "MyDb").unwrap();
+        assert_eq!(site.sources[0].table, "Order");
+        assert_eq!(
+            site.suggestion(0, "MyDb", "t`x", &[("Key".into(), "id".into())])
+                .unwrap(),
+            "\nJOIN `MyDb`.`t``x` b ON `a`.`Key` = b.`id`"
+        );
+    }
     #[test]
     fn joins_quoted_columns_without_replacing_the_alias_or_statement_delimiter() {
         let sql = r#"select 'ação' from "Loja"."Nota" a;"#;

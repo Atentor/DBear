@@ -200,6 +200,8 @@ impl App {
             self.review_context(ui, c);
             ui.colored_label(p.warning, if c.profile.engine == database::Engine::Oracle {
                 "DDL Oracle pode confirmar trabalho anterior. Confira dependências, bloqueios e perda de dados."
+            } else if c.profile.engine == database::Engine::MySql {
+                "DDL MySQL pode confirmar a transação anterior. Confira dependências, bloqueios e perda de dados."
             } else { "Confira dependências, bloqueios e risco de perda de dados antes de aplicar." });
             egui::ScrollArea::both()
                 .max_height((ui::dialog_body_height(ctx) - 170.).clamp(68., 280.))

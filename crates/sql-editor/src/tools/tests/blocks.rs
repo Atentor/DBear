@@ -24,6 +24,21 @@ fn type_text(ctx: &Context, editor: &mut SqlEditor, text: &str) {
 }
 
 #[test]
+fn mysql_while_template_uses_do_and_transaction_begin_stays_literal() {
+    for prefix in ["BEGIN", "DECLARE", "FOR", "FOREACH"] {
+        let (ctx, mut ed) = editor_at(Engine::MySql, &format!("{prefix}|"), false);
+        type_text(&ctx, &mut ed, " ");
+        expect_caret(&ed, &format!("{prefix} |"));
+    }
+    let (ctx, mut ed) = editor_at(Engine::MySql, "while|", true);
+    type_text(&ctx, &mut ed, " ");
+    expect_caret(&ed, "while | do\n    \nend while;");
+    type_text(&ctx, &mut ed, "i < 5");
+    frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+    expect_caret(&ed, "while i < 5 do\n    |\nend while;");
+}
+
+#[test]
 fn if_places_the_caret_in_the_condition_then_enters_the_body() {
     for indent in [false, true] {
         let pad = if indent { "    " } else { "" };

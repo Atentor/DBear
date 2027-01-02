@@ -19,6 +19,11 @@ pub(crate) struct RowReview {
 }
 
 fn lookup(target: &GridTarget, before: &Row, engine: Engine) -> Result<String, String> {
+    let ident = if engine == Engine::MySql {
+        database::mysql_sql::quote_ident
+    } else {
+        ident
+    };
     let mut key = vec![];
     let mut columns = vec![];
     for (i, col) in target.columns.iter().enumerate() {
@@ -33,7 +38,23 @@ fn lookup(target: &GridTarget, before: &Row, engine: Engine) -> Result<String, S
             }
             key.push(format!(
                 "{name} = {}",
-                literal(v, engine == Engine::PostgreSql)
+                if engine == Engine::MySql {
+                    let ty = col.data_type.split('(').next().unwrap_or_default();
+                    if matches!(ty, "binary" | "varbinary" | "bit") {
+                        let hex = v
+                            .strip_prefix("0x")
+                            .filter(|hex| {
+                                hex.len().is_multiple_of(2)
+                                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                            .ok_or("Chave binária inválida.")?;
+                        format!("X'{hex}'")
+                    } else {
+                        database::mysql_sql::literal(v)
+                    }
+                } else {
+                    literal(v, engine == Engine::PostgreSql)
+                }
             ));
         }
         columns.push(name);
@@ -77,6 +98,19 @@ fn lookup_uses_only_the_original_key_and_quotes_both_dialects() {
         assert!(sql.contains("\"A\"\"B\".\"t\" WHERE \"x\" = 'A''B'"));
         assert!(lookup(&target, &vec![None], engine).is_err());
     }
+    target.schema = "a`b".into();
+    let mysql = lookup(&target, &key, Engine::MySql).unwrap();
+    assert_eq!(
+        mysql,
+        "SELECT `x` FROM `a``b`.`t` WHERE `x` = 'A''B' LIMIT 2"
+    );
+    target.columns[0].data_type = "binary(4)".into();
+    assert!(
+        lookup(&target, &vec![Some("0xBEEF".into())], Engine::MySql)
+            .unwrap()
+            .ends_with("= X'BEEF' LIMIT 2")
+    );
+    assert!(lookup(&target, &key, Engine::MySql).is_err());
     target.columns[0].key = false;
     assert!(lookup(&target, &key, Engine::PostgreSql).is_err());
 }

@@ -34,7 +34,7 @@ try {
         throw 'Missing Windows executable.'
     }
     $files = @(
-        $binary, "$root\docs\LEIA-ME.txt", "$root\docs\depuracao.md",
+        $binary, "$root\docs\LEIA-ME.txt", "$root\docs\mysql.md", "$root\docs\depuracao.md",
         "$root\docs\oracle-legado.md", "$root\docs\oracle-autenticacao.md",
         "$root\THIRD_PARTY_NOTICES.md", "$root\vendor\oracledb\LICENSE-DES.txt"
     )

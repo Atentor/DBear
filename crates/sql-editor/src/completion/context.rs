@@ -65,8 +65,8 @@ impl<'a> Context<'a> {
                     Kind::Word | Kind::Identifier => {
                         // An unfinished quote can make the scanner consume the
                         // rest of the script. Never replace that trailing SQL.
-                        let unfinished =
-                            kind == Kind::Identifier && (token.len() == 1 || !token.ends_with('"'));
+                        let unfinished = kind == Kind::Identifier
+                            && (token.len() == 1 || !token.ends_with(['"', '`']));
                         replace = start..if unfinished { cursor } else { offset };
                         tokens.push("");
                         marked = true;

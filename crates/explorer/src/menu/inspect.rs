@@ -74,6 +74,7 @@ impl ObjectSpec {
     pub fn offline(identity: ObjectIdentity, profile: &Profile) -> Box<Self> {
         let dialect = Dialect {
             engine: profile.engine,
+            mysql_version: 0,
             delegated_schema: !profile.schema.is_empty() && profile.user != profile.schema,
             oracle_legacy: profile.engine == Engine::Oracle && profile.oracle_legacy,
         };
@@ -89,6 +90,10 @@ impl ObjectSpec {
 
     pub fn engine(&self) -> Engine {
         self.dialect.engine
+    }
+
+    pub fn mysql_version(&self) -> u32 {
+        self.dialect.mysql_version
     }
 
     pub fn oracle_legacy(&self) -> bool {
@@ -145,6 +150,7 @@ impl ObjectSpec {
 
     pub fn inline_script(&self) -> bool {
         self.replaceable_definition()
+            || self.engine() == Engine::MySql && matches!(self.key, Key::Object(Kind::View, _))
             || self.engine() == Engine::PostgreSql
                 && matches!(
                     self.key,
@@ -157,6 +163,9 @@ impl ObjectSpec {
             return None;
         };
         let owner = self.owner()?;
+        if self.engine() == Engine::MySql && self.inline_script() {
+            return Some((oid, format!("/*dbear:edit-view*/ {}", self.script_query()?)));
+        }
         (self.engine() == Engine::PostgreSql && self.inline_script())
             .then(|| (oid, crate::ddl::replacement(owner, kind, oid)))
     }
@@ -192,6 +201,11 @@ impl ObjectSpec {
                 if label == "Procedimentos" && self.engine() == Engine::Oracle =>
             {
                 (*oid, Some(Kind::Package))
+            }
+            Key::Item(Some(oid), label, _)
+                if self.engine() == Engine::MySql && label == "Parâmetros" =>
+            {
+                (*oid, Some(self.object_group.as_ref()?.1))
             }
             Key::Column(oid, _) | Key::Item(Some(oid), _, _) => (*oid, None),
             _ => return None,
@@ -249,7 +263,7 @@ impl ObjectSpec {
             return None;
         };
         match label.as_str() {
-            "Índices" => Some(Kind::Index),
+            "Índices" if self.engine() != Engine::MySql => Some(Kind::Index),
             "Triggers" if self.engine() == Engine::Oracle => Some(Kind::Trigger),
             _ => None,
         }
@@ -441,6 +455,10 @@ impl ObjectSpec {
                 .map(|(owner, obj)| (owner.to_owned(), obj.kind)),
             _ => None,
         };
+        if dialect.engine == Engine::MySql {
+            mysql::populate(&mut spec, target);
+            return spec;
+        }
         if dialect.engine == Engine::Oracle {
             oracle::populate(&mut spec, target);
             if let Target::Object(schema, obj) = target {
@@ -678,6 +696,20 @@ impl ObjectSpec {
         let mut spec = self.clone();
         match &mut spec.key {
             Key::Schema(old) | Key::Column(_, old) | Key::Item(_, _, old) => *old = name.into(),
+            Key::Object(kind, _) if self.engine() == Engine::MySql => {
+                let schema = catalog
+                    .schemas
+                    .iter()
+                    .find(|s| Some(s.name.as_str()) == self.owner())?;
+                let object = schema
+                    .objects
+                    .iter()
+                    .find(|o| o.kind == *kind && o.name == name)?;
+                return Some(Box::new(Self::new(
+                    catalog.into(),
+                    Target::Object(&schema.name, object),
+                )));
+            }
             Key::Object(..) => {}
             Key::Database => return None,
         }
@@ -689,6 +721,9 @@ impl ObjectSpec {
         let (schema, obj) = match self.target(catalog)? {
             Target::Database(_) if page == "Esquemas" => {
                 return Self::created(catalog, "SCHEMA", "", name);
+            }
+            Target::Database(schema) if self.engine() == Engine::MySql => {
+                return Self::created(catalog, mysql::child(page, false)?, schema, name);
             }
             Target::Schema(schema) => {
                 let objects = &catalog.schemas.iter().find(|s| s.name == schema)?.objects;
@@ -712,7 +747,8 @@ impl ObjectSpec {
                             "Índices" => o.kind == Kind::Index,
                             "Sequências" => o.kind == Kind::Sequence,
                             label
-                                if self.engine() == Engine::Oracle && group(o.kind).0 == label =>
+                                if self.engine() != Engine::PostgreSql
+                                    && group(o.kind).0 == label =>
                             {
                                 true
                             }
@@ -725,6 +761,21 @@ impl ObjectSpec {
                 return Some(Box::new(Self::new(
                     catalog.into(),
                     Target::Object(schema, item),
+                )));
+            }
+            Target::Object(schema, obj)
+                if self.engine() == Engine::MySql
+                    && page == "Parâmetros"
+                    && matches!(obj.kind, Kind::Procedure | Kind::Function) =>
+            {
+                let param = obj
+                    .sections
+                    .get(page)?
+                    .iter()
+                    .find(|s| s.split_once(' ').is_some_and(|(_, n)| n == name))?;
+                return Some(Box::new(Self::new(
+                    catalog.into(),
+                    Target::Item(Group::table(page, schema, obj), param),
                 )));
             }
             Target::Object(schema, obj) if readable(obj.kind) || obj.kind == Kind::Package => {
@@ -768,6 +819,18 @@ impl ObjectSpec {
     }
 
     pub fn section_design(&self, catalog: &Catalog, page: &str) -> Option<Design> {
+        if self.engine() == Engine::MySql {
+            let (schema, parent) = match self.target(catalog)? {
+                Target::Schema(s) | Target::Database(s) => (s, None),
+                Target::Object(s, o) if o.kind == Kind::Table => (s, Some(o)),
+                _ => return None,
+            };
+            return Some(Design::new(
+                mysql::child(page, parent.is_some())?,
+                Some(schema),
+                parent,
+            ));
+        }
         if self.engine() == Engine::Oracle {
             let (schema, parent) = match self.target(catalog)? {
                 Target::Schema(schema) => (schema, None),

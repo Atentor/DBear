@@ -16,6 +16,14 @@ impl Diagram {
                     .join(",");
                 postgres_query(oid, &ids)
             }
+            database::Engine::MySql => mysql_query(
+                spec,
+                &seeds
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
             database::Engine::Oracle => {
                 let ids = seeds
                     .iter()

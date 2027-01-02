@@ -126,7 +126,9 @@ impl Review {
         } else if state == Transaction::Unknown {
             ui.weak("Estado incerto. Verifique a sessão antes de continuar.");
         } else {
-            ui.weak("A IDE lista os pontos criados aqui e confirmados pelo banco. SQL manual, DDL ou rotinas podem invalidá-los. Reverter ou liberar um ponto descarta também os posteriores.");
+            ui.weak(if c.profile.engine == Engine::MySql {
+                "No MySQL, reverter até um ponto descarta os posteriores. Liberar remove somente o ponto escolhido. DDL pode confirmar a transação."
+            } else { "A IDE lista os pontos criados aqui e confirmados pelo banco. SQL manual, DDL ou rotinas podem invalidá-los. Reverter ou liberar um ponto descarta também os posteriores." });
         }
         if let Some(request) = self.review {
             let n = match request {
@@ -192,7 +194,7 @@ impl Review {
                             {
                                 self.review = Some(rollback);
                             }
-                            if c.profile.engine == Engine::PostgreSql
+                            if c.profile.engine != Engine::Oracle
                                 && ui
                                     .add_enabled(
                                         ready && state.allows(release),

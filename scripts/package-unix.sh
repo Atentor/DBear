@@ -12,8 +12,9 @@ test -x "$binary"
 
 install_notices() {
     local dest="$1"
-    mkdir -p "$dest/vendor/oracledb"
-    cp "$project/THIRD_PARTY_NOTICES.md" "$dest/"
+    mkdir -p "$dest/vendor/oracledb" "$dest/vendor/mysql"
+    cp "$project/THIRD_PARTY_NOTICES.md" "$project/docs/mysql.md" "$dest/"
+    cp "$project"/vendor/mysql/{LICENSE-MIT,LICENSE-APACHE,DBEAR.md} "$dest/vendor/mysql/"
     cp "$project"/vendor/oracledb/{LICENSE.txt,LICENSE-DES.txt,DBEAR.md} "$dest/vendor/oracledb/"
 }
 

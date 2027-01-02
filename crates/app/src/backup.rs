@@ -4,12 +4,15 @@
 mod backup_layout;
 #[path = "data_pump.rs"]
 mod data_pump;
+#[path = "mysql_backup.rs"]
+mod mysql_backup;
 #[path = "pg_tools.rs"]
 mod pg_tools;
 use crate::model::{App, Connection, Dialog, Id, Transaction};
 pub(crate) use data_pump::DataPumpDialog;
 use database::{Profile, TlsMode};
 use egui::{Align, Frame, Layout, RichText, ScrollArea, Ui};
+pub(crate) use mysql_backup::MysqlBackupDialog;
 use pg_tools::Installer;
 use restgo_postgres::backup::{Job, Operation, Review, ReviewJob, Scope, Selection};
 use std::{
@@ -167,6 +170,15 @@ impl App {
             self.notice = Some(
                 "Salve ou reverta as alterações de objetos e da grade antes de restaurar.".into(),
             );
+            return;
+        }
+        if live.session.engine == database::Engine::MySql {
+            self.dialog = Some(Dialog::MysqlBackup(Box::new(MysqlBackupDialog::new(
+                id,
+                restore,
+                live.info.context.clone(),
+                &self.ctx,
+            ))));
             return;
         }
         if live.session.engine.capabilities().data_pump {

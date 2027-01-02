@@ -6,6 +6,7 @@ pub(crate) mod definition;
 pub(crate) mod editor;
 mod fixed_value;
 mod general;
+mod mysql;
 mod new_table;
 mod oracle;
 mod properties;
@@ -29,6 +30,7 @@ use table::TableForm;
 use theme::Icon;
 
 enum Form {
+    MySql(Box<mysql::MySqlForm>),
     Oracle(Box<oracle::OracleForm>),
     Properties(properties::Properties),
     Table(Box<TableForm>),
@@ -98,6 +100,7 @@ impl Designer {
     fn new_for(spec: Design, instance: egui::Id, engine: Engine) -> Self {
         let kind = spec.kind;
         let form = match kind {
+            _ if engine == Engine::MySql => Form::MySql(Box::new(mysql::MySqlForm::new(&spec))),
             _ if engine == Engine::Oracle => Form::Oracle(Box::new(oracle::OracleForm::new(&spec))),
             "EDIT TABLE" => Form::Properties(properties::Properties::new(
                 spec.options.as_ref().expect("options from table catalog"),
@@ -163,7 +166,7 @@ impl Designer {
     fn initial_schema(spec: &Design, engine: Engine) -> &str {
         spec.schema
             .as_deref()
-            .unwrap_or(if engine == Engine::Oracle {
+            .unwrap_or(if engine != Engine::PostgreSql {
                 ""
             } else {
                 "public"
@@ -182,7 +185,9 @@ impl Designer {
         if !matches!(self.phase, Phase::Draft | Phase::Uncertain) {
             return false;
         }
-        let engine = if matches!(self.form, Form::Oracle(_)) {
+        let engine = if matches!(self.form, Form::MySql(_)) {
+            Engine::MySql
+        } else if matches!(self.form, Form::Oracle(_)) {
             Engine::Oracle
         } else {
             Engine::PostgreSql
@@ -193,6 +198,7 @@ impl Designer {
             || !self.children.is_empty()
             || match &self.form {
                 Form::Oracle(form) => **form != oracle::OracleForm::new(&self.spec),
+                Form::MySql(form) => **form != mysql::MySqlForm::new(&self.spec),
                 Form::Properties(form) => form.has_unsaved_changes(),
                 Form::Table(form) => {
                     form.has_unsaved_changes(self.spec.kind, self.spec.column.as_ref())
@@ -249,6 +255,16 @@ impl Designer {
         match &self.form {
             Form::Maintenance(sql) => return Ok(sql.clone()),
             Form::Change(change) => return change.sql().map_err(str::to_owned),
+            Form::MySql(form) if catalog.engine == Engine::MySql => {
+                return form.sql(
+                    &self.spec,
+                    catalog,
+                    &self.schema,
+                    &self.relation,
+                    &self.name,
+                );
+            }
+            Form::MySql(_) => return Err("Conecte ao banco MySQL do rascunho.".into()),
             Form::Oracle(form) if catalog.engine == Engine::Oracle => {
                 return form.sql(
                     &self.spec,
@@ -323,6 +339,7 @@ impl Designer {
             | Form::Change(_)
             | Form::Alter(_)
             | Form::Component(_)
+            | Form::MySql(_)
             | Form::Oracle(_) => {
                 unreachable!()
             }
@@ -396,11 +413,11 @@ impl Designer {
         ));
     }
 
-    /// Oracle validates selected columns and target keys against actual
+    /// Oracle and MySQL validate selected columns and target keys against actual
     /// table descriptors. Other schemas need only a list of names and types.
     pub(crate) fn oracle_scope(&self, catalog: &Catalog) -> Option<database::CatalogScope> {
         use database::CatalogScope as Scope;
-        if catalog.engine != Engine::Oracle {
+        if catalog.engine == Engine::PostgreSql {
             return None;
         }
         if !catalog.loaded(&Scope::Names) {
@@ -421,6 +438,11 @@ impl Designer {
                 return Some(scope);
             }
         }
+        if let Form::MySql(form) = &self.form {
+            return form
+                .target_scope(catalog, &self.schema)
+                .filter(|s| !catalog.loaded(s));
+        }
         if self.spec.kind == "FOREIGN KEY"
             && let Form::Oracle(form) = &self.form
         {
@@ -436,11 +458,11 @@ impl Designer {
     }
 
     fn table_target<'a>(&'a self, catalog: &'a Catalog) -> Option<(&'a str, &'a DbObject)> {
-        if catalog.engine != Engine::PostgreSql {
+        if catalog.engine == Engine::Oracle {
             return None;
         }
         let (schema, object) = match &self.form {
-            Form::Properties(_) => (self.schema.as_str(), self.parent(catalog)?),
+            Form::Properties(_) | Form::MySql(_) => (self.schema.as_str(), self.parent(catalog)?),
             Form::Table(_) if matches!(self.spec.kind, "COLUMN" | "EDIT COLUMN") => {
                 (self.schema.as_str(), self.parent(catalog)?)
             }
@@ -448,6 +470,9 @@ impl Designer {
             Form::Maintenance(sql) if !sql.starts_with("TRUNCATE TABLE ") => return None,
             Form::Change(_) | Form::Maintenance(_) => {
                 match self.source.as_ref()?.target(catalog)? {
+                    explorer::Target::Item(g, _) if catalog.engine == Engine::MySql => {
+                        (g.schema?, g.parent?)
+                    }
                     explorer::Target::Object(schema, object)
                     | explorer::Target::Column(schema, object, _) => (schema, object),
                     _ => return None,
@@ -465,11 +490,14 @@ impl Designer {
                 schema: schema.to_owned(),
                 table: object.name.clone(),
                 oid: object.oid,
-                column: self
-                    .spec
-                    .column
-                    .as_ref()
-                    .map(|c| (c.name.clone(), c.details.attnum)),
+                column: self.spec.column.as_ref().map(|c| {
+                    let expected = if live.session.engine == Engine::MySql {
+                        dbear_mysql::column_fingerprint(c)
+                    } else {
+                        c.details.attnum
+                    };
+                    (c.name.clone(), expected)
+                }),
             },
             None => Command::ApplyDdl(sql),
         };
@@ -491,7 +519,7 @@ pub(crate) fn receive(live: &mut Live, form: &mut Designer, event: &Event) -> bo
     match event {
         Event::Finished(_) if form.phase == Phase::Running => {
             form.phase = Phase::Refreshing;
-            if live.session.engine == Engine::Oracle {
+            if live.session.engine != Engine::PostgreSql {
                 live.refresh_oracle_design();
             } else if let Err(e) = live.refresh() {
                 form.catalog_failed(&e);

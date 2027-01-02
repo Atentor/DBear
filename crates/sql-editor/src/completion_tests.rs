@@ -54,6 +54,32 @@ pub(super) fn catalog() -> Catalog {
 }
 
 #[test]
+fn mysql_completion_uses_the_current_database_and_backticks() {
+    let mut catalog = catalog();
+    catalog.engine = database::Engine::MySql;
+    catalog.default_schema = "public".into();
+    catalog.schemas[1]
+        .objects
+        .push(table("My`Order", &["MixedCase", "key", "order"]));
+    let suggestions = |sql: &str| {
+        let cursor = sql.find('|').unwrap();
+        Completion::suggest(&sql.replace('|', ""), cursor, Some(&catalog), true)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.insert)
+            .collect::<Vec<_>>()
+    };
+    let columns = suggestions("SELECT p.| FROM `Loja 1`.`My``Order` p");
+    assert!(columns.contains(&"MixedCase".into()));
+    assert!(columns.contains(&"`key`".into()));
+    assert!(columns.contains(&"`order`".into()));
+    assert!(suggestions("SELECT * FROM `Loja 1`.`My|").contains(&"`My``Order` a".into()));
+    assert!(suggestions("SELECT JSON_EX|").contains(&"JSON_EXTRACT".into()));
+    assert!(suggestions("SELECT * FROM tbvideos a WHERE a.|").contains(&"titulo".into()));
+}
+
+#[test]
 fn same_table_name_and_oid_complete_only_from_the_supplied_workspace() {
     for (owner, peer) in [("compras", "vendas"), ("vendas", "compras")] {
         let cat = Catalog {

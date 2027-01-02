@@ -59,6 +59,13 @@ pub(super) fn relation(object: &DbObject) -> bool {
 
 fn plain_ident(engine: Engine, name: &str) -> bool {
     let plain = match engine {
+        Engine::MySql => {
+            name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
+                && !dialect::mysql_type(&name.to_ascii_uppercase())
+        }
         Engine::PostgreSql => {
             name.starts_with(|c: char| c == '_' || c.is_ascii_lowercase())
                 && name.bytes().all(|b| {
@@ -79,6 +86,8 @@ fn plain_ident(engine: Engine, name: &str) -> bool {
 fn write_ident(target: &mut String, engine: Engine, name: &str) {
     if plain_ident(engine, name) {
         target.push_str(name);
+    } else if engine == Engine::MySql {
+        target.push_str(&database::mysql_sql::quote_ident(name));
     } else {
         target.push('"');
         for ch in name.chars() {
@@ -153,6 +162,7 @@ impl Matches<'_> {
         find(Some(self.default_schema)).or_else(|| match self.engine {
             Engine::PostgreSql => find(None),
             Engine::Oracle => find(Some("PUBLIC")),
+            Engine::MySql => None,
         })
     }
 
@@ -466,6 +476,28 @@ impl Matches<'_> {
                     "CONNECT", "CROSS", "FETCH", "FULL", "GROUP", "INNER", "JOIN", "LEFT",
                     "OFFSET", "ON", "ORDER", "RIGHT", "SET", "START", "WHERE",
                 ]
+            } else if self.engine == Engine::MySql {
+                &[
+                    "AS",
+                    "CROSS",
+                    "FOR",
+                    "FORCE",
+                    "GROUP",
+                    "HAVING",
+                    "IGNORE",
+                    "INNER",
+                    "JOIN",
+                    "LEFT",
+                    "LIMIT",
+                    "ON",
+                    "ORDER",
+                    "PARTITION",
+                    "RIGHT",
+                    "SET",
+                    "STRAIGHT_JOIN",
+                    "USE",
+                    "WHERE",
+                ]
             } else {
                 AFTER_TABLE
             }
@@ -512,6 +544,7 @@ impl Matches<'_> {
         match engine {
             Engine::PostgreSql => BUILTINS.iter().copied().for_each(add_builtin),
             Engine::Oracle => dialect::oracle_builtins().for_each(add_builtin),
+            Engine::MySql => dialect::mysql_builtins().for_each(add_builtin),
         }
     }
 }
@@ -629,11 +662,17 @@ impl Completion {
             } else {
                 default_schema
             },
-            prefix: ctx
-                .prefix
-                .trim_start_matches('"')
-                .replace("\"\"", "\"")
-                .to_lowercase(),
+            prefix: if engine == Engine::MySql {
+                ctx.prefix
+                    .trim_start_matches('`')
+                    .replace("``", "`")
+                    .to_lowercase()
+            } else {
+                ctx.prefix
+                    .trim_start_matches('"')
+                    .replace("\"\"", "\"")
+                    .to_lowercase()
+            },
             items: Default::default(),
             omit: (!manual).then_some(ctx.prefix),
             count: 0,

@@ -5,11 +5,13 @@ const MODERN: Dialect = Dialect {
     engine: Engine::Oracle,
     delegated_schema: false,
     oracle_legacy: false,
+    mysql_version: 0,
 };
 const LEGACY: Dialect = Dialect {
     engine: Engine::Oracle,
     delegated_schema: false,
     oracle_legacy: true,
+    mysql_version: 0,
 };
 
 fn actions(menu: Menu) -> Vec<Action> {

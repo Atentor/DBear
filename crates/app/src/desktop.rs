@@ -449,6 +449,7 @@ impl App {
             return false;
         }
         if matches!(&self.dialog, Some(Dialog::Backup(form)) if form.running())
+            || matches!(&self.dialog, Some(Dialog::MysqlBackup(form)) if form.running())
             || matches!(&self.dialog, Some(Dialog::Export(export)) if export.running())
             || matches!(&self.dialog, Some(Dialog::DataPump(form)) if form.running())
             || matches!(
@@ -1297,14 +1298,21 @@ impl App {
                             return;
                         }
                         if loading
-                            && conn.profile.engine == database::Engine::Oracle
+                            && conn.profile.engine != database::Engine::PostgreSql
                             && let Some(live) = &mut conn.live
                             && ui.button("Cancelar leitura do catálogo").clicked()
                         {
                             live.cancel_catalog();
                             ui.close();
                         }
-                        if ui.button("Abrir workspace em outro schema…").clicked() {
+                        if ui
+                            .button(if conn.profile.engine == database::Engine::MySql {
+                                "Abrir workspace em outro banco…"
+                            } else {
+                                "Abrir workspace em outro schema…"
+                            })
+                            .clicked()
+                        {
                             nav = Some(Nav::Schema(id));
                             ui.close();
                         }
@@ -1335,7 +1343,7 @@ impl App {
                     {
                         ui.push_id(id, |ui| {
                             theme::color_profile(ui, accent);
-                            if conn.profile.engine == database::Engine::Oracle {
+                            if conn.profile.engine != database::Engine::PostgreSql {
                                 if let Some(progress) = live.catalog_progress() {
                                     ui.ctx().request_repaint_after(
                                         std::time::Duration::from_millis(500),
@@ -1780,6 +1788,10 @@ impl App {
                 self.show_backup(ctx);
                 return;
             }
+            Dialog::MysqlBackup(_) => {
+                self.show_mysql_backup(ctx);
+                return;
+            }
             Dialog::Login(_) => {
                 self.poll_login(ctx);
                 return;
@@ -2114,6 +2126,7 @@ mod tests {
             "Rust, egui e winit",
             "PostgreSQL",
             "Oracle Database",
+            "MySQL",
             "O modo Oracle Legado (OCI) requer um Oracle Client compatível.",
             "dbear.atentor.com",
             "atentor.com",
@@ -2134,6 +2147,7 @@ mod tests {
         for label in [
             "egui e winit",
             "tokio-postgres",
+            "rust-mysql-simple",
             "rust-oracledb, rust-oracle e ODPI-C",
             "Lucide e Feather",
             "JetBrains Mono e JetBrains Mono NL",

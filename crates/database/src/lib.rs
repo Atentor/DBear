@@ -8,6 +8,7 @@ mod metadata;
 pub use metadata::{CatalogScope, RelationSizes, SearchParents};
 mod read_budget;
 pub use read_budget::ReadBudget;
+pub mod mysql_sql;
 pub mod oracle_sql;
 pub mod postgres_sql;
 pub use engine::{
@@ -81,6 +82,11 @@ pub struct Profile {
     pub tls: TlsMode,
     #[serde(default)]
     pub ca_file: String,
+    /// Optional paths to the MySQL client's PEM identity. Never persist PEM contents.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mysql_cert_file: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub mysql_key_file: String,
     /// Opaque reference to a credential in the operating system's vault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
@@ -113,12 +119,39 @@ impl Default for Profile {
             user: String::new(),
             tls: TlsMode::default(),
             ca_file: String::new(),
+            mysql_cert_file: String::new(),
+            mysql_key_file: String::new(),
             credential_id: None,
         }
     }
 }
 
 impl Profile {
+    pub fn check_mysql_identity(&self) -> Result<(), String> {
+        let cert = self.mysql_cert_file.as_str();
+        let key = self.mysql_key_file.as_str();
+        if cert.is_empty() && key.is_empty() {
+            return Ok(());
+        }
+        if self.engine != Engine::MySql || self.tls != TlsMode::VerifyFull {
+            return Err(
+                "O certificado de cliente MySQL exige TLS com verificação de certificado e host."
+                    .into(),
+            );
+        }
+        if [cert, key].iter().any(|p| {
+            !std::path::Path::new(p).is_absolute()
+                || p.replace('/', "\\").starts_with(r"\\")
+                || p.contains(['\n', '\r', '\0'])
+        }) {
+            return Err(
+                "Selecione arquivos locais para o certificado e a chave privada do cliente MySQL."
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
     pub fn check_oracle_wallet(&self) -> Result<(), String> {
         let dir = self.oracle_wallet_dir.trim();
         if dir.is_empty() {
@@ -164,9 +197,13 @@ pub struct WorkspaceContext {
     pub port: u16,
     pub oracle_sid: bool,
     pub search_path: Option<String>,
-    /// Initial current_user when distinct from session_user (PostgreSQL).
+    /// Initial current_user when distinct from session_user (PostgreSQL),
+    /// or the active roles at login on MySQL 8+.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_role: Option<String>,
+    /// MySQL sessions behind the same hostname can land on different instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mysql_server_uuid: Option<String>,
     /// Oracle multitenant container, when supported by the server.
     #[serde(default)]
     pub container: Option<String>,
@@ -357,6 +394,7 @@ pub enum ObjectKind {
     PackageBody,
     Synonym,
     Trigger,
+    Event,
 }
 
 #[derive(Debug, Clone)]

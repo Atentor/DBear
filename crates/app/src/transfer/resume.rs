@@ -166,7 +166,10 @@ fn page(session: &Session, cancel: &AtomicBool, command: Command) -> Result<Quer
     Ok(result)
 }
 
-fn ident(name: &str) -> String {
+fn ident(engine: Engine, name: &str) -> String {
+    if engine == Engine::MySql {
+        return database::mysql_sql::quote_ident(name);
+    }
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
@@ -212,8 +215,9 @@ fn key_value(col: &GridColumn, value: Option<&str>, engine: Engine) -> Result<St
             }
             Ok(digits.to_ascii_lowercase())
         }
-        "int2" | "int4" | "int8" | "smallint" | "integer" | "bigint" | "number" | "numeric"
-        | "decimal" => {
+        "int" | "tinyint" | "mediumint" | "int unsigned" | "bigint unsigned"
+        | "tinyint unsigned" | "smallint unsigned" | "mediumint unsigned" | "int2" | "int4"
+        | "int8" | "smallint" | "integer" | "bigint" | "number" | "numeric" | "decimal" => {
             let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
             let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
             if whole.is_empty() && fraction.is_empty()
@@ -244,8 +248,8 @@ impl Plan {
     fn table(&self) -> String {
         format!(
             "{}.{}",
-            ident(&self.target.schema),
-            ident(&self.target.table)
+            ident(self.engine, &self.target.schema),
+            ident(self.engine, &self.target.table)
         )
     }
 
@@ -287,7 +291,7 @@ impl Plan {
         let projection = self
             .mapped
             .iter()
-            .map(|&i| ident(&self.target.columns[i].name))
+            .map(|&i| ident(self.engine, &self.target.columns[i].name))
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!("SELECT {projection} FROM {}", self.table());
@@ -296,12 +300,7 @@ impl Plan {
             // Never interpolate values.
             return Ok(Command::GridQuery(sql));
         }
-        let keys = self
-            .keys
-            .iter()
-            .map(|&k| ident(&self.target.columns[k].name))
-            .collect::<Vec<_>>()
-            .join(",");
+        let mysql = self.engine == Engine::MySql;
         let (mut delivery, _) = PageDelivery::new(Box::new(|| {}), false);
         let mut parts = Vec::with_capacity(rows.len());
         for row in rows {
@@ -309,12 +308,31 @@ impl Plan {
             for &k in &self.keys {
                 let value = row.iter().find(|v| v.0 == k).ok_or(KEY)?;
                 delivery.binds.push(value.1.clone());
-                params.push(format!("${}", delivery.binds.len()));
+                params.push(if mysql {
+                    format!("{}=?", ident(self.engine, &self.target.columns[k].name))
+                } else {
+                    format!("${}", delivery.binds.len())
+                });
             }
-            parts.push(format!("({})", params.join(",")));
+            parts.push(format!(
+                "({})",
+                params.join(if mysql { " AND " } else { "," })
+            ));
         }
-        let sql = format!("{sql} WHERE ({keys}) IN ({})", parts.join(","));
-        if !restgo_postgres::supports_binds(&sql, false) {
+        // MySQL 5.7 can miss an existing composite key in a row-valued IN
+        // when the connection is utf8mb4 and the key uses another charset.
+        let sql = if mysql {
+            format!("{sql} WHERE {}", parts.join(" OR "))
+        } else {
+            let keys = self
+                .keys
+                .iter()
+                .map(|&k| ident(self.engine, &self.target.columns[k].name))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{sql} WHERE ({keys}) IN ({})", parts.join(","))
+        };
+        if self.engine == Engine::PostgreSql && !restgo_postgres::supports_binds(&sql, false) {
             return Err(
                 "A consulta de conferência ficou muito extensa. Reduza as colunas mapeadas.".into(),
             );
@@ -409,9 +427,11 @@ impl Plan {
         // Keep PostgreSQL's bounded parameter lists within the SQL parser
         // budget. Every chunk must observe one snapshot. This short-lived
         // session is closed even on cancellation, rolling the snapshot back.
-        let chunk = if self.engine == Engine::PostgreSql {
+        let chunk = if self.engine != Engine::Oracle {
             session.send(Command::GridQuery(
-                "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY".into(),
+                if self.engine == Engine::MySql {
+                    "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"
+                } else { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" }.into(),
             ))?;
             if !matches!(event(session, cancel)?, Event::Finished(_)) {
                 return Err(INCOMPLETE.into());

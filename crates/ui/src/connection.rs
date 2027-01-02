@@ -15,6 +15,8 @@ pub enum ConnectAction {
     ListDatabases(Profile),
     Connect(Profile),
     PickCa,
+    PickMySqlCert,
+    PickMySqlKey,
     PickOracleClient,
     DownloadOracleClient,
     PickOracleWallet,
@@ -103,6 +105,8 @@ impl ConnectionForm {
         let saved = self.saved_profile.as_ref()?;
         let draft = &self.profile;
         if saved.engine == draft.engine
+            && saved.mysql_key_file == draft.mysql_key_file.trim()
+            && saved.mysql_cert_file == draft.mysql_cert_file.trim()
             && saved.oracle_allow_10g == draft.oracle_allow_10g
             && saved.oracle_wallet_dir == draft.oracle_wallet_dir.trim()
             && (draft.engine != Engine::Oracle
@@ -304,7 +308,15 @@ impl ConnectionForm {
             p.oracle_legacy = false;
             p.oracle_client_dir.clear();
         }
-        if p.show_all_databases && p.database.trim().is_empty() {
+        if p.engine == Engine::MySql {
+            p.mysql_cert_file = p.mysql_cert_file.trim().to_owned();
+            p.mysql_key_file = p.mysql_key_file.trim().to_owned();
+            p.check_mysql_identity()?;
+            p.schema.clear();
+            if p.show_all_databases && p.database.trim().is_empty() {
+                p.database = "information_schema".into();
+            }
+        } else if p.show_all_databases && p.database.trim().is_empty() {
             p.database = "postgres".into();
         }
         if p.host.is_empty() || p.database.trim().is_empty() || p.user.trim().is_empty() {
@@ -432,6 +444,34 @@ impl ConnectionForm {
             } else {
                 self.ca_field(ui, act);
             }
+            if self.profile.engine == Engine::MySql {
+                ui.collapsing("Certificado de cliente (mTLS)", |ui| {
+                    let (cert, browse) = labeled_input(
+                        ui,
+                        "Certificado PEM",
+                        TextEdit::singleline(&mut self.profile.mysql_cert_file)
+                            .hint_text("client-cert.pem"),
+                        Some((Icon::FolderOpen, "Selecionar certificado do cliente")),
+                    );
+                    if browse {
+                        *act = Some(ConnectAction::PickMySqlCert);
+                    }
+                    let (key, browse) = labeled_input(
+                        ui,
+                        "Chave privada PEM sem senha",
+                        TextEdit::singleline(&mut self.profile.mysql_key_file)
+                            .hint_text("client-key.pem"),
+                        Some((Icon::FolderOpen, "Selecionar chave do cliente")),
+                    );
+                    if browse {
+                        *act = Some(ConnectAction::PickMySqlKey);
+                    }
+                    if cert.changed() || key.changed() {
+                        self.available_databases = None;
+                        self.status = None;
+                    }
+                });
+            }
             if self.profile.can_allow_oracle_10g() {
                 let mut allow = self.profile.oracle_allow_10g;
                 if ui
@@ -464,11 +504,13 @@ impl ConnectionForm {
         let (resp, browse) = labeled_input(
             ui,
             "Certificado CA opcional",
-            TextEdit::singleline(&mut self.profile.ca_file).hint_text(if oracle {
-                "Usar autoridades públicas do driver"
-            } else {
-                "Usar certificados do sistema"
-            }),
+            TextEdit::singleline(&mut self.profile.ca_file).hint_text(
+                if self.profile.engine != Engine::PostgreSql {
+                    "Usar autoridades públicas do driver"
+                } else {
+                    "Usar certificados do sistema"
+                },
+            ),
             Some((Icon::FolderOpen, "Selecionar arquivo PEM")),
         );
         if resp.changed() {
@@ -604,7 +646,7 @@ impl ConnectionForm {
                     ui,
                     "Porta",
                     &mut self.port,
-                    if oracle { "1521" } else { "5432" },
+                    &self.profile.engine.default_port().to_string(),
                 )
                 .changed();
             });
@@ -647,6 +689,10 @@ impl ConnectionForm {
                         "Ex. ORCL"
                     } else if oracle {
                         "Ex. FREEPDB1"
+                    } else if self.profile.engine == Engine::MySql
+                        && self.profile.show_all_databases
+                    {
+                        "Padrão: information_schema"
                     } else if self.profile.show_all_databases {
                         "Padrão: postgres"
                     } else {
@@ -663,6 +709,8 @@ impl ConnectionForm {
                     &mut self.profile.user,
                     if oracle {
                         "Usuário Oracle"
+                    } else if self.profile.engine == Engine::MySql {
+                        "Usuário MySQL"
                     } else {
                         "Usuário PostgreSQL"
                     },
@@ -678,9 +726,13 @@ impl ConnectionForm {
         } else {
             "Padrão: primeiro schema do search_path"
         };
-        changed |= field(ui, "Schema do workspace", &mut self.profile.schema, schema_hint)
+        if self.profile.engine != Engine::MySql {
+            changed |= field(ui, "Schema do workspace", &mut self.profile.schema, schema_hint)
             .on_hover_text("Informe o nome exato do schema. Para trabalhar em dois schemas, crie um perfil para cada um.")
             .changed();
+        } else {
+            ui.label("No MySQL, o banco selecionado também é o schema do workspace.");
+        }
         if self.profile.engine.capabilities().list_databases {
             self.database_fields(ui, act);
         }
@@ -821,6 +873,18 @@ impl ConnectionForm {
                         });
                     self.change_engine(engine);
                 });
+                if self.profile.engine == Engine::MySql {
+                    egui::Frame::NONE
+                        .fill(p.warning.gamma_multiply(0.10))
+                        .stroke((1., p.warning.gamma_multiply(0.40)))
+                        .corner_radius(5)
+                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new("BETA").font(bold(12.)).color(p.warning));
+                        })
+                        .response
+                        .on_hover_text("O suporte ao MySQL no DBear está em fase beta.");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if tool(ui, Icon::X, "Fechar") {
                         act = Some(ConnectAction::Cancel)
@@ -990,6 +1054,92 @@ fn labeled_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_beta_badge_follows_the_selected_provider_in_both_themes() {
+        use egui::{Pos2, RawInput, Rect, Shape};
+
+        for dark in [false, true] {
+            let ctx = egui::Context::default();
+            theme::install(&ctx);
+            theme::apply(&ctx, dark);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 550.));
+            let mut form = ConnectionForm::new(Profile::default(), true);
+            for (engine, busy) in [
+                (Engine::MySql, false),
+                (Engine::MySql, true),
+                (Engine::Oracle, false),
+                (Engine::PostgreSql, false),
+            ] {
+                form.change_engine(engine);
+                let mut render = || {
+                    ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            form.show(ui.ctx(), busy, OracleClientSetup::default());
+                        },
+                    )
+                };
+                render().drop_without_applying_deltas();
+                let frame = render();
+                let visible = |label: &str| {
+                    frame.shapes.iter().find_map(|s| {
+                        let Shape::Text(t) = &s.shape else {
+                            return None;
+                        };
+                        let rect = Rect::from_min_size(t.pos, t.galley.size());
+                        (t.galley.text() == label
+                            && s.clip_rect.intersect(screen).contains_rect(rect))
+                        .then_some(rect)
+                    })
+                };
+                let badge = visible("BETA");
+                assert_eq!(badge.is_some(), engine == Engine::MySql);
+                if let Some(badge) = badge {
+                    let mysql = visible("MySQL").unwrap();
+                    assert!(
+                        badge.left() > mysql.right() && badge.y_range().intersects(mysql.y_range())
+                    );
+                    assert!(visible("Testar").is_some() && visible("Conectar").is_some());
+                }
+                frame.drop_without_applying_deltas();
+            }
+        }
+    }
+
+    #[test]
+    fn mysql_discovers_without_postgres_and_preserves_its_own_draft() {
+        let mut form = saved_form();
+        form.change_engine(Engine::MySql);
+        assert_eq!(form.port, "3306");
+        assert!(!form.using_saved_password());
+        form.profile.host = "localhost".into();
+        form.profile.user = "user".into();
+        form.profile.show_all_databases = true;
+        form.password = "mysql-password".into();
+        assert_eq!(form.validated().unwrap().database, "information_schema");
+        form.profile.database = "Loja".into();
+        form.profile.mysql_cert_file = std::env::temp_dir()
+            .join("client.pem")
+            .display()
+            .to_string();
+        assert!(form.validated().is_err());
+        form.profile.mysql_key_file = std::env::temp_dir().join("key.pem").display().to_string();
+        let p = form.validated().unwrap();
+        assert!(p.schema.is_empty());
+        form.change_engine(Engine::Oracle);
+        assert!(form.password.is_empty() && form.profile.mysql_key_file.is_empty());
+        form.change_engine(Engine::PostgreSql);
+        assert!(form.using_saved_password());
+        form.change_engine(Engine::MySql);
+        assert_eq!(form.password, "mysql-password");
+        assert_eq!(form.validated().unwrap(), p);
+        form.set_tls(TlsMode::Require);
+        assert!(form.validated().is_err());
+    }
 
     #[test]
     fn change_of_provider_never_reuses_secrets_or_postgres_options() {

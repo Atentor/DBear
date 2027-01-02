@@ -88,7 +88,7 @@ pub(crate) fn profile_driver(profile: &Profile) -> &'static str {
 
 pub(crate) fn target_kind(profile: &Profile) -> &'static str {
     match profile.engine {
-        database::Engine::PostgreSql => "Banco",
+        database::Engine::PostgreSql | database::Engine::MySql => "Banco",
         database::Engine::Oracle if profile.oracle_sid => "SID",
         database::Engine::Oracle => "Serviço",
     }
@@ -207,7 +207,7 @@ impl Live {
     }
 
     pub fn refresh(&mut self) -> Result<(), String> {
-        if self.session.engine == database::Engine::Oracle {
+        if self.session.engine != database::Engine::PostgreSql {
             self.queue_oracle_refresh(true);
             return Ok(());
         }
@@ -631,6 +631,7 @@ pub enum Dialog {
     Export(Box<csv_export::Export>),
     Transfer(Box<transfer::Transfer>),
     Backup(Box<crate::backup::BackupDialog>),
+    MysqlBackup(Box<crate::backup::MysqlBackupDialog>),
     DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
     Login(Box<Login>),
@@ -1350,7 +1351,14 @@ impl App {
         if let Some(origin) = self.connection(Some(id)) {
             let mut profile = origin.profile.clone();
             profile.schema.clear();
-            self.new_workspace_login(profile, format!("{} / schema", origin.profile.name));
+            let kind = if profile.engine == database::Engine::MySql {
+                profile.database.clear();
+                profile.show_all_databases = true;
+                "banco"
+            } else {
+                "schema"
+            };
+            self.new_workspace_login(profile, format!("{} / {kind}", origin.profile.name));
         }
     }
 
@@ -1478,6 +1486,21 @@ impl App {
                     .pick_file()
                 {
                     login.form.set_ca_file(path.to_string_lossy().into_owned());
+                }
+            }
+            Some(action @ (ConnectAction::PickMySqlCert | ConnectAction::PickMySqlKey)) => {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter("Identidade PEM", &["pem", "crt", "key"])
+                    .pick_file()
+                {
+                    let path = path.to_string_lossy().into_owned();
+                    if matches!(action, ConnectAction::PickMySqlKey) {
+                        login.form.profile.mysql_key_file = path;
+                    } else {
+                        login.form.profile.mysql_cert_file = path;
+                    }
+                    login.form.status = None;
+                    login.form.available_databases = None;
                 }
             }
             Some(ConnectAction::PickOracleClient) => {
@@ -1645,8 +1668,13 @@ impl App {
                 return;
             }
         } else if let Some(warning) = sql_editor::execution_warning(engine, &sql).or_else(|| {
-            self.connection(Some(id)).filter(|c| c.profile.production)
-                .map(|_| "Ambiente de produção. Confira o destino e o trecho de SQL que será executado.")
+            let connection=self.connection(Some(id))?;
+            if engine == database::Engine::MySql
+                && connection.live.as_ref().is_some_and(|l|l.activity.transaction!=Transaction::Idle)
+                && database::mysql_sql::resets_transaction(&sql) {
+                return Some("Este comando MySQL pode confirmar a transação aberta em outras abas. Revise o SQL e as alterações pendentes.");
+            }
+            connection.profile.production.then_some("Ambiente de produção. Confira o destino e o trecho de SQL que será executado.")
         }) {
             self.dialog = Some(Dialog::ConfirmWrite {
                 origin:self.connection(Some(id)).and_then(|c|c.live.as_ref()).map(|l|l.info.context.clone()),
@@ -1896,7 +1924,7 @@ impl App {
             .iter_mut()
             .find(|c| c.id == id)
             .and_then(|c| c.live.as_mut())
-            && live.session.engine == database::Engine::Oracle
+            && live.session.engine != database::Engine::PostgreSql
         {
             live.queue_oracle_refresh(false);
             self.notice = None;
@@ -2679,6 +2707,8 @@ fn commit_profile(
 
 fn same_driver(a: &Profile, b: &Profile) -> bool {
     a.engine == b.engine
+        && (a.engine != database::Engine::MySql
+            || (a.mysql_key_file == b.mysql_key_file && a.mysql_cert_file == b.mysql_cert_file))
         && (a.engine != database::Engine::Oracle
             || (a.oracle_sid == b.oracle_sid
                 && a.oracle_legacy == b.oracle_legacy

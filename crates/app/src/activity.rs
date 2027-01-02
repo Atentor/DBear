@@ -250,7 +250,7 @@ impl Activity {
                 Command::Execute(format!("ROLLBACK TO SAVEPOINT {}", self.marker(n)))
             }
             TxRequest::Release(n)
-                if engine == database::Engine::PostgreSql && self.savepoints.contains(&n) =>
+                if engine != database::Engine::Oracle && self.savepoints.contains(&n) =>
             {
                 Command::Execute(format!("RELEASE SAVEPOINT {}", self.marker(n)))
             }
@@ -258,12 +258,15 @@ impl Activity {
         })
     }
 
-    fn finished(&mut self, request: TxRequest) {
+    fn finished(&mut self, request: TxRequest, engine: database::Engine) {
         self.last_command = Some(Instant::now());
         match request {
             TxRequest::Savepoint(n) => {
                 self.sequence = n;
                 self.savepoints.push(n);
+            }
+            TxRequest::Release(n) if engine == database::Engine::MySql => {
+                self.savepoints.retain(|v| *v != n)
             }
             TxRequest::Release(n) => self.savepoints.retain(|v| *v < n),
             TxRequest::RollbackTo(n) => self.savepoints.retain(|v| *v <= n),
@@ -274,8 +277,13 @@ impl Activity {
 
     pub(super) fn sent_sql(&mut self, engine: database::Engine, sql: &str) {
         // Never let a button reuse a point across COMMIT AND CHAIN, ROLLBACK,
-        // Oracle implicit DDL commits or manual savepoint manipulation.
+        // implicit DDL commits or manual savepoint manipulation.
         if self.savepoints.is_empty() && self.observed.is_none() {
+            return;
+        }
+        if engine == database::Engine::MySql && database::mysql_sql::resets_transaction(sql) {
+            self.observed = None;
+            self.savepoints.clear();
             return;
         }
         let mut first = true;
@@ -290,7 +298,25 @@ impl Activity {
                 && (["COMMIT", "ROLLBACK", "ABORT", "END", "PREPARE"]
                     .iter()
                     .any(|w| word.eq_ignore_ascii_case(w))
-                    || engine == database::Engine::Oracle
+                    || engine == database::Engine::MySql
+                        && [
+                            "RENAME",
+                            "START",
+                            "LOCK",
+                            "UNLOCK",
+                            "ANALYZE",
+                            "OPTIMIZE",
+                            "REPAIR",
+                            "CHECK",
+                            "RESET",
+                            "FLUSH",
+                            "CACHE",
+                            "INSTALL",
+                            "UNINSTALL",
+                        ]
+                        .iter()
+                        .any(|w| word.eq_ignore_ascii_case(w))
+                    || engine != database::Engine::PostgreSql
                         && [
                             "CREATE", "ALTER", "DROP", "TRUNCATE", "GRANT", "REVOKE", "BEGIN",
                             "DECLARE", "CALL",
@@ -395,7 +421,7 @@ impl Live {
                 self.activity.transaction = Transaction::Aborted
             }
             (_, Event::Finished(_)) if request != TxRequest::Inspect => {
-                self.activity.finished(request);
+                self.activity.finished(request, self.session.engine);
                 self.transaction_request(TxRequest::Inspect)?;
             }
             (_, Event::Error(e) | Event::Disconnected(e)) => return Err(e.clone()),
@@ -411,6 +437,20 @@ mod tests {
     use database::Engine;
 
     #[test]
+    fn mysql_session_variables_and_release_preserve_other_savepoints() {
+        let mut state = Activity::default();
+        let engine = Engine::MySql;
+        for n in 1..=3 {
+            state.finished(TxRequest::Savepoint(n), engine);
+        }
+        state.finished(TxRequest::Release(2), engine);
+        state.sent_sql(engine, "SET @n := 3; SELECT @n");
+        assert_eq!(state.savepoints, [1, 3]);
+        state.sent_sql(engine, "SET @@SESSION.autocommit = 1");
+        assert!(state.savepoints.is_empty());
+    }
+
+    #[test]
     fn savepoints_are_scoped_acknowledged_and_trimmed_in_server_order() {
         let mut state = Activity::default();
         let pg = Engine::PostgreSql;
@@ -421,7 +461,7 @@ mod tests {
                 matches!(state.command(TxRequest::Savepoint(n),pg),Ok(Command::Execute(sql)) if sql==format!("SAVEPOINT {}",state.marker(n)))
             );
             assert!(state.command(TxRequest::RollbackTo(n), pg).is_err());
-            state.finished(TxRequest::Savepoint(n));
+            state.finished(TxRequest::Savepoint(n), pg);
         }
         state.sent_sql(
             pg,
@@ -433,7 +473,7 @@ mod tests {
         assert!(
             matches!(state.command(TxRequest::RollbackTo(2),pg),Ok(Command::Execute(sql)) if sql.starts_with("ROLLBACK TO SAVEPOINT DBR_"))
         );
-        state.finished(TxRequest::RollbackTo(2));
+        state.finished(TxRequest::RollbackTo(2), pg);
         assert_eq!(state.savepoints, [1, 2]);
         state.transaction = Transaction::Open;
         assert!(
@@ -442,11 +482,11 @@ mod tests {
                 .is_err()
         );
         assert!(state.command(TxRequest::Release(2), pg).is_ok());
-        state.finished(TxRequest::Release(2));
+        state.finished(TxRequest::Release(2), pg);
         assert_eq!(state.savepoints, [1]);
         state.sent_sql(pg, "UPDATE t SET x=1; /* fim */ COMMIT AND CHAIN;");
         assert!(state.savepoints.is_empty());
-        state.finished(TxRequest::Savepoint(4));
+        state.finished(TxRequest::Savepoint(4), pg);
         state.sent_sql(Engine::Oracle, "ALTER TABLE t ADD id number");
         assert!(state.savepoints.is_empty());
     }

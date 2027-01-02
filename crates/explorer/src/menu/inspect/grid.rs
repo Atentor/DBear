@@ -9,6 +9,10 @@ impl ObjectSpec {
             return false;
         }
         match (self.engine(), &self.key) {
+            (Engine::MySql, Key::Database | Key::Schema(_)) => {
+                crate::menu::mysql::child(page, false).is_some()
+            }
+            (Engine::MySql, Key::Object(Kind::Table, _)) => page == "Triggers",
             (Engine::PostgreSql, Key::Database) => {
                 matches!(page, "Esquemas" | "Tamanho das tabelas")
             }
@@ -78,6 +82,19 @@ impl ObjectSpec {
             return None;
         }
         match (self.engine(), &self.key) {
+            (Engine::MySql, _) => {
+                use database::mysql_sql::quote_ident;
+                let schema = quote_ident(self.owner().unwrap_or(&self.title));
+                let kind = crate::menu::mysql::child(page, false)?;
+                let commands = rows
+                    .iter()
+                    .map(|&(_, row)| {
+                        let name = quote_ident(pg::field(set, row, "Nome")?);
+                        Some(format!("SHOW CREATE {kind} {schema}.{name};"))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(commands.join("\n"))
+            }
             (Engine::PostgreSql, Key::Database) if page == "Esquemas" => pg::schemas(&rows),
             (Engine::PostgreSql, Key::Database | Key::Item(None, _, _)) => {
                 pg::tables(page, set, &rows)

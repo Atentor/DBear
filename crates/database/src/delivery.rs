@@ -91,7 +91,7 @@ impl Command {
                 script,
                 delivery,
             } => {
-                let command = if script && engine == Engine::PostgreSql {
+                let command = if script && engine != Engine::Oracle {
                     Self::GridScript(sql)
                 } else {
                     Self::GridQuery(sql)

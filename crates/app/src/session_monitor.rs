@@ -184,6 +184,7 @@ impl SessionMonitor {
                         break;
                     }
                     self.identity = Some(info.context.clone());
+                    self.view.engine = info.engine;
                     self.view.context = format!(
                         "{}@{}:{}  ·  {}  ·  {}{}",
                         info.user,
@@ -204,27 +205,28 @@ impl SessionMonitor {
                     self.resume_requested = false;
                     self.retrying = false;
                     if let Some(live) = live.as_deref_mut() {
-                        let items = rows
-                            .iter()
-                            .filter(|row| {
-                                row.database.as_deref().is_some_and(|name| {
-                                    match live.session.engine {
-                                        database::Engine::Oracle => {
-                                            name.eq_ignore_ascii_case(&live.info.database)
+                        let items =
+                            rows.iter()
+                                .filter(|row| {
+                                    row.database.as_deref().is_some_and(|name| {
+                                        match live.session.engine {
+                                            database::Engine::Oracle => {
+                                                name.eq_ignore_ascii_case(&live.info.database)
+                                            }
+                                            database::Engine::PostgreSql
+                                            | database::Engine::MySql => name == live.info.database,
                                         }
-                                        database::Engine::PostgreSql => name == live.info.database,
-                                    }
+                                    })
                                 })
-                            })
-                            .map(|row| {
-                                format!(
-                                    "{} · {} · {}",
-                                    row.pid,
-                                    row.user.as_deref().unwrap_or(""),
-                                    row.state.as_deref().unwrap_or("—")
-                                )
-                            })
-                            .collect();
+                                .map(|row| {
+                                    format!(
+                                        "{} · {} · {}",
+                                        row.pid,
+                                        row.user.as_deref().unwrap_or(""),
+                                        row.state.as_deref().unwrap_or("—")
+                                    )
+                                })
+                                .collect();
                         live.catalog.sections.insert("Sessões".into(), items);
                     }
                     self.view.replace_rows(rows);

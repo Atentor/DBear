@@ -101,8 +101,16 @@ impl Plan {
         let mut used = BTreeSet::new();
         let mut steps = BTreeMap::<&str, Vec<(usize, String)>>::new();
         let mut parents = BTreeMap::<&str, BTreeSet<&str>>::new();
-        let pg = source.engine == Engine::PostgreSql;
-        let refs = if pg { 8 } else { 12 };
+        let refs = if source.engine == Engine::Oracle {
+            12
+        } else {
+            8
+        };
+        let ident = if source.engine == Engine::MySql {
+            database::mysql_sql::quote_ident
+        } else {
+            ident
+        };
         for &n in selected {
             let delta = changes.get(n).ok_or(INVALID)?;
             let index = delta.source.ok_or(INVALID)?;
@@ -198,6 +206,35 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+    #[test]
+    fn mysql_quotes_add_and_rename_and_refuses_expressions() {
+        let mut a = snapshot(&[("t`x", "novo", None)]);
+        let mut b = snapshot(&[("t`x", "antigo", None)]);
+        for side in [&mut a, &mut b] {
+            side.engine = Engine::MySql;
+            side.context = database::WorkspaceContext {
+                engine: Engine::MySql,
+                schema: "app".into(),
+                ..Default::default()
+            }
+            .into();
+            side.rows[0][2] = Some("int".into());
+        }
+        let changes = super::super::diff(&a, &b, &[0, 1].into()).unwrap();
+        let mut plan = Plan::default();
+        let target = [0].into();
+        assert_eq!(
+            plan.script(&a, &b, &changes, &target).unwrap(),
+            "ALTER TABLE `app`.`t``x` ADD COLUMN `novo` int NULL;"
+        );
+        plan.rename.insert(0, 0);
+        assert_eq!(
+            plan.script(&a, &b, &changes, &target).unwrap(),
+            "ALTER TABLE `app`.`t``x` RENAME COLUMN `antigo` TO `novo`;"
+        );
+        a.rows[0][6] = Some("1+2".into());
+        assert!(plan.script(&a, &b, &changes, &target).is_err());
     }
     #[test]
     fn parent_first_optional_rename_and_cycle() {

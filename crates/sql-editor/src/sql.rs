@@ -7,9 +7,11 @@ pub fn tokens(engine: Engine, sql: &str) -> impl Iterator<Item = (Kind, &str)> {
     // Only the selected lexer advances.
     let mut pg = postgres_tokens(sql);
     let mut oracle = oracle_sql::tokens(sql);
+    let mut mysql = database::mysql_sql::tokens(sql);
     std::iter::from_fn(move || match engine {
         Engine::PostgreSql => pg.next(),
         Engine::Oracle => oracle.next(),
+        Engine::MySql => mysql.next(),
     })
 }
 
@@ -148,6 +150,37 @@ fn unfiltered(engine: Engine, sql: &str) -> bool {
 
 /// Review only the exact statement, selection or script that will be dispatched.
 pub fn execution_warning(engine: Engine, sql: &str) -> Option<&'static str> {
+    if engine == Engine::MySql {
+        for statement in database::mysql_sql::statements(sql) {
+            if tokens(engine, statement).any(|(k, t)| k == Kind::Comment && t.starts_with("/*!")) {
+                return Some(
+                    "O SQL contém um comentário executável MySQL. Confira as instruções e o destino antes de executar.",
+                );
+            }
+            if unfiltered(engine, statement) {
+                return Some(UNFILTERED);
+            }
+            match database::mysql_sql::verb(statement)
+                .to_ascii_uppercase()
+                .as_str()
+            {
+                "DROP" | "TRUNCATE" => {
+                    return Some(
+                        "DROP ou TRUNCATE pode excluir objetos ou todos os dados da tabela e confirmar alterações pendentes. Confira o destino e o SQL.",
+                    );
+                }
+                "CREATE" | "ALTER" | "RENAME" | "GRANT" | "REVOKE" | "LOCK" | "UNLOCK"
+                | "ANALYZE" | "OPTIMIZE" | "REPAIR" | "FLUSH" | "CHECK" | "RESET" | "CACHE"
+                | "INSTALL" | "UNINSTALL" => {
+                    return Some(
+                        "O comando MySQL pode confirmar alterações pendentes de todas as abas desta conexão, mesmo se falhar. Revise a transação antes de executar.",
+                    );
+                }
+                _ => {}
+            }
+        }
+        return None;
+    }
     if engine == Engine::Oracle {
         for statement in database::oracle_statements(sql) {
             let verb = oracle_sql::tokens(statement)
@@ -220,6 +253,9 @@ impl AtomicBlock {
 
 /// Untrimmed byte range of the cursor's command, shared by execution and completion.
 pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Range<usize> {
+    if engine == Engine::MySql {
+        return database::mysql_sql::command_range(sql, cursor);
+    }
     if engine == Engine::Oracle {
         return oracle_sql::command_range(sql, cursor);
     }
@@ -303,7 +339,9 @@ pub(super) fn statement_range(
     let block = &sql[range.clone()];
     let mut first = range.start;
     for (kind, token) in tokens(engine, block) {
-        if matches!(kind, Kind::Space | Kind::Comment) {
+        if matches!(kind, Kind::Space | Kind::Comment)
+            && !(engine == Engine::MySql && token.starts_with("/*!"))
+        {
             first += token.len();
             continue;
         }
@@ -370,6 +408,28 @@ mod tests {
             execution_warning(ora, "UPDATE t SET price = 1")
                 .unwrap()
                 .contains("WHERE")
+        );
+    }
+
+    #[test]
+    fn mysql_caret_and_review_respect_routines_and_comments() {
+        let mysql = Engine::MySql;
+        let routine = "CREATE TRIGGER t BEFORE UPDATE ON orders FOR EACH ROW BEGIN SET NEW.n=1; SET NEW.k=2; END";
+        let sql = format!("DELIMITER //\n{routine}//\nDELIMITER ;\nSELECT `k` FROM t;");
+        let unit = statement_for(mysql, &sql, sql.find("NEW.k").unwrap());
+        assert_eq!(unit, routine);
+        assert!(execution_warning(mysql, unit).unwrap().contains("MySQL"));
+        assert!(!statement_for(mysql, &sql, sql.find("SELECT").unwrap()).contains("//"));
+        assert!(
+            execution_warning(mysql, "UPDATE `t` SET `where` = 'WHERE' # WHERE id=1")
+                .unwrap()
+                .contains("WHERE")
+        );
+        assert!(execution_warning(mysql, "SELECT 'DROP', `delete` # TRUNCATE").is_none());
+        assert!(execution_warning(mysql, "/*!50001 DROP TABLE t */").is_some());
+        assert_eq!(
+            statement_for(mysql, "/*!50001 SET @foo=1 */;", 4),
+            "/*!50001 SET @foo=1 */"
         );
     }
 

@@ -233,6 +233,11 @@ pub(super) fn object_key(schema: &str, obj: &DbObject) -> Id {
     schema_key(schema).with(obj.kind).with(obj.oid)
 }
 
+// In MySQL the database is the schema, so its object folders are direct children.
+pub(super) fn object_depth(engine: Engine) -> usize {
+    if engine == Engine::MySql { 4 } else { 6 }
+}
+
 pub(super) fn expandable(kind: Kind) -> bool {
     matches!(
         kind,
@@ -260,14 +265,24 @@ fn kinds(engine: Engine) -> impl Iterator<Item = Kind> {
         Kind::PackageBody,
         Kind::Synonym,
         Kind::Trigger,
+        Kind::Event,
     ]
     .into_iter()
     .filter(move |kind| match engine {
         Engine::PostgreSql => !matches!(
             kind,
-            Kind::Package | Kind::PackageBody | Kind::Synonym | Kind::Trigger
+            Kind::Package | Kind::PackageBody | Kind::Synonym | Kind::Trigger | Kind::Event
         ),
-        Engine::Oracle => !matches!(kind, Kind::ForeignTable | Kind::Aggregate),
+        Engine::Oracle => !matches!(kind, Kind::ForeignTable | Kind::Aggregate | Kind::Event),
+        Engine::MySql => matches!(
+            kind,
+            Kind::Table
+                | Kind::View
+                | Kind::Procedure
+                | Kind::Function
+                | Kind::Trigger
+                | Kind::Event
+        ),
     })
 }
 
@@ -275,7 +290,7 @@ impl Tree {
     /// Resolve a staged Oracle refresh against its fresh identities. The
     /// displayed projection may still refer to the previous catalog.
     pub fn search_scope(&self, catalog: &Catalog) -> Option<CatalogScope> {
-        if catalog.engine != Engine::Oracle
+        if catalog.engine == Engine::PostgreSql
             || self.search.deadline.is_some()
             || !catalog.loaded(&CatalogScope::Roots)
         {
@@ -290,10 +305,10 @@ impl Tree {
         let root = Id::unique("server");
         let db = root.with(("db", database));
         let expanded = |key: Id| self.open_nodes.contains_key(&key.value());
-        if catalog.engine != Engine::Oracle
+        if catalog.engine == Engine::PostgreSql
             || !expanded(root.with("dbs"))
             || !expanded(db)
-            || !expanded(db.with("schemas"))
+            || (catalog.engine != Engine::MySql && !expanded(db.with("schemas")))
         {
             return Vec::new();
         }
@@ -312,7 +327,7 @@ impl Tree {
         let mut scopes = Vec::new();
         for schema in &catalog.schemas {
             let id = schema_key(&schema.name);
-            if !expanded(id) {
+            if catalog.engine != Engine::MySql && !expanded(id) {
                 continue;
             }
             let mut open = BTreeSet::new();
@@ -427,12 +442,14 @@ impl Projection {
             found |= search && contains(database, needle);
             view.rows.push(Row::Database { open, multiple });
             if open {
-                if view.folder(tree, 3, db.with("schemas"), "Esquemas", db, search) {
+                if catalog.engine == Engine::MySql
+                    || view.folder(tree, 3, db.with("schemas"), "Esquemas", db, search)
+                {
                     let mut index = std::mem::take(&mut tree.index);
                     found |= view.schemas(tree, catalog, &mut index);
                     tree.index = index;
                 }
-                if !oracle {
+                if catalog.engine == Engine::PostgreSql {
                     for name in [
                         "Triggers de evento",
                         "Publicações",
@@ -443,7 +460,7 @@ impl Projection {
                             view.section(tree, catalog, 3, (db.with(name), name), Owner::Root, db);
                     }
                 }
-                let storage: &[&str] = if oracle {
+                let storage: &[&str] = if catalog.engine != Engine::PostgreSql {
                     &["Espaços de tabelas"]
                 } else {
                     &["Espaços de tabelas", "Servidores estrangeiros"]
@@ -474,7 +491,14 @@ impl Projection {
                     tree,
                     catalog,
                     3,
-                    (db.with("roles"), "Papéis"),
+                    (
+                        db.with("roles"),
+                        if catalog.engine == Engine::MySql {
+                            "Usuários"
+                        } else {
+                            "Papéis"
+                        },
+                    ),
                     Owner::Root,
                     db,
                 );
@@ -641,9 +665,11 @@ impl Projection {
         ]
         .map(|name| (name, contains(name, needle)));
         let mut found = false;
+        let flat = catalog.engine == Engine::MySql;
+        let depth = object_depth(catalog.engine);
         for (i, schema) in catalog.schemas.iter().enumerate() {
             let schema_id = schema_key(&schema.name);
-            if !searching && !tree.expanded(schema_id) {
+            if !flat && !searching && !tree.expanded(schema_id) {
                 self.rows.push(Row::Schema(i, false));
                 continue;
             }
@@ -661,11 +687,16 @@ impl Projection {
                 continue;
             }
             found = true;
-            let open = tree.branch_open(schema_id, searching);
-            self.rows.push(Row::Schema(i, open));
-            if !open {
-                continue;
-            }
+            let parent = if flat {
+                Id::unique("server").with(("db", self.database.as_str()))
+            } else {
+                let open = tree.branch_open(schema_id, searching);
+                self.rows.push(Row::Schema(i, open));
+                if !open {
+                    continue;
+                }
+                schema_id
+            };
             for kind in kinds(catalog.engine) {
                 let objects = indexed.groups.get(&kind).map_or(&[][..], Vec::as_slice);
                 if searching && objects.is_empty() {
@@ -676,8 +707,8 @@ impl Projection {
                     all_names || catalog.loaded(&CatalogScope::Group(schema.name.clone(), kind));
                 if !self.add_folder(Folder {
                     key,
-                    parent: schema_id,
-                    depth: 5,
+                    parent,
+                    depth: depth - 1,
                     name: group(kind).0,
                     owner: Owner::Schema(i, kind),
                     open: tree.branch_open(key, searching),
@@ -687,7 +718,7 @@ impl Projection {
                 if !loaded {
                     self.rows.push(Row::PendingGroup(i, kind));
                 } else if objects.is_empty() {
-                    self.rows.push(Row::Empty(6));
+                    self.rows.push(Row::Empty(depth));
                 }
                 for (range, all) in objects {
                     let mut first = range.start;
@@ -744,6 +775,7 @@ impl Projection {
     ) {
         let (_, obj) = at.get(catalog);
         let owner = Owner::Object { at, show_all: all };
+        let depth = object_depth(catalog.engine) + 1;
         if obj.kind == Kind::Package {
             self.section(
                 tree,
@@ -768,7 +800,7 @@ impl Projection {
                 name: "Colunas",
                 owner,
                 parent: key,
-                depth: 7,
+                depth,
                 open: tree.branch_open(cols_key, !all),
             })
         {
@@ -784,10 +816,12 @@ impl Projection {
             if !all && !label_match && !obj.sections.contains_key(name) {
                 continue;
             }
-            if catalog.engine == Engine::Oracle && matches!(name, "Regras" | "Políticas") {
+            if catalog.engine != Engine::PostgreSql && matches!(name, "Regras" | "Políticas")
+                || catalog.engine == Engine::MySql && obj.kind == Kind::View
+            {
                 continue;
             }
-            self.section(tree, catalog, 7, (key.with(name), name), owner, key);
+            self.section(tree, catalog, depth, (key.with(name), name), owner, key);
         }
     }
 }
@@ -795,6 +829,40 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mysql_database_exposes_groups_directly_and_collapses_children() {
+        let db = "loja";
+        let catalog = Catalog {
+            engine: Engine::MySql,
+            default_schema: db.into(),
+            schemas: vec![database::Schema {
+                name: db.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut tree = Tree::default();
+        let root = Id::unique("server");
+        let database = root.with(("db", db));
+        tree.set_branch_open(root.with("dbs"), root, true);
+        tree.set_branch_open(database, root.with("dbs"), true);
+        let view = Projection::build(&mut tree, db, &catalog);
+        assert!(!view.folders.iter().any(|f| matches!(
+            f.name,
+            "Esquemas" | "Servidores estrangeiros" | "Packages" | "Publicações"
+        )));
+        let group = view.folders.iter().find(|f| f.name == "Tabelas").unwrap();
+        assert_eq!(group.depth, 3);
+        assert_eq!(group.parent, database);
+        tree.set_branch_open(group.key, group.parent, true);
+        assert!(
+            tree.expanded_scopes(db, &catalog)
+                .contains(&CatalogScope::Group(db.into(), Kind::Table))
+        );
+        tree.set_branch_open(database, root.with("dbs"), false);
+        assert!(!tree.expanded(group.key));
+    }
 
     #[test]
     fn compact_runs_keep_virtual_offsets_across_expanded_objects() {

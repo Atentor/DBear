@@ -81,7 +81,7 @@ impl Calendar {
                 } else {
                     None
                 }
-            } else if cell(11) == "TRUE" {
+            } else if (engine == Engine::MySql && status == "ENABLED") || cell(11) == "TRUE" {
                 valid_time(cell(5))
             } else {
                 None
@@ -125,6 +125,8 @@ impl Calendar {
         let pg = engine == Engine::PostgreSql;
         ui.small(if pg {
             "pg_cron · Jobs ativos continuam no servidor após fechar o DBear. A atualização e os alertas locais param ao sair."
+        } else if engine == Engine::MySql {
+            "MySQL Event Scheduler · A agenda informa o início ou a execução única de cada evento. Consulte o estado do agendador na grade."
         } else {
             "Oracle Scheduler · Jobs habilitados continuam no servidor após fechar o DBear. A atualização e os alertas locais param ao sair."
         });
@@ -181,7 +183,9 @@ impl Calendar {
                     .hint_text("Job, executor ou estado")
                     .desired_width(185.),
             );
-            if ui.checkbox(&mut self.failures, "Com falha").changed() || search.changed() {
+            if (engine != Engine::MySql && ui.checkbox(&mut self.failures, "Com falha").changed())
+                || search.changed()
+            {
                 self.page = 0;
                 self.date = None;
                 self.month = None;
@@ -195,6 +199,8 @@ impl Calendar {
         });
         ui.small(if pg {
             "Horário local do agendador. Estimativa na coleta, sem ajuste por horário de verão ou sobreposição. Sem data para agendas por segundos ou sem previsão em 366 dias. * Recorte de até 500 execuções."
+        } else if engine == Engine::MySql {
+            "O histórico mostra apenas o último início registrado por evento visível. O MySQL não informa o sucesso da execução nessa coleta."
         } else {
             "Horário local de cada execução. Próxima informada pelo Scheduler. * Recorte. O histórico exibe até 500 execuções visíveis."
         });
@@ -250,6 +256,8 @@ impl Calendar {
                         "Execução"
                     } else if pg {
                         "Previsão"
+                    } else if engine == Engine::MySql {
+                        "Início"
                     } else {
                         "Próxima"
                     };

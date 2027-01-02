@@ -13,6 +13,7 @@ fn literal(engine: Engine, raw: &str) -> String {
     match engine {
         Engine::PostgreSql => format!("E'{}'", escaped.replace('\\', "\\\\")),
         Engine::Oracle => format!("'{escaped}'"),
+        Engine::MySql => database::mysql_sql::literal(raw),
     }
 }
 
@@ -35,6 +36,27 @@ pub(super) fn search_sql(
     };
     let parameter = fold(&term);
     Ok(match engine {
+        Engine::MySql => {
+            let body = fold("source_text");
+            format!(
+                r#"SELECT DATABASE() AS banco, kind AS tipo, object_name AS objeto, source_text AS fonte
+FROM (
+    SELECT TABLE_NAME AS object_name, 'VIEW' AS kind, VIEW_DEFINITION AS source_text
+    FROM information_schema.VIEWS WHERE TABLE_SCHEMA = DATABASE()
+    UNION ALL
+    SELECT ROUTINE_NAME, ROUTINE_TYPE, ROUTINE_DEFINITION
+    FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = DATABASE()
+    UNION ALL
+    SELECT TRIGGER_NAME, 'TRIGGER', ACTION_STATEMENT
+    FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE()
+    UNION ALL
+    SELECT EVENT_NAME, 'EVENT', EVENT_DEFINITION
+    FROM information_schema.EVENTS WHERE EVENT_SCHEMA = DATABASE()
+) AS sources
+WHERE LOCATE(CAST({parameter} AS BINARY), CAST({body} AS BINARY)) > 0
+ORDER BY 2, 3;"#
+            )
+        }
         Engine::PostgreSql => {
             let expression = fold("l.code");
             format!(
@@ -103,6 +125,19 @@ fn constraints(engine: Engine, source: &JoinSource) -> String {
     let schema = literal(engine, &source.schema);
     let table = literal(engine, &source.table);
     match engine {
+        Engine::MySql => format!(
+            r#"SELECT k.CONSTRAINT_SCHEMA, k.CONSTRAINT_NAME, k.TABLE_SCHEMA, k.TABLE_NAME,
+       k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME,
+       k.REFERENCED_COLUMN_NAME, k.ORDINAL_POSITION,
+       (SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE p
+         WHERE p.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND p.CONSTRAINT_NAME=k.CONSTRAINT_NAME
+           AND p.TABLE_NAME=k.TABLE_NAME)
+FROM information_schema.KEY_COLUMN_USAGE k
+WHERE k.REFERENCED_TABLE_NAME IS NOT NULL
+  AND ((k.TABLE_SCHEMA={schema} AND k.TABLE_NAME={table})
+    OR (k.REFERENCED_TABLE_SCHEMA={schema} AND k.REFERENCED_TABLE_NAME={table}))
+ORDER BY k.CONSTRAINT_SCHEMA, k.CONSTRAINT_NAME, k.ORDINAL_POSITION"#
+        ),
         Engine::PostgreSql => format!(
             r#"SELECT k.oid::text, k.conname, ns.nspname, src.relname, a.attname,
        nr.nspname, dest.relname, b.attname, ord.i::text, array_length(k.conkey,1)::text
@@ -447,6 +482,72 @@ mod tests {
         assert!(
             constraints(Engine::Oracle, &src).contains("k.owner='X''Y' AND k.table_name='A''B'")
         );
+    }
+
+    #[test]
+    #[ignore = "Requires DBEAR_MYSQL_PORT and DBEAR_MYSQL_PASSWORD on loopback"]
+    fn mysql_foreign_key_completion_and_catalog_search() {
+        use std::{env, sync::mpsc};
+        let profile = database::Profile {
+            engine: Engine::MySql,
+            host: "127.0.0.1".into(),
+            port: env::var("DBEAR_MYSQL_PORT").unwrap().parse().unwrap(),
+            database: "dbear".into(),
+            user: "root".into(),
+            tls: database::TlsMode::Disable,
+            ..Default::default()
+        };
+        let (wake, events) = mpsc::channel();
+        let session = Session::connect(
+            profile,
+            env::var("DBEAR_MYSQL_PASSWORD").unwrap(),
+            move || {
+                let _ = wake.send(());
+            },
+        );
+        let event = || {
+            events.recv_timeout(Duration::from_secs(10)).unwrap();
+            session.try_recv().unwrap()
+        };
+        assert!(matches!(event(), Event::Connected(_)));
+        let execute = |sql: &str| {
+            session.send(Command::Execute(sql.into())).unwrap();
+            match event() {
+                Event::Finished(result) => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        let key = format!("dbr_join_{}", std::process::id());
+        execute(&format!(
+            "CREATE TABLE {key}_p(a INT,b INT, PRIMARY KEY(a,b));
+            CREATE TABLE {key}_c(x INT,y INT, FOREIGN KEY(x,y) REFERENCES {key}_p(a,b));
+            INSERT INTO {key}_p VALUES(1,2); INSERT INTO {key}_c VALUES(1,2);
+            CREATE VIEW {key}_v AS SELECT '{key}_marker' AS note"
+        ));
+        for side in ["p", "c"] {
+            let sql = format!("SELECT * FROM {key}_{side} a");
+            let mut editor = SqlEditor::new(sql.clone());
+            editor.set_engine(Engine::MySql);
+            editor.restore_selection([sql.chars().count(); 2]);
+            let target = editor.join_site("dbear").unwrap();
+            let data = execute(&constraints(Engine::MySql, &target.sources[0]))
+                .sets
+                .remove(0);
+            let choices = suggestions(&target, 0, data).unwrap();
+            assert_eq!(choices.len(), 1);
+            assert!(choices[0].sql.contains(" AND "));
+            assert_eq!(
+                execute(&format!("{sql}{}", choices[0].sql)).sets[0]
+                    .rows
+                    .len(),
+                1
+            );
+        }
+        for exact in [true, false] {
+            let sql = search_sql(Engine::MySql, false, &format!("{key}_MARKER"), exact).unwrap();
+            assert_eq!(execute(&sql).sets[0].rows.len(), usize::from(!exact));
+        }
+        execute(&format!("DROP VIEW {key}_v; DROP TABLE {key}_c,{key}_p"));
     }
 
     #[test]

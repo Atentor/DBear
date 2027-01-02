@@ -43,8 +43,9 @@ impl Designer {
         }
         let fixed = self.spec.parent.is_some();
         let oracle = matches!(self.form, Form::Oracle(_));
-        let select_table = k == "INDEX" || (oracle && k == "TRIGGER");
-        if !fixed && self.spec.schema.is_some() {
+        let mysql = matches!(self.form, Form::MySql(_));
+        let select_table = k == "INDEX" || ((oracle || mysql) && k == "TRIGGER");
+        if !fixed && self.spec.schema.is_some() && !(mysql && k == "DATABASE") {
             let before = self.schema.clone();
             field(ui, "Esquema", |ui| {
                 ComboBox::from_id_salt("design-schema")
@@ -91,12 +92,14 @@ impl Designer {
             if before != self.relation {
                 if let Form::Oracle(form) = &mut self.form {
                     form.reset_selection();
+                } else if let Form::MySql(form) = &mut self.form {
+                    form.selected.clear();
                 } else {
                     self.form = Form::Relation(Box::new(RelationForm::new(k)));
                 }
             }
         }
-        if oracle && matches!(k, "EDIT COLUMN" | "EDIT TABLE") {
+        if (oracle || mysql) && matches!(k, "EDIT COLUMN" | "EDIT TABLE") {
             return;
         }
         if k == "EXTENSION"
@@ -161,6 +164,13 @@ impl Designer {
 
     fn body(&mut self, ui: &mut Ui, catalog: &Catalog) {
         let k = self.spec.kind;
+        if catalog.engine == Engine::MySql {
+            callout(
+                ui,
+                "O DDL do MySQL faz commit implícito. Conclua transações pendentes e confira a prévia SQL antes de aplicar.",
+                palette(ui).warning,
+            );
+        }
         if catalog.engine == Engine::Oracle {
             callout(
                 ui,
@@ -178,6 +188,7 @@ impl Designer {
         let block = primary_block(parent);
         match &mut self.form {
             Form::Oracle(form) => form.show(ui, &self.spec, catalog, &self.schema, &self.relation),
+            Form::MySql(form) => form.show(ui, &self.spec, catalog, &self.schema, &self.relation),
             Form::Properties(form) => form.show(ui, catalog),
             Form::Table(table) => {
                 table.pk_block = block;

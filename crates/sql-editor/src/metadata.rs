@@ -179,7 +179,7 @@ fn missing_columns(catalog: &Catalog, ctx: &Context<'_>) -> Option<CatalogScope>
                 })
         };
         let (schema, object) = find(Some(owner.unwrap_or(default))).or_else(|| {
-            if owner.is_some() {
+            if owner.is_some() || catalog.engine == Engine::MySql {
                 None
             } else {
                 find((catalog.engine == Engine::Oracle).then_some("PUBLIC"))

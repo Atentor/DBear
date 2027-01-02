@@ -77,7 +77,7 @@ fn login(profile: Profile, password: String) -> App {
 struct Fixture {
     app: App,
     control: Session,
-    pg: bool,
+    engine: Engine,
     table: String,
 }
 
@@ -87,33 +87,59 @@ impl Fixture {
     }
 
     fn with_client(engine: Engine, oracle_client: Option<String>) -> Self {
-        let pg = engine == Engine::PostgreSql;
-        let var = |pg_key, oracle_key| env::var(if pg { pg_key } else { oracle_key }).unwrap();
+        let var = |key| env::var(key).unwrap();
+        let (host, port, database, user, password, tls) = match engine {
+            Engine::PostgreSql => {
+                assert_eq!(var("PGSSLMODE"), "disable");
+                (
+                    var("PGHOST"),
+                    var("PGPORT"),
+                    var("PGDATABASE"),
+                    var("PGUSER"),
+                    var("PGPASSWORD"),
+                    TlsMode::Disable,
+                )
+            }
+            Engine::Oracle => (
+                var("ORACLE_HOST"),
+                var("ORACLE_PORT"),
+                var("ORACLE_SERVICE"),
+                var("ORACLE_USER"),
+                var("ORACLE_PASSWORD"),
+                TlsMode::Disable,
+            ),
+            Engine::MySql => (
+                "127.0.0.1".into(),
+                var("DBEAR_MYSQL_PORT"),
+                "dbear".into(),
+                "root".into(),
+                var("DBEAR_MYSQL_PASSWORD"),
+                TlsMode::Require,
+            ),
+        };
         let profile = Profile {
             engine,
             name: "Disposable reconnect".into(),
-            host: var("PGHOST", "ORACLE_HOST"),
-            port: var("PGPORT", "ORACLE_PORT").parse().unwrap(),
-            database: var("PGDATABASE", "ORACLE_SERVICE"),
-            user: var("PGUSER", "ORACLE_USER"),
+            host,
+            port: port.parse().unwrap(),
+            database,
+            user,
             oracle_legacy: oracle_client.is_some(),
             oracle_client_dir: oracle_client.clone().unwrap_or_default(),
-            tls: TlsMode::Disable,
+            tls,
             ..Default::default()
         };
         assert_eq!(profile.host, "127.0.0.1");
-        if pg {
-            assert_eq!(env::var("PGSSLMODE").unwrap(), "disable");
-        }
-        let password = var("PGPASSWORD", "ORACLE_PASSWORD");
         let session = Session::connect(profile.clone(), password.clone(), || {});
-        assert!(matches!(receive(&session), Event::Connected(_)));
+        let Event::Connected(server) = receive(&session) else {
+            panic!("expected control connection")
+        };
         let tag = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .subsec_nanos();
         let table = format!("DBEAR_RC_{:X}_{tag:X}", std::process::id());
-        let table = if pg {
+        let table = if engine != Engine::Oracle {
             table.to_ascii_lowercase()
         } else {
             table
@@ -124,6 +150,17 @@ impl Fixture {
         );
         control(&session, format!("INSERT INTO {table} VALUES (1,'before')"));
         let app = login(profile, password);
+        assert!(!app.connections[0].open);
+        assert_eq!(
+            server.context.workspace(),
+            app.connections[0]
+                .live
+                .as_ref()
+                .unwrap()
+                .info
+                .context
+                .workspace()
+        );
         let connected = &app.connections[0].profile;
         assert_eq!(connected.oracle_legacy, oracle_client.is_some());
         if let Some(path) = oracle_client {
@@ -132,13 +169,21 @@ impl Fixture {
         let mut f = Self {
             app,
             control: session,
-            pg,
+            engine,
             table,
         };
-        f.wait("initial catalog", |l| {
+        f.open_catalog("initial catalog");
+        f
+    }
+
+    fn open_catalog(&mut self, operation: &str) {
+        // Login and reconnect leave the profile collapsed. Simulate expanding
+        // it in the Explorer before waiting for its lazy catalog request.
+        self.app.sidebar = true;
+        self.app.connections[0].open = true;
+        self.wait(operation, |l| {
             !l.loading && l.catalog.loaded(&CatalogScope::Roots)
         });
-        f
     }
 
     fn live(&self) -> &Live {
@@ -192,12 +237,14 @@ impl Fixture {
     }
 
     fn identify(&mut self, marker: u32) -> (i32, i32) {
-        let sql = if self.pg {
-            format!("SELECT pg_backend_pid(), 0, current_schema(), {marker}")
-        } else {
-            format!(
+        let sql = match self.engine {
+            Engine::PostgreSql => format!("SELECT pg_backend_pid(), 0, current_schema(), {marker}"),
+            Engine::MySql => format!(
+                "SELECT CONNECTION_ID(), THREAD_ID, DATABASE(), {marker} FROM performance_schema.threads WHERE PROCESSLIST_ID=CONNECTION_ID()"
+            ),
+            Engine::Oracle => format!(
                 "SELECT sid, serial#, SYS_CONTEXT('USERENV','CURRENT_SCHEMA'), {marker} FROM SYS.V_$SESSION WHERE sid = TO_NUMBER(SYS_CONTEXT('USERENV','SID'))"
-            )
+            ),
         };
         self.run(sql.clone(), "session identity SQL");
         let rows = &self.result().sets[0].rows;
@@ -216,7 +263,7 @@ impl Fixture {
     fn terminate(&self, victim: (i32, i32)) {
         let (id, serial) = victim;
         assert!(id > 0);
-        if self.pg {
+        if self.engine == Engine::PostgreSql {
             let result = control(
                 &self.control,
                 format!(
@@ -227,6 +274,16 @@ impl Fixture {
                 result.sets[0].rows[0][0].as_deref(),
                 Some("t" | "true")
             ));
+        } else if self.engine == Engine::MySql {
+            assert!(serial > 0);
+            let check = control(
+                &self.control,
+                format!(
+                    "SELECT 1 FROM performance_schema.threads WHERE PROCESSLIST_ID={id} AND THREAD_ID={serial} AND PROCESSLIST_DB=DATABASE() AND PROCESSLIST_ID<>CONNECTION_ID()"
+                ),
+            );
+            assert_eq!(check.sets[0].rows, vec![vec![Some("1".to_owned())]]);
+            control(&self.control, format!("KILL CONNECTION {id}"));
         } else {
             assert!(serial > 0);
             control(
@@ -258,9 +315,7 @@ impl Fixture {
     fn inspector(&mut self, victim: (i32, i32)) {
         let id = self.app.connections[0].id;
         let old = self.context();
-        self.wait("catalog roots", |l| {
-            !l.loading && l.catalog.loaded(&CatalogScope::Roots)
-        });
+        self.open_catalog("catalog roots");
         let scope = CatalogScope::Group(old.schema.clone(), ObjectKind::Table);
         self.app.connections[0].open_tables_for_test(&old.schema);
         self.app.request_scope(id, scope.clone());
@@ -364,7 +419,7 @@ impl Fixture {
     }
 
     fn cleanup(self) {
-        let sql = if self.pg {
+        let sql = if self.engine != Engine::Oracle {
             format!("DROP TABLE {}", self.table)
         } else {
             // Oracle can still be rolling back the killed transaction.
@@ -383,6 +438,12 @@ impl Fixture {
 #[ignore = "Requires disposable loopback PostgreSQL (PG*), CREATE TABLE and pg_terminate_backend"]
 fn postgres_idle_sql_then_inspector_reload() {
     Fixture::new(Engine::PostgreSql).idle_and_inspector();
+}
+
+#[test]
+#[ignore = "Requires disposable loopback MySQL 8+ with TLS, DBEAR_MYSQL_PORT and DBEAR_MYSQL_PASSWORD"]
+fn mysql_idle_sql_then_inspector_reload() {
+    Fixture::new(Engine::MySql).idle_and_inspector();
 }
 
 #[cfg(windows)]
@@ -479,6 +540,12 @@ fn oracle_legacy_oci_idle_sql_then_inspector_reload() {
 #[ignore = "Requires disposable loopback PostgreSQL (PG*), CREATE TABLE and pg_terminate_backend"]
 fn postgres_transaction_loss_does_not_repeat_writes() {
     Fixture::new(Engine::PostgreSql).lost_transaction();
+}
+
+#[test]
+#[ignore = "Requires disposable loopback MySQL 8+ with TLS, DBEAR_MYSQL_PORT and DBEAR_MYSQL_PASSWORD"]
+fn mysql_transaction_loss_does_not_repeat_writes() {
+    Fixture::new(Engine::MySql).lost_transaction();
 }
 
 #[test]

@@ -81,12 +81,60 @@ impl Live {
         }
         let result = response.map_err(std::mem::take).and_then(|result| {
             let mut timing = ui_diagnostics::measure(Stage::DefinitionPrepare);
+            if self.session.engine == database::Engine::MySql {
+                result.sets.iter_mut().for_each(mysql_ddl);
+                if result.sets.len() > 1
+                    && result
+                        .sets
+                        .iter()
+                        .all(|s| s.columns == ["DDL"] && s.rows.len() == 1)
+                {
+                    let mut combined = database::ResultSet {
+                        columns: vec!["DDL".into()],
+                        ..Default::default()
+                    };
+                    for mut set in result.sets.drain(..) {
+                        if let Some(Some(sql)) = set.rows[0].first_mut()
+                            && !sql.trim_end().ends_with(';')
+                        {
+                            sql.push(';');
+                        }
+                        combined.rows.append(&mut set.rows);
+                    }
+                    result.sets.push(combined);
+                }
+            }
             let sql = ddl_text(result);
             timing.work(1, sql.as_ref().map_or(0, String::len));
             sql
         });
         Some((read, result))
     }
+}
+
+/// SHOW CREATE returns different metadata columns for each object kind.
+pub(crate) fn mysql_ddl(set: &mut database::ResultSet) {
+    let Some(index) = set.columns.iter().position(|name| {
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "create table"
+                | "create view"
+                | "create database"
+                | "create procedure"
+                | "create function"
+                | "create event"
+                | "sql original statement"
+        )
+    }) else {
+        return;
+    };
+    for row in &mut set.rows {
+        let ddl = row.get_mut(index).and_then(Option::take);
+        *row = vec![ddl];
+    }
+    set.columns = vec!["DDL".into()];
+    set.column_keys.clear();
+    set.column_types.clear();
 }
 
 pub(crate) fn ddl_text(result: &mut QueryResult) -> Result<String, String> {

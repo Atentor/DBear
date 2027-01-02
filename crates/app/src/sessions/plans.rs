@@ -126,6 +126,46 @@ fn postgres(node: &Value, depth: usize, out: &mut Vec<Node>) {
     }
 }
 
+/// MySQL FORMAT=TREE makes indentation and estimates available both for
+/// EXPLAIN FOR CONNECTION and EXPLAIN ANALYZE. Keep raw text for copying.
+fn mysql_tree(text: &str) -> Vec<Node> {
+    let mut result = Vec::new();
+    let mut indents = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        let Some(step) = trimmed.strip_prefix("-> ") else {
+            continue;
+        };
+        let indent = line.len() - trimmed.len();
+        while indents.last().is_some_and(|last| *last >= indent) {
+            indents.pop();
+        }
+        let mut node = Node {
+            depth: indents.len(),
+            ..Default::default()
+        };
+        indents.push(indent);
+        let (step, actual) = step.rsplit_once(" (actual time=").unwrap_or((step, ""));
+        let (step, estimates) = step.trim_end().rsplit_once(" (cost=").unwrap_or((step, ""));
+        let (operation, predicate) = step.split_once(": ").unwrap_or((step, ""));
+        node.operation = operation.trim().to_owned();
+        node.predicate = predicate.trim_end().to_owned();
+        if let Some((cost, rows)) = estimates.split_once(" rows=") {
+            node.cost = cost.to_owned();
+            node.rows = rows.trim_end_matches(')').to_owned();
+        }
+        if let Some((time, values)) = actual.split_once(" rows=")
+            && let Some((rows, loops)) = values.split_once(" loops=")
+        {
+            node.time = format!("{time} ms");
+            node.actual = rows.to_owned();
+            node.loops = loops.trim_end_matches(')').to_owned();
+        }
+        result.push(node);
+    }
+    result
+}
+
 fn oracle(text: &str) -> Vec<Node> {
     let mut nodes = Vec::<Node>::new();
     let mut heads = Vec::<&str>::new();
@@ -224,6 +264,8 @@ impl Capture {
                 .map(|v| v.to_string())
                 .unwrap_or_default();
             (Engine::PostgreSql, nodes, settings)
+        } else if raw.trim_start().starts_with("-> ") {
+            (Engine::MySql, mysql_tree(&raw), String::new())
         } else {
             let settings = raw
                 .lines()
@@ -408,7 +450,7 @@ impl Plans {
                 {
                     request = Some(SessionRequest::Selection(false));
                 }
-                if context.engine == Engine::PostgreSql
+                if matches!(context.engine, Engine::PostgreSql | Engine::MySql)
                     && ui
                         .add_enabled(ready && !read_only, egui::Button::new("Executar e medir…"))
                         .on_disabled_hover_text(
@@ -426,7 +468,12 @@ impl Plans {
                         "{}@{}:{}  ·  {}  ·  {}",
                         context.user, context.host, context.port, context.database, context.schema
                     ));
-                    ui.colored_label(p.warning,"EXPLAIN ANALYZE executa o SELECT com limite de 30 s em transação de leitura, seguida de rollback. Funções podem produzir efeitos externos.");
+                    let warning = if context.engine == Engine::MySql {
+                        "EXPLAIN ANALYZE executa o SELECT em uma transação de leitura, seguida de rollback. Funções podem produzir efeitos externos."
+                    } else {
+                        "EXPLAIN ANALYZE executa o SELECT com limite de 30 s em transação de leitura, seguida de rollback. Funções podem produzir efeitos externos."
+                    };
+                    ui.colored_label(p.warning, warning);
                     ScrollArea::vertical().max_height(135.).show(ui, |ui| {
                         ui.monospace(sql);
                     });
@@ -548,6 +595,18 @@ impl Plans {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mysql_plans_capture_estimates_measurements_and_indentation() {
+        let raw = "-> Filter: (t.n > 5)  (cost=0.35 rows=3) (actual time=0.012..0.013 rows=1 loops=1)\n    -> Table scan on t  (cost=0.35 rows=9)\n";
+        let plan = super::Capture::parse(raw.into(), String::new(), String::new()).unwrap();
+        assert_eq!(plan.engine, database::Engine::MySql);
+        assert_eq!(plan.nodes.len(), 2);
+        assert_eq!(plan.nodes[0].actual, "1");
+        assert_eq!(plan.nodes[0].predicate, "(t.n > 5)");
+        assert!(plan.nodes[0].mismatch().is_some());
+        assert_eq!(plan.nodes[1].depth, 1);
+        assert_eq!(plan.nodes[1].rows, "9");
+    }
     use super::*;
     #[test]
     fn parses_structured_pg_and_keeps_absent_values_absent() {

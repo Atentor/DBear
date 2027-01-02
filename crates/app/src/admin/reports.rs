@@ -185,8 +185,10 @@ impl ReportView for Report {
         }
     }
     fn list(engine: Engine) -> impl Iterator<Item = Self> {
-        Self::ALL.iter().copied().filter(move |r| {
-            engine == Engine::Oracle || restgo_postgres::admin::report(*r).is_some()
+        Self::ALL.iter().copied().filter(move |r| match engine {
+            Engine::Oracle => true,
+            Engine::PostgreSql => restgo_postgres::admin::report(*r).is_some(),
+            Engine::MySql => dbear_mysql::admin::report(*r).is_some(),
         })
     }
     fn repeatable(self) -> bool {
@@ -204,6 +206,7 @@ impl ReportView for Report {
     }
     fn sql(self, engine: Engine, ns: Option<&str>) -> Result<String, String> {
         let sql = match engine {
+            Engine::MySql => dbear_mysql::admin::report(self),
             Engine::Oracle => dbear_oracle::admin::report(self),
             Engine::PostgreSql => restgo_postgres::admin::report(self),
         }

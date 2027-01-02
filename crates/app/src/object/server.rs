@@ -60,6 +60,22 @@ fn number(ty: &str) -> bool {
             | "OID"
     )
 }
+fn quoted(engine: Engine, name: &str) -> String {
+    if engine == Engine::MySql {
+        database::mysql_sql::quote_ident(name)
+    } else {
+        ident(name)
+    }
+}
+
+fn value_sql(engine: Engine, value: &str) -> String {
+    if engine == Engine::MySql {
+        database::mysql_sql::literal(value)
+    } else {
+        literal(value, engine == Engine::PostgreSql)
+    }
+}
+
 fn numeric_value(s: &str) -> bool {
     let s = s.strip_prefix('-').unwrap_or(s);
     !s.is_empty()
@@ -108,7 +124,7 @@ impl Server {
                     .as_str(),
                 "UUID" | "VARCHAR" | "VARCHAR2" | "TEXT" | "CHARACTER VARYING"
             ) {
-                literal(value, spec.engine() == Engine::PostgreSql)
+                value_sql(spec.engine(), value)
             } else {
                 return;
             };
@@ -121,6 +137,7 @@ impl Server {
             return spec.data_sql(page);
         }
         let pg = spec.engine() == Engine::PostgreSql;
+        let ident = |name: &str| quoted(spec.engine(), name);
         let keys = spec.data_keys.iter().map(|k| ident(k)).collect::<Vec<_>>();
         let base = spec.data.as_deref().expect("inspector data");
         let mut sql = if keys.is_empty() {
@@ -140,7 +157,7 @@ impl Server {
                 if op.starts_with("IS ") {
                     format!("{name} {op}")
                 } else {
-                    format!("{name} {op} {}", literal(val, pg))
+                    format!("{name} {op} {}", value_sql(spec.engine(), val))
                 }
             })
             .collect::<Vec<_>>();
@@ -199,7 +216,7 @@ impl Server {
         }
     }
     fn profile(&self, spec: &ObjectSpec, column: &str, group: bool) -> String {
-        let col = ident(column);
+        let col = quoted(spec.engine(), column);
         let base = self.sql(spec, (!self.full).then_some((1000, 0)));
         let base = base.trim_end_matches(';');
         if group {

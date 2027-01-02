@@ -11,11 +11,14 @@ const COLUMNS: [&str; 7] = [
     "Início da consulta",
     "Consulta resumida",
 ];
-fn columns(row: Option<&SessionActivity>) -> [&'static str; 7] {
+fn columns(row: Option<&SessionActivity>, engine: database::Engine) -> [&'static str; 7] {
     let mut labels = COLUMNS;
     if row.is_some_and(|r| r.oracle.is_some()) {
         labels[0] = "SID";
         labels[2] = "Serviço";
+    } else if engine == database::Engine::MySql {
+        labels[0] = "Conexão";
+        labels[5] = "EVENT_ID";
     }
     labels
 }
@@ -39,10 +42,10 @@ pub(super) fn value(row: &SessionActivity, column: usize) -> Cow<'_, str> {
     Cow::Borrowed(text.unwrap_or(""))
 }
 
-pub(super) fn copy_row(row: &SessionActivity, headers: bool) -> String {
+pub(super) fn copy_row(row: &SessionActivity, headers: bool, engine: database::Engine) -> String {
     let mut text = String::new();
     if headers {
-        text.push_str(&columns(Some(row)).join("\t"));
+        text.push_str(&columns(Some(row), engine).join("\t"));
         text.push('\n');
     }
     for i in 0..COLUMNS.len() {
@@ -150,8 +153,10 @@ impl SessionsView {
                 );
                 let mut x = origin.x;
                 ui.painter().rect_filled(header, 0, p.subtle);
-                for (index, (&label, width)) in
-                    columns(self.rows.first()).iter().zip(widths).enumerate()
+                for (index, (&label, width)) in columns(self.rows.first(), self.engine)
+                    .iter()
+                    .zip(widths)
+                    .enumerate()
                 {
                     let rect =
                         Rect::from_min_size(pos2(x, header.top()), vec2(width, header_height));

@@ -9,6 +9,7 @@ pub enum Engine {
     #[default]
     PostgreSql,
     Oracle,
+    MySql,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,12 +26,13 @@ pub struct Capabilities {
 }
 
 impl Engine {
-    pub const ALL: [Self; 2] = [Self::PostgreSql, Self::Oracle];
+    pub const ALL: [Self; 3] = [Self::PostgreSql, Self::Oracle, Self::MySql];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::PostgreSql => "PostgreSQL",
             Self::Oracle => "Oracle",
+            Self::MySql => "MySQL",
         }
     }
 
@@ -38,6 +40,7 @@ impl Engine {
         match self {
             Self::PostgreSql => 5432,
             Self::Oracle => 1521,
+            Self::MySql => 3306,
         }
     }
 
@@ -47,6 +50,17 @@ impl Engine {
                 list_databases: true,
                 pg_maintenance: true,
                 pg_backup: true,
+                data_pump: false,
+                sessions: true,
+                grid_edit: true,
+                plsql: false,
+                designer: true,
+                diagram: true,
+            },
+            Self::MySql => Capabilities {
+                list_databases: true,
+                pg_maintenance: false,
+                pg_backup: false,
                 data_pump: false,
                 sessions: true,
                 grid_edit: true,
@@ -81,7 +95,7 @@ impl Engine {
         oracle_legacy: bool,
     ) -> String {
         match self {
-            Self::PostgreSql => format!("{base}\nLIMIT {limit} OFFSET {offset};"),
+            Self::PostgreSql | Self::MySql => format!("{base}\nLIMIT {limit} OFFSET {offset};"),
             Self::Oracle if oracle_legacy => {
                 if offset == 0 {
                     return format!("SELECT * FROM (\n{base}\n) WHERE ROWNUM <= {limit}");

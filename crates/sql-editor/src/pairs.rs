@@ -15,12 +15,13 @@ use std::borrow::Cow;
 #[cfg(test)]
 mod tests;
 
-fn closing(c: char) -> Option<char> {
+fn closing(engine: Engine, c: char) -> Option<char> {
     Some(match c {
         '(' => ')',
         '[' => ']',
         '{' => '}',
         '\'' | '"' => c,
+        '`' if engine == Engine::MySql => c,
         _ => return None,
     })
 }
@@ -84,7 +85,8 @@ fn context(engine: Engine, text: &str, at: usize, outer: bool) -> Context {
             {
                 return context(engine, &text[body.clone()], at - body.start, false);
             }
-            if kind == Kind::Comment && (at < end || raw.starts_with("--")) {
+            if kind == Kind::Comment && (at < end || raw.starts_with("--") || raw.starts_with('#'))
+            {
                 return Context::Quoted;
             }
             let alternative = (engine == Engine::Oracle && kind == Kind::Literal)
@@ -109,9 +111,12 @@ fn context(engine: Engine, text: &str, at: usize, outer: bool) -> Context {
             {
                 return Context::OracleClose;
             }
-            if at + 1 == end && text[at..].starts_with(['\'', '"']) && !raw.starts_with('$') {
+            if at + 1 == end && text[at..].starts_with(['\'', '"', '`']) && !raw.starts_with('$') {
                 return Context::EndQuote {
-                    empty: matches!(raw, "''" | "\"\"" | "e''" | "E''" | "n''" | "N''" | ":\"\""),
+                    empty: matches!(
+                        raw,
+                        "''" | "``" | "\"\"" | "e''" | "E''" | "n''" | "N''" | ":\"\""
+                    ),
                 };
             }
             return Context::Quoted;
@@ -144,6 +149,7 @@ fn input(engine: Engine, events: &[Event]) -> Option<Input> {
                     return None;
                 }
                 special |= s.contains(['(', ')', '[', ']', '{', '}', '\'', '"'])
+                    || engine == Engine::MySql && s.contains('`')
                     || engine == Engine::Oracle && s.contains(['<', '>']);
             }
             Event::Key {
@@ -206,8 +212,8 @@ fn type_pairs(engine: Engine, text: &mut Cow<'_, str>, mut at: usize, typed: &st
     for c in typed.chars() {
         let next = &text[at..];
         let oracle_delimiter = engine == Engine::Oracle && next.starts_with('\'');
-        let opening = closing(c).or_else(|| (oracle_delimiter && c == '<').then_some('>'));
-        let overtype = matches!(c, ')' | ']' | '}' | '\'' | '"' | '>') && next.starts_with(c);
+        let opening = closing(engine, c).or_else(|| (oracle_delimiter && c == '<').then_some('>'));
+        let overtype = matches!(c, ')' | ']' | '}' | '\'' | '"' | '>' | '`') && next.starts_with(c);
         let boundary =
             next.is_empty() || next.starts_with(|x: char| x.is_whitespace() || ",;)]}".contains(x));
         if overtype || opening.is_some() && (boundary || oracle_delimiter) {
@@ -287,7 +293,7 @@ impl SqlEditor {
                 let Some(left) = text[..at].chars().next_back() else {
                     return;
                 };
-                let Some(right) = closing(left)
+                let Some(right) = closing(self.engine, left)
                     .or_else(|| (self.engine == Engine::Oracle && left == '<').then_some('>'))
                 else {
                     return;
@@ -312,7 +318,9 @@ impl SqlEditor {
                     return;
                 }
                 let left = typed.chars().next().unwrap();
-                let Some(right) = closing(left) else { return };
+                let Some(right) = closing(self.engine, left) else {
+                    return;
+                };
                 text.to_mut().insert(end, right);
                 text.to_mut().insert(at, left);
                 selection.primary.index.0 += 1;

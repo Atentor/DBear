@@ -1,4 +1,4 @@
-//! Stage a new Oracle snapshot without cloning the old one. Publish it only
+//! Stage a new Oracle or MySQL snapshot without cloning the old one. Publish it only
 //! after roots, expanded groups and the requested object details all succeed.
 use super::*;
 use std::collections::{HashSet, VecDeque};
@@ -106,7 +106,7 @@ impl Refresh {
 
 impl Live {
     pub(in crate::model) fn reconciling_oracle(&self) -> bool {
-        self.session.engine == database::Engine::Oracle
+        self.session.engine != database::Engine::PostgreSql
             && (self.reader.refresh.is_some() || self.reader.refresh_requested)
     }
 

@@ -119,6 +119,17 @@ fn name_column_decides_between_index_table_and_reference() {
         Some(("x".into(), None))
     );
     assert_eq!(clicked(ora, Report::Indexes, &index, 2), None);
+    let mysql = Engine::MySql;
+    assert_eq!(
+        clicked(mysql, Report::Indexes, &index, 2),
+        Some(("x".into(), None))
+    );
+    let mysql_index = target(Report::Indexes, mysql, &row(&index), 0, &owner(mysql)).unwrap();
+    assert!(matches!(mysql_index.child,Some(Child::Item("Índices",n)) if n == "x_idx"));
+    assert_eq!(
+        clicked(mysql, Report::Code, &["tick", "EVENT"], 0),
+        Some(("tick".into(), None))
+    );
     assert_eq!(
         clicked(ora, Report::Partitions, &["App", "x", "p1"], 2),
         Some(("x".into(), Some("Partições")))

@@ -133,9 +133,47 @@ impl Samples {
             blocked: count(4),
         })
     }
-    pub(super) fn details(set: &mut ResultSet, pg: bool) {
+    pub(super) fn mysql_limited(set: &mut ResultSet) {
+        // Position counters to match the six health cards. Do not report
+        // unavailable activity as zero or estimate transactions from commits.
+        let keys = [
+            "",
+            "",
+            "Threads_running",
+            "",
+            "",
+            "Threads_connected",
+            "",
+            "Innodb_buffer_pool_reads",
+            "Innodb_buffer_pool_read_requests",
+            "Slow_queries",
+            "",
+            "Uptime",
+            "Created_tmp_disk_tables",
+            "Innodb_row_lock_time",
+            "Aborted_connects",
+        ];
+        let row = keys
+            .iter()
+            .map(|name| {
+                set.rows.iter().find_map(|r| {
+                    (r.first()?.as_deref()? == *name)
+                        .then(|| r.get(1).cloned().flatten())
+                        .flatten()
+                })
+            })
+            .collect();
+        *set = ResultSet {
+            columns: keys.map(String::from).to_vec(),
+            rows: vec![row],
+            ..Default::default()
+        };
+    }
+    pub(super) fn details(set: &mut ResultSet, engine: database::Engine) {
         let Some(values) = set.rows.pop() else { return };
         let names = std::mem::take(&mut set.columns);
+        let basic =
+            engine == database::Engine::MySql && names.first().is_some_and(String::is_empty);
         set.columns = ["Indicador", "Valor", "Fonte"].map(String::from).to_vec();
         set.column_types.clear();
         set.column_keys.clear();
@@ -143,8 +181,24 @@ impl Samples {
             .into_iter()
             .zip(values)
             .enumerate()
+            .filter(|(_, (name, _))| !basic || !name.is_empty())
             .map(|(i, (name, value))| {
-                let source = if pg {
+                let source = if basic {
+                    "SHOW GLOBAL STATUS"
+                } else if engine == database::Engine::MySql {
+                    match i {
+                        0 => "NOW()",
+                        1 => "@@server_uuid",
+                        3 => "performance_schema.events_transactions_current",
+                        4 => "performance_schema.data_lock_waits",
+                        6 => "performance_schema.events_transactions_summary_global_by_event_name",
+                        10 => "VERSION()",
+                        11 => "@@max_connections",
+                        16 => "@@global.read_only",
+                        17 => "@@event_scheduler",
+                        _ => "performance_schema.global_status",
+                    }
+                } else if engine == database::Engine::PostgreSql {
                     match i {
                         0 => "now()",
                         1 => "pg_postmaster_start_time()",
@@ -340,6 +394,21 @@ impl Samples {
         choice
     }
 }
+#[test]
+fn mysql_health_fallback_keeps_missing_counters_unknown() {
+    let mut samples = Samples::default();
+    let mut set = ResultSet {
+        rows: vec![vec![Some("Threads_running".into()), Some("3".into())]],
+        ..Default::default()
+    };
+    Samples::mysql_limited(&mut set);
+    samples.update(Report::Health, &mut set);
+    let state = samples.last_health().unwrap();
+    assert_eq!((state.active, state.blocked), (Some(3), None));
+    Samples::details(&mut set, database::Engine::MySql);
+    assert_eq!(set.rows[0][2].as_deref(), Some("SHOW GLOBAL STATUS"));
+}
+
 #[test]
 fn health_sample_preserves_unknown_activity_and_measured_zero() {
     let mut samples = Samples::default();

@@ -1,4 +1,5 @@
 use super::{Connection, Engine, Report, ResultSet, Ui};
+mod mysql;
 pub(crate) fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
 }
@@ -28,6 +29,7 @@ struct BatchItem {
 pub(super) struct Actions {
     entry: String,
     role: String,
+    host: String,
     scope: usize,
     privilege: usize,
     revoke: bool,
@@ -65,6 +67,13 @@ impl Target<'_> {
                     && key
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+            }
+            Report::Roles if self.context.engine == Engine::MySql => {
+                mysql::account(cell(row, 1), cell(row, 2)).is_some()
+            }
+            Report::Grants if self.context.engine == Engine::MySql => {
+                mysql::account(cell(row, 3), cell(row, 4)).is_some()
+                    && mysql::account(cell(row, 5), cell(row, 6)).is_some()
             }
             Report::Roles => true,
             Report::Grants => valid_name(cell(row, 1)),
@@ -114,6 +123,19 @@ impl Actions {
 
     pub(super) fn hint(report: Report, engine: Engine) -> &'static str {
         match (report, engine) {
+            (Report::Settings, Engine::MySql) => {
+                "Confira as variáveis do servidor e prepare SET ou RESET PERSIST."
+            }
+            (Report::Tables, Engine::MySql) => "Contagem, estatísticas, CHECK e OPTIMIZE TABLE.",
+            (Report::Backups, Engine::MySql) => {
+                "Confira a retenção do binlog e valide o backup em uma restauração isolada."
+            }
+            (Report::Audit, Engine::MySql) => {
+                "Configuração de logs do MySQL. A leitura dos arquivos depende do servidor."
+            }
+            (Report::Top, Engine::MySql) => {
+                "Até 300 digests por tempo acumulado no Performance Schema. Δ leituras indica as linhas examinadas."
+            }
             (Report::Settings, Engine::PostgreSql) => {
                 "Confira o valor efetivo ou prepare SET e RESET por escopo."
             }
@@ -209,6 +231,16 @@ impl Actions {
             Report::Settings => {
                 self.scope = (0..4).find(|&i| scope_allowed(target, row, i)).unwrap_or(0);
             }
+            Report::Access if target.context.engine == Engine::MySql => {
+                if let Some((user, host)) = mysql::grantee(cell(row, 2)) {
+                    self.role = user.into();
+                    self.host = host.into();
+                }
+                self.privilege = mysql::RIGHTS
+                    .iter()
+                    .position(|p| *p == cell(row, 3))
+                    .unwrap_or(0);
+            }
             Report::Access => {
                 if target.role_valid(cell(row, 2)) {
                     self.role = cell(row, 2).into();
@@ -252,6 +284,7 @@ impl Actions {
             read_only: c.profile.read_only,
             role_bytes: match c.profile.engine {
                 Engine::PostgreSql => 63,
+                Engine::MySql => 32,
                 Engine::Oracle if live.catalog.oracle_compatible.is_some_and(|v| v >= 120200) => {
                     128
                 }
@@ -375,6 +408,9 @@ fn scope_allowed(target: &Target<'_>, row: &Row, scope: usize) -> bool {
     if target.read_only || scope > 3 {
         return false;
     }
+    if target.context.engine == Engine::MySql {
+        return scope != 0 || row.get(2).is_some_and(Option::is_some);
+    }
     if target.pg() {
         if scope == 2 && (row.len() < 15 || cell(row, 14) == "Sem acesso")
             || scope == 1 && !valid_name(&target.context.database)
@@ -397,6 +433,12 @@ fn scope_allowed(target: &Target<'_>, row: &Row, scope: usize) -> bool {
 }
 
 fn setting_query(target: &Target<'_>, row: &Row) -> String {
+    if target.context.engine == Engine::MySql {
+        let name = database::mysql_sql::literal(cell(row, 0));
+        return format!(
+            "SELECT VARIABLE_NAME, VARIABLE_VALUE FROM performance_schema.session_variables WHERE VARIABLE_NAME={name};"
+        );
+    }
     let name = literal(cell(row, 0), target.pg());
     if target.pg() {
         format!(
@@ -419,6 +461,9 @@ impl Actions {
             return None;
         }
         let key = cell(row, 0);
+        if target.context.engine == Engine::MySql {
+            return mysql::setting_sql(key, self.scope, raw, reset);
+        }
         if target.pg() {
             let command = if reset { "RESET" } else { "SET" };
             let prefix = match self.scope {
@@ -478,6 +523,8 @@ impl Actions {
         if allowed {
             let scopes = if target.pg() {
                 ["Sessão", "Banco", "Instância", "Papel"]
+            } else if target.context.engine == Engine::MySql {
+                ["Sessão", "Global", "Persistir", "Só persistir"]
             } else {
                 ["Sessão", "Memória", "SPFILE", "Memória + SPFILE"]
             };
@@ -494,16 +541,29 @@ impl Actions {
                 field(ui, "Papel", &mut self.role, "Nome exato");
             }
             field(ui, "Novo valor", &mut self.entry, "Informe o valor");
-            let help = match (target.pg(), self.scope, cell(row, 3)) {
-                (true, 2, "postmaster") => "Exige autocommit e reinício do servidor.",
-                (true, 2, _) => {
-                    "Exige autocommit. Recarregue a configuração após conferir o arquivo."
+            let help = if target.context.engine == Engine::MySql {
+                match self.scope {
+                    0 => {
+                        "Afeta a sessão do editor. O servidor valida o escopo e o tipo da variável."
+                    }
+                    1 => "SET GLOBAL altera o valor em memória até o próximo reinício.",
+                    2 => {
+                        "SET PERSIST altera o valor global e o arquivo mysqld-auto.cnf. RESET remove apenas o valor persistido."
+                    }
+                    _ => "SET PERSIST_ONLY altera mysqld-auto.cnf para o próximo reinício.",
                 }
-                (true, 1 | 3, _) => "Vale para novas conexões do destino escolhido.",
-                (false, 2, _) => "Grava no SPFILE. O valor entra em vigor após reiniciar.",
-                (false, 1 | 3, "DEFERRED") => "A alteração afeta as próximas sessões.",
-                (false, 1, _) => "Alteração em memória, até o próximo reinício.",
-                _ => "",
+            } else {
+                match (target.pg(), self.scope, cell(row, 3)) {
+                    (true, 2, "postmaster") => "Exige autocommit e reinício do servidor.",
+                    (true, 2, _) => {
+                        "Exige autocommit. Recarregue a configuração após conferir o arquivo."
+                    }
+                    (true, 1 | 3, _) => "Vale para novas conexões do destino escolhido.",
+                    (false, 2, _) => "Grava no SPFILE. O valor entra em vigor após reiniciar.",
+                    (false, 1 | 3, "DEFERRED") => "A alteração afeta as próximas sessões.",
+                    (false, 1, _) => "Alteração em memória, até o próximo reinício.",
+                    _ => "",
+                }
             };
             if !help.is_empty() {
                 ui.small(help);
@@ -527,7 +587,7 @@ impl Actions {
             {
                 script = Some(setting_query(target, row));
             }
-            if target.pg() && allowed {
+            if target.context.engine != Engine::Oracle && allowed {
                 let reset = self.setting_sql(target, row, true);
                 if ui
                     .add_enabled_ui(reset.is_some(), |ui| {
@@ -572,6 +632,9 @@ fn direct(row: &Row, pg: bool) -> bool {
 }
 
 fn access_query(target: &Target<'_>, row: &Row, report: Report, memberships: bool) -> String {
+    if target.context.engine == Engine::MySql {
+        return mysql::access_query(row, report, memberships);
+    }
     let pg = target.pg();
     let key = literal(cell(row, 0), pg);
     let object = literal(cell(row, 1), pg);
@@ -614,6 +677,9 @@ impl Actions {
         if target.read_only || !target.accepts(report, row) {
             return None;
         }
+        if target.context.engine == Engine::MySql {
+            return mysql::permission_sql(self, report, row);
+        }
         let role = self.role.as_str();
         let key = cell(row, 0);
         let other = cell(row, 1);
@@ -649,16 +715,18 @@ impl Actions {
         row: &Row,
     ) -> Option<String> {
         let mut script = None;
+        let mysql = target.context.engine == Engine::MySql;
         let editable = !target.read_only
-            && match report {
-                Report::Grants => {
-                    direct(row, target.pg())
-                        && target.role_valid(cell(row, 0))
-                        && target.role_valid(cell(row, 1))
-                }
-                Report::Access => !rights(row, target.pg()).is_empty(),
-                _ => target.role_valid(cell(row, 0)),
-            };
+            && (mysql
+                || match report {
+                    Report::Grants => {
+                        direct(row, target.pg())
+                            && target.role_valid(cell(row, 0))
+                            && target.role_valid(cell(row, 1))
+                    }
+                    Report::Access => !rights(row, target.pg()).is_empty(),
+                    _ => target.role_valid(cell(row, 0)),
+                });
         if editable && report != Report::Grants {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.revoke, false, "Conceder");
@@ -668,7 +736,11 @@ impl Actions {
                         ui,
                         "privilege",
                         &mut self.privilege,
-                        rights(row, target.pg()),
+                        if mysql {
+                            mysql::RIGHTS
+                        } else {
+                            rights(row, target.pg())
+                        },
                         |_| true,
                     );
                 }
@@ -687,6 +759,9 @@ impl Actions {
                     "Papel ou usuário"
                 },
             );
+            if mysql {
+                field(ui, "Host", &mut self.host, "Host exato da conta ou papel");
+            }
         } else if !target.read_only && report == Report::Grants && !editable {
             ui.weak("Vínculo indireto ou protegido. Confira a associação direta.");
         }
@@ -881,6 +956,9 @@ fn tasks(target: &Target<'_>, report: Report, row: &Row) -> Vec<Task> {
     let mut items = Vec::new();
     if !target.accepts(report, row) {
         return items;
+    }
+    if target.context.engine == Engine::MySql {
+        return mysql::tasks(target, report, row);
     }
     let pg = target.pg();
     let writable = !target.read_only;

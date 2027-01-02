@@ -23,6 +23,7 @@ pub use menu::{oracle_has_object_ddl, oracle_objects_ddl};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Dialect {
     engine: Engine,
+    mysql_version: u32,
     oracle_legacy: bool,
     delegated_schema: bool,
 }
@@ -30,6 +31,11 @@ impl From<&Catalog> for Dialect {
     fn from(catalog: &Catalog) -> Self {
         Self {
             engine: catalog.engine,
+            mysql_version: if catalog.engine == Engine::MySql {
+                catalog.server_version_num
+            } else {
+                0
+            },
             delegated_schema: catalog.oracle_delegated_schema,
             oracle_legacy: catalog.engine == Engine::Oracle && catalog.oracle_legacy,
         }
@@ -123,6 +129,7 @@ pub fn group(kind: ObjectKind) -> (&'static str, Icon) {
         ObjectKind::PackageBody => ("Corpos de packages", Icon::FileBox),
         ObjectKind::Synonym => ("Sinônimos", Icon::Link2),
         ObjectKind::Trigger => ("Triggers", Icon::DatabaseZap),
+        ObjectKind::Event => ("Eventos", Icon::Clock),
     }
 }
 
@@ -134,7 +141,7 @@ fn section_icon(label: &str) -> Option<Icon> {
         "Administrar" => Icon::Settings2,
         "Armazenamento" | "Espaços de tabelas" => Icon::HardDrive,
         "Informações do sistema" => Icon::Info,
-        "Papéis" => Icon::Users,
+        "Papéis" | "Usuários" => Icon::Users,
         "Sessões" => Icon::Activity,
         "Bloqueios" => Icon::Lock,
         "Extensões" => Icon::Puzzle,
@@ -449,7 +456,7 @@ impl Tree {
         self.menu_request.as_ref().or_else(|| {
             // The user is still typing. Do not queue a dictionary scan for
             // the previous text or expand its pending matching rows.
-            if self.dialect.engine == Engine::Oracle && self.search.deadline.is_some() {
+            if self.dialect.engine != Engine::PostgreSql && self.search.deadline.is_some() {
                 return None;
             }
             self.projection
@@ -609,6 +616,7 @@ impl Tree {
         view: &Projection,
         node: &Row,
     ) {
+        let depth = projection::object_depth(catalog.engine);
         match *node {
             Row::Database { open, multiple } => {
                 let db = view.database.as_str();
@@ -707,13 +715,13 @@ impl Tree {
                 let resp = self.row(
                     ui,
                     height,
-                    6,
+                    depth,
                     expandable.then_some(open),
                     group(obj.kind).1,
                     (&obj.name, obj.size.as_deref().unwrap_or("")),
                 );
                 self.context(ui, &resp, key, Target::Object(schema, obj), catalog);
-                if expandable && arrow_clicked(&resp, 6) && !resp.double_clicked() {
+                if expandable && arrow_clicked(&resp, depth) && !resp.double_clicked() {
                     self.set_branch_open(key, projection::schema_key(schema).with(obj.kind), !open);
                     self.index.set_expanded(at, !open);
                 }
@@ -736,7 +744,14 @@ impl Tree {
                 } else {
                     Icon::Columns2
                 };
-                let resp = self.row(ui, height, 8, None, icon, (&col.name, &col.data_type));
+                let resp = self.row(
+                    ui,
+                    height,
+                    depth + 2,
+                    None,
+                    icon,
+                    (&col.name, &col.data_type),
+                );
                 self.context(ui, &resp, key, Target::Column(schema, obj, col), catalog);
                 if resp.hovered() {
                     resp.on_hover_ui(|ui| {
@@ -755,8 +770,8 @@ impl Tree {
             | Row::PendingObject(_) => {
                 let depth = match *node {
                     Row::Loading(d) | Row::PendingSection(d) => d,
-                    Row::PendingGroup(..) => 6,
-                    _ => 7,
+                    Row::PendingGroup(..) => depth,
+                    _ => depth + 1,
                 };
                 self.row(
                     ui,

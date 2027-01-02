@@ -30,8 +30,11 @@ fn query(app: &mut App, sql: String, script: bool) -> &QueryResult {
     {
         // Only acknowledge named fixture changes in these exclusive DBs.
         let table = format!("public.dbear_resume_{}", std::process::id());
+        let mysql = format!("dbear_mysql_resume_{}", std::process::id());
         assert!(
             sql == format!("DROP TABLE {table}")
+                || sql == format!("DROP TABLE {mysql}")
+                || sql.starts_with(&format!("CREATE TABLE {mysql}("))
                 || sql
                     == format!(
                         "CREATE TABLE DBEAR_RESTORE_{} (id NUMBER, city VARCHAR2(10), note VARCHAR2(20),PRIMARY KEY(id,city))",
@@ -78,6 +81,66 @@ fn postgres() -> App {
     app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
     wait(&mut app);
     app
+}
+
+#[test]
+#[ignore = "Requires DBEAR_MYSQL_PORT and DBEAR_MYSQL_PASSWORD on a disposable server"]
+fn mysql_csv_resume_composite_key_and_save() {
+    let profile = Profile {
+        engine: database::Engine::MySql,
+        host: "127.0.0.1".into(),
+        user: "root".into(),
+        port: env::var("DBEAR_MYSQL_PORT").unwrap().parse().unwrap(),
+        database: "dbear".into(),
+        tls: TlsMode::Disable,
+        ..Default::default()
+    };
+    let mut app = App::new(
+        &egui::Context::default(),
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    app.connections[0].connecting = Some(Session::connect(
+        profile,
+        env::var("DBEAR_MYSQL_PASSWORD").unwrap(),
+        || {},
+    ));
+    wait(&mut app);
+    let table = format!("dbear_mysql_resume_{}", std::process::id());
+    query(
+        &mut app,
+        format!(
+            "CREATE TABLE {table}(id INT UNSIGNED, city VARCHAR(32) CHARACTER SET latin1, note TEXT, PRIMARY KEY(id,city)); INSERT INTO {table} VALUES(1,'Curitiba','old')"
+        ),
+        true,
+    );
+    let select = format!("SELECT note,id,city FROM {table} ORDER BY id");
+    query(&mut app, select.clone(), false);
+    let csv = "id,city,note\n01,Curitiba,old\n2,Belém,novo\n";
+    let checked = check_resume(&mut app, csv, &[1, 2]);
+    assert_eq!(checked.reconciled.as_ref().unwrap().present, 1);
+    assert_eq!(checked.records, [2]);
+    let tab = app.tab_mut().unwrap();
+    let Output::Finished(result) = &mut tab.output else {
+        panic!("missing target")
+    };
+    tab.grid
+        .stage_import(
+            &mut result.sets[0],
+            result.grid.as_ref().unwrap().as_ref().unwrap(),
+            checked.rows,
+        )
+        .unwrap();
+    tab.saving = Some(Saving::Waiting);
+    wait(&mut app);
+    assert!(!app.tab().unwrap().grid.dirty());
+    let rows = &query(&mut app, select, false).sets[0].rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1][2].as_deref(), Some("Belém"));
+    assert!(check_resume(&mut app, csv, &[1, 2]).rows.is_empty());
+    query(&mut app, format!("DROP TABLE {table}"), false);
 }
 
 #[test]

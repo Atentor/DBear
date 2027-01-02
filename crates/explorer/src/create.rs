@@ -42,6 +42,7 @@ impl Design {
             "CONSTRAINT" => ("Restrição", Icon::KeyRound),
             "FOREIGN KEY" => ("Chave estrangeira", Icon::FolderKey),
             "TRIGGER" => ("Trigger", group(Kind::Trigger).1),
+            "EVENT" => ("Evento", group(Kind::Event).1),
             "POLICY" => ("Política", Icon::Shield),
             "RULE" => ("Regra", Icon::ListChecks),
 

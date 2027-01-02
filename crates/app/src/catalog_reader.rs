@@ -666,7 +666,7 @@ impl Connection {
             return Ok(None);
         }
         let visible = sidebar && self.open;
-        if live.reader.refresh_requested && live.session.engine == database::Engine::Oracle {
+        if live.reader.refresh_requested && live.session.engine != database::Engine::PostgreSql {
             if matches!(live.oracle_context, Some(Err(_)))
                 && (live.activity.inspect_after_refresh || live.activity.pending.is_some())
             {
@@ -755,15 +755,15 @@ fn action_scope(action: &Action, catalog: &Catalog) -> Option<CatalogScope> {
         }
         Action::Inspect { spec, .. } | Action::OpenScript(spec) => Some(spec.scope(catalog)),
         Action::Design(_) | Action::Edit(_)
-            if catalog.engine == database::Engine::Oracle
+            if catalog.engine != database::Engine::PostgreSql
                 && !catalog.loaded(&CatalogScope::Names) =>
         {
             Some(CatalogScope::Names)
         }
-        Action::Edit(spec) if catalog.engine == database::Engine::Oracle => {
+        Action::Edit(spec) if catalog.engine != database::Engine::PostgreSql => {
             Some(spec.scope(catalog))
         }
-        Action::Design(spec) if catalog.engine == database::Engine::Oracle => Some(
+        Action::Design(spec) if catalog.engine != database::Engine::PostgreSql => Some(
             spec.parent
                 .and_then(|id| explorer::ObjectSpec::relation(catalog, id))
                 .map_or(CatalogScope::Roots, |parent| parent.scope(catalog)),

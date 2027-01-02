@@ -40,7 +40,9 @@ pub(super) struct Identity(Vec<String>);
 impl Identity {
     fn capture(report: Report, set: &ResultSet, row: usize) -> Option<Self> {
         let width = match report {
-            Report::Tables | Report::Indexes | Report::Structure => 2,
+            Report::Tables | Report::Structure => 2,
+            // PRIMARY and named MySQL indexes can recur on several tables.
+            Report::Indexes => 3,
             Report::Settings | Report::Roles => 1,
             Report::Access => 4,
             Report::Partitions => 3,
@@ -212,7 +214,12 @@ pub(super) fn links(
     };
     let table = match report {
         Tables | Access if cell(0) == Some(schema) => cell(1),
-        Indexes if cell(0) == Some(schema) && (pg || cell(11) == Some(schema)) => cell(2),
+        Indexes
+            if cell(0) == Some(schema)
+                && (engine != Engine::Oracle || cell(11) == Some(schema)) =>
+        {
+            cell(2)
+        }
         Structure | Constraints => cell(0),
         DefaultAccess if pg && cell(0) == Some(schema) => cell(1),
         Dependencies if cell(0) == Some("FK") => cell(1),
@@ -243,11 +250,11 @@ pub(super) fn links(
                 add(DefaultAccess, "Privilégios de sistema", 0, role);
             }
         }
-        Files if !pg => {
+        Files if engine == Engine::Oracle => {
             add(Space, "Uso do tablespace", 0, cell(0));
             add(Tables, "Tabelas", 7, cell(0));
         }
-        Space if !pg => {
+        Space if engine == Engine::Oracle => {
             add(Files, "Arquivos do tablespace", 0, cell(0));
             add(Tables, "Tabelas", 7, cell(0));
         }

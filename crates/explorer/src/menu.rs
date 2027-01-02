@@ -7,6 +7,7 @@ use shortcuts::Action as Binding;
 use theme::Icon;
 
 mod inspect;
+mod mysql;
 mod oracle;
 pub use inspect::{ObjectIdentity, ObjectSpec};
 pub use oracle::{oracle_has_object_ddl, oracle_objects_ddl};
@@ -76,13 +77,21 @@ impl Change {
                 if name.len() > 128 || name.contains('"') {
                     return Err("Use até 128 bytes sem aspas duplas no identificador Oracle.");
                 }
+            } else if self.dialect.engine == Engine::MySql {
+                if name.chars().count() > 64 || name.ends_with(' ') {
+                    return Err("Use até 64 caracteres e remova espaços finais do nome.");
+                }
             } else if name.len() > 63 {
                 return Err("O nome deve ter até 63 bytes em UTF-8.");
             }
             if name == &self.original {
                 return Err("Escolha um nome diferente.");
             }
-            sql.push_str(&quote(name));
+            if self.dialect.engine == Engine::MySql {
+                sql.push_str(&database::mysql_sql::quote_ident(name));
+            } else {
+                sql.push_str(&quote(name));
+            }
         }
         if self.dialect.engine == Engine::PostgreSql {
             sql.push(';');
@@ -526,6 +535,7 @@ fn object_kind(o: &DbObject) -> &'static str {
         Kind::PackageBody => "PACKAGE BODY",
         Kind::Synonym => "SYNONYM",
         Kind::Trigger => "TRIGGER",
+        Kind::Event => "EVENT",
     }
 }
 
@@ -637,7 +647,8 @@ JOIN pg_catalog.pg_am am ON am.oid=c.relam WHERE i.indexrelid={oid};"#
         | Kind::Package
         | Kind::PackageBody
         | Kind::Synonym
-        | Kind::Trigger => {}
+        | Kind::Trigger
+        | Kind::Event => {}
         Kind::Index => {
             tools.script(
                 Icon::Wrench,
@@ -1216,12 +1227,13 @@ impl Target<'_> {
         match dialect.engine {
             Engine::PostgreSql => build(self),
             Engine::Oracle => oracle::build(self, dialect),
+            Engine::MySql => mysql::build(self, dialect),
         }
     }
 
     fn show_menu(self, dialect: Dialect, ui: &mut Ui, action: &mut Option<Action>) {
         self.menu(dialect).show(ui, self, dialect, action);
-        if dialect.engine == Engine::Oracle {
+        if dialect.engine != Engine::PostgreSql {
             return;
         }
         // Construct the inspector only when clicked. Building a menu is also

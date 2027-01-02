@@ -1,0 +1,17 @@
+[package]
+name = "dbear-mysql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64 = "0.23"
+webpki-root-certs = "1"
+database.workspace = true
+mysql = { path = "../../vendor/mysql", default-features = false, features = ["minimal-rust", "rustls-tls-ring", "buffer-pool"] }
+tokio = { version = "1", features = ["sync"] }
+tempfile = "3"
+serde_json.workspace = true
+zeroize = "1"
+crc32fast = "1"

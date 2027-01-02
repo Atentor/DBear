@@ -330,15 +330,34 @@ fn related_and_back(app: &mut App, table: &str, engine: Engine) {
 fn integration(engine: Engine) {
     let pg = engine == Engine::PostgreSql;
     let var = |k| env::var(k).unwrap();
+    let [host, port, database, user, password] = match engine {
+        Engine::PostgreSql => ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"],
+        Engine::Oracle => [
+            "ORACLE_HOST",
+            "ORACLE_PORT",
+            "ORACLE_SERVICE",
+            "ORACLE_USER",
+            "ORACLE_PASSWORD",
+        ],
+        Engine::MySql => [
+            "MYSQL_HOST",
+            "MYSQL_TCP_PORT",
+            "MYSQL_DATABASE",
+            "MYSQL_USER",
+            "MYSQL_PASSWORD",
+        ],
+    };
     let profile = Profile {
         engine,
-        host: var(if pg { "PGHOST" } else { "ORACLE_HOST" }),
-        port: var(if pg { "PGPORT" } else { "ORACLE_PORT" })
-            .parse()
-            .unwrap(),
-        database: var(if pg { "PGDATABASE" } else { "ORACLE_SERVICE" }),
-        user: var(if pg { "PGUSER" } else { "ORACLE_USER" }),
-        tls: TlsMode::Disable,
+        host: var(host),
+        port: var(port).parse().unwrap(),
+        database: var(database),
+        user: var(user),
+        tls: if engine == Engine::MySql {
+            TlsMode::Require
+        } else {
+            TlsMode::Disable
+        },
         ..Profile::default()
     };
     assert_eq!(profile.host, "127.0.0.1");
@@ -349,11 +368,7 @@ fn integration(engine: Engine) {
             ..Settings::default()
         }),
     );
-    app.connections[0].connecting = Some(Session::connect(
-        profile,
-        var(if pg { "PGPASSWORD" } else { "ORACLE_PASSWORD" }),
-        || {},
-    ));
+    app.connections[0].connecting = Some(Session::connect(profile, var(password), || {}));
     wait(&mut app, |a| {
         a.connections[0].live.as_ref().is_some_and(|l| !l.busy())
     });
@@ -423,7 +438,7 @@ fn integration(engine: Engine) {
                         })
                         .unwrap();
                     assert!(
-                        row[if pg { 4 } else { 13 }]
+                        row[if engine == Engine::Oracle { 13 } else { 4 }]
                             .as_deref()
                             .is_some_and(|v| v.contains("11"))
                     );
@@ -456,7 +471,7 @@ fn integration(engine: Engine) {
     assert!(!app.connections[1].saved);
     let session = |i: usize| &app.connections[i].live.as_ref().unwrap().session;
     let run = |i: usize, sql: &str| execute(session(i), sql);
-    if pg {
+    if engine != Engine::Oracle {
         run(0, "BEGIN");
         run(1, "BEGIN");
     }
@@ -466,7 +481,8 @@ fn integration(engine: Engine) {
             .clone()
             .unwrap()
     };
-    let statistics = (!pg).then(|| actions::oracle_table_statistics(source, &table));
+    let statistics =
+        (engine == Engine::Oracle).then(|| actions::oracle_table_statistics(source, &table));
     if let Some(sql) = &statistics {
         let blocked = response(session(0), sql);
         assert!(
@@ -512,8 +528,20 @@ fn integration(engine: Engine) {
     assert!(!app.tab().unwrap().running() && app.history.is_empty());
     execute(
         &app.connections[0].live.as_ref().unwrap().session,
-        &format!("DROP TABLE {table}{}", if pg { "" } else { " PURGE" }),
+        &format!(
+            "DROP TABLE {table}{}",
+            if engine == Engine::Oracle {
+                " PURGE"
+            } else {
+                ""
+            }
+        ),
     );
+}
+#[test]
+#[ignore = "Requires disposable MySQL 8 with administrative privileges on loopback and MYSQL_*"]
+fn mysql_admin_integration() {
+    integration(Engine::MySql)
 }
 #[test]
 #[ignore = "Requires disposable PostgreSQL on loopback with pg_stat_statements and PG*"]

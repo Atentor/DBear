@@ -81,66 +81,84 @@ impl Parameters {
         sql: &str,
         saved: &settings::ParameterValues,
     ) -> Option<Self> {
-        if !sql.contains([':', '$']) {
+        if !(sql.contains([':', '$']) || profile.engine == Engine::MySql && sql.contains('?')) {
             return None;
         }
         let engine = profile.engine;
         let scope = scope(profile);
-        let mut tokens = sql_editor::tokens(engine, sql).peekable();
-        let mut offset = 0;
+        // MySQL client DELIMITER directives and their terminators (including
+        // arbitrary strings such as ??) are outside the SQL sent to the server.
+        let mysql_parts = (engine == Engine::MySql).then(|| database::mysql_sql::statements(sql));
+        let parts = mysql_parts
+            .as_deref()
+            .unwrap_or_else(|| std::slice::from_ref(&sql));
         let mut indices = HashMap::new();
         let mut fields = Vec::new();
         let mut options = Vec::new();
         let mut occurrences = Vec::new();
-        while let Some((kind, token)) = tokens.next() {
-            let start = offset;
-            offset += token.len();
-            if engine == Engine::PostgreSql
-                && token == ":"
-                && tokens.peek().is_some_and(|(k, _)| *k == Kind::Word)
-            {
-                offset += tokens.next().unwrap().1.len();
-            } else if kind == Kind::Parameter {
-                // Oracle trigger correlation fields such as :NEW.salary are SQL source.
-                if engine == Engine::Oracle && sql[offset..].trim_start().starts_with('.') {
+        let mut positional = 0;
+        for &part in parts {
+            let mut tokens = sql_editor::tokens(engine, part).peekable();
+            let mut offset = part.as_ptr() as usize - sql.as_ptr() as usize;
+            while let Some((kind, token)) = tokens.next() {
+                let start = offset;
+                offset += token.len();
+                if engine == Engine::PostgreSql
+                    && token == ":"
+                    && tokens.peek().is_some_and(|(k, _)| *k == Kind::Word)
+                {
+                    offset += tokens.next().unwrap().1.len();
+                } else if kind == Kind::Parameter {
+                    // Oracle trigger correlation fields such as :NEW.salary are SQL source.
+                    if engine == Engine::Oracle && sql[offset..].trim_start().starts_with('.') {
+                        continue;
+                    }
+                } else if !(engine == Engine::Oracle
+                    && kind == Kind::Word
+                    && token.strip_prefix('$').is_some_and(|digits| {
+                        !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
+                    }))
+                {
                     continue;
                 }
-            } else if !(engine == Engine::Oracle
-                && kind == Kind::Word
-                && token.strip_prefix('$').is_some_and(|digits| {
-                    !digits.is_empty() && digits.bytes().all(|c| c.is_ascii_digit())
-                }))
-            {
-                continue;
-            }
-            let name = &sql[start..offset];
-            let key = key(name);
-            let index = *indices.entry(key.clone()).or_insert_with(|| {
-                let mut option = Options::default();
-                let value = match saved.get(&scope).and_then(|s| s.get(&key)) {
-                    Some(ParameterValue::Legacy(v)) => v.clone(),
-                    Some(ParameterValue::Input {
-                        kind,
-                        retention,
-                        value,
-                    }) => {
-                        option = Options {
-                            kind: *kind,
-                            retention: *retention,
-                        };
-                        if *retention == Retention::Remember {
-                            value.clone().unwrap_or_default()
-                        } else {
-                            String::new()
-                        }
-                    }
-                    None => String::new(),
+                // A bare ? denotes a new argument even when surrounded by named
+                // markers. Number these in SQL order for the form and its history.
+                let position;
+                let name = if engine == Engine::MySql && token == "?" {
+                    positional += 1;
+                    position = format!("?{positional}");
+                    &position[..]
+                } else {
+                    &sql[start..offset]
                 };
-                options.push(option);
-                fields.push((name.to_owned(), value));
-                fields.len() - 1
-            });
-            occurrences.push((start..offset, index));
+                let key = key(name);
+                let index = *indices.entry(key.clone()).or_insert_with(|| {
+                    let mut option = Options::default();
+                    let value = match saved.get(&scope).and_then(|s| s.get(&key)) {
+                        Some(ParameterValue::Legacy(v)) => v.clone(),
+                        Some(ParameterValue::Input {
+                            kind,
+                            retention,
+                            value,
+                        }) => {
+                            option = Options {
+                                kind: *kind,
+                                retention: *retention,
+                            };
+                            if *retention == Retention::Remember {
+                                value.clone().unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        }
+                        None => String::new(),
+                    };
+                    options.push(option);
+                    fields.push((name.to_owned(), value));
+                    fields.len() - 1
+                });
+                occurrences.push((start..offset, index));
+            }
         }
         if fields.is_empty() {
             return None;
@@ -161,6 +179,10 @@ impl Parameters {
             focus_first: true,
         };
         form.bind = match engine {
+            Engine::MySql => matches!(parts, [part] if matches!(
+                database::mysql_sql::verb(part).to_ascii_uppercase().as_str(),
+                "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CALL"
+            )),
             Engine::Oracle => {
                 let first = sql_editor::tokens(engine, sql)
                     .find(|(k, _)| !matches!(k, Kind::Space | Kind::Comment));
@@ -288,6 +310,19 @@ impl Parameters {
                 }
                 Engine::Oracle if kind == SqlType::Date => format!("TO_DATE(:{n},'FXYYYY-MM-DD')"),
                 Engine::Oracle => format!(":{n}"),
+                Engine::MySql if kind == SqlType::Date => "CAST(? AS DATE)".into(),
+                Engine::MySql if number && v.contains('.') && !v.contains(['e', 'E']) => {
+                    let scale = v.split_once('.').unwrap().1.len();
+                    let precision = v.bytes().filter(u8::is_ascii_digit).count();
+                    if precision <= 65 && scale <= 30 {
+                        format!("CAST(? AS DECIMAL({precision},{scale}))")
+                    } else {
+                        "?".into()
+                    }
+                }
+                // MySQL infers the parameter type from its context. In particular
+                // LIMIT and OFFSET accept a marker but not a CAST expression.
+                Engine::MySql => "?".into(),
             }
         });
         if !binds.is_empty()
@@ -380,6 +415,9 @@ fn literal(engine: Engine, value: &str) -> String {
 }
 
 fn quote(engine: Engine, value: &str) -> String {
+    if engine == Engine::MySql {
+        return database::mysql_sql::literal(value);
+    }
     let escaped = value.replace('\'', "''");
     if engine == Engine::PostgreSql && escaped.contains('\\') {
         format!("E'{}'", escaped.replace('\\', "\\\\"))
@@ -678,7 +716,7 @@ mod tests {
 
     #[test]
     fn sensitive_input_is_never_remembered_or_inserted_into_editor_history() {
-        for engine in [Engine::PostgreSql, Engine::Oracle] {
+        for engine in Engine::ALL {
             let profile = Profile {
                 engine,
                 ..Default::default()
@@ -723,6 +761,54 @@ mod tests {
             assert!(p.options[3].retention == Retention::Sensitive);
             assert!(!date("2026-02-29"));
         }
+    }
+
+    #[test]
+    fn mysql_binds_keep_session_variables_and_number_each_question_mark() {
+        let engine = Engine::MySql;
+        let profile = Profile {
+            engine,
+            ..Default::default()
+        };
+        let sql = r#"SELECT @local := :name, @@sql_mode, `?:col`, '? :ignore\'?', ":x", :NAME, ? # ?
+            FROM t WHERE k = ? LIMIT ?"#;
+        let mut form = Parameters::new(&profile, 1, 0, false, sql, &Default::default()).unwrap();
+        assert_eq!(
+            form.fields
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            [":name", "?1", "?2", "?3"]
+        );
+        for ((_, field), value) in form.fields.iter_mut().zip(["O'Hara", "12.45", "1", "50"]) {
+            *field = value.into();
+        }
+        let (sent, prepared) = form.prepare(engine).unwrap();
+        assert!(sent.contains("@local :=  ? ") && sent.contains("@@sql_mode"));
+        assert!(sent.contains("CAST(? AS DECIMAL(4,2))"));
+        assert!(sent.contains("LIMIT  ?"));
+        assert_eq!(prepared.template, sql);
+        assert_eq!(
+            prepared.binds,
+            ["O'Hara", "O'Hara", "12.45", "1", "50"].map(|v| Some(v.into()))
+        );
+        let mut saved = Default::default();
+        form.remember(&mut saved);
+        let restored = Parameters::new(&profile, 1, 0, false, sql, &saved).unwrap();
+        assert_eq!(form.fields, restored.fields);
+        let delimiter_sql = "DELIMITER ??\nSELECT :name??\nDELIMITER ;";
+        let custom = Parameters::new(&profile, 1, 0, true, delimiter_sql, &saved).unwrap();
+        assert_eq!(custom.fields.len(), 1);
+        assert_eq!(
+            custom.prepare(engine).unwrap().0,
+            "DELIMITER ??\nSELECT  ? ??\nDELIMITER ;"
+        );
+        let sql = "SELECT :a; SELECT ?";
+        let mut form = Parameters::new(&profile, 1, 0, true, sql, &saved).unwrap();
+        form.fields[0].1 = "\\'".into();
+        let (sent, prepared) = form.prepare(engine).unwrap();
+        assert!(sent.contains("_utf8mb4 X'5C27'"));
+        assert!(prepared.binds.is_empty());
     }
 
     #[test]

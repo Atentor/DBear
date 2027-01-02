@@ -12,6 +12,7 @@ fn provider(engine: Engine) -> &'static dyn DatabaseProvider {
     match engine {
         Engine::PostgreSql => &restgo_postgres::Provider,
         Engine::Oracle => &dbear_oracle::Provider,
+        Engine::MySql => &dbear_mysql::Provider,
     }
 }
 
@@ -27,6 +28,9 @@ pub(crate) fn debug(
             restgo_postgres::debug::run(profile, password, target, commands, emit)
         }
         Engine::Oracle => dbear_oracle::debug::run(profile, password, target, commands, emit),
+        Engine::MySql => {
+            Err("O MySQL não oferece depuração passo a passo de rotinas nesta interface.".into())
+        }
     }
 }
 

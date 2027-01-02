@@ -334,11 +334,11 @@ impl Center {
         }
         if self.report == Report::Backups {
             ui.horizontal_wrapped(|ui| {
-                let pg = engine == Engine::PostgreSql;
+                let conventional = engine != Engine::Oracle;
                 if action(
                     ui,
                     Icon::DatabaseBackup,
-                    if pg {
+                    if conventional {
                         "Gerar backup"
                     } else {
                         "Exportar Data Pump"
@@ -353,7 +353,7 @@ impl Center {
                     && action(
                         ui,
                         Icon::ArchiveRestore,
-                        if pg {
+                        if conventional {
                             "Restaurar backup"
                         } else {
                             "Importar Data Pump"
@@ -415,6 +415,14 @@ impl Center {
         }
         if matches!(self.report, Report::Top | Report::Replica | Report::Audit) {
             ui.small(Actions::hint(self.report, engine));
+        }
+        if engine == Engine::MySql
+            && matches!(
+                self.report,
+                Report::Health | Report::Tx | Report::Wait | Report::Progress
+            )
+        {
+            ui.small("A atividade visível depende das permissões e da instrumentação do Performance Schema. Os bloqueadores informados são do InnoDB.");
         }
         if engine == Engine::PostgreSql
             && matches!(self.report, Report::Tx | Report::Wait | Report::Progress)
@@ -736,7 +744,9 @@ impl Selection<'_> {
 
 fn session_pid(report: Report, engine: Engine, set: &ResultSet, row: usize) -> Option<i32> {
     let col = match (report, engine) {
-        (Report::Tx, _) | (Report::Progress, Engine::Oracle) => 0,
+        (Report::Tx, _)
+        | (Report::Progress, Engine::Oracle)
+        | (Report::Progress | Report::Wait, Engine::MySql) => 0,
         (Report::Progress, Engine::PostgreSql) => 1,
         (Report::Slots, Engine::PostgreSql) => 4,
         _ => return None,

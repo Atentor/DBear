@@ -33,7 +33,17 @@ mod native {
         // must never make a password saved under a stricter policy available.
         let extended = profile.engine == database::Engine::Oracle
             && (profile.oracle_legacy || profile.oracle_sid);
-        let (version, binding) = if !profile.oracle_wallet_dir.is_empty() {
+        profile.check_mysql_identity()?;
+        let (version, binding) = if !profile.mysql_cert_file.is_empty() {
+            (
+                "mysql-mtls",
+                serde_json::to_vec(&(
+                    destination,
+                    &profile.mysql_cert_file,
+                    &profile.mysql_key_file,
+                )),
+            )
+        } else if !profile.oracle_wallet_dir.is_empty() {
             profile.check_oracle_wallet()?;
             (
                 "v4",

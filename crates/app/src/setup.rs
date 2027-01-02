@@ -186,7 +186,7 @@ impl Setup {
                             ui.colored_label(p.muted, "Ao concluir, o DBear salva todas as preferências escolhidas.");
                             ui.add_space(6.);
                             for (yes, icon, title, hint) in [
-                                (true, Icon::DatabasePlus, "Sim, configurar uma conexão", "Abrir o formulário de conexão com PostgreSQL ou Oracle."),
+                                (true, Icon::DatabasePlus, "Sim, configurar uma conexão", "Abrir o formulário de conexão com PostgreSQL, Oracle ou MySQL."),
                                 (false, Icon::Clock, "Agora não", "Você pode criar uma conexão depois em Arquivo → Nova conexão."),
                             ] {
                                 if connection_option(ui, icon, title, hint, self.connect == yes) {

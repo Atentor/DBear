@@ -46,7 +46,7 @@ fn procedural_head(engine: Engine, before: &str, opener: &str) -> Option<indent:
         if raw == ")" {
             parens = parens.checked_sub(1)?;
         }
-        blocks.layout(&mut level, &key, next, parens, oracle);
+        blocks.layout(&mut level, &key, next, parens, engine);
         if raw == "(" {
             parens += 1;
         }
@@ -122,6 +122,14 @@ impl SqlEditor {
             return None;
         }
         let before = &prefix[region.range.start..start];
+        if self.engine == Engine::MySql
+            && (matches!(word.as_str(), "DECLARE" | "FOR" | "FOREACH")
+                || word == "BEGIN" && database::mysql_sql::verb(before).is_empty())
+        {
+            // A bare BEGIN opens a transaction. DECLARE adds a variable,
+            // condition, handler or cursor inside an existing block.
+            return None;
+        }
         let blocks = procedural_head(self.engine, before, &word)?;
         // An existing header or expression to the right belongs to the user.
         let rest = &self.text[caret..];
@@ -184,6 +192,7 @@ impl SqlEditor {
         let step = if self.auto_indent { "    " } else { "" };
         let inner = format!("{base}{step}");
         let close = match word.as_str() {
+            "WHILE" if self.engine == Engine::MySql => "END WHILE;",
             "IF" => "END IF;",
             "CASE" => "END CASE;",
             "BEGIN" | "DECLARE" => "END;",
@@ -218,6 +227,7 @@ impl SqlEditor {
             _ => "",
         };
         let header = match word.as_str() {
+            "WHILE" if self.engine == Engine::MySql => " DO",
             "IF" | "CASE" => " THEN",
             "WHILE" | "FOR" | "FOREACH" => " LOOP",
             _ => "",

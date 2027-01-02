@@ -555,8 +555,12 @@ fn outcome(
         "SAVEPOINT" => "Ponto de salvamento criado",
         _ if after == Transaction::Open => "Transação aberta",
         "INSERT" | "DELETE" | "UPDATE" | "MERGE" if auto => "DML confirmado por autocommit",
+        "REPLACE" if auto && engine == Engine::MySql => "DML confirmado por autocommit",
         "CREATE" | "ALTER" | "DROP" | "TRUNCATE" if engine == Engine::Oracle => {
             "DDL Oracle concluído com commit implícito"
+        }
+        "CREATE" | "ALTER" | "DROP" | "TRUNCATE" | "RENAME" if engine == Engine::MySql => {
+            "DDL MySQL concluído sem transação aberta"
         }
         _ => "Concluído sem transação aberta",
     }
@@ -755,7 +759,9 @@ impl Steps {
                 }
                 self.stopped = matches!(after, Transaction::Unknown | Transaction::Aborted);
                 let action = verb.to_ascii_uppercase();
-                if matches!(action.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE") {
+                if matches!(action.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")
+                    || self.engine == Engine::MySql && action == "REPLACE"
+                {
                     self.pending_dml.push(self.index + 1);
                 }
                 // Only infer a durable result at an explicit boundary or an
@@ -783,7 +789,7 @@ impl Steps {
                     });
                 } else if after == Transaction::Idle {
                     let confirmed = self.autocommit && self.before == Transaction::Idle
-                        || self.engine == Engine::Oracle
+                        || self.engine != Engine::PostgreSql
                             && matches!(action.as_str(), "CREATE" | "DROP" | "ALTER" | "TRUNCATE");
                     self.resolve_dml(if confirmed {
                         "confirmadas"

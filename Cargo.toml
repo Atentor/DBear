@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor/oracledb"]
+exclude = ["vendor/oracledb", "vendor/mysql"]
 default-members = ["crates/app"]
 
 [workspace.package]

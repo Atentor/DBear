@@ -364,6 +364,7 @@ impl Search {
             });
             ui.weak(match engine {
                 database::Engine::PostgreSql=>"Rotinas, views, materialized views e triggers visíveis em todos os schemas com acesso.",
+                database::Engine::MySql=>"Definições de views, rotinas, triggers e eventos visíveis no banco ativo.",
                 database::Engine::Oracle if legacy=>"Busca por linha em ALL_SOURCE, incluindo packages, tipos e triggers. Views não disponíveis nesta versão.",
                 database::Engine::Oracle=>"Busca por linha em ALL_SOURCE e nos primeiros 4.000 caracteres de views visíveis em ALL_VIEWS.",
             });

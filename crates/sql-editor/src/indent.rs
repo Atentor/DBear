@@ -168,7 +168,7 @@ pub(super) fn fragment_start(engine: Engine, prefix: &str) -> Option<usize> {
         if raw == ")" {
             depth = depth.saturating_sub(1);
         }
-        block.layout(&mut level, &word, next, depth, oracle);
+        block.layout(&mut level, &word, next, depth, engine);
         if raw == "(" {
             depth += 1;
         }
@@ -258,6 +258,12 @@ fn space_before(
 
 // Don't reflow inline COPY data, client directives, or embedded Java source.
 fn unsupported(engine: Engine, tokens: &[Token<'_>], source: &str) -> bool {
+    if engine == Engine::MySql {
+        // DELIMITER is line-oriented. Never move it into SQL or split its value.
+        return tokens
+            .iter()
+            .any(|(k, s)| *k == Kind::Word && s.eq_ignore_ascii_case("delimiter"));
+    }
     if engine == Engine::PostgreSql {
         return tokens.iter().any(|(_, s)| *s == "\\")
             || tokens.iter().any(|(_, s)| s.eq_ignore_ascii_case("copy"))
@@ -305,7 +311,10 @@ fn format_script(engine: Engine, source: &str, eol: &str, mode: Mode) -> (String
     let mut margin = "";
     let mut body = None;
     for (i, &token @ (kind, raw)) in tokens.iter().enumerate() {
-        if !oracle && mode == Mode::Script && (i == 0 || tokens[i - 1].1 == ";") {
+        if engine == Engine::PostgreSql
+            && mode == Mode::Script
+            && (i == 0 || tokens[i - 1].1 == ";")
+        {
             let end = tokens[i..]
                 .iter()
                 .position(|(_, t)| *t == ";")
@@ -372,7 +381,7 @@ fn format_script(engine: Engine, source: &str, eol: &str, mode: Mode) -> (String
         let token_level = scope.level;
         let layout = if !comment && !slash {
             let structural = if merge_boundary { "" } else { &word };
-            block.layout(&mut scope.level, structural, next, stack.len(), oracle)
+            block.layout(&mut scope.level, structural, next, stack.len(), engine)
         } else {
             blocks::Layout::default()
         };

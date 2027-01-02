@@ -43,6 +43,9 @@ impl ProjectSearch {
 /// Unlike cursor execution, whitespace alone never terminates a script step.
 /// Return slices of the original buffer for exact line and column mapping.
 pub fn script_parts(engine: Engine, sql: &str) -> Result<Vec<&str>, String> {
+    if engine == Engine::MySql {
+        return database::mysql_sql::checked_statements(sql);
+    }
     if engine == Engine::Oracle {
         return database::oracle_sql::checked_statements(sql);
     }

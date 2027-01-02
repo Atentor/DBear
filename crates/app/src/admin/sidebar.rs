@@ -106,12 +106,15 @@ fn matches(report: Report, group: &str, query: &str) -> bool {
         return true;
     }
     let aliases = match report {
-        Backups => "backup restore rman wal data pump",
-        Tables => "table vacuum analyze manutenção estatísticas",
+        Backups => "backup restore rman wal data pump binlog gtid",
+        Slots => "binlog logs binários",
+        Settings | Spfile => "variáveis persistidas mysql set persist",
+        Replica => "replication réplicas canais",
+        Tables => "table vacuum analyze manutenção estatísticas optimize check innodb",
         Indexes => "index reindex rebuild manutenção",
         Access => "grant revoke acesso",
         Roles => "users roles contas",
-        Jobs | Runs => "jobs calendário scheduler cron",
+        Jobs | Runs => "jobs calendário scheduler cron eventos event",
         Wait => "locks bloqueios",
         Structure => "estrutura campos",
         Constraints => "restrições chaves fk pk",
@@ -291,7 +294,7 @@ mod tests {
     use super::*;
     #[test]
     fn one_destination_for_each_report() {
-        for engine in [Engine::Oracle, Engine::PostgreSql] {
+        for engine in Engine::ALL {
             let links = GROUPS
                 .iter()
                 .filter(|(section, _)| engine == Engine::Oracle || *section != "Oracle")

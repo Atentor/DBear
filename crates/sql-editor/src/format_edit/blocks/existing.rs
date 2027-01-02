@@ -53,6 +53,8 @@ pub(super) fn has_closer(engine: Engine, tail: &str, opener: &str, base: &str) -
                 }
                 return if next.eq_ignore_ascii_case("IF") {
                     opener == "IF"
+                } else if engine == Engine::MySql && next.eq_ignore_ascii_case("WHILE") {
+                    opener == "WHILE"
                 } else if next.eq_ignore_ascii_case("LOOP") {
                     matches!(opener, "LOOP" | "WHILE" | "FOR" | "FOREACH")
                 } else if next.eq_ignore_ascii_case("CASE") {
@@ -68,6 +70,7 @@ pub(super) fn has_closer(engine: Engine, tail: &str, opener: &str, base: &str) -
             if header {
                 match (opener, word.as_ref()) {
                     ("IF", "THEN") => return true,
+                    ("WHILE", "DO") if engine == Engine::MySql => return true,
                     ("FOR" | "FOREACH" | "WHILE", "LOOP") if previous != "END" => return true,
                     ("CASE", "WHEN") => return aligned(),
                     _ => (),
@@ -86,7 +89,7 @@ pub(super) fn has_closer(engine: Engine, tail: &str, opener: &str, base: &str) -
         if raw == ")" {
             parens = parens.saturating_sub(1);
         }
-        let layout = nested.layout(&mut level, &word, next, parens, oracle);
+        let layout = nested.layout(&mut level, &word, next, parens, engine);
         if raw == "(" {
             parens += 1;
         }

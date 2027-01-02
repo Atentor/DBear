@@ -4,18 +4,26 @@
 use database::Engine;
 
 pub fn name(engine: Engine, raw: &str) -> String {
+    if let Some(q) = raw.strip_prefix('`')
+        && engine == Engine::MySql
+    {
+        return q.strip_suffix('`').unwrap_or(q).replace("``", "`");
+    }
     if let Some(q) = raw.strip_prefix('"') {
         q.strip_suffix('"').unwrap_or(q).replace("\"\"", "\"")
     } else {
         match engine {
             Engine::PostgreSql => raw.to_ascii_lowercase(),
             Engine::Oracle => raw.to_uppercase(),
+            Engine::MySql => raw.to_owned(),
         }
     }
 }
 
 pub fn identifier(raw: &str) -> bool {
-    raw.starts_with(|c: char| matches!(c, '"' | '_') || c.is_ascii_alphabetic() || !c.is_ascii())
+    raw.starts_with(|c: char| {
+        matches!(c, '"' | '`' | '_') || c.is_ascii_alphabetic() || !c.is_ascii()
+    })
 }
 
 pub fn alias(engine: Engine, raw: &str) -> bool {
@@ -47,6 +55,10 @@ impl RelationList {
         }
         let with_alias = match tokens[i].to_ascii_uppercase().as_str() {
             "FROM" if i > 0 && tokens[i - 1].eq_ignore_ascii_case("distinct") => return None,
+            "STRAIGHT_JOIN" if engine == Engine::MySql => {
+                self.in_from = true;
+                true
+            }
             "FROM" | "JOIN" => {
                 self.in_from = true;
                 true
@@ -89,6 +101,14 @@ impl RelationList {
             _ => return None,
         };
         let mut j = i + 1;
+        if engine == Engine::MySql && token.eq_ignore_ascii_case("UPDATE") {
+            while ["LOW_PRIORITY", "IGNORE"]
+                .iter()
+                .any(|s| at(tokens, j).eq_ignore_ascii_case(s))
+            {
+                j += 1;
+            }
+        }
         if at(tokens, j).eq_ignore_ascii_case("if") {
             j += 1;
             if at(tokens, j).eq_ignore_ascii_case("not") {

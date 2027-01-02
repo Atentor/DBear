@@ -72,6 +72,7 @@ pub(crate) fn editable(spec: &ObjectSpec, catalog: &Catalog) -> bool {
     spec.edit_table(catalog).is_some()
         || spec.edit_column(catalog, None).is_some()
         || spec.replaceable_definition()
+        || (catalog.engine == Engine::MySql && spec.inline_script())
         || (catalog.engine == Engine::PostgreSql
             && (ComponentForm::new(spec, catalog).is_some()
                 || AlterForm::new(spec, catalog).is_some()))
@@ -145,7 +146,7 @@ impl App {
             self.start_design(id, spec);
             return;
         }
-        if catalog.engine == Engine::Oracle {
+        if catalog.engine != Engine::PostgreSql {
             if object.inline_script() {
                 self.open_object(id, object, Some("Script"));
             }
@@ -382,7 +383,7 @@ impl App {
         let catalog = &live.catalog;
         // A SQL tab can start a paged read while Oracle refreshes the
         // designer. Do not replace its cursor with an automatic inspector SQL.
-        let reload = profile.engine != Engine::Oracle
+        let reload = profile.engine == Engine::PostgreSql
             || (live.running.is_none() && !self.tabs.iter().any(|t| {
                 t.connection == Some(connection)
                     && (t.occupies_editor()

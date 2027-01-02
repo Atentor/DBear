@@ -61,7 +61,7 @@ impl Role {
         if next == "." {
             return Self::Table;
         }
-        if previous != "." && !raw.starts_with('"') {
+        if previous != "." && !raw.starts_with(['"', '`']) {
             let upper = raw.to_ascii_uppercase();
             let word = upper.as_str();
             match word {
@@ -114,6 +114,13 @@ impl Role {
                     return Self::Constant;
                 }
                 _ if engine == Engine::PostgreSql && data_type(word) => return Self::DataType,
+                _ if engine == Engine::MySql && word.starts_with('@') => return Self::Parameter,
+                _ if engine == Engine::MySql && dialect::mysql_type(word) => return Self::DataType,
+                "CURRENT_USER" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP"
+                    if engine == Engine::MySql =>
+                {
+                    return Self::Constant;
+                }
                 _ if dialect::keywords(engine).binary_search(&word).is_ok() => {
                     return Self::Keyword;
                 }
