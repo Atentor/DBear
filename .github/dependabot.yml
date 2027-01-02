@@ -1,0 +1,27 @@
+version: 2
+updates:
+  - package-ecosystem: cargo
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    groups:
+      patch-updates:
+        exclude-patterns:
+          - "tokio-postgres*"
+          - "mssql-*"
+          - oracle
+        update-types: [patch]
+
+  # Watch registry releases for the two patched drivers in vendor/.
+  - package-ecosystem: cargo
+    directory: /.github/upstream-drivers
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: upstream-drivers
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly

@@ -1,0 +1,14 @@
+[package]
+name = "dbear-upstream-drivers"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+# Track the upstream bases documented in vendor/mysql/DBEAR.md and
+# vendor/oracledb/DBEAR.md. Integrate the upstream changes into those copies
+# before merging a Dependabot PR that advances either version here.
+[dependencies]
+mysql = { version = "=28.0.4", default-features = false, optional = true }
+oracledb = { version = "=26.0.0-beta.7", default-features = false, optional = true }
