@@ -8,7 +8,8 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-const PACKAGE: &str = if cfg!(target_os = "linux") {
+pub(super) const MAX_PACKAGE: u64 = 256 * 1024 * 1024;
+pub(super) const PACKAGE: &str = if cfg!(target_os = "linux") {
     "DBear-linux-x86_64.AppImage"
 } else if cfg!(target_arch = "aarch64") {
     "DBear-macos-arm64.dmg"
@@ -39,7 +40,13 @@ pub(super) fn target() -> Option<PathBuf> {
         let path = PathBuf::from(std::env::var_os("APPIMAGE")?)
             .canonicalize()
             .ok()?;
-        if !path.is_file() {
+        use std::io::Read;
+        let mut header = [0; 11];
+        if !path.is_file() || std::env::current_exe().ok()?.file_name()? != "AppRun" {
+            return None;
+        }
+        fs::File::open(&path).ok()?.read_exact(&mut header).ok()?;
+        if !header.starts_with(b"\x7fELF") || &header[8..] != b"AI\x02" {
             return None;
         }
         path
@@ -54,7 +61,7 @@ pub(super) fn target() -> Option<PathBuf> {
         if bundle.extension()? != "app" {
             return None;
         }
-        bundle.to_owned()
+        bundle.canonicalize().ok()?
     };
     let m = fs::symlink_metadata(&path).ok()?;
     ORIGINAL.get_or_init(|| (m.dev(), m.ino()));
@@ -89,50 +96,85 @@ pub(super) fn check(
     let tag = &release.tag_name;
     let url = format!("https://github.com/Atentor/DBear/releases/download/{tag}/{PACKAGE}");
     let sig = get(&format!("{url}.sig"), 64)?;
-    let bytes = get(&url, 256 * 1024 * 1024)?;
+    let bytes = get(&url, MAX_PACKAGE)?;
+    verify(
+        tag,
+        &bytes,
+        &sig,
+        public_key().ok_or("Chave indisponível.")?,
+    )?;
+    let identity = *ORIGINAL.get().ok_or("Instalação não identificada.")?;
+    if !*open.lock().map_err(|_| "Sessão encerrada")? {
+        return Ok(None);
+    }
+    match install(target, identity, &bytes, open) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let active = open.lock().map_err(|_| "Sessão encerrada")?;
+            if !*active {
+                return Ok(None);
+            }
+            super::elevation::request(target, identity, tag, &sig, &bytes)?;
+        }
+        Err(e) => {
+            return Err(format!(
+                "Não foi possível atualizar o DBear em {}. {e}",
+                target.display()
+            ));
+        }
+    }
+    Ok(Some(next))
+}
+
+pub(super) fn verify(tag: &str, bytes: &[u8], sig: &[u8], key: [u8; 32]) -> Result<(), String> {
     use std::fmt::Write;
     let mut digest = String::with_capacity(64);
-    for byte in Sha256::digest(&bytes) {
+    for byte in Sha256::digest(bytes) {
         write!(digest, "{byte:02x}").unwrap();
     }
     let message = format!("DBear package v1\n{tag}\n{PACKAGE}\n{digest}\n");
-    ring::signature::UnparsedPublicKey::new(
-        &ring::signature::ED25519,
-        public_key().ok_or("Chave indisponível.")?,
-    )
-    .verify(message.as_bytes(), &sig)
-    .map_err(|_| "Assinatura do pacote inválida.")?;
-    let install = || -> io::Result<()> {
-        let parent = target
-            .parent()
-            .ok_or_else(|| io::Error::other("Pasta indisponível"))?;
-        let stage = tempfile::tempdir_in(parent)?;
-        let file = stage.path().join(PACKAGE);
-        fs::write(&file, bytes)?;
-        let replacement = prepare(&file, stage.path())?;
-        let lock = fs::File::open(parent)?;
-        lock.try_lock()?;
-        let m = fs::symlink_metadata(target)?;
-        if ORIGINAL.get() != Some(&(m.dev(), m.ino())) {
-            return Err(io::Error::other(
-                "A instalação já foi alterada. Reabra o DBear.",
-            ));
-        }
-        let active = open
-            .lock()
-            .map_err(|_| io::Error::other("Sessão encerrada"))?;
-        if !*active {
-            return Err(io::Error::other("Sessão encerrada"));
-        }
-        swap(&replacement, target)
-    };
-    install().map_err(|e| {
-        format!(
-            "Não foi possível atualizar o DBear em {}. {e}",
-            target.display()
-        )
-    })?;
-    Ok(Some(next))
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+        .verify(message.as_bytes(), sig)
+        .map_err(|_| "Assinatura do pacote inválida.".to_owned())
+}
+
+pub(super) fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    let m = fs::symlink_metadata(path)?;
+    if m.is_symlink() {
+        return Err(io::Error::other("Caminho inválido."));
+    }
+    Ok((m.dev(), m.ino()))
+}
+
+pub(super) fn install(
+    target: &Path,
+    original: (u64, u64),
+    bytes: &[u8],
+    open: &Mutex<bool>,
+) -> io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| io::Error::other("Pasta indisponível"))?;
+    let stage = tempfile::Builder::new()
+        .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+        .tempdir_in(parent)?;
+    let file = stage.path().join(PACKAGE);
+    fs::write(&file, bytes)?;
+    let replacement = prepare(&file, stage.path())?;
+    let lock = fs::File::open(parent)?;
+    lock.try_lock()?;
+    if identity(target)? != original {
+        return Err(io::Error::other(
+            "A instalação já foi alterada. Reabra o DBear.",
+        ));
+    }
+    let active = open
+        .lock()
+        .map_err(|_| io::Error::other("Sessão encerrada"))?;
+    if !*active {
+        return Err(io::Error::other("Sessão encerrada"));
+    }
+    swap(&replacement, target)
 }
 
 #[cfg(target_os = "linux")]
@@ -207,15 +249,15 @@ mod tests {
     fn installs_native_release_package() {
         let package = PathBuf::from(std::env::var_os("DBEAR_TEST_PACKAGE").unwrap());
         let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join(PACKAGE);
-        fs::copy(package, &file).unwrap();
-        let replacement = prepare(&file, dir.path()).unwrap();
+        let bytes = fs::read(package).unwrap();
         let target = dir.path().join("installed");
         #[cfg(target_os = "linux")]
         fs::write(&target, b"previous").unwrap();
         #[cfg(target_os = "macos")]
         fs::create_dir(&target).unwrap();
-        swap(&replacement, &target).unwrap();
+        let before = identity(&target).unwrap();
+        install(&target, before, &bytes, &Mutex::new(true)).unwrap();
+        assert_ne!(identity(&target).unwrap(), before);
         #[cfg(target_os = "macos")]
         assert!(target.join("Contents/MacOS/DBear").is_file());
         #[cfg(target_os = "linux")]

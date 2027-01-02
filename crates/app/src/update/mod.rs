@@ -6,6 +6,9 @@ mod download;
 #[cfg(windows)]
 pub(crate) mod elevation;
 #[cfg(unix)]
+#[path = "unix_elevation.rs"]
+pub(crate) mod elevation;
+#[cfg(unix)]
 #[path = "version.rs"]
 mod feed;
 #[cfg(windows)]
@@ -30,12 +33,12 @@ const RETRY: Duration = Duration::from_secs(30 * 60);
 const MAX_EXE: u64 = 256 * 1024 * 1024;
 
 enum Status {
+    #[cfg(windows)]
     Paused,
     Checking,
     Current,
     Downloading(Version),
     Installed(Version),
-    #[cfg(windows)]
     Declined,
     Failed(String),
 }
@@ -112,7 +115,6 @@ impl Updater {
                 report(match result {
                     Ok(Some(version)) => Status::Installed(version),
                     Ok(None) => Status::Current,
-                    #[cfg(windows)]
                     Err(message) if message == elevation::CANCELLED => Status::Declined,
                     Err(message) => Status::Failed(message),
                 });
@@ -145,11 +147,11 @@ impl Updater {
                     };
             }
         }
-        if matches!(self.status, Status::Installed(_) | Status::Paused) {
+        #[cfg(windows)]
+        if matches!(self.status, Status::Paused) {
             return;
         }
-        #[cfg(windows)]
-        if matches!(self.status, Status::Declined) {
+        if matches!(self.status, Status::Installed(_) | Status::Declined) {
             return;
         }
         if Instant::now() >= self.next {
@@ -166,6 +168,7 @@ impl Updater {
         let p = ui::palette(ui);
         let version = format!("DBear {}", self.current);
         let (text, color, hint) = match &self.status {
+            #[cfg(windows)]
             Status::Paused => (
                 "Atualizações pausadas".into(),
                 p.warning,
@@ -191,11 +194,10 @@ impl Updater {
                 p.accent,
                 "A nova versão será usada quando você reabrir o DBear.".into(),
             ),
-            #[cfg(windows)]
             Status::Declined => (
                 "Autorizar atualização".into(),
                 p.warning,
-                "Instalação cancelada. Clique para tentar novamente com autorização do Windows.".into(),
+                "Instalação cancelada. Clique para solicitar autorização novamente.".into(),
             ),
             Status::Failed(error) => (
                 "Verificar atualização".into(),
@@ -203,9 +205,10 @@ impl Updater {
                 format!("{error} Clique para tentar novamente."),
             ),
         };
-        let clickable = matches!(self.status, Status::Current | Status::Failed(_));
-        #[cfg(windows)]
-        let clickable = clickable || matches!(self.status, Status::Declined);
+        let clickable = matches!(
+            self.status,
+            Status::Current | Status::Failed(_) | Status::Declined
+        );
         let sense = if clickable {
             Sense::click()
         } else {
@@ -295,7 +298,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn declined_elevation_waits_for_manual_retry() {
         let (mut updater, tx) = pending();
         tx.send(Status::Declined).unwrap();
@@ -332,9 +334,12 @@ mod tests {
         updater.poll(&ctx);
         assert!(updater.worker.is_none());
         assert!(matches!(updater.status, Status::Installed(_)));
-        updater.status = Status::Paused;
-        updater.poll(&ctx);
-        assert!(updater.worker.is_none());
+        #[cfg(windows)]
+        {
+            updater.status = Status::Paused;
+            updater.poll(&ctx);
+            assert!(updater.worker.is_none());
+        }
         let open = Arc::clone(&updater.open);
         drop(updater);
         assert!(!*open.lock().unwrap());

@@ -28,7 +28,11 @@ Baixe o pacote da sua plataforma na [página de versões do DBear](https://githu
 | macOS Apple Silicon | `DBear-macos-arm64.dmg` | Abra o DMG e arraste DBear para Aplicativos. |
 | macOS Intel | `DBear-macos-x86_64.dmg` | Abra o DMG e arraste DBear para Aplicativos. |
 
-O AppImage é compilado no Ubuntu 22.04. Os diálogos de arquivos usam o portal de desktop XDG da sessão gráfica. Os DMGs têm como alvo macOS 12 ou superior e usam assinatura ad hoc. O Gatekeeper pode pedir autorização em **Privacidade e Segurança** na primeira abertura. No Linux e no macOS, quem usa a versão 0.3.1 ou anterior precisa instalar manualmente a primeira versão com atualização automática. A partir dela, mantenha o AppImage ou o DBear.app em uma pasta com permissão de escrita. A IDE verifica a assinatura do pacote antes de instalá-lo e usa a nova versão na próxima abertura.
+O AppImage é compilado no Ubuntu 22.04. Os diálogos de arquivos usam o portal de desktop XDG da sessão gráfica. Os DMGs têm como alvo macOS 12 ou superior e usam assinatura ad hoc. O Gatekeeper pode pedir autorização em **Privacidade e Segurança** na primeira abertura.
+
+O DBear verifica a assinatura do pacote e instala a atualização em segundo plano. Se a pasta exigir autorização, apenas o instalador solicita privilégios administrativos e confere novamente a assinatura antes da troca. No Linux, isso requer o Polkit com `/usr/bin/pkexec` e um agente de autenticação na sessão gráfica. No macOS, o sistema exibe o pedido de autorização. Abra a cópia instalada em Aplicativos, pois o DMG é somente leitura.
+
+Se cancelar, clique em **Autorizar atualização** na barra inferior ou reabra a IDE para tentar novamente. A versão nova entra em uso na próxima abertura. Quem usa a versão 0.3.1 ou anterior precisa atualizar manualmente uma vez. Na versão 0.3.2, essa troca manual também é necessária se a pasta for protegida.
 
 **Salvar senha** usa o Secret Service da sessão gráfica no Linux e as Chaves do macOS. É possível conectar digitando a senha quando o cofre está indisponível. O DBear recupera as abas e os rascunhos pelo arquivo local `workspace.dat`, acessível apenas ao usuário pelas permissões Unix. O histórico SQL, os valores de parâmetros e o registro de operações ficam em memória nessas plataformas. Salvar capturas protegidas de comparações em arquivo depende da DPAPI no Windows.
 

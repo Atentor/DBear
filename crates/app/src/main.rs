@@ -22,7 +22,11 @@ mod ui_diagnostics;
 mod workspace;
 
 fn main() -> native::Result {
-    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[cfg(any(
+        all(windows, target_arch = "x86_64"),
+        target_os = "macos",
+        target_os = "linux"
+    ))]
     if let Some(code) = model::update::elevation::installer_exit_code() {
         std::process::exit(code);
     }
