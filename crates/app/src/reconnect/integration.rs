@@ -108,6 +108,14 @@ impl Fixture {
                 var("ORACLE_PASSWORD"),
                 TlsMode::Disable,
             ),
+            Engine::SqlServer => (
+                "127.0.0.1".into(),
+                var("DBEAR_MSSQL_PORT"),
+                "dbear".into(),
+                "sa".into(),
+                var("DBEAR_MSSQL_PASSWORD"),
+                TlsMode::Require,
+            ),
             Engine::MySql => (
                 "127.0.0.1".into(),
                 var("DBEAR_MYSQL_PORT"),
@@ -239,6 +247,9 @@ impl Fixture {
     fn identify(&mut self, marker: u32) -> (i32, i32) {
         let sql = match self.engine {
             Engine::PostgreSql => format!("SELECT pg_backend_pid(), 0, current_schema(), {marker}"),
+            Engine::SqlServer => format!(
+                "SELECT @@SPID, CHECKSUM(connection_id), SCHEMA_NAME(), {marker} FROM sys.dm_exec_requests WHERE session_id=@@SPID"
+            ),
             Engine::MySql => format!(
                 "SELECT CONNECTION_ID(), THREAD_ID, DATABASE(), {marker} FROM performance_schema.threads WHERE PROCESSLIST_ID=CONNECTION_ID()"
             ),
@@ -274,6 +285,13 @@ impl Fixture {
                 result.sets[0].rows[0][0].as_deref(),
                 Some("t" | "true")
             ));
+        } else if self.engine == Engine::SqlServer {
+            control(
+                &self.control,
+                format!(
+                    "IF EXISTS (SELECT 1 FROM sys.dm_exec_sessions WHERE session_id={id} AND session_id<>@@SPID AND session_id IN (SELECT session_id FROM sys.dm_exec_connections WHERE CHECKSUM(connection_id)={serial}) AND database_id=DB_ID() AND program_name=N'DBear') KILL {id}"
+                ),
+            );
         } else if self.engine == Engine::MySql {
             assert!(serial > 0);
             let check = control(
@@ -444,6 +462,18 @@ fn postgres_idle_sql_then_inspector_reload() {
 #[ignore = "Requires disposable loopback MySQL 8+ with TLS, DBEAR_MYSQL_PORT and DBEAR_MYSQL_PASSWORD"]
 fn mysql_idle_sql_then_inspector_reload() {
     Fixture::new(Engine::MySql).idle_and_inspector();
+}
+
+#[test]
+#[ignore = "SQL Server local descartável"]
+fn mssql_idle_and_inspector() {
+    Fixture::new(Engine::SqlServer).idle_and_inspector();
+}
+
+#[test]
+#[ignore = "SQL Server local descartável"]
+fn mssql_lost_transaction() {
+    Fixture::new(Engine::SqlServer).lost_transaction();
 }
 
 #[cfg(windows)]

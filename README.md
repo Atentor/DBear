@@ -1,8 +1,8 @@
 # DBear
 
-IDE desktop para **PostgreSQL, MySQL e Oracle**. Abra perfis de diferentes servidores simultaneamente, explore esquemas, execute SQL, edite registros e inspecione objetos. Cada aba mantém o perfil de origem. O DBear continua compatível com o PostgreSQL 18 do RestGo e com servidores independentes.
+IDE desktop para **PostgreSQL, MySQL, SQL Server e Oracle**. Abra perfis de diferentes servidores simultaneamente, explore esquemas, execute SQL, edite registros e inspecione objetos. Cada aba mantém o perfil de origem. O DBear continua compatível com o PostgreSQL 18 do RestGo e com servidores independentes.
 
-[Central DBA e limites da implementação](docs/analise-dba.md#entrega-local-e-limites) · [Conectar ao MySQL](#conectar-ao-mysql) · [Conectar ao Oracle](#conectar-ao-oracle) · [Conectar ao PostgreSQL](#conectar-ao-postgresql) · [Depurar rotinas](docs/depuracao.md) · [Testar os provedores](#verificação)
+[Central DBA e limites da implementação](docs/analise-dba.md#entrega-local-e-limites) · [Conectar ao SQL Server](#conectar-ao-sql-server) · [Conectar ao MySQL](#conectar-ao-mysql) · [Conectar ao Oracle](#conectar-ao-oracle) · [Conectar ao PostgreSQL](#conectar-ao-postgresql) · [Depurar rotinas](docs/depuracao.md) · [Testar os provedores](#verificação)
 
 ![Editor do DBear no Windows com dados fictícios de um PostgreSQL local](docs/consulta.png)
 
@@ -20,7 +20,7 @@ IDE desktop para **PostgreSQL, MySQL e Oracle**. Abra perfis de diferentes servi
 
 ## Executar no Linux e no macOS
 
-Baixe o pacote da sua plataforma na [página de versões do DBear](https://github.com/Atentor/DBear/releases). A compilação atual inclui os drivers de PostgreSQL, MySQL e Oracle nativo. Consulte as notas da versão baixada para conferir os provedores disponíveis.
+Baixe o pacote da sua plataforma na [página de versões do DBear](https://github.com/Atentor/DBear/releases). A compilação atual inclui os drivers de PostgreSQL, MySQL, SQL Server e Oracle nativo. Consulte as notas da versão baixada para conferir os provedores disponíveis.
 
 | Plataforma | Arquivo | Como abrir |
 |---|---|---|
@@ -40,7 +40,7 @@ Para os backups PostgreSQL, instale os utilitários `pg_dump` e `pg_restore` com
 
 ## Executar no Windows
 
-**Para usar o DBear no Windows x64**, baixe `DBear.exe` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases). Salve o executável na pasta de instalação e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abri-lo. A compilação atual incorpora os drivers de PostgreSQL, MySQL e **Oracle nativo**. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+**Para usar o DBear no Windows x64**, baixe `DBear.exe` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases). Salve o executável na pasta de instalação e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abri-lo. A compilação atual incorpora os drivers de PostgreSQL, MySQL, SQL Server e **Oracle nativo**. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
 
 Em **Nova conexão → Oracle → Legado (OCI)**, o DBear procura um cliente Oracle x64. Se precisar do **Oracle Instant Client Basic 19.33**, clique em **Baixar Instant Client**. O DBear baixa o ZIP por HTTPS diretamente da Oracle, confere o SHA-256 e extrai o pacote na pasta do usuário sem exigir administrador nem alterar o `PATH` do sistema. Para selecionar outra versão compatível com o servidor ou obter o runtime do Visual C++ quando necessário, consulte o [guia do modo Legado (OCI)](docs/oracle-legado.md).
 
@@ -48,7 +48,7 @@ Em **Nova conexão → Oracle → Legado (OCI)**, o DBear procura um cliente Ora
 
 O DBear abre o [assistente](docs/assistente.png) ao iniciar se você ainda não o concluiu e não tem uma conexão configurada. Se já tiver um perfil salvo, mesmo desconectado, o assistente só abre pelo menu **Ajuda → Assistente de configuração**.
 
-Escolha o tema, ajuste as fontes e configure ou importe os atalhos. Na etapa **Editor**, escolha se deseja indentar o script automaticamente e autocompletar pares e blocos. Use **Voltar** para revisar as escolhas. **Cancelar** descarta as alterações. Na última etapa, escolha **Sim, configurar uma conexão** para abrir o formulário de PostgreSQL, MySQL ou Oracle, ou **Agora não** para continuar sem criar uma conexão. Nos dois casos, clique em **Concluir** para salvar as preferências.
+Escolha o tema, ajuste as fontes e configure ou importe os atalhos. Na etapa **Editor**, escolha se deseja indentar o script automaticamente e autocompletar pares e blocos. Use **Voltar** para revisar as escolhas. **Cancelar** descarta as alterações. Na última etapa, escolha **Sim, configurar uma conexão** para abrir o formulário de PostgreSQL, MySQL, SQL Server ou Oracle, ou **Agora não** para continuar sem criar uma conexão. Nos dois casos, clique em **Concluir** para salvar as preferências.
 
 ### Atualizações automáticas
 
@@ -81,7 +81,7 @@ cargo build --release --locked
 .\target\release\DBear.exe
 ```
 
-Para gerar o pacote portátil, execute `./scripts/package-portable.ps1` no PowerShell. O script recompila o DBear, cria `target\release\DBear-portable.zip`, verifica cada arquivo com SHA-256 e mostra os hashes do executável e do ZIP. O pacote inclui o [guia de uso](docs/LEIA-ME.txt), os guias de [depuração](docs/depuracao.md), de [MySQL](docs/mysql.md) e de [Oracle legado](docs/oracle-legado.md) e os avisos de terceiros.
+Para gerar o pacote portátil, execute `./scripts/package-portable.ps1` no PowerShell. O script recompila o DBear, cria `target\release\DBear-portable.zip`, verifica cada arquivo com SHA-256 e mostra os hashes do executável e do ZIP. O pacote inclui o [guia de uso](docs/LEIA-ME.txt), os guias de [depuração](docs/depuracao.md), de [MySQL](docs/mysql.md), de [SQL Server](docs/sql-server.md) e de [Oracle legado](docs/oracle-legado.md) e os avisos de terceiros.
 
 O [backup do PostgreSQL](#reindexar-gerar-e-restaurar-backups) usa `pg_dump` e `pg_restore`. Para as versões disponíveis no [manifesto](crates/app/src/pg_tools.json), o DBear pode baixar e verificar os utilitários automaticamente no Windows x64. Sem acesso à rede, aponte para uma pasta `bin` compatível. O Data Pump do Oracle roda no servidor.
 
@@ -135,6 +135,14 @@ Para revisar alterações antes de gravá-las, desmarque **Autocommit**. Execute
 O DBear bloqueia a troca de modo durante uma operação ou enquanto houver uma transação aberta, abortada ou de estado incerto. A barra inferior mostra o último estado consultado no servidor. Se necessário, clique em **Verificar**. No PostgreSQL, uma transação abortada permite reverter ou recuperar um ponto de salvamento pelo editor. A transação que você iniciou pertence à conexão e continua aberta ao fechar uma aba. Ao fechar a janela, escolha **Confirmar (COMMIT)**, **Reverter** ou **Voltar** para cada transação aberta. Cancelar a saída não desfaz uma decisão já enviada.
 
 No PostgreSQL, o modo manual abre a transação no primeiro comando do editor, inclusive `SELECT`, ou ao aplicar uma alteração na grade ou no designer. Para comandos como `VACUUM` e `CREATE DATABASE`, finalize a transação e ligue o autocommit. O DBear respeita os comandos explícitos de controle em scripts. Se houver mais alterações **no mesmo script** depois de `COMMIT` ou `ROLLBACK`, use outro `BEGIN` para mantê-las pendentes.
+
+## Conectar ao SQL Server
+
+1. Em **Nova conexão → SQL Server** (BETA), informe o host, a porta TCP da instância (padrão `1433`) e o banco. Para descobrir os bancos disponíveis, marque **Exibir todos os bancos de dados** e clique em **Listar bancos**.
+2. Use **Login SQL**, **Windows** ou um token do **Microsoft Entra**. Para localizar uma instância nomeada, informe `servidor\instância` no host. Confira a política de TLS. Se usar um arquivo PEM, selecione o certificado do próprio servidor.
+3. Clique em **Testar** e em **Conectar**. Execute `SELECT @@VERSION, DB_NAME(), SUSER_SNAME(), SCHEMA_NAME();`.
+
+O driver [mssql-rs da Microsoft](https://github.com/microsoft/mssql-rs) está incluído. Consulte o [guia do SQL Server](docs/sql-server.md) para lotes `GO`, grade, transações, Central DBA, backups e testes.
 
 ## Conectar ao MySQL
 
@@ -611,8 +619,9 @@ Se o Oracle recusar a interrupção, a interface informa a falha e aguarda o res
 | --- | --- |
 | `app` | Janela, abas, atalhos, histórico, depurador e controle de sessões |
 | `ui`, `theme` | Componentes de interface, conexão, temas e Lucide |
-| `database` | Mecanismos disponíveis, capacidades, contrato de sessão, modelos, comandos, eventos e divisão de scripts Oracle e MySQL |
+| `database` | Mecanismos disponíveis, capacidades, contrato de sessão, modelos, comandos, eventos e divisão de scripts Oracle, MySQL e SQL Server |
 | `postgres` | Provedor PostgreSQL com Tokio, TLS, catálogo, cursores, gravação, monitor, pldbgapi e backup |
+| `mssql` | SQL Server com mssql-rs, T-SQL, catálogo, grade, monitor, Central DBA e scripts de backup |
 | `mysql` | Provedor MySQL nativo, TLS e mTLS, catálogo, resultados, gravação, monitor, Central DBA e backup lógico |
 | `oracle` | Driver Oracle nativo com TCPS e integração OCI opcional para 10g/11g, catálogo, cursores, gravação, monitor, DBMS_DEBUG e Data Pump |
 | `explorer` | Navegação, filtro e geração de prévias SQL |
@@ -621,6 +630,8 @@ Se o Oracle recusar a interrupção, a interface informa a falha e aguarda o res
 | `settings` | Persistência local de perfis, tema e área de trabalho |
 
 ## Verificação
+
+Para testar com SQL Server Developer no Docker, execute `./scripts/test-sqlserver.ps1 -Version 2022` ou `-Version 2025`. Consulte os [requisitos dos testes](docs/sql-server.md#testes-locais).
 
 Para testar com MySQL real no Docker, incluindo mTLS, backup, reconexão e replicação, execute `./scripts/test-mysql.ps1 -Version 8.4 -Complete`. Veja as [versões, opções e limites do teste](docs/mysql.md#testes-locais).
 

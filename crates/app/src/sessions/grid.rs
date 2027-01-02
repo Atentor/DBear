@@ -16,6 +16,8 @@ fn columns(row: Option<&SessionActivity>, engine: database::Engine) -> [&'static
     if row.is_some_and(|r| r.oracle.is_some()) {
         labels[0] = "SID";
         labels[2] = "Serviço";
+    } else if engine == database::Engine::SqlServer {
+        labels[0] = "SPID";
     } else if engine == database::Engine::MySql {
         labels[0] = "Conexão";
         labels[5] = "EVENT_ID";
@@ -33,7 +35,10 @@ pub(super) fn value(row: &SessionActivity, column: usize) -> Cow<'_, str> {
         2 => row.database.as_deref(),
         3 => row.application.as_deref(),
         4 => row.state.as_deref(),
-        5 => row.query_start.as_deref(),
+        5 => row
+            .query_start
+            .as_deref()
+            .map(|s| s.split_once('|').map_or(s, |(date, _)| date)),
         _ if row.query.as_deref() == Some("<insufficient privilege>") => {
             Some("Privilégio insuficiente")
         }

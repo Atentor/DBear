@@ -205,6 +205,8 @@ impl ObjectState {
         };
         if self.page_label() == "DDL" && self.spec.engine() == database::Engine::MySql {
             crate::designer::definition::mysql_ddl(set);
+        } else if self.page_label() == "DDL" && self.spec.engine() == database::Engine::SqlServer {
+            dbear_mssql::module_ddl(set)?;
         }
         match self.page {
             Page::Diagram => {
@@ -831,7 +833,9 @@ impl Tab {
         if matches!(o.page, Page::Properties(_)) && o.spec.summary.is_some() {
             summary(ui, o.summary.as_ref());
         }
-        if o.page_label() == "Impacto" && o.spec.engine() == database::Engine::MySql {
+        if o.page_label() == "Impacto" && o.spec.engine() == database::Engine::SqlServer {
+            ui.small("Dependências diretas registradas no banco atual e chaves estrangeiras visíveis para esta conta.");
+        } else if o.page_label() == "Impacto" && o.spec.engine() == database::Engine::MySql {
             ui.small("Views e chaves estrangeiras com referência direta visível para esta conta.");
         } else if o.page_label() == "Impacto" {
             ui.small("Dependentes visíveis até 5 níveis, no máximo 500 vínculos. SQL dinâmico, referências externas ou sem permissão podem faltar. Confira antes de alterar ou excluir.");

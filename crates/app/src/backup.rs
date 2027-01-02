@@ -6,6 +6,9 @@ mod backup_layout;
 mod data_pump;
 #[path = "mysql_backup.rs"]
 mod mysql_backup;
+#[path = "sql_server_backup.rs"]
+mod sql_server_backup;
+pub(crate) use sql_server_backup::SqlServerBackup;
 #[path = "pg_tools.rs"]
 mod pg_tools;
 use crate::model::{App, Connection, Dialog, Id, Transaction};
@@ -170,6 +173,22 @@ impl App {
             self.notice = Some(
                 "Salve ou reverta as alterações de objetos e da grade antes de restaurar.".into(),
             );
+            return;
+        }
+        if live.session.engine == database::Engine::SqlServer {
+            if live.activity.transaction != Transaction::Idle
+                || self
+                    .connection(Some(id))
+                    .is_some_and(|c| c.profile.read_only)
+            {
+                self.notice=Some("Backup do SQL Server requer uma sessão sem transação aberta e com escrita habilitada.".into());
+                return;
+            }
+            self.dialog = Some(Dialog::SqlServerBackup(Box::new(SqlServerBackup::new(
+                id,
+                live.info.context.clone(),
+                restore,
+            ))));
             return;
         }
         if live.session.engine == database::Engine::MySql {

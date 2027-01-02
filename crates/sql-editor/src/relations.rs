@@ -3,7 +3,16 @@
 
 use database::Engine;
 
+pub fn matches(engine: Engine, left: &str, right: &str) -> bool {
+    left == right || engine == Engine::SqlServer && left.eq_ignore_ascii_case(right)
+}
+
 pub fn name(engine: Engine, raw: &str) -> String {
+    if let Some(q) = raw.strip_prefix('[')
+        && engine == Engine::SqlServer
+    {
+        return q.strip_suffix(']').unwrap_or(q).replace("]]", "]");
+    }
     if let Some(q) = raw.strip_prefix('`')
         && engine == Engine::MySql
     {
@@ -15,14 +24,14 @@ pub fn name(engine: Engine, raw: &str) -> String {
         match engine {
             Engine::PostgreSql => raw.to_ascii_lowercase(),
             Engine::Oracle => raw.to_uppercase(),
-            Engine::MySql => raw.to_owned(),
+            Engine::MySql | Engine::SqlServer => raw.to_owned(),
         }
     }
 }
 
 pub fn identifier(raw: &str) -> bool {
     raw.starts_with(|c: char| {
-        matches!(c, '"' | '`' | '_') || c.is_ascii_alphabetic() || !c.is_ascii()
+        matches!(c, '"' | '`' | '_' | '[' | '#') || c.is_ascii_alphabetic() || !c.is_ascii()
     })
 }
 
@@ -59,6 +68,7 @@ impl RelationList {
                 self.in_from = true;
                 true
             }
+            "APPLY" if engine == Engine::SqlServer => true,
             "FROM" | "JOIN" => {
                 self.in_from = true;
                 true

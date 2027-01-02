@@ -19,10 +19,10 @@ pub(crate) struct RowReview {
 }
 
 fn lookup(target: &GridTarget, before: &Row, engine: Engine) -> Result<String, String> {
-    let ident = if engine == Engine::MySql {
-        database::mysql_sql::quote_ident
-    } else {
-        ident
+    let ident = match engine {
+        Engine::MySql => database::mysql_sql::quote_ident,
+        Engine::SqlServer => database::mssql_sql::quote_ident,
+        _ => ident,
     };
     let mut key = vec![];
     let mut columns = vec![];
@@ -38,7 +38,28 @@ fn lookup(target: &GridTarget, before: &Row, engine: Engine) -> Result<String, S
             }
             key.push(format!(
                 "{name} = {}",
-                if engine == Engine::MySql {
+                if engine == Engine::SqlServer {
+                    let ty = col
+                        .data_type
+                        .split('(')
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if matches!(
+                        ty.as_str(),
+                        "binary" | "varbinary" | "rowversion" | "timestamp"
+                    ) {
+                        v.strip_prefix("0x")
+                            .filter(|hex| {
+                                hex.len().is_multiple_of(2)
+                                    && hex.bytes().all(|b| b.is_ascii_hexdigit())
+                            })
+                            .ok_or("Chave binária inválida.")?;
+                        v.to_owned()
+                    } else {
+                        database::mssql_sql::literal(v)
+                    }
+                } else if engine == Engine::MySql {
                     let ty = col.data_type.split('(').next().unwrap_or_default();
                     if matches!(ty, "binary" | "varbinary" | "bit") {
                         let hex = v
@@ -62,13 +83,20 @@ fn lookup(target: &GridTarget, before: &Row, engine: Engine) -> Result<String, S
     if key.is_empty() {
         return Err("A conferência exige uma chave da tabela.".into());
     }
-    let limit = if engine == Engine::Oracle {
+    let top = if engine == Engine::SqlServer {
+        "TOP (2) "
+    } else {
+        ""
+    };
+    let limit = if engine == Engine::SqlServer {
+        ""
+    } else if engine == Engine::Oracle {
         "AND ROWNUM <= 2"
     } else {
         "LIMIT 2"
     };
     Ok(format!(
-        "SELECT {} FROM {}.{} WHERE {} {limit}",
+        "SELECT {top}{} FROM {}.{} WHERE {} {limit}",
         columns.join(", "),
         ident(&target.schema),
         ident(&target.table),

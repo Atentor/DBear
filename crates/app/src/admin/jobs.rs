@@ -58,7 +58,12 @@ impl Calendar {
             }
             let key = Key {
                 user: cell(2).into(),
-                id: cell(0).into(),
+                // SQL Server Agent may reuse a name after a job is recreated.
+                id: if engine == Engine::SqlServer && !cell(3).is_empty() {
+                    cell(3).into()
+                } else {
+                    cell(0).into()
+                },
                 database: if pg { cell(3).into() } else { String::new() },
             };
             let name = match (pg, history) {
@@ -67,7 +72,9 @@ impl Calendar {
                 (false, _) => cell(0).into(),
             };
             let status = cell(4).to_uppercase();
-            let failure = if history {
+            let failure = if engine == Engine::SqlServer {
+                history && matches!(status.as_str(), "FAILED" | "CANCELED")
+            } else if history {
                 matches!(status.as_str(), "FAILED" | "BROKEN" | "CHAIN_STALLED")
                     || (!pg && cell(8).parse::<i64>().is_ok_and(|code| code != 0))
             } else {
@@ -81,7 +88,9 @@ impl Calendar {
                 } else {
                     None
                 }
-            } else if (engine == Engine::MySql && status == "ENABLED") || cell(11) == "TRUE" {
+            } else if (matches!(engine, Engine::MySql | Engine::SqlServer) && status == "ENABLED")
+                || cell(11) == "TRUE"
+            {
                 valid_time(cell(5))
             } else {
                 None
@@ -125,6 +134,8 @@ impl Calendar {
         let pg = engine == Engine::PostgreSql;
         ui.small(if pg {
             "pg_cron · Jobs ativos continuam no servidor após fechar o DBear. A atualização e os alertas locais param ao sair."
+        } else if engine == Engine::SqlServer {
+            "SQL Server Agent · Histórico em msdb. A agenda em sysjobschedules é atualizada a cada 20 minutos."
         } else if engine == Engine::MySql {
             "MySQL Event Scheduler · A agenda informa o início ou a execução única de cada evento. Consulte o estado do agendador na grade."
         } else {
@@ -199,6 +210,8 @@ impl Calendar {
         });
         ui.small(if pg {
             "Horário local do agendador. Estimativa na coleta, sem ajuste por horário de verão ou sobreposição. Sem data para agendas por segundos ou sem previsão em 366 dias. * Recorte de até 500 execuções."
+        } else if engine == Engine::SqlServer {
+            "Horário local do servidor. O histórico mostra o resultado do job completo, até 950 execuções visíveis."
         } else if engine == Engine::MySql {
             "O histórico mostra apenas o último início registrado por evento visível. O MySQL não informa o sucesso da execução nessa coleta."
         } else {

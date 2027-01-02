@@ -128,6 +128,8 @@ impl Review {
         } else {
             ui.weak(if c.profile.engine == Engine::MySql {
                 "No MySQL, reverter até um ponto descarta os posteriores. Liberar remove somente o ponto escolhido. DDL pode confirmar a transação."
+            } else if c.profile.engine == Engine::SqlServer {
+                "No SQL Server, reverter até um ponto mantém a transação aberta. Os pontos de salvamento são liberados ao encerrar a transação."
             } else { "A IDE lista os pontos criados aqui e confirmados pelo banco. SQL manual, DDL ou rotinas podem invalidá-los. Reverter ou liberar um ponto descarta também os posteriores." });
         }
         if let Some(request) = self.review {
@@ -194,7 +196,7 @@ impl Review {
                             {
                                 self.review = Some(rollback);
                             }
-                            if c.profile.engine != Engine::Oracle
+                            if !matches!(c.profile.engine, Engine::Oracle | Engine::SqlServer)
                                 && ui
                                     .add_enabled(
                                         ready && state.allows(release),

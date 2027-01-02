@@ -34,6 +34,9 @@ pub(super) fn has_closer(engine: Engine, tail: &str, opener: &str, base: &str) -
     let mut header = true;
     let oracle = engine == Engine::Oracle;
     while let Some((at, token @ (_, raw))) = tokens.next() {
+        if engine == Engine::SqlServer && raw.eq_ignore_ascii_case("GO") {
+            return false;
+        }
         if oracle && raw == "/" && indent::isolated(source, at) {
             return false;
         }
@@ -69,6 +72,7 @@ pub(super) fn has_closer(engine: Engine, tail: &str, opener: &str, base: &str) -
             }
             if header {
                 match (opener, word.as_ref()) {
+                    ("IF" | "WHILE", "BEGIN") if engine == Engine::SqlServer => return true,
                     ("IF", "THEN") => return true,
                     ("WHILE", "DO") if engine == Engine::MySql => return true,
                     ("FOR" | "FOREACH" | "WHILE", "LOOP") if previous != "END" => return true,

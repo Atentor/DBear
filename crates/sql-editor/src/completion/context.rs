@@ -39,6 +39,21 @@ pub(crate) struct Context<'a> {
 }
 
 impl<'a> Context<'a> {
+    pub fn is_cte(&self, engine: Engine, schema: Option<&str>, name: &str) -> bool {
+        schema.is_none()
+            && self
+                .ctes
+                .iter()
+                .any(|cte| crate::relations::matches(engine, cte, name))
+    }
+
+    pub fn call(&self, engine: Engine) -> bool {
+        self.previous.eq_ignore_ascii_case("call")
+            || engine == Engine::SqlServer
+                && (self.previous.eq_ignore_ascii_case("exec")
+                    || self.previous.eq_ignore_ascii_case("execute"))
+    }
+
     pub fn parse(engine: Engine, text: &'a str, cursor: usize) -> Option<Self> {
         let range = sql::command_range(engine, text, cursor);
         let mut tokens = Vec::new();
@@ -66,7 +81,11 @@ impl<'a> Context<'a> {
                         // An unfinished quote can make the scanner consume the
                         // rest of the script. Never replace that trailing SQL.
                         let unfinished = kind == Kind::Identifier
-                            && (token.len() == 1 || !token.ends_with(['"', '`']));
+                            && if engine == Engine::SqlServer {
+                                !database::mssql_sql::quote_closed(token)
+                            } else {
+                                token.len() == 1 || !token.ends_with(['"', '`'])
+                            };
                         replace = start..if unfinished { cursor } else { offset };
                         tokens.push("");
                         marked = true;
@@ -135,6 +154,11 @@ impl<'a> Context<'a> {
             };
             let table = at(tokens, source.table);
             let next = at(tokens, source.table + 1);
+            if engine == Engine::SqlServer && source.schema.is_some() && next == "." {
+                // A three- or four-part source belongs to a different catalog.
+                // Do not interpret its database and schema as a local table.
+                continue;
+            }
             if table.is_empty() {
                 // Editing a source in place must preserve its authored alias.
                 self.target = if source.with_alias
@@ -177,7 +201,9 @@ fn visible_ctes(engine: Engine, before: &[&str]) -> Vec<String> {
             "(" => {
                 let cte = (i > start).then(|| cte_before(&before[..i])).flatten();
                 scopes.push((names.len(), cte));
-                if let Some((raw, true)) = cte {
+                if let Some((raw, recursive)) = cte
+                    && (recursive || engine == Engine::SqlServer)
+                {
                     names.push(name(engine, raw));
                 }
             }
@@ -237,6 +263,7 @@ fn query_level<'a>(engine: Engine, tokens: &[&'a str], cursor: usize) -> Vec<&'a
         })
         .unwrap_or(0);
     let mut depth = 0;
+    let mut select = false;
     let mut level = Vec::new();
     for (i, &token) in tokens.iter().enumerate().skip(start) {
         if token == ")" {
@@ -246,7 +273,9 @@ fn query_level<'a>(engine: Engine, tokens: &[&'a str], cursor: usize) -> Vec<&'a
             depth -= 1;
         }
         if depth == 0 {
+            let next_select = engine == Engine::SqlServer && token.eq_ignore_ascii_case("select");
             if (engine == Engine::Oracle && token.eq_ignore_ascii_case("minus"))
+                || next_select && select
                 || ["union", "except", "intersect"]
                     .iter()
                     .any(|k| token.eq_ignore_ascii_case(k))
@@ -255,9 +284,15 @@ fn query_level<'a>(engine: Engine, tokens: &[&'a str], cursor: usize) -> Vec<&'a
                     break;
                 }
                 level.clear();
-            } else {
-                level.push(token);
+                select = false;
+                if !next_select {
+                    continue;
+                }
             }
+            if next_select {
+                select = true;
+            }
+            level.push(token);
         }
         if token == "(" {
             depth += 1;

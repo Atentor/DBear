@@ -172,6 +172,7 @@ impl Samples {
     pub(super) fn details(set: &mut ResultSet, engine: database::Engine) {
         let Some(values) = set.rows.pop() else { return };
         let names = std::mem::take(&mut set.columns);
+        let names_len = names.len();
         let basic =
             engine == database::Engine::MySql && names.first().is_some_and(String::is_empty);
         set.columns = ["Indicador", "Valor", "Fonte"].map(String::from).to_vec();
@@ -185,6 +186,17 @@ impl Samples {
             .map(|(i, (name, value))| {
                 let source = if basic {
                     "SHOW GLOBAL STATUS"
+                } else if engine == database::Engine::SqlServer {
+                    match i {
+                        0 => "SYSDATETIME()",
+                        1 | 12 | 13 if names_len > 12 => "sys.dm_os_sys_info",
+                        2..=5 => "sys.dm_exec_sessions / requests",
+                        8 if names_len <= 12 => "DB_NAME()",
+                        9 if names_len <= 12 => "ORIGINAL_LOGIN()",
+                        1 | 10 => "SERVERPROPERTY",
+                        11 => "sys.configurations / @@MAX_CONNECTIONS",
+                        _ => "sys.dm_os_performance_counters",
+                    }
                 } else if engine == database::Engine::MySql {
                     match i {
                         0 => "NOW()",

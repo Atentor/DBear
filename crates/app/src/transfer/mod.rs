@@ -246,6 +246,28 @@ impl App {
     }
 }
 
+fn mapped_source(name: &str, source: &[String], target: &[database::GridColumn]) -> Option<usize> {
+    if let Some(index) = source.iter().position(|n| n == name) {
+        return Some(index);
+    }
+    // In a case-sensitive catalog, both Id and ID may exist. A folded
+    // match is safe only when it is unique on both sides.
+    if target
+        .iter()
+        .filter(|c| c.name.eq_ignore_ascii_case(name))
+        .nth(1)
+        .is_some()
+    {
+        return None;
+    }
+    let mut matches = source
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.eq_ignore_ascii_case(name));
+    let index = matches.next()?.0;
+    matches.next().is_none().then_some(index)
+}
+
 impl Transfer {
     fn source_ui(&mut self, ui: &mut Ui, app: &App) {
         let mut sources = vec![];
@@ -408,19 +430,7 @@ impl Transfer {
                 if col.generated {
                     return None;
                 }
-                batch
-                    .columns
-                    .iter()
-                    .position(|n| n == &col.name)
-                    .or_else(|| {
-                        let mut matches = batch
-                            .columns
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, n)| n.eq_ignore_ascii_case(&col.name));
-                        let index = matches.next()?.0;
-                        matches.next().is_none().then_some(index)
-                    })
+                mapped_source(&col.name, &batch.columns, &self.target.columns)
             })
             .collect();
         self.batch = Some(batch);
@@ -588,7 +598,15 @@ impl Transfer {
                 };
                 let value = &row[*source];
                 let column = &self.target.columns[i];
-                if let Err(e) = data_grid::validate_import(column, value.as_deref()) {
+                let valid = data_grid::validate_import(column, value.as_deref()).and_then(|()| {
+                    if self.session.engine == database::Engine::SqlServer
+                        && let Some(text) = value.as_deref()
+                    {
+                        database::mssql_sql::validate_cell(&column.data_type, text)?;
+                    }
+                    Ok(())
+                });
+                if let Err(e) = valid {
                     checked
                         .rejected
                         .push(format!("Registro {n} · {} · {e}", column.name));

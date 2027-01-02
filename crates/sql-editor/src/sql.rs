@@ -8,10 +8,12 @@ pub fn tokens(engine: Engine, sql: &str) -> impl Iterator<Item = (Kind, &str)> {
     let mut pg = postgres_tokens(sql);
     let mut oracle = oracle_sql::tokens(sql);
     let mut mysql = database::mysql_sql::tokens(sql);
+    let mut mssql = database::mssql_sql::tokens(sql);
     std::iter::from_fn(move || match engine {
         Engine::PostgreSql => pg.next(),
         Engine::Oracle => oracle.next(),
         Engine::MySql => mysql.next(),
+        Engine::SqlServer => mssql.next(),
     })
 }
 
@@ -150,6 +152,73 @@ fn unfiltered(engine: Engine, sql: &str) -> bool {
 
 /// Review only the exact statement, selection or script that will be dispatched.
 pub fn execution_warning(engine: Engine, sql: &str) -> Option<&'static str> {
+    if engine == Engine::SqlServer {
+        // T-SQL also permits adjacent statements without a semicolon. A
+        // subsequent SELECT's WHERE must not suppress a write warning.
+        let mut writing = false;
+        let mut go = false;
+        let mut depth = 0usize;
+        let mut cases = 0usize;
+        for (kind, text) in tokens(engine, sql) {
+            match text {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                ";" if writing && depth == 0 => return Some(UNFILTERED),
+                _ if depth == 0 && kind == Kind::Word && text.len() <= 8 => {
+                    match text.to_ascii_uppercase().as_str() {
+                        "DROP" | "TRUNCATE" => {
+                            return Some(
+                                "DROP ou TRUNCATE pode excluir objetos ou todos os dados da tabela. Confira o destino e o SQL.",
+                            );
+                        }
+                        "CASE" => cases += 1,
+                        "END" if cases > 0 => cases -= 1,
+                        "WHERE" => writing = false,
+                        "GO" | "SELECT" | "INSERT" | "MERGE" | "UPDATE" | "DELETE" | "EXEC"
+                        | "EXECUTE" | "END" | "IF" | "WHILE"
+                            if writing =>
+                        {
+                            return Some(UNFILTERED);
+                        }
+                        "GO" => go = true,
+                        "UPDATE" | "DELETE" => writing = true,
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if writing {
+            return Some(UNFILTERED);
+        }
+        if go && let Ok(batches) = database::mssql_sql::checked_statements(sql) {
+            for repeated in batches.chunk_by(|a, b| a.as_ptr() == b.as_ptr()) {
+                if repeated.len() > 1
+                    && tokens(engine, repeated[0]).any(|(kind, text)| {
+                        kind == Kind::Word
+                            && text.len() <= 8
+                            && matches!(
+                                text.to_ascii_uppercase().as_str(),
+                                "INSERT"
+                                    | "UPDATE"
+                                    | "DELETE"
+                                    | "MERGE"
+                                    | "EXEC"
+                                    | "EXECUTE"
+                                    | "INTO"
+                                    | "CREATE"
+                                    | "ALTER"
+                            )
+                    })
+                {
+                    return Some(
+                        "GO vai repetir um lote com possíveis alterações. Confira a contagem e a transação antes de executar.",
+                    );
+                }
+            }
+        }
+        return None;
+    }
     if engine == Engine::MySql {
         for statement in database::mysql_sql::statements(sql) {
             if tokens(engine, statement).any(|(k, t)| k == Kind::Comment && t.starts_with("/*!")) {
@@ -253,6 +322,9 @@ impl AtomicBlock {
 
 /// Untrimmed byte range of the cursor's command, shared by execution and completion.
 pub fn command_range(engine: Engine, sql: &str, cursor: usize) -> std::ops::Range<usize> {
+    if engine == Engine::SqlServer {
+        return database::mssql_sql::command_range(sql, cursor);
+    }
     if engine == Engine::MySql {
         return database::mysql_sql::command_range(sql, cursor);
     }
@@ -337,6 +409,14 @@ pub(super) fn statement_range(
 ) -> Option<std::ops::Range<usize>> {
     let range = command_range(engine, sql, cursor);
     let block = &sql[range.clone()];
+    if engine == Engine::SqlServer {
+        if database::mssql_sql::verb(block).is_empty() {
+            return None;
+        }
+        return Some(
+            range.end - block.trim_ascii_start().len()..range.start + block.trim_ascii_end().len(),
+        );
+    }
     let mut first = range.start;
     for (kind, token) in tokens(engine, block) {
         if matches!(kind, Kind::Space | Kind::Comment)
@@ -409,6 +489,68 @@ mod tests {
                 .unwrap()
                 .contains("WHERE")
         );
+    }
+
+    #[test]
+    fn mssql_cursor_after_go_never_replays_a_completed_write() {
+        let db = Engine::SqlServer;
+        for sep in ["GO", "GO 2", "GO -- batch", "  Go 2 /* repeat */"] {
+            let sql = format!("INSERT dbo.t VALUES (1);\r\n{sep}\r\n  \n");
+            assert_eq!(statement_for(db, &sql, sql.len()), "");
+            assert_eq!(statement_for(db, &sql, sql.find(sep).unwrap() + 2), "");
+            assert_eq!(statement_for(db, &sql, 3), "INSERT dbo.t VALUES (1);");
+        }
+    }
+
+    #[test]
+    fn mssql_warns_only_when_the_repeated_batch_can_write() {
+        let db = Engine::SqlServer;
+        for sql in [
+            "INSERT dbo.t VALUES(1)\nGO 3",
+            "UPDATE dbo.t SET n=n+1 WHERE id=3\nGO 2 -- repeat",
+            "SELECT 1\nGO\nEXEC dbo.p\nGO 2",
+        ] {
+            assert!(execution_warning(db, sql).unwrap().contains("GO"), "{sql}");
+        }
+        for sql in [
+            "INSERT dbo.t VALUES(1)\nGO\nSELECT N'insert'\nGO 2",
+            "SELECT N'EXEC dbo.p'\nGO 2",
+            "INSERT dbo.t VALUES(1)\nGO 1",
+        ] {
+            assert!(execution_warning(db, sql).is_none(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn mssql_execute_current_batch_uses_go_not_semicolons_or_blank_lines() {
+        let db = Engine::SqlServer;
+        let batch = "DECLARE @x int = 1;\n\nSELECT @x AS [GO];";
+        let sql = format!("{batch}\nGO -- split\n;WITH c AS (SELECT 2 AS x) SELECT * FROM c;");
+        assert_eq!(statement_for(db, &sql, sql.find("SELECT").unwrap()), batch);
+        assert!(statement_for(db, &sql, sql.len()).starts_with(";WITH"));
+        assert!(
+            execution_warning(
+                db,
+                "SELECT N'DROP'; -- DELETE\nGO\nUPDATE t SET k=1 WHERE id=3"
+            )
+            .is_none()
+        );
+        assert!(
+            execution_warning(
+                db,
+                "DECLARE @x int=1\nUPDATE t SET x=@x\nSELECT * FROM t WHERE id=2"
+            )
+            .is_some()
+        );
+        assert!(execution_warning(db, "SELECT [DELETE], N'TRUNCATE'").is_none());
+        assert!(
+            execution_warning(
+                db,
+                "UPDATE t SET x=CASE WHEN a=1 THEN 1 ELSE 0 END WHERE id=2"
+            )
+            .is_none()
+        );
+        assert!(execution_warning(db, "SELECT 1\nGO\nDROP TABLE t").is_some());
     }
 
     #[test]

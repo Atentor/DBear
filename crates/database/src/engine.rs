@@ -10,6 +10,7 @@ pub enum Engine {
     PostgreSql,
     Oracle,
     MySql,
+    SqlServer,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,13 +27,14 @@ pub struct Capabilities {
 }
 
 impl Engine {
-    pub const ALL: [Self; 3] = [Self::PostgreSql, Self::Oracle, Self::MySql];
+    pub const ALL: [Self; 4] = [Self::PostgreSql, Self::Oracle, Self::MySql, Self::SqlServer];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::PostgreSql => "PostgreSQL",
             Self::Oracle => "Oracle",
             Self::MySql => "MySQL",
+            Self::SqlServer => "SQL Server",
         }
     }
 
@@ -41,6 +43,7 @@ impl Engine {
             Self::PostgreSql => 5432,
             Self::Oracle => 1521,
             Self::MySql => 3306,
+            Self::SqlServer => 1433,
         }
     }
 
@@ -57,7 +60,7 @@ impl Engine {
                 designer: true,
                 diagram: true,
             },
-            Self::MySql => Capabilities {
+            Self::MySql | Self::SqlServer => Capabilities {
                 list_databases: true,
                 pg_maintenance: false,
                 pg_backup: false,
@@ -130,7 +133,9 @@ impl Engine {
                     "SELECT {columns} FROM (\nSELECT d.*, ROWNUM {alias} FROM (\n{base}\n) d WHERE ROWNUM <= {end}\n) WHERE {alias} > {offset} ORDER BY {alias}"
                 )
             }
-            Self::Oracle => format!("{base}\nOFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY"),
+            Self::SqlServer | Self::Oracle => {
+                format!("{base}\nOFFSET {offset} ROWS FETCH NEXT {limit} ROWS ONLY")
+            }
         }
     }
 }
@@ -213,6 +218,8 @@ pub trait DatabaseSession {
     }
     fn try_recv(&self) -> Option<Event>;
     fn cancel(&self);
+    /// Update an additional provider-side guard when the user toggles the IDE lock.
+    fn set_read_only(&self, _enabled: bool) {}
     /// Changes observed by the driver, including DDL committed before a
     /// later statement of the same script failed.
     fn take_catalog_change(&self) -> CatalogChange {

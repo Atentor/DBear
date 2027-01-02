@@ -4,7 +4,7 @@ use crate::sql::{self, Kind};
 use database::Engine;
 use sqlparser::{
     ast::Statement,
-    dialect::{Dialect, MySqlDialect, OracleDialect, PostgreSqlDialect},
+    dialect::{Dialect, MsSqlDialect, MySqlDialect, OracleDialect, PostgreSqlDialect},
     parser::Parser,
     tokenizer::{Token, Tokenizer},
 };
@@ -50,6 +50,7 @@ pub(super) fn consistent(engine: Engine, before: &str, after: &str) -> bool {
         Engine::PostgreSql => &PostgreSqlDialect {},
         Engine::Oracle => &OracleDialect {},
         Engine::MySql => &MySqlDialect {},
+        Engine::SqlServer => &MsSqlDialect {},
     };
     let Some(original) = tree(dialect, before) else {
         return true;

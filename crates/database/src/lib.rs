@@ -8,6 +8,7 @@ mod metadata;
 pub use metadata::{CatalogScope, RelationSizes, SearchParents};
 mod read_budget;
 pub use read_budget::ReadBudget;
+pub mod mssql_sql;
 pub mod mysql_sql;
 pub mod oracle_sql;
 pub mod postgres_sql;
@@ -31,6 +32,34 @@ pub enum TlsMode {
     /// Mandatory TLS without CA or hostname validation (PostgreSQL sslmode=require).
     Require,
     Disable,
+}
+
+/// Only the choice is persisted. The token follows the in-memory secret path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SqlServerAuth {
+    #[default]
+    Login,
+    Windows,
+    Entra,
+}
+
+impl SqlServerAuth {
+    fn is_login(&self) -> bool {
+        *self == Self::Login
+    }
+    fn read<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Stored {
+            Mode(SqlServerAuth),
+            Integrated(bool),
+        }
+        Ok(match Stored::deserialize(de)? {
+            Stored::Mode(mode) => mode,
+            Stored::Integrated(true) => Self::Windows,
+            Stored::Integrated(false) => Self::Login,
+        })
+    }
 }
 
 /// Only nonsecret connection settings can be persisted.
@@ -87,6 +116,13 @@ pub struct Profile {
     pub mysql_cert_file: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mysql_key_file: String,
+    #[serde(
+        default,
+        alias = "sql_server_integrated",
+        deserialize_with = "SqlServerAuth::read",
+        skip_serializing_if = "SqlServerAuth::is_login"
+    )]
+    pub sql_server_auth: SqlServerAuth,
     /// Opaque reference to a credential in the operating system's vault.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<String>,
@@ -121,12 +157,49 @@ impl Default for Profile {
             ca_file: String::new(),
             mysql_cert_file: String::new(),
             mysql_key_file: String::new(),
+            sql_server_auth: SqlServerAuth::Login,
             credential_id: None,
         }
     }
 }
 
 impl Profile {
+    pub fn windows_login(&self) -> bool {
+        self.engine == Engine::SqlServer && self.sql_server_auth == SqlServerAuth::Windows
+    }
+    pub fn sql_server_endpoint(&self) -> Result<(&str, Option<&str>), String> {
+        let host = self.host.trim();
+        let (host, instance) = host
+            .split_once('\\')
+            .map_or((host, None), |(h, i)| (h, Some(i)));
+        if host.is_empty()
+            || host.contains([',', '/', ';', '@', '\0'])
+            || host.chars().any(char::is_whitespace)
+        {
+            return Err(
+                r"Informe o host ou servidor\instância. Para porta fixa, use o campo Porta.".into(),
+            );
+        }
+        if let Some(i) = instance
+            && (i.is_empty()
+                || i.len() > 32
+                || i.chars()
+                    .any(|c| !c.is_alphanumeric() && !matches!(c, '_' | '$' | '-' | '#')))
+        {
+            return Err(r"Confira o nome da instância. Exemplo: servidor\SQLEXPRESS.".into());
+        }
+        Ok((if host == "." { "localhost" } else { host }, instance))
+    }
+    pub fn named_sql_server(&self) -> bool {
+        self.engine == Engine::SqlServer && self.host.contains('\\')
+    }
+    pub fn endpoint_label(&self) -> String {
+        if self.named_sql_server() {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
     pub fn check_mysql_identity(&self) -> Result<(), String> {
         let cert = self.mysql_cert_file.as_str();
         let key = self.mysql_key_file.as_str();
@@ -204,6 +277,8 @@ pub struct WorkspaceContext {
     /// MySQL sessions behind the same hostname can land on different instances.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mysql_server_uuid: Option<String>,
+    #[serde(default)]
+    pub sql_server_instance: Option<String>,
     /// Oracle multitenant container, when supported by the server.
     #[serde(default)]
     pub container: Option<String>,

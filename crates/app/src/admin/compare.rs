@@ -97,6 +97,58 @@ fn brief(v: &Option<String>) -> String {
         },
     )
 }
+// Structure snapshots can come from disk. Parse only the exact SQL Server
+// type representations emitted by our catalog query, including size bounds.
+fn sql_server_type(ty: &str, collation: Option<&str>) -> Option<String> {
+    let number = |v: &str| {
+        let n = v.parse::<u16>().ok()?;
+        (v == n.to_string()).then_some(n)
+    };
+    let (name, args) = match ty.split_once('(') {
+        Some((name, rest)) => (name, Some(rest.strip_suffix(')')?)),
+        None => (ty, None),
+    };
+    let text = matches!(name, "char" | "varchar" | "nchar" | "nvarchar");
+    let valid = match (name, args) {
+        (
+            "bit" | "tinyint" | "smallint" | "int" | "bigint" | "money" | "smallmoney" | "real"
+            | "date" | "datetime" | "smalldatetime" | "uniqueidentifier" | "xml",
+            None,
+        ) => true,
+        ("nvarchar" | "varchar" | "varbinary", Some("max")) => true,
+        ("char" | "varchar" | "binary" | "varbinary", Some(n)) => (1..=8000).contains(&number(n)?),
+        ("nchar" | "nvarchar", Some(n)) => (1..=4000).contains(&number(n)?),
+        ("float", Some(n)) => matches!(number(n)?, 24 | 53),
+        ("time" | "datetime2" | "datetimeoffset", Some(n)) => number(n)? <= 7,
+        ("decimal" | "numeric", Some(args)) => {
+            let (p, s) = args.split_once(',')?;
+            let precision = number(p)?;
+            (1..=38).contains(&precision) && number(s)? <= precision
+        }
+        _ => false,
+    };
+    if !valid || text != collation.is_some() {
+        return None;
+    }
+    if let Some(name) = collation {
+        // COLLATE takes an unquoted collation name, not a delimited identifier.
+        if name.len() > 128
+            || !name.contains('_')
+            || !name.as_bytes().first()?.is_ascii_alphabetic()
+            || !name.bytes().all(|b| b == b'_' || b.is_ascii_alphanumeric())
+            || matches!(
+                name.to_ascii_uppercase().as_str(),
+                "DATABASE_DEFAULT" | "CATALOG_DEFAULT"
+            )
+        {
+            return None;
+        }
+        Some(format!("{ty} COLLATE {name}"))
+    } else {
+        Some(ty.into())
+    }
+}
+
 fn column(row: &Row, target: &Snapshot) -> Option<String> {
     let value = |i: usize| row.get(i)?.as_deref();
     let table = value(0)?;
@@ -109,6 +161,31 @@ fn column(row: &Row, target: &Snapshot) -> Option<String> {
         || !target.rows.iter().any(|r| r[0].as_deref() == Some(table))
     {
         return None;
+    }
+    if target.engine == Engine::SqlServer {
+        // Skip generated, defaulted, sparse, encrypted and user-defined fields.
+        let ty = sql_server_type(ty, value(9))?;
+        if [5, 6, 11].iter().any(|&i| value(i).is_some())
+            || [10, 12, 13, 14, 15]
+                .iter()
+                .any(|&i| !matches!(value(i), Some("0" | "false")))
+            || [table, col, target.context.schema.as_str()]
+                .iter()
+                .any(|n| {
+                    n.is_empty()
+                        || n.chars().any(char::is_control)
+                        || n.encode_utf16().count() > 128
+                })
+        {
+            return None;
+        }
+        use database::mssql_sql::quote_ident as q;
+        return Some(format!(
+            "ALTER TABLE {}.{} ADD {} {ty} NULL;",
+            q(&target.context.schema),
+            q(table),
+            q(col)
+        ));
     }
     if target.engine == Engine::MySql {
         if !matches!(

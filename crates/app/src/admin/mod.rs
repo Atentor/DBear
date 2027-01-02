@@ -94,6 +94,8 @@ impl Reader {
     fn send(&mut self, sql: &str) -> Result<(), String> {
         let sql = if self.limited && self.session.engine == Engine::MySql {
             dbear_mysql::admin::HEALTH_LIMITED
+        } else if self.limited && self.session.engine == Engine::SqlServer {
+            dbear_mssql::admin::HEALTH_LIMITED
         } else {
             sql
         };
@@ -173,6 +175,16 @@ impl Reader {
                 {
                     self.limited = true;
                     self.send(dbear_mysql::admin::HEALTH_LIMITED)?;
+                }
+                Event::Error(e)
+                    if self.stage == Stage::Load
+                        && self.session.engine == Engine::SqlServer
+                        && self.report == Some(Report::Health)
+                        && dbear_mssql::admin::permission_limited(&e)
+                        && !self.limited =>
+                {
+                    self.limited = true;
+                    self.send(dbear_mssql::admin::HEALTH_LIMITED)?;
                 }
                 Event::Error(e) => return Err(e),
                 _ => return Err("Resposta inesperada da sessão auxiliar.".into()),
@@ -361,9 +373,12 @@ impl Center {
             if self.report.restricted() && !self.authorized {
                 return Err("Confirme a autorização para este recurso antes de consultar.".into());
             }
-            self.sql = self
-                .report
-                .sql(c.profile.engine, self.namespace.as_deref())?;
+            let ns = if c.profile.engine == Engine::SqlServer {
+                c.live.as_ref().map(|l| l.info.context.schema.as_str())
+            } else {
+                self.namespace.as_deref()
+            };
+            self.sql = self.report.sql(c.profile.engine, ns)?;
             self.started = Some(Instant::now());
             if let Some(reader) = self.reader.as_mut() {
                 reader.send(&self.sql)?;
@@ -404,6 +419,8 @@ impl Center {
                 if r.limited && c.profile.engine == Engine::MySql {
                     self.sql = dbear_mysql::admin::HEALTH_LIMITED.to_owned();
                     samples::Samples::mysql_limited(&mut set);
+                } else if r.limited && c.profile.engine == Engine::SqlServer {
+                    self.sql = dbear_mssql::admin::HEALTH_LIMITED.to_owned();
                 } else if r.limited {
                     self.sql = restgo_postgres::admin::SETTINGS_LIMITED.to_owned();
                 }
@@ -549,6 +566,22 @@ impl App {
                         && c.profile.engine == Engine::PostgreSql
                     {
                         format!("Verifique a extensão pg_cron e a permissão de leitura. {error}")
+                    } else if c.profile.engine == Engine::SqlServer {
+                        match center.report {
+                            Report::Jobs | Report::Runs | Report::Backups => format!(
+                                "Confira o acesso ao msdb e a disponibilidade do histórico. {error}"
+                            ),
+                            Report::Top
+                            | Report::Tx
+                            | Report::Wait
+                            | Report::Progress
+                            | Report::Indexes
+                            | Report::Replica
+                            | Report::Audit => format!(
+                                "Confira as permissões de leitura das DMVs nesta versão do SQL Server. {error}"
+                            ),
+                            _ => error,
+                        }
                     } else if c.profile.engine == Engine::MySql
                         && matches!(
                             center.report,

@@ -42,6 +42,17 @@ impl JoinSite {
         cursor: usize,
         default_schema: &str,
     ) -> Result<Self, String> {
+        let text = if engine == Engine::SqlServer {
+            let batch = database::mssql_sql::command_range(text, cursor);
+            if batch.is_empty() {
+                return Err(USAGE.into());
+            }
+            // Preserve original character offsets. Neither a trailing GO
+            // nor aliases in subsequent batches belong to this insertion.
+            &text[..batch.end]
+        } else {
+            text
+        };
         let before = text[..cursor].trim_end();
         let before = before.strip_suffix(';').unwrap_or(before).trim_end();
         let pos = before.len();
@@ -101,11 +112,11 @@ impl JoinSite {
         let sources = ctx
             .sources
             .iter()
-            .filter(|s| s.name != "(" && (s.schema.is_some() || !ctx.ctes.contains(&s.name)))
+            .filter(|s| s.name != "(" && !ctx.is_cte(engine, s.schema.as_deref(), &s.name))
             .filter(|s| {
                 ctx.sources
                     .iter()
-                    .filter(|p| p.qualifier() == s.qualifier())
+                    .filter(|p| crate::relations::matches(engine, p.qualifier(), s.qualifier()))
                     .count()
                     == 1
             })
@@ -155,6 +166,7 @@ impl JoinSite {
         }
         let quoted = |raw: &str| match self.engine {
             Engine::MySql => database::mysql_sql::quote_ident(raw),
+            Engine::SqlServer => database::mssql_sql::quote_ident(raw),
             _ => format!("\"{}\"", raw.replace('"', "\"\"")),
         };
         let mut sql = format!(
@@ -186,11 +198,38 @@ impl JoinSite {
         editor.restore_selection([self.at, self.at]);
         editor.insert_snippet(sql);
     }
+
+    pub fn matches_source(&self, index: usize, schema: &str, table: &str) -> bool {
+        self.sources.get(index).is_some_and(|s| {
+            crate::relations::matches(self.engine, schema, &s.schema)
+                && crate::relations::matches(self.engine, table, &s.table)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mssql_join_stays_inside_the_current_batch_and_excludes_other_catalogs() {
+        let db = Engine::SqlServer;
+        let prefix = "SELECT N'🐻'\nGO\nSELECT * FROM [dbo].[items] a";
+        let sql = format!("{prefix}\nGO 2\nSELECT * FROM [dbo].[other] b");
+        let site = JoinSite::parse(db, &sql, prefix.len(), "dbo").unwrap();
+        assert_eq!(site.at, prefix.chars().count());
+        assert_eq!(site.sources.len(), 1);
+        assert_eq!(site.sources[0].table, "items");
+        assert_eq!(site.alias, "b");
+        for sql in [
+            "WITH items AS (SELECT 1 AS id) SELECT * FROM ITEMS a JOIN ",
+            "SELECT * FROM [db].[dbo].[items] a JOIN ",
+            "SELECT * FROM [server].[db].[dbo].[items] a JOIN ",
+            "SELECT * FROM dbo.items a\nGO ",
+        ] {
+            assert!(JoinSite::parse(db, sql, sql.len(), "dbo").is_err(), "{sql}");
+        }
+    }
+
     #[test]
     fn mysql_join_quotes_keys_and_preserves_mixed_case_names() {
         let sql = "SELECT * FROM `Order` AS a";

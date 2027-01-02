@@ -34,6 +34,24 @@ fn colors(sql: &str, dark: bool) -> impl Fn(&str) -> Color32 + '_ {
 }
 
 #[test]
+fn mssql_colors_use_the_dialect_for_variables_unicode_and_bracketed_names() {
+    let sql = "DECLARE @n nvarchar(64)=N'ação';\nGO\nSELECT TOP (1) @@VERSION, :nome, [order] FROM [dbo].[t]";
+    for dark in [false, true] {
+        let job = crate::highlight_for(database::Engine::SqlServer, sql, dark);
+        let color = |s| {
+            job.format_at_byte(egui::text::ByteIndex(sql.find(s).unwrap()))
+                .color
+        };
+        assert_eq!(color("GO"), color("TOP"));
+        assert_eq!(color("@n"), color("@@VERSION"));
+        assert_eq!(color("@n"), color(":nome"));
+        assert_ne!(color("nvarchar"), color("DECLARE"));
+        assert_ne!(color("[order]"), color("TOP"));
+        assert_ne!(color("N'ação'"), color("@n"));
+    }
+}
+
+#[test]
 fn aliases_match_earlier_references_and_quoted_names() {
     let sql = r#"SELECT "P"."Preço", c.nome FROM public."Pedidos" AS "P"
                  JOIN clientes C ON C.id = "P".cliente_id"#;

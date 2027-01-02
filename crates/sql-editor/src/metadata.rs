@@ -160,6 +160,7 @@ fn missing_columns(catalog: &Catalog, ctx: &Context<'_>) -> Option<CatalogScope>
     }
     let default = match (catalog.default_schema.as_str(), catalog.engine) {
         ("", Engine::PostgreSql) => "public",
+        ("", Engine::SqlServer) => "dbo",
         (owner, _) => owner,
     };
     let lookup = |owner: Option<&str>, name: &str, package: bool| {
@@ -167,12 +168,14 @@ fn missing_columns(catalog: &Catalog, ctx: &Context<'_>) -> Option<CatalogScope>
             catalog
                 .schemas
                 .iter()
-                .filter(|s| schema.is_none_or(|n| n == s.name))
+                .filter(|s| {
+                    schema.is_none_or(|n| crate::relations::matches(catalog.engine, n, &s.name))
+                })
                 .find_map(|s| {
                     s.objects
                         .iter()
                         .find(|o| {
-                            o.name == name
+                            crate::relations::matches(catalog.engine, &o.name, name)
                                 && (relation(o) || (package && o.kind == ObjectKind::Package))
                         })
                         .map(|o| (&s.name, o))
@@ -181,6 +184,8 @@ fn missing_columns(catalog: &Catalog, ctx: &Context<'_>) -> Option<CatalogScope>
         let (schema, object) = find(Some(owner.unwrap_or(default))).or_else(|| {
             if owner.is_some() || catalog.engine == Engine::MySql {
                 None
+            } else if catalog.engine == Engine::SqlServer {
+                find(Some("dbo"))
             } else {
                 find((catalog.engine == Engine::Oracle).then_some("PUBLIC"))
             }
@@ -193,7 +198,9 @@ fn missing_columns(catalog: &Catalog, ctx: &Context<'_>) -> Option<CatalogScope>
     let mut matching = ctx
         .sources
         .iter()
-        .filter(|s| qualifier.is_none_or(|q| s.qualifier() == q))
+        .filter(|s| {
+            qualifier.is_none_or(|q| crate::relations::matches(catalog.engine, s.qualifier(), q))
+        })
         .peekable();
     if let Some(q) = qualifier
         && (ctx.owner.is_some() || matching.peek().is_none())
@@ -201,7 +208,7 @@ fn missing_columns(catalog: &Catalog, ctx: &Context<'_>) -> Option<CatalogScope>
         return lookup(ctx.owner.as_deref(), q, catalog.engine == Engine::Oracle);
     }
     matching.find_map(|s| {
-        if s.schema.is_none() && ctx.ctes.contains(&s.name) {
+        if ctx.is_cte(catalog.engine, s.schema.as_deref(), &s.name) {
             None
         } else {
             lookup(s.schema.as_deref(), &s.name, false)

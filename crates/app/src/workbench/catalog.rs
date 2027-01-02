@@ -14,6 +14,7 @@ fn literal(engine: Engine, raw: &str) -> String {
         Engine::PostgreSql => format!("E'{}'", escaped.replace('\\', "\\\\")),
         Engine::Oracle => format!("'{escaped}'"),
         Engine::MySql => database::mysql_sql::literal(raw),
+        Engine::SqlServer => database::mssql_sql::literal(raw),
     }
 }
 
@@ -36,6 +37,20 @@ pub(super) fn search_sql(
     };
     let parameter = fold(&term);
     Ok(match engine {
+        Engine::SqlServer => {
+            // CHARINDEX treats %, _, and [ literally. A binary comparison
+            // after optional case folding also works in a CI database.
+            let body = fold("m.definition");
+            format!(
+                r#"SELECT s.name AS [schema], o.type_desc AS tipo, o.name AS objeto, m.definition AS fonte
+FROM sys.sql_modules AS m
+JOIN sys.objects AS o ON o.object_id=m.object_id
+JOIN sys.schemas AS s ON s.schema_id=o.schema_id
+WHERE o.is_ms_shipped=0 AND m.definition IS NOT NULL
+  AND CHARINDEX({parameter} COLLATE Latin1_General_100_BIN2, {body} COLLATE Latin1_General_100_BIN2) > 0
+ORDER BY 1,2,3;"#
+            )
+        }
         Engine::MySql => {
             let body = fold("source_text");
             format!(
@@ -125,6 +140,21 @@ fn constraints(engine: Engine, source: &JoinSource) -> String {
     let schema = literal(engine, &source.schema);
     let table = literal(engine, &source.table);
     match engine {
+        Engine::SqlServer => format!(
+            r#"SELECT fk.object_id, fk.name, ps.name, p.name, pc.name, rs.name, r.name, rc.name,
+       k.constraint_column_id, (SELECT COUNT(*) FROM sys.foreign_key_columns f
+                               WHERE f.constraint_object_id = fk.object_id)
+FROM sys.foreign_keys AS fk
+JOIN sys.foreign_key_columns AS k ON k.constraint_object_id = fk.object_id
+JOIN sys.tables AS p ON p.object_id = k.parent_object_id
+JOIN sys.schemas AS ps ON ps.schema_id = p.schema_id
+JOIN sys.columns AS pc ON pc.object_id = p.object_id AND pc.column_id = k.parent_column_id
+JOIN sys.tables AS r ON r.object_id = k.referenced_object_id
+JOIN sys.schemas AS rs ON rs.schema_id = r.schema_id
+JOIN sys.columns AS rc ON rc.object_id = r.object_id AND rc.column_id = k.referenced_column_id
+WHERE (ps.name={schema} AND p.name={table}) OR (rs.name={schema} AND r.name={table})
+ORDER BY fk.object_id, k.constraint_column_id"#
+        ),
         Engine::MySql => format!(
             r#"SELECT k.CONSTRAINT_SCHEMA, k.CONSTRAINT_NAME, k.TABLE_SCHEMA, k.TABLE_NAME,
        k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA, k.REFERENCED_TABLE_NAME,
@@ -177,7 +207,6 @@ struct Suggestion {
 }
 
 fn suggestions(site: &JoinSite, index: usize, set: ResultSet) -> Result<Vec<Suggestion>, String> {
-    let source = &site.sources[index];
     let mut choices = Vec::new();
     let rows = set.rows;
     if rows
@@ -202,7 +231,7 @@ fn suggestions(site: &JoinSite, index: usize, set: ResultSet) -> Result<Vec<Sugg
             (2, 5, 4usize, 7usize, "Referência"),
             (5, 2, 7, 4, "Dependente"),
         ] {
-            if source.schema != v(from) || source.table != v(from + 1) {
+            if !site.matches_source(index, v(from), v(from + 1)) {
                 continue;
             }
             let pairs = group
@@ -479,9 +508,158 @@ mod tests {
             table: "A'B".into(),
             qualifier: "x".into(),
         };
+        let mssql = search_sql(Engine::SqlServer, false, needle, true).unwrap();
+        assert!(mssql.contains(r"CHARINDEX(N'v''\;--' COLLATE Latin1_General_100_BIN2"));
+        assert!(
+            constraints(Engine::SqlServer, &src).contains("ps.name=N'X''Y' AND p.name=N'A''B'")
+        );
         assert!(
             constraints(Engine::Oracle, &src).contains("k.owner='X''Y' AND k.table_name='A''B'")
         );
+    }
+
+    #[test]
+    #[ignore = "Requires DBEAR_MSSQL_PORT and DBEAR_MSSQL_PASSWORD on a disposable loopback SQL Server"]
+    fn mssql_joins_catalog_search_go_and_parameter_delivery() {
+        use crate::model::parameters::{Parameters, scope};
+        use std::{env, sync::mpsc};
+        let engine = Engine::SqlServer;
+        let profile = database::Profile {
+            engine,
+            host: "127.0.0.1".into(),
+            port: env::var("DBEAR_MSSQL_PORT").unwrap().parse().unwrap(),
+            database: "dbear".into(),
+            user: "sa".into(),
+            tls: database::TlsMode::Require,
+            ..Default::default()
+        };
+        let (wake, events) = mpsc::channel();
+        let session = Session::connect(
+            profile.clone(),
+            env::var("DBEAR_MSSQL_PASSWORD").unwrap(),
+            move || {
+                let _ = wake.send(());
+            },
+        );
+        let event = || {
+            events.recv_timeout(Duration::from_secs(15)).unwrap();
+            session.try_recv().unwrap()
+        };
+        assert!(matches!(event(), Event::Connected(_)));
+        let run = |cmd| {
+            session.send(cmd).unwrap();
+            match event() {
+                Event::Finished(result) => result,
+                other => panic!("{other:?}"),
+            }
+        };
+        let execute = |sql: &str| run(Command::Execute(sql.into()));
+        let key = format!("dbear_fk_ts_{}", std::process::id());
+        execute(&format!(
+            "BEGIN TRANSACTION;
+             CREATE TABLE dbo.{key}_p(a int,b int, PRIMARY KEY(a,b));
+             CREATE TABLE dbo.{key}_c(x int,y int, FOREIGN KEY(x,y) REFERENCES dbo.{key}_p(a,b));
+             INSERT INTO dbo.{key}_p VALUES(1,2); INSERT INTO dbo.{key}_c VALUES(1,2);
+             GO
+             CREATE VIEW dbo.{key}_v AS SELECT N'{key}_ação' AS note;"
+        ));
+        for side in ["p", "c"] {
+            let sql = format!("SELECT * FROM [dbo].[{key}_{side}] a");
+            let mut editor = SqlEditor::new(sql.clone());
+            editor.set_engine(engine);
+            editor.restore_selection([sql.chars().count(); 2]);
+            let target = editor.join_site("dbo").unwrap();
+            let data = execute(&constraints(engine, &target.sources[0]))
+                .sets
+                .remove(0);
+            let choices = suggestions(&target, 0, data).unwrap();
+            assert_eq!(choices.len(), 1);
+            assert!(choices[0].sql.contains(" AND "));
+            assert_eq!(
+                execute(&format!("{sql}{}", choices[0].sql)).sets[0]
+                    .rows
+                    .len(),
+                1
+            );
+        }
+        for exact in [true, false] {
+            let sql = search_sql(engine, false, &format!("{key}_AÇÃO"), exact).unwrap();
+            assert_eq!(execute(&sql).sets[0].rows.len(), usize::from(!exact));
+        }
+        execute("ROLLBACK TRANSACTION");
+
+        let mut saved = settings::ParameterValues::new();
+        let values = saved.entry(scope(&profile)).or_default();
+        for (name, text) in [
+            (":N", "12.500"),
+            ("?1", "D'Ávila"),
+            (":V", "NULL"),
+            (":LIMIT", "1"),
+        ] {
+            values.insert(name.into(), settings::ParameterValue::Legacy(text.into()));
+        }
+        values.insert(
+            ":DAY".into(),
+            settings::ParameterValue::Input {
+                kind: settings::SqlType::Date,
+                retention: settings::Retention::Remember,
+                value: Some("2024-02-29".into()),
+            },
+        );
+        let params = Parameters::new(
+            &profile,
+            1,
+            0,
+            false,
+            "SELECT TOP :limit :n, ?, :v, :n, :day FROM (VALUES(1),(2)) AS t(id)",
+            &saved,
+        )
+        .unwrap();
+        let (sql, prepared) = params.prepare(engine).unwrap();
+        assert_eq!(prepared.binds.len(), 6);
+        let (mut delivery, _) = database::PageDelivery::new(Box::new(|| {}), false);
+        delivery.binds = prepared.binds;
+        let result = run(Command::Interactive {
+            sql,
+            script: false,
+            delivery,
+        });
+        assert_eq!(result.sets[0].rows.len(), 1);
+        let row = &result.sets[0].rows[0];
+        assert_eq!(row[0].as_deref(), Some("12.500"));
+        assert_eq!(row[1].as_deref(), Some("D'Ávila"));
+        assert_eq!(row[2], None);
+        assert_eq!(row[0], row[3]);
+        assert_eq!(row[4].as_deref(), Some("2024-02-29"));
+
+        // sp_executesql cannot own a #table needed by a subsequent batch.
+        // Parameter expansion must keep the local table on this connection.
+        for (sql, script) in [
+            ("SELECT :n AS price INTO #dbear_param_scope", false),
+            ("INSERT INTO #dbear_param_scope VALUES (:n)\nGO 2", true),
+        ] {
+            let params = Parameters::new(&profile, 1, 0, script, sql, &saved).unwrap();
+            let (sql, prepared) = params.prepare(engine).unwrap();
+            assert!(prepared.binds.is_empty());
+            let (delivery, _) = database::PageDelivery::new(Box::new(|| {}), false);
+            run(Command::Interactive {
+                sql,
+                script,
+                delivery,
+            });
+        }
+        session
+            .send(Command::Execute(
+                "DELETE FROM #dbear_param_scope\nGO\nSELECT N'unfinished".into(),
+            ))
+            .unwrap();
+        assert!(matches!(event(), Event::Error(_)));
+        let rows = execute("SELECT COUNT(*), SUM(price) FROM #dbear_param_scope")
+            .sets
+            .remove(0);
+        assert_eq!(rows.rows[0][0].as_deref(), Some("3"));
+        assert_eq!(rows.rows[0][1].as_deref(), Some("37.500"));
+        execute("DROP TABLE #dbear_param_scope");
     }
 
     #[test]

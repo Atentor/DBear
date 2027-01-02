@@ -99,10 +99,9 @@ fn paint_profile(
         ),
         (
             format!(
-                "{} · {}:{}",
+                "{} · {}",
                 profile_driver(&conn.profile),
-                conn.profile.host,
-                conn.profile.port
+                conn.profile.endpoint_label()
             ),
             egui::FontId::proportional(12.),
             p.muted,
@@ -1251,12 +1250,11 @@ impl App {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "{} · {}\n{}@{}:{} / {} {}{}",
+                                    "{} · {}\n{}@{} / {} {}{}",
                                     conn.profile.name,
                                     profile_driver(&conn.profile),
                                     conn.profile.user,
-                                    conn.profile.host,
-                                    conn.profile.port,
+                                    conn.profile.endpoint_label(),
                                     target_kind(&conn.profile),
                                     conn.profile.database,
                                     if loading {
@@ -1298,7 +1296,10 @@ impl App {
                             return;
                         }
                         if loading
-                            && conn.profile.engine != database::Engine::PostgreSql
+                            && matches!(
+                                conn.profile.engine,
+                                database::Engine::Oracle | database::Engine::MySql
+                            )
                             && let Some(live) = &mut conn.live
                             && ui.button("Cancelar leitura do catálogo").clicked()
                         {
@@ -1343,7 +1344,10 @@ impl App {
                     {
                         ui.push_id(id, |ui| {
                             theme::color_profile(ui, accent);
-                            if conn.profile.engine != database::Engine::PostgreSql {
+                            if matches!(
+                                conn.profile.engine,
+                                database::Engine::Oracle | database::Engine::MySql
+                            ) {
                                 if let Some(progress) = live.catalog_progress() {
                                     ui.ctx().request_repaint_after(
                                         std::time::Duration::from_millis(500),
@@ -1437,7 +1441,7 @@ impl App {
                     };
                     ctx.copy_text(format!(
                         "{}\nSistema = {}\nHost = {}\nPorta = {}\n{} = {}\nUsuário = {}\nTLS = {tls}",
-                        p.name, profile_driver(p), p.host, p.port, target_kind(p), p.database, p.user
+                        p.name, profile_driver(p), p.host, if p.named_sql_server(){"SQL Server Browser".into()}else{p.port.to_string()}, target_kind(p), p.database, p.user
                     ));
                 }
             }
@@ -1554,8 +1558,10 @@ impl App {
                                 .strong(),
                         );
                         ui.label(format!(
-                            "{}@{}:{} / {}",
-                            profile.user, profile.host, profile.port, profile.database
+                            "{}@{} / {}",
+                            profile.user,
+                            profile.endpoint_label(),
+                            profile.database
                         ));
                         ui.label("A decisão vale para todas as abas desta conexão, inclusive as que já foram fechadas.");
                         if state.transaction == Transaction::Aborted {
@@ -1786,6 +1792,10 @@ impl App {
             }
             Dialog::Backup(_) => {
                 self.show_backup(ctx);
+                return;
+            }
+            Dialog::SqlServerBackup(_) => {
+                self.show_sql_server_backup(ctx);
                 return;
             }
             Dialog::MysqlBackup(_) => {

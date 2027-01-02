@@ -150,6 +150,14 @@ impl ObjectSpec {
 
     pub fn inline_script(&self) -> bool {
         self.replaceable_definition()
+            || self.engine() == Engine::SqlServer
+                && matches!(
+                    self.key,
+                    Key::Object(
+                        Kind::View | Kind::Function | Kind::Procedure | Kind::Trigger,
+                        _
+                    )
+                )
             || self.engine() == Engine::MySql && matches!(self.key, Key::Object(Kind::View, _))
             || self.engine() == Engine::PostgreSql
                 && matches!(
@@ -163,6 +171,9 @@ impl ObjectSpec {
             return None;
         };
         let owner = self.owner()?;
+        if self.engine() == Engine::SqlServer && self.inline_script() {
+            return Some((oid, format!("/*dbear:edit-mssql*/ {oid}")));
+        }
         if self.engine() == Engine::MySql && self.inline_script() {
             return Some((oid, format!("/*dbear:edit-view*/ {}", self.script_query()?)));
         }
@@ -203,7 +214,8 @@ impl ObjectSpec {
                 (*oid, Some(Kind::Package))
             }
             Key::Item(Some(oid), label, _)
-                if self.engine() == Engine::MySql && label == "Parâmetros" =>
+                if matches!(self.engine(), Engine::MySql | Engine::SqlServer)
+                    && label == "Parâmetros" =>
             {
                 (*oid, Some(self.object_group.as_ref()?.1))
             }
@@ -263,8 +275,12 @@ impl ObjectSpec {
             return None;
         };
         match label.as_str() {
-            "Índices" if self.engine() != Engine::MySql => Some(Kind::Index),
-            "Triggers" if self.engine() == Engine::Oracle => Some(Kind::Trigger),
+            "Índices" if matches!(self.engine(), Engine::PostgreSql | Engine::Oracle) => {
+                Some(Kind::Index)
+            }
+            "Triggers" if matches!(self.engine(), Engine::Oracle | Engine::SqlServer) => {
+                Some(Kind::Trigger)
+            }
             _ => None,
         }
     }
@@ -455,6 +471,10 @@ impl ObjectSpec {
                 .map(|(owner, obj)| (owner.to_owned(), obj.kind)),
             _ => None,
         };
+        if dialect.engine == Engine::SqlServer {
+            mssql::populate(&mut spec, target);
+            return spec;
+        }
         if dialect.engine == Engine::MySql {
             mysql::populate(&mut spec, target);
             return spec;
@@ -764,7 +784,7 @@ impl ObjectSpec {
                 )));
             }
             Target::Object(schema, obj)
-                if self.engine() == Engine::MySql
+                if matches!(self.engine(), Engine::MySql | Engine::SqlServer)
                     && page == "Parâmetros"
                     && matches!(obj.kind, Kind::Procedure | Kind::Function) =>
             {
@@ -819,6 +839,18 @@ impl ObjectSpec {
     }
 
     pub fn section_design(&self, catalog: &Catalog, page: &str) -> Option<Design> {
+        if self.engine() == Engine::SqlServer {
+            let (schema, parent) = match self.target(catalog)? {
+                Target::Schema(s) => (s, None),
+                Target::Object(s, o) if o.kind == Kind::Table => (s, Some(o)),
+                _ => return None,
+            };
+            return Some(Design::new(
+                mssql::child(page, parent.is_some())?,
+                Some(schema),
+                parent,
+            ));
+        }
         if self.engine() == Engine::MySql {
             let (schema, parent) = match self.target(catalog)? {
                 Target::Schema(s) | Target::Database(s) => (s, None),

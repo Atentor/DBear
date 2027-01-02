@@ -254,15 +254,20 @@ impl DataGrid {
                         if self.in_range(i, col)
                             && !target.columns[col].generated
                             && !self.changes.deleted(row)
-                            && target.columns[col].data_type == "boolean"
+                            && super::toggle_type(&target.columns[col].data_type)
                         {
                             let checked =
-                                matches!(set.rows[row][col].as_deref(), Some("t" | "true"));
+                                matches!(set.rows[row][col].as_deref(), Some("t" | "true" | "1"));
+                            let (on, off) = if target.columns[col].data_type == "bit" {
+                                ("1", "0")
+                            } else {
+                                ("t", "f")
+                            };
                             self.changes.put(
                                 set,
                                 row,
                                 col,
-                                Some(if checked { "f" } else { "t" }.into()),
+                                Some(if checked { off } else { on }.into()),
                             );
                         }
                     }
@@ -984,6 +989,24 @@ mod tests {
         assert_eq!(g.selection.count, 1);
         assert_eq!(g.selected, Some((0, 1)));
     }
+    #[test]
+    fn mssql_bit_toggle_preserves_wire_values_and_ignores_bit_strings() {
+        let (mut grid, mut set, mut target) = sample();
+        target.columns[2].data_type = "bit".into();
+        set.rows[0][2] = Some("1".into());
+        set.rows[1][2] = Some("0".into());
+        grid.pick((0, 2), Axis::Column, false, false);
+        grid.handle(&mut set, Some(&target), Intent::Toggle)
+            .unwrap();
+        assert_eq!(set.rows[0][2].as_deref(), Some("0"));
+        assert_eq!(set.rows[1][2].as_deref(), Some("1"));
+        target.columns[2].data_type = "bit(8)".into();
+        set.rows[0][2] = Some("00111100".into());
+        grid.handle(&mut set, Some(&target), Intent::Toggle)
+            .unwrap();
+        assert_eq!(set.rows[0][2].as_deref(), Some("00111100"));
+    }
+
     #[test]
     fn column_fill_null_toggle_and_protection() {
         let (mut g, mut set, t) = sample();

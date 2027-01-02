@@ -1,4 +1,5 @@
 use super::{Connection, Engine, Report, ResultSet, Ui};
+mod mssql;
 mod mysql;
 pub(crate) fn ident(s: &str) -> String {
     format!("\"{}\"", s.replace('"', "\"\""))
@@ -53,6 +54,14 @@ impl Target<'_> {
     }
 
     fn role_valid(&self, name: &str) -> bool {
+        if self.context.engine == Engine::SqlServer {
+            return valid_name(name)
+                && name.encode_utf16().count() <= 128
+                && !matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "public" | "dbo" | "guest" | "information_schema" | "sys"
+                );
+        }
         valid_name(name) && name.len() <= self.role_bytes && !name.eq_ignore_ascii_case("PUBLIC")
     }
 
@@ -62,6 +71,9 @@ impl Target<'_> {
             return false;
         }
         match report {
+            Report::Settings if self.context.engine == Engine::SqlServer => {
+                key.encode_utf16().count() <= 128 && cell(row, 1).parse::<u32>().is_ok()
+            }
             Report::Settings => {
                 !key.starts_with('_')
                     && key
@@ -123,6 +135,30 @@ impl Actions {
 
     pub(super) fn hint(report: Report, engine: Engine) -> &'static str {
         match (report, engine) {
+            (Report::Settings, Engine::SqlServer) => {
+                "Compare valores configurados e em uso. sp_configure altera a instância inteira."
+            }
+            (Report::Tables, Engine::SqlServer) => {
+                "Contagem, propriedades das estatísticas, UPDATE STATISTICS e DBCC CHECKTABLE."
+            }
+            (Report::Partitions, Engine::SqlServer) => {
+                "Confira limites, esquema de partição, compressão e páginas ocupadas."
+            }
+            (Report::Top, Engine::SqlServer) => {
+                "Até 300 instruções do banco no cache de planos. Δ compara amostras desde a última compilação."
+            }
+            (Report::Backups, Engine::SqlServer) => {
+                "Histórico de backup do banco em msdb. Valide a recuperação em uma instância isolada."
+            }
+            (Report::Replica, Engine::SqlServer) => {
+                "Grupos de disponibilidade Always On e estado das réplicas visíveis."
+            }
+            (Report::Audit, Engine::SqlServer) => {
+                "Auditorias registradas na instância e estado de gravação de cada destino."
+            }
+            (Report::Access, Engine::SqlServer) => {
+                "Permissões explícitas por objeto e coluna. Confira DENY, concessões indiretas e papéis."
+            }
             (Report::Settings, Engine::MySql) => {
                 "Confira as variáveis do servidor e prepare SET ou RESET PERSIST."
             }
@@ -231,6 +267,15 @@ impl Actions {
             Report::Settings => {
                 self.scope = (0..4).find(|&i| scope_allowed(target, row, i)).unwrap_or(0);
             }
+            Report::Access if target.context.engine == Engine::SqlServer => {
+                if target.role_valid(cell(row, 2)) {
+                    self.role = cell(row, 2).into();
+                }
+                self.privilege = mssql::rights(row)
+                    .iter()
+                    .position(|p| *p == cell(row, 3))
+                    .unwrap_or(0);
+            }
             Report::Access if target.context.engine == Engine::MySql => {
                 if let Some((user, host)) = mysql::grantee(cell(row, 2)) {
                     self.role = user.into();
@@ -285,6 +330,7 @@ impl Actions {
             role_bytes: match c.profile.engine {
                 Engine::PostgreSql => 63,
                 Engine::MySql => 32,
+                Engine::SqlServer => 128,
                 Engine::Oracle if live.catalog.oracle_compatible.is_some_and(|v| v >= 120200) => {
                     128
                 }
@@ -411,6 +457,9 @@ fn scope_allowed(target: &Target<'_>, row: &Row, scope: usize) -> bool {
     if target.context.engine == Engine::MySql {
         return scope != 0 || row.get(2).is_some_and(Option::is_some);
     }
+    if target.context.engine == Engine::SqlServer {
+        return scope == 0;
+    }
     if target.pg() {
         if scope == 2 && (row.len() < 15 || cell(row, 14) == "Sem acesso")
             || scope == 1 && !valid_name(&target.context.database)
@@ -433,6 +482,12 @@ fn scope_allowed(target: &Target<'_>, row: &Row, scope: usize) -> bool {
 }
 
 fn setting_query(target: &Target<'_>, row: &Row) -> String {
+    if target.context.engine == Engine::SqlServer {
+        return format!(
+            "SELECT name,CONVERT(nvarchar(256),[value]) AS configurado,CONVERT(nvarchar(256),value_in_use) AS ativo,is_dynamic,is_advanced,description FROM sys.configurations WHERE name={};",
+            database::mssql_sql::literal(cell(row, 0))
+        );
+    }
     if target.context.engine == Engine::MySql {
         let name = database::mysql_sql::literal(cell(row, 0));
         return format!(
@@ -463,6 +518,13 @@ impl Actions {
         let key = cell(row, 0);
         if target.context.engine == Engine::MySql {
             return mysql::setting_sql(key, self.scope, raw, reset);
+        }
+        if target.context.engine == Engine::SqlServer {
+            return if reset {
+                None
+            } else {
+                mssql::setting(row, raw)
+            };
         }
         if target.pg() {
             let command = if reset { "RESET" } else { "SET" };
@@ -501,11 +563,15 @@ impl Actions {
 
     fn settings(&mut self, ui: &mut Ui, target: &Target<'_>, row: &Row) -> Option<String> {
         let mut script = None;
-        let value = if cell(row, 1).is_empty() {
-            "—"
-        } else {
-            cell(row, 1)
-        };
+        let current = cell(
+            row,
+            if target.context.engine == Engine::SqlServer {
+                2
+            } else {
+                1
+            },
+        );
+        let value = if current.is_empty() { "—" } else { current };
         let unit = if target.pg() { cell(row, 2) } else { "" };
         ui.horizontal(|ui| {
             ui.weak("Valor coletado");
@@ -513,7 +579,9 @@ impl Actions {
                 egui::Label::new(egui::RichText::new(format!("{value} {unit}")).monospace())
                     .truncate(),
             )
-            .on_hover_text(if target.pg() {
+            .on_hover_text(if target.context.engine == Engine::SqlServer {
+                cell(row, 8)
+            } else if target.pg() {
                 cell(row, 12)
             } else {
                 cell(row, 6)
@@ -521,27 +589,35 @@ impl Actions {
         });
         let allowed = (0..4).any(|i| scope_allowed(target, row, i));
         if allowed {
-            let scopes = if target.pg() {
+            let scopes = if target.context.engine == Engine::SqlServer {
+                ["Instância", "", "", ""]
+            } else if target.pg() {
                 ["Sessão", "Banco", "Instância", "Papel"]
             } else if target.context.engine == Engine::MySql {
                 ["Sessão", "Global", "Persistir", "Só persistir"]
             } else {
                 ["Sessão", "Memória", "SPFILE", "Memória + SPFILE"]
             };
-            ui.horizontal(|ui| {
-                ui.add_sized(
-                    [86., ui::ACTION_HEIGHT],
-                    egui::Label::new("Escopo").halign(egui::Align::Min),
-                );
-                combo(ui, "scope", &mut self.scope, &scopes, |i| {
-                    scope_allowed(target, row, i)
+            if target.context.engine == Engine::SqlServer {
+                ui.weak(format!("Configurado na instância · {}", cell(row, 3)));
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add_sized(
+                        [86., ui::ACTION_HEIGHT],
+                        egui::Label::new("Escopo").halign(egui::Align::Min),
+                    );
+                    combo(ui, "scope", &mut self.scope, &scopes, |i| {
+                        scope_allowed(target, row, i)
+                    });
                 });
-            });
+            }
             if target.pg() && self.scope == 3 {
                 field(ui, "Papel", &mut self.role, "Nome exato");
             }
             field(ui, "Novo valor", &mut self.entry, "Informe o valor");
-            let help = if target.context.engine == Engine::MySql {
+            let help = if target.context.engine == Engine::SqlServer {
+                "Use AutoCommit sem transação aberta. RECONFIGURE afeta a instância inteira. Opções não dinâmicas exigem reinício."
+            } else if target.context.engine == Engine::MySql {
                 match self.scope {
                     0 => {
                         "Afeta a sessão do editor. O servidor valida o escopo e o tipo da variável."
@@ -587,7 +663,7 @@ impl Actions {
             {
                 script = Some(setting_query(target, row));
             }
-            if target.context.engine != Engine::Oracle && allowed {
+            if matches!(target.context.engine, Engine::MySql | Engine::PostgreSql) && allowed {
                 let reset = self.setting_sql(target, row, true);
                 if ui
                     .add_enabled_ui(reset.is_some(), |ui| {
@@ -632,6 +708,9 @@ fn direct(row: &Row, pg: bool) -> bool {
 }
 
 fn access_query(target: &Target<'_>, row: &Row, report: Report, memberships: bool) -> String {
+    if target.context.engine == Engine::SqlServer {
+        return mssql::access_query(target, row, report, memberships);
+    }
     if target.context.engine == Engine::MySql {
         return mysql::access_query(row, report, memberships);
     }
@@ -680,6 +759,9 @@ impl Actions {
         if target.context.engine == Engine::MySql {
             return mysql::permission_sql(self, report, row);
         }
+        if target.context.engine == Engine::SqlServer {
+            return mssql::permission_sql(self, target, report, row);
+        }
         let role = self.role.as_str();
         let key = cell(row, 0);
         let other = cell(row, 1);
@@ -716,17 +798,20 @@ impl Actions {
     ) -> Option<String> {
         let mut script = None;
         let mysql = target.context.engine == Engine::MySql;
+        let mssql = target.context.engine == Engine::SqlServer;
         let editable = !target.read_only
             && (mysql
-                || match report {
-                    Report::Grants => {
-                        direct(row, target.pg())
-                            && target.role_valid(cell(row, 0))
-                            && target.role_valid(cell(row, 1))
-                    }
-                    Report::Access => !rights(row, target.pg()).is_empty(),
-                    _ => target.role_valid(cell(row, 0)),
-                });
+                || (mssql && mssql::editable(target, report, row))
+                || !mssql
+                    && match report {
+                        Report::Grants => {
+                            direct(row, target.pg())
+                                && target.role_valid(cell(row, 0))
+                                && target.role_valid(cell(row, 1))
+                        }
+                        Report::Access => !rights(row, target.pg()).is_empty(),
+                        _ => target.role_valid(cell(row, 0)),
+                    });
         if editable && report != Report::Grants {
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.revoke, false, "Conceder");
@@ -738,6 +823,8 @@ impl Actions {
                         &mut self.privilege,
                         if mysql {
                             mysql::RIGHTS
+                        } else if mssql {
+                            mssql::rights(row)
                         } else {
                             rights(row, target.pg())
                         },
@@ -762,6 +849,8 @@ impl Actions {
             if mysql {
                 field(ui, "Host", &mut self.host, "Host exato da conta ou papel");
             }
+        } else if !target.read_only && mssql && report == Report::Access && !editable {
+            ui.weak("A revisão automática atende concessões simples em objetos. Confira a coluna, o efeito e o privilégio da regra selecionada.");
         } else if !target.read_only && report == Report::Grants && !editable {
             ui.weak("Vínculo indireto ou protegido. Confira a associação direta.");
         }
@@ -770,7 +859,9 @@ impl Actions {
                 let statement = self.permission_sql(target, report, row);
                 let enabled = statement.is_some();
                 let revoke = report == Report::Grants;
-                let label = if revoke {
+                let label = if revoke && mssql {
+                    "Revisar DROP MEMBER"
+                } else if revoke {
                     "Revisar REVOKE"
                 } else {
                     "Abrir SQL"
@@ -959,6 +1050,9 @@ fn tasks(target: &Target<'_>, report: Report, row: &Row) -> Vec<Task> {
     }
     if target.context.engine == Engine::MySql {
         return mysql::tasks(target, report, row);
+    }
+    if target.context.engine == Engine::SqlServer {
+        return mssql::tasks(target, report, row);
     }
     let pg = target.pg();
     let writable = !target.read_only;

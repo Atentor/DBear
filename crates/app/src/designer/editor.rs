@@ -72,7 +72,7 @@ pub(crate) fn editable(spec: &ObjectSpec, catalog: &Catalog) -> bool {
     spec.edit_table(catalog).is_some()
         || spec.edit_column(catalog, None).is_some()
         || spec.replaceable_definition()
-        || (catalog.engine == Engine::MySql && spec.inline_script())
+        || (matches!(catalog.engine, Engine::MySql | Engine::SqlServer) && spec.inline_script())
         || (catalog.engine == Engine::PostgreSql
             && (ComponentForm::new(spec, catalog).is_some()
                 || AlterForm::new(spec, catalog).is_some()))
@@ -383,7 +383,7 @@ impl App {
         let catalog = &live.catalog;
         // A SQL tab can start a paged read while Oracle refreshes the
         // designer. Do not replace its cursor with an automatic inspector SQL.
-        let reload = profile.engine == Engine::PostgreSql
+        let reload = matches!(profile.engine, Engine::PostgreSql | Engine::SqlServer)
             || (live.running.is_none() && !self.tabs.iter().any(|t| {
                 t.connection == Some(connection)
                     && (t.occupies_editor()
@@ -400,7 +400,9 @@ impl App {
             .rename_to()
             .unwrap_or_else(|| target.map_or(form.name.as_str(), |s| &s.title));
         let message = match form.spec.kind {
-            _ if profile.engine == database::Engine::PostgreSql && !profile.autocommit => {
+            _ if matches!(profile.engine, Engine::PostgreSql | Engine::SqlServer)
+                && !profile.autocommit =>
+            {
                 format!("{name} · Alterações aplicadas à transação. Use Commit ou Rollback.")
             }
             "DATABASE" => format!("Banco {name} criado. Use uma nova conexão para acessá-lo."),

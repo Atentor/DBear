@@ -106,10 +106,10 @@ impl Plan {
         } else {
             8
         };
-        let ident = if source.engine == Engine::MySql {
-            database::mysql_sql::quote_ident
-        } else {
-            ident
+        let ident = match source.engine {
+            Engine::MySql => database::mysql_sql::quote_ident,
+            Engine::SqlServer => database::mssql_sql::quote_ident,
+            _ => ident,
         };
         for &n in selected {
             let delta = changes.get(n).ok_or(INVALID)?;
@@ -129,13 +129,31 @@ impl Plan {
                 }
                 let before = dst[1].as_deref().ok_or(INVALID)?;
                 let after = row[1].as_deref().ok_or(INVALID)?;
-                sql = format!(
-                    "ALTER TABLE {}.{} RENAME COLUMN {} TO {};",
-                    ident(&target.context.schema),
-                    ident(table),
-                    ident(before),
-                    ident(after)
-                );
+                sql = if source.engine == Engine::SqlServer {
+                    use database::mssql_sql::literal;
+                    if before.chars().any(char::is_control) || before.encode_utf16().count() > 128 {
+                        return Err(INVALID);
+                    }
+                    let current = format!(
+                        "{}.{}.{}",
+                        ident(&target.context.schema),
+                        ident(table),
+                        ident(before)
+                    );
+                    format!(
+                        "EXEC sys.sp_rename @objname = {}, @newname = {}, @objtype = N'COLUMN';",
+                        literal(&current),
+                        literal(after)
+                    )
+                } else {
+                    format!(
+                        "ALTER TABLE {}.{} RENAME COLUMN {} TO {};",
+                        ident(&target.context.schema),
+                        ident(table),
+                        ident(before),
+                        ident(after)
+                    )
+                };
             }
             steps.entry(table).or_default().push((index, sql));
             for definition in std::iter::once(row).chain(
@@ -205,6 +223,83 @@ mod tests {
                     ]
                 })
                 .collect(),
+        }
+    }
+    #[test]
+    fn mssql_migration_preserves_collation_and_refuses_untrusted_definitions() {
+        let mut a = snapshot(&[("t]x", "n'ova", None)]);
+        let mut b = snapshot(&[("t]x", "v]elha", None)]);
+        for side in [&mut a, &mut b] {
+            side.engine = Engine::SqlServer;
+            side.context = database::WorkspaceContext {
+                engine: Engine::SqlServer,
+                schema: "d]bo".into(),
+                ..Default::default()
+            }
+            .into();
+            side.columns = (0..16).map(|i| i.to_string()).collect();
+            side.rows[0][2] = Some("nvarchar(128)".into());
+            side.rows[0].extend([
+                Some("Latin1_General_100_CI_AS".into()),
+                Some("false".into()),
+                None,
+                Some("0".into()),
+                Some("0".into()),
+                Some("0".into()),
+                Some("0".into()),
+            ]);
+        }
+        let changes = super::super::diff(&a, &b, &[0, 1].into()).unwrap();
+        let mut plan = Plan::default();
+        let target = [0].into();
+        assert_eq!(
+            plan.script(&a, &b, &changes, &target).unwrap(),
+            "ALTER TABLE [d]]bo].[t]]x] ADD [n'ova] nvarchar(128) COLLATE Latin1_General_100_CI_AS NULL;"
+        );
+        plan.rename.insert(0, 0);
+        assert_eq!(
+            plan.script(&a, &b, &changes, &target).unwrap(),
+            "EXEC sys.sp_rename @objname = N'[d]]bo].[t]]x].[v]]elha]', @newname = N'n''ova', @objtype = N'COLUMN';"
+        );
+        plan.rename.clear();
+        for (column, value) in [
+            (2, "nvarchar(4001)"),
+            (9, "Latin1_General_CI_AS; SELECT 1"),
+            (9, "DATABASE_DEFAULT"),
+            (2, "nvarchar(10) NULL; DROP TABLE t; --"),
+            (5, "IDENTITY(1,1)"),
+            (10, "1"),
+            (13, "1"),
+            (15, "1"),
+        ] {
+            let mut changed = a.clone();
+            changed.rows[0][column] = Some(value.into());
+            assert!(
+                plan.script(&changed, &b, &changes, &target).is_err(),
+                "{value}"
+            );
+        }
+        for ty in [
+            "decimal(38,20)",
+            "time(7)",
+            "float(53)",
+            "binary(1)",
+            "varbinary(max)",
+            "datetimeoffset(0)",
+        ] {
+            assert!(super::super::sql_server_type(ty, None).is_some(), "{ty}");
+        }
+        for ty in [
+            "decimal(1,2)",
+            "decimal(39,1)",
+            "time(8)",
+            "float(54)",
+            "binary(0)",
+            "varbinary(-1)",
+            "datetime2(+1)",
+            "varchar(max)",
+        ] {
+            assert!(super::super::sql_server_type(ty, None).is_none(), "{ty}");
         }
     }
     #[test]

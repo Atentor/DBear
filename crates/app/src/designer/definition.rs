@@ -145,6 +145,7 @@ pub(crate) fn ddl_text(result: &mut QueryResult) -> Result<String, String> {
     let [set] = result.sets.as_mut_slice() else {
         return Err(missing.into());
     };
+    dbear_mssql::module_ddl(set)?;
     if set.columns.len() != 1 || !set.columns[0].eq_ignore_ascii_case("DDL") || set.rows.is_empty()
     {
         return Err(missing.into());

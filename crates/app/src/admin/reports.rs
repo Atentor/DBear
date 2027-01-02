@@ -189,6 +189,7 @@ impl ReportView for Report {
             Engine::Oracle => true,
             Engine::PostgreSql => restgo_postgres::admin::report(*r).is_some(),
             Engine::MySql => dbear_mysql::admin::report(*r).is_some(),
+            Engine::SqlServer => dbear_mssql::admin::report(*r).is_some(),
         })
     }
     fn repeatable(self) -> bool {
@@ -207,10 +208,17 @@ impl ReportView for Report {
     fn sql(self, engine: Engine, ns: Option<&str>) -> Result<String, String> {
         let sql = match engine {
             Engine::MySql => dbear_mysql::admin::report(self),
+            Engine::SqlServer => dbear_mssql::admin::report(self),
             Engine::Oracle => dbear_oracle::admin::report(self),
             Engine::PostgreSql => restgo_postgres::admin::report(self),
         }
         .ok_or("Consulta indisponível neste banco.")?;
+        if engine == Engine::SqlServer && sql.contains("{schema}") {
+            let schema = ns
+                .filter(|s| !s.is_empty() && !s.contains('\0'))
+                .ok_or("Selecione o schema do workspace SQL Server.")?;
+            return Ok(sql.replace("{schema}", &database::mssql_sql::literal(schema)));
+        }
         if self == Self::Top && engine == Engine::PostgreSql {
             return Ok(match ns {
                 Some(name) => sql.replace("{extension}", &super::actions::ident(name)),

@@ -34,6 +34,11 @@ mod native {
         let extended = profile.engine == database::Engine::Oracle
             && (profile.oracle_legacy || profile.oracle_sid);
         profile.check_mysql_identity()?;
+        if profile.engine == database::Engine::SqlServer
+            && profile.sql_server_auth != database::SqlServerAuth::Login
+        {
+            return Err("Este modo de autenticação do SQL Server não usa senha salva.".into());
+        }
         let (version, binding) = if !profile.mysql_cert_file.is_empty() {
             (
                 "mysql-mtls",

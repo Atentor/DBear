@@ -29,58 +29,6 @@ pub(super) fn child(label: &str, table: bool) -> Option<&'static str> {
         .then_some(kind)
 }
 
-fn properties(menu: &mut Menu, target: Target<'_>, dialect: Dialect) {
-    let Some(Action::Inspect { spec, .. }) = target.inspect_for(dialect, None) else {
-        return;
-    };
-    if spec.sections.is_empty() {
-        return;
-    }
-    menu.add(
-        Icon::Info,
-        "Propriedades",
-        Shortcut::Bound(Binding::ExplorerProperties),
-        Action::Inspect {
-            spec: spec.clone(),
-            page: None,
-        },
-    );
-    if spec.has_script() {
-        menu.open_script();
-        menu.add(
-            Icon::FileCode,
-            "Ver definição",
-            Shortcut::None,
-            Action::Inspect {
-                spec: spec.clone(),
-                page: Some("DDL"),
-            },
-        );
-    }
-    if spec.data.is_some() {
-        menu.add(
-            Icon::Rows3,
-            "Visualizar 200 linhas",
-            Shortcut::None,
-            Action::Inspect {
-                spec: spec.clone(),
-                page: Some("Dados"),
-            },
-        );
-    }
-    if spec.diagram.is_some() {
-        menu.add(
-            Icon::Network,
-            "Diagrama",
-            Shortcut::None,
-            Action::Inspect {
-                spec,
-                page: Some("Diagrama"),
-            },
-        );
-    }
-}
-
 /// ALTER EVENT without a DEFINER silently changes its security context to
 /// the caller. Only generate the action for an unambiguous user@host pair.
 fn alter_event(obj: &DbObject, qualified: &str) -> Option<String> {
@@ -109,7 +57,7 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
             Action::OpenFile,
         );
     }
-    properties(&mut menu, target, dialect);
+    inspector_actions(&mut menu, target, dialect);
     match target {
         Target::Database(name) | Target::Schema(name) => {
             if !name.is_empty() {
@@ -161,7 +109,7 @@ pub(super) fn build(target: Target<'_>, dialect: Dialect) -> Menu {
                     "Contar linhas",
                     format!("SELECT COUNT(*) AS Total FROM {q}"),
                 );
-                scripts(&mut menu, obj, &q);
+                dml_scripts(&mut menu, obj, &q, ident);
             }
             match obj.kind {
                 Kind::Table => {
@@ -380,81 +328,6 @@ fn invocation(obj: &DbObject, q: &str) -> String {
         sql.push_str(&format!("\nSELECT {};", outputs.join(", ")))
     }
     sql
-}
-
-fn scripts(menu: &mut Menu, obj: &DbObject, q: &str) {
-    let mut scripts = Menu::default();
-    let columns = obj
-        .columns
-        .iter()
-        .map(|c| ident(&c.name))
-        .collect::<Vec<_>>();
-    let mut fields = obj
-        .columns
-        .iter()
-        .filter(|c| {
-            c.details.generated.is_empty() && !c.details.identity.contains("auto_increment")
-        })
-        .peekable();
-    let projection = if columns.is_empty() {
-        "*".into()
-    } else {
-        columns.join(", ")
-    };
-    scripts.script(
-        Icon::SquareTerminal,
-        "SELECT",
-        format!("SELECT {projection}\nFROM {q};"),
-        false,
-    );
-    if obj.kind == Kind::Table && fields.peek().is_some() {
-        let fields = fields.map(|c| ident(&c.name)).collect::<Vec<_>>();
-        let args = (1..=fields.len())
-            .map(|i| format!(":valor{i}"))
-            .collect::<Vec<_>>();
-        scripts.script(
-            Icon::SquareTerminal,
-            "INSERT",
-            format!(
-                "INSERT INTO {q} ({})\nVALUES ({});",
-                fields.join(", "),
-                args.join(", ")
-            ),
-            false,
-        );
-        let assignments = fields
-            .iter()
-            .zip(args)
-            .map(|(f, v)| format!("{f} = {v}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let key = obj
-            .columns
-            .iter()
-            .filter(|c| c.primary_key)
-            .enumerate()
-            .map(|(i, c)| format!("{} = :chave{}", ident(&c.name), i + 1))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let filter = if key.is_empty() {
-            "1 = 0".to_owned()
-        } else {
-            key
-        };
-        scripts.script(
-            Icon::SquareTerminal,
-            "UPDATE",
-            format!("UPDATE {q}\nSET {assignments}\nWHERE {filter};"),
-            false,
-        );
-        scripts.script(
-            Icon::SquareTerminal,
-            "DELETE",
-            format!("DELETE FROM {q}\nWHERE {filter};"),
-            false,
-        );
-    }
-    menu.sub(Icon::FileCode, "Gerar SQL", scripts);
 }
 
 pub(super) fn populate(spec: &mut ObjectSpec, target: Target<'_>) {

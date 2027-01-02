@@ -5,6 +5,8 @@ use database::{Engine, GridColumn, PageDelivery, ResultSet, SessionPurpose};
 use std::{collections::HashMap, sync::atomic::AtomicUsize, thread};
 
 const INCOMPLETE: &str = "Leitura parcial ou estrutura alterada. Nenhum registro foi preparado.";
+const COLLATION: &str =
+    "O banco reconheceu uma chave com representação diferente. Confira tipos e collation.";
 const KEY: &str =
     "A retomada exige todas as colunas da chave primária declarada e mapeada, sem valores NULL.";
 
@@ -167,6 +169,9 @@ fn page(session: &Session, cancel: &AtomicBool, command: Command) -> Result<Quer
 }
 
 fn ident(engine: Engine, name: &str) -> String {
+    if engine == Engine::SqlServer {
+        return database::mssql_sql::quote_ident(name);
+    }
     if engine == Engine::MySql {
         return database::mysql_sql::quote_ident(name);
     }
@@ -196,6 +201,9 @@ enum State {
 // representations (floats, dates, etc).
 fn key_value(col: &GridColumn, value: Option<&str>, engine: Engine) -> Result<String, String> {
     let text = value.ok_or(KEY)?;
+    if engine == Engine::SqlServer {
+        database::mssql_sql::validate_cell(&col.data_type, text)?;
+    }
     if text.is_empty() && engine == Engine::Oracle {
         return Err(KEY.into());
     }
@@ -207,8 +215,18 @@ fn key_value(col: &GridColumn, value: Option<&str>, engine: Engine) -> Result<St
         .trim()
         .to_ascii_lowercase();
     match ty.as_str() {
-        "text" | "varchar" | "varchar2" | "nvarchar2" | "character varying" => Ok(text.to_owned()),
-        "uuid" => {
+        "text" | "varchar" | "varchar2" | "nvarchar" | "nvarchar2" | "character varying" => {
+            Ok(text.to_owned())
+        }
+        "bit" if engine == Engine::SqlServer => {
+            Ok(if text == "1" || text.eq_ignore_ascii_case("true") {
+                "1"
+            } else {
+                "0"
+            }
+            .to_owned())
+        }
+        "uuid" | "uniqueidentifier" => {
             let digits = text.replace('-', "");
             if digits.len() != 32 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err("A chave UUID contém um valor inválido.".into());
@@ -217,7 +235,8 @@ fn key_value(col: &GridColumn, value: Option<&str>, engine: Engine) -> Result<St
         }
         "int" | "tinyint" | "mediumint" | "int unsigned" | "bigint unsigned"
         | "tinyint unsigned" | "smallint unsigned" | "mediumint unsigned" | "int2" | "int4"
-        | "int8" | "smallint" | "integer" | "bigint" | "number" | "numeric" | "decimal" => {
+        | "int8" | "smallint" | "integer" | "bigint" | "number" | "numeric" | "decimal"
+        | "money" | "smallmoney" => {
             let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
             let (whole, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
             if whole.is_empty() && fraction.is_empty()
@@ -287,7 +306,7 @@ impl Plan {
         Ok(())
     }
 
-    fn command(&self, rows: &[Record]) -> Result<Command, String> {
+    fn command<'a>(&self, rows: impl IntoIterator<Item = &'a Record>) -> Result<Command, String> {
         let projection = self
             .mapped
             .iter()
@@ -300,28 +319,36 @@ impl Plan {
             // Never interpolate values.
             return Ok(Command::GridQuery(sql));
         }
-        let mysql = self.engine == Engine::MySql;
+        let predicates = matches!(self.engine, Engine::MySql | Engine::SqlServer);
         let (mut delivery, _) = PageDelivery::new(Box::new(|| {}), false);
-        let mut parts = Vec::with_capacity(rows.len());
+        let mut parts = Vec::new();
         for row in rows {
             let mut params = Vec::with_capacity(self.keys.len());
             for &k in &self.keys {
                 let value = row.iter().find(|v| v.0 == k).ok_or(KEY)?;
                 delivery.binds.push(value.1.clone());
-                params.push(if mysql {
-                    format!("{}=?", ident(self.engine, &self.target.columns[k].name))
+                params.push(if predicates {
+                    let marker = if self.engine == Engine::SqlServer {
+                        format!("@P{}", delivery.binds.len())
+                    } else {
+                        "?".into()
+                    };
+                    format!(
+                        "{}={marker}",
+                        ident(self.engine, &self.target.columns[k].name)
+                    )
                 } else {
                     format!("${}", delivery.binds.len())
                 });
             }
             parts.push(format!(
                 "({})",
-                params.join(if mysql { " AND " } else { "," })
+                params.join(if predicates { " AND " } else { "," })
             ));
         }
         // MySQL 5.7 can miss an existing composite key in a row-valued IN
         // when the connection is utf8mb4 and the key uses another charset.
-        let sql = if mysql {
+        let sql = if predicates {
             format!("{sql} WHERE {}", parts.join(" OR "))
         } else {
             let keys = self
@@ -390,7 +417,7 @@ impl Plan {
             return if self.engine == Engine::Oracle {
                 Ok(())
             } else {
-                Err("O banco reconheceu uma chave com representação diferente. Confira tipos e collation.".into())
+                Err(COLLATION.into())
             };
         };
         match states[i] {
@@ -431,6 +458,10 @@ impl Plan {
             session.send(Command::GridQuery(
                 if self.engine == Engine::MySql {
                     "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY"
+                } else if self.engine == Engine::SqlServer {
+                    // Range locks also protect keys currently absent. SNAPSHOT
+                    // isolation requires a database option the user may lack.
+                    "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE; BEGIN TRANSACTION"
                 } else { "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY" }.into(),
             ))?;
             if !matches!(event(session, cancel)?, Event::Finished(_)) {
@@ -447,9 +478,10 @@ impl Plan {
         )?;
         self.verify(&metadata, true)?;
         drop(metadata);
-        for rows in checked.rows.chunks(chunk) {
+        for (part, rows) in checked.rows.chunks(chunk).enumerate() {
             let mut command = self.command(rows)?;
             let mut first = true;
+            let mut matched = false;
             loop {
                 let result = page(session, cancel, command)?;
                 if first {
@@ -465,12 +497,30 @@ impl Plan {
                 {
                     return Err(INCOMPLETE.into());
                 }
+                matched |= !set.rows.is_empty();
                 for row in &set.rows {
                     self.compare(&checked.rows, row, &index, &mut states)?;
                 }
                 read.fetch_add(set.rows.len(), Ordering::Relaxed);
                 let Some(cursor) = result.cursor else { break };
                 command = Command::FetchExportBatch(cursor);
+            }
+            // One OR predicate can match two source spellings of a single
+            // physical PK. A hit on the exact spelling must not hide another
+            // hit under the server's collation or space padding rules.
+            if self.engine == Engine::SqlServer && matched {
+                let pending = rows
+                    .iter()
+                    .zip(&states[part * chunk..])
+                    .filter_map(|(row, state)| matches!(state, State::Missing).then_some(row))
+                    .collect::<Vec<_>>();
+                if !pending.is_empty() {
+                    let result = page(session, cancel, self.command(pending)?)?;
+                    self.verify(&result, false)?;
+                    if result.cursor.is_some() || !result.sets[0].rows.is_empty() {
+                        return Err(COLLATION.into());
+                    }
+                }
             }
         }
         finish(&mut checked, states, read.load(Ordering::Relaxed));
@@ -540,6 +590,53 @@ mod tests {
             keys: vec![0, 1],
             engine: Engine::PostgreSql,
         }
+    }
+
+    #[test]
+    fn mssql_resume_compares_server_representations_without_rounding_keys() {
+        let mut p = plan();
+        p.engine = Engine::SqlServer;
+        p.target.columns[0].data_type = "bit".into();
+        p.target.columns[1].data_type = "money".into();
+        let key = |a: &str, b: &str| p.key(&[Some(a.into()), Some(b.into()), None]);
+        assert_eq!(key("TRUE", "00.10").unwrap(), key("1", "0.1000").unwrap());
+        assert_eq!(
+            key("False", "-.0001").unwrap(),
+            key("0", "-0.00010").unwrap()
+        );
+        assert!(key("2", "0").is_err());
+        assert!(key("0", "1.00001").is_err());
+        p.target.columns[0].data_type = "uniqueidentifier".into();
+        let guid = "00112233-4455-6677-8899-AABBCCDDEEFF";
+        let key = |a: &str| p.key(&[Some(a.into()), Some("1".into()), None]);
+        assert_eq!(key(guid).unwrap(), key(&guid.to_ascii_lowercase()).unwrap());
+        assert!(key(&format!("{guid}X")).is_err());
+    }
+
+    #[test]
+    fn mssql_resume_quotes_keys_and_binds_each_value_outside_the_sql() {
+        let mut p = plan();
+        p.engine = Engine::SqlServer;
+        p.target.schema = "a]b".into();
+        p.target.columns[1].data_type = "nvarchar(20)".into();
+        let row = |a: &str| vec![(0, Some(a.into())), (1, Some("O'Neil".into())), (2, None)];
+        let Command::Interactive { sql, delivery, .. } = p.command(&[row("1"), row("2")]).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            sql,
+            "SELECT [a],[b],[note] FROM [a]]b].[t] WHERE ([a]=@P1 AND [b]=@P2) OR ([a]=@P3 AND [b]=@P4)"
+        );
+        assert_eq!(
+            delivery.binds,
+            ["1", "O'Neil", "2", "O'Neil"].map(|v| Some(v.to_owned()))
+        );
+        assert_eq!(
+            p.key(&[Some("1".into()), Some("Preço".into()), None])
+                .unwrap()[1],
+            "Preço"
+        );
     }
 
     #[test]

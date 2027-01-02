@@ -588,7 +588,7 @@ impl DataGrid {
                     };
                     self.gesture(&cell, (row, col), Axis::Cell, focus.id, object_rows);
                     let editable = target.is_some_and(|t| !t.columns[col].generated) && !deleted;
-                    let boolean = target.is_some_and(|t| t.columns[col].data_type == "boolean");
+                    let boolean = target.is_some_and(|t| toggle_type(&t.columns[col].data_type));
                     let toggle = boolean
                         && editable
                         && cell.clicked()
@@ -671,8 +671,10 @@ impl DataGrid {
                     }
                     if added && !changed {
                         draw_text(painter, rect, "DEFAULT", placeholder_font.clone(), p.muted);
-                    } else if boolean && matches!(value, Some("t" | "f" | "true" | "false")) {
-                        let checked = matches!(value, Some("t" | "true"));
+                    } else if boolean
+                        && matches!(value, Some("t" | "f" | "true" | "false" | "1" | "0"))
+                    {
+                        let checked = matches!(value, Some("t" | "true" | "1"));
                         let at = rect.left_center() + vec2(15., 0.);
                         painter.text(
                             at,
@@ -688,7 +690,11 @@ impl DataGrid {
                         draw_text(
                             painter,
                             rect.with_min_x(rect.left() + 19.),
-                            if checked { "true" } else { "false" },
+                            match value {
+                                Some(v @ ("0" | "1")) => v,
+                                _ if checked => "true",
+                                _ => "false",
+                            },
                             cell_font.clone(),
                             p.text,
                         );
@@ -1180,7 +1186,16 @@ fn draw_text(painter: &Painter, rect: Rect, text: &str, font: FontId, color: Col
     }
 }
 
+// SQL Server reports a scalar bit as 0/1. A bit string such as bit(8)
+// must still open the text editor without collapsing its contents.
+fn toggle_type(ty: &str) -> bool {
+    matches!(ty, "boolean" | "bit")
+}
+
 fn type_icon(ty: &str) -> Icon {
+    if ty == "bit" {
+        return Icon::SquareCheck;
+    }
     if ty.ends_with("[]") {
         return Icon::Brackets;
     }
@@ -1194,18 +1209,22 @@ fn type_icon(ty: &str) -> Icon {
         "JSON" => Icon::Braces,
         "INTERVAL" => Icon::Clock,
         "ROWID" | "UROWID" => Icon::Fingerprint,
-        "uuid" => Icon::Fingerprint,
-        "text" | "varchar" | "character" | "char" | "bpchar" | "name" | "citext" => Icon::Type,
-        "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint" | "oid" => Icon::Hash,
-        "numeric" | "decimal" | "real" | "double" | "float4" | "float8" | "money" => {
-            Icon::DecimalsArrowRight
-        }
+        "uuid" | "uniqueidentifier" => Icon::Fingerprint,
+        "text" | "ntext" | "nvarchar" | "nchar" | "varchar" | "character" | "char" | "bpchar"
+        | "name" | "citext" => Icon::Type,
+        "int" | "tinyint" | "int2" | "int4" | "int8" | "integer" | "smallint" | "bigint"
+        | "oid" => Icon::Hash,
+        "numeric" | "decimal" | "real" | "double" | "float" | "float4" | "float8" | "money"
+        | "smallmoney" => Icon::DecimalsArrowRight,
         "boolean" | "bool" => Icon::SquareCheck,
         "date" => Icon::Calendar,
-        "timestamp" | "timestamptz" => Icon::CalendarClock,
+        "timestamp" | "timestamptz" | "datetime" | "datetime2" | "smalldatetime"
+        | "datetimeoffset" => Icon::CalendarClock,
         "time" | "timetz" | "interval" => Icon::Clock,
         "json" | "jsonb" | "jsonpath" => Icon::Braces,
-        "bytea" | "bit" | "varbit" => Icon::Binary,
+        "bytea" | "bit" | "varbit" | "binary" | "varbinary" | "image" | "rowversion" => {
+            Icon::Binary
+        }
         "inet" | "cidr" | "macaddr" | "macaddr8" => Icon::Globe,
         _ => Icon::Box,
     }
@@ -1250,6 +1269,13 @@ mod tests {
     fn header_icons_handle_catalog_and_wire_type_names() {
         for (ty, icon) in [
             ("uuid", Icon::Fingerprint),
+            ("uniqueidentifier", Icon::Fingerprint),
+            ("nvarchar(max)", Icon::Type),
+            ("datetimeoffset(7)", Icon::CalendarClock),
+            ("tinyint", Icon::Hash),
+            ("bit", Icon::SquareCheck),
+            ("bit(8)", Icon::Binary),
+            ("varbinary(max)", Icon::Binary),
             ("character varying(255)", Icon::Type),
             ("int8", Icon::Hash),
             ("integer", Icon::Hash),
@@ -1286,7 +1312,16 @@ mod tests {
             .collect(),
             ..Default::default()
         };
-        for ty in ["numeric", "NUMBER(38,7)", "DECIMAL", "float8"] {
+        for ty in [
+            "numeric",
+            "NUMBER(38,7)",
+            "DECIMAL",
+            "float8",
+            "int",
+            "tinyint",
+            "money",
+            "smallmoney",
+        ] {
             set.column_types = vec![ty.into()];
             let mut grid = DataGrid::default();
             grid.sort(&set, 0);

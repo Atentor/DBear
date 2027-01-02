@@ -122,6 +122,13 @@ impl SqlEditor {
             return None;
         }
         let before = &prefix[region.range.start..start];
+        if self.engine == Engine::SqlServer
+            && !matches!(word.as_str(), "IF" | "WHILE")
+            && !(word == "BEGIN" && typed_bytes == 0)
+        {
+            // Leave BEGIN + Space available for TRAN, TRY and CATCH.
+            return None;
+        }
         if self.engine == Engine::MySql
             && (matches!(word.as_str(), "DECLARE" | "FOR" | "FOREACH")
                 || word == "BEGIN" && database::mysql_sql::verb(before).is_empty())
@@ -192,6 +199,7 @@ impl SqlEditor {
         let step = if self.auto_indent { "    " } else { "" };
         let inner = format!("{base}{step}");
         let close = match word.as_str() {
+            "IF" | "WHILE" if self.engine == Engine::SqlServer => "END;",
             "WHILE" if self.engine == Engine::MySql => "END WHILE;",
             "IF" => "END IF;",
             "CASE" => "END CASE;",
@@ -227,6 +235,7 @@ impl SqlEditor {
             _ => "",
         };
         let header = match word.as_str() {
+            "IF" | "WHILE" if self.engine == Engine::SqlServer => " BEGIN",
             "WHILE" if self.engine == Engine::MySql => " DO",
             "IF" | "CASE" => " THEN",
             "WHILE" | "FOR" | "FOREACH" => " LOOP",

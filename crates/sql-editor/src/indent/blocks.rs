@@ -110,6 +110,7 @@ impl Blocks {
         use Kind::*;
         let oracle = engine == database::Engine::Oracle;
         let mysql = engine == database::Engine::MySql;
+        let mssql = engine == database::Engine::SqlServer;
         let mut layout = Layout::default();
         // An unmatched CASE in an unfinished parenthesized expression must
         // not own an END or ELSE belonging to the containing block.
@@ -176,6 +177,15 @@ impl Blocks {
                 self.label = false;
                 layout.after = true;
             }
+            // IF and WHILE have no END suffix. A compound body has its own
+            // BEGIN/END, and DECLARE is an ordinary statement.
+            ("IF" | "WHILE" | "DECLARE" | "LOOP" | "FOR" | "FOREACH", _) if mssql => {}
+            ("BEGIN", _)
+                if mssql
+                    && ["tran", "distributed", "dialog", "conversation"]
+                        .iter()
+                        .any(|word| next.eq_ignore_ascii_case(word)) => {}
+            ("TRY" | "CATCH", Some(Begin)) if mssql && !was_end => layout.after = true,
             ("TRIGGER", _) if oracle => self.header = Some(Header::Trigger),
             ("BEFORE" | "AFTER" | "INSTEAD" | "FOR", _) if self.header == Some(Header::Trigger) => {
                 layout.line(*level, false)
@@ -228,7 +238,10 @@ impl Blocks {
                     *level = base;
                 }
                 self.frames.push(open(Begin, *level));
-                layout.line(*level, !next.eq_ignore_ascii_case("atomic"));
+                let continued = next.eq_ignore_ascii_case("atomic")
+                    || mssql
+                        && (next.eq_ignore_ascii_case("try") || next.eq_ignore_ascii_case("catch"));
+                layout.line(*level, !continued);
                 *level += 1;
             }
             ("ATOMIC", Some(Begin)) => layout.after = true,

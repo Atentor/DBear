@@ -59,12 +59,16 @@ pub(super) fn relation(object: &DbObject) -> bool {
 
 fn plain_ident(engine: Engine, name: &str) -> bool {
     let plain = match engine {
-        Engine::MySql => {
+        Engine::MySql | Engine::SqlServer => {
             name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
                 && name
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$'))
-                && !dialect::mysql_type(&name.to_ascii_uppercase())
+                && if engine == Engine::SqlServer {
+                    !dialect::mssql_type(&name.to_ascii_uppercase())
+                } else {
+                    !dialect::mysql_type(&name.to_ascii_uppercase())
+                }
         }
         Engine::PostgreSql => {
             name.starts_with(|c: char| c == '_' || c.is_ascii_lowercase())
@@ -88,6 +92,8 @@ fn write_ident(target: &mut String, engine: Engine, name: &str) {
         target.push_str(name);
     } else if engine == Engine::MySql {
         target.push_str(&database::mysql_sql::quote_ident(name));
+    } else if engine == Engine::SqlServer {
+        target.push_str(&database::mssql_sql::quote_ident(name));
     } else {
         target.push('"');
         for ch in name.chars() {
@@ -152,9 +158,11 @@ impl Matches<'_> {
         let find = |owner: Option<&str>| {
             schemas
                 .iter()
-                .filter(|s| owner.is_none_or(|ns| ns == s.name))
+                .filter(|s| {
+                    owner.is_none_or(|ns| crate::relations::matches(self.engine, ns, &s.name))
+                })
                 .flat_map(|s| &s.objects)
-                .find(|o| relation(o) && o.name == name)
+                .find(|o| relation(o) && crate::relations::matches(self.engine, &o.name, name))
         };
         if schema.is_some() {
             return find(schema);
@@ -163,6 +171,7 @@ impl Matches<'_> {
             Engine::PostgreSql => find(None),
             Engine::Oracle => find(Some("PUBLIC")),
             Engine::MySql => None,
+            Engine::SqlServer => find(Some("dbo")),
         })
     }
 
@@ -246,7 +255,11 @@ impl Matches<'_> {
             if self.saturated(0) {
                 return;
             }
-            if ctx.qualifier.as_ref().is_some_and(|q| *q != s.name) {
+            if ctx
+                .qualifier
+                .as_ref()
+                .is_some_and(|q| !crate::relations::matches(engine, q, &s.name))
+            {
                 continue;
             }
             if ctx.qualifier.is_none() && !(engine == Engine::Oracle && s.name == "PUBLIC") {
@@ -323,12 +336,17 @@ impl Matches<'_> {
 
     fn routines(&mut self, ctx: &Context<'_>, schemas: &[Schema]) {
         let engine = self.engine;
-        let call = ctx.previous.eq_ignore_ascii_case("call");
+        let call = ctx.call(engine);
         for s in schemas {
-            if ctx.qualifier.as_ref().is_some_and(|q| *q != s.name) {
+            if ctx
+                .qualifier
+                .as_ref()
+                .is_some_and(|q| !crate::relations::matches(engine, q, &s.name))
+            {
                 continue;
             }
-            let qualify = ctx.qualifier.is_none() && !self.implicit(&s.name);
+            let qualify =
+                ctx.qualifier.is_none() && (!self.implicit(&s.name) || engine == Engine::SqlServer);
             for obj in &s.objects {
                 if self.saturated(3 + usize::from(qualify)) {
                     break;
@@ -419,16 +437,17 @@ impl Matches<'_> {
         {
             return;
         }
-        if ctx.previous.eq_ignore_ascii_case("call") {
+        if ctx.call(engine) {
             self.routines(ctx, schemas);
             return;
         }
         if let Some(q) = &ctx.qualifier {
-            if let Some(source) = ctx
-                .sources
-                .iter()
-                .find(|s| ctx.owner.is_none() && s.qualifier() == q)
-            {
+            if let Some(source) = ctx.sources.iter().find(|s| {
+                ctx.owner.is_none() && crate::relations::matches(engine, s.qualifier(), q)
+            }) {
+                if ctx.is_cte(engine, source.schema.as_deref(), &source.name) {
+                    return;
+                }
                 if let Some(table) = self.resolve(schemas, source.schema.as_deref(), &source.name) {
                     self.columns(table, q, false);
                 }
@@ -450,7 +469,9 @@ impl Matches<'_> {
                     kind: Kind::Alias,
                 });
             }
-            if let Some(table) = self.resolve(schemas, source.schema.as_deref(), &source.name) {
+            if !ctx.is_cte(engine, source.schema.as_deref(), &source.name)
+                && let Some(table) = self.resolve(schemas, source.schema.as_deref(), &source.name)
+            {
                 self.columns(
                     table,
                     q,
@@ -475,6 +496,12 @@ impl Matches<'_> {
                 &[
                     "CONNECT", "CROSS", "FETCH", "FULL", "GROUP", "INNER", "JOIN", "LEFT",
                     "OFFSET", "ON", "ORDER", "RIGHT", "SET", "START", "WHERE",
+                ]
+            } else if self.engine == Engine::SqlServer {
+                &[
+                    "APPLY", "AS", "CROSS", "FOR", "FULL", "GROUP", "HAVING", "INNER", "JOIN",
+                    "LEFT", "OFFSET", "ON", "OPTION", "ORDER", "OUTER", "PIVOT", "RIGHT", "SET",
+                    "UNPIVOT", "WHERE", "WITH",
                 ]
             } else if self.engine == Engine::MySql {
                 &[
@@ -545,6 +572,7 @@ impl Matches<'_> {
             Engine::PostgreSql => BUILTINS.iter().copied().for_each(add_builtin),
             Engine::Oracle => dialect::oracle_builtins().for_each(add_builtin),
             Engine::MySql => dialect::mysql_builtins().for_each(add_builtin),
+            Engine::SqlServer => dialect::mssql_builtins().for_each(add_builtin),
         }
     }
 }
@@ -659,10 +687,14 @@ impl Completion {
             oracle_legacy: engine == Engine::Oracle && oracle_legacy,
             default_schema: if default_schema.is_empty() && engine == Engine::PostgreSql {
                 "public"
+            } else if default_schema.is_empty() && engine == Engine::SqlServer {
+                "dbo"
             } else {
                 default_schema
             },
-            prefix: if engine == Engine::MySql {
+            prefix: if engine == Engine::SqlServer && ctx.prefix.starts_with('[') {
+                crate::relations::name(engine, ctx.prefix).to_lowercase()
+            } else if engine == Engine::MySql {
                 ctx.prefix
                     .trim_start_matches('`')
                     .replace("``", "`")
@@ -678,6 +710,23 @@ impl Completion {
             count: 0,
             limited: false,
         };
+        if engine == Engine::SqlServer && ctx.prefix.starts_with('@') {
+            let batch = crate::sql::command_range(engine, text, cursor);
+            let mut names = std::collections::HashSet::new();
+            for (kind, raw) in database::mssql_sql::tokens(&text[batch.start..ctx.replace.start]) {
+                if kind == crate::sql::Kind::Word
+                    && raw.starts_with('@')
+                    && !raw.starts_with("@@")
+                    && names.insert(raw)
+                {
+                    matches.add(raw, 0, || Item {
+                        insert: raw.into(),
+                        detail: "Variável do lote".into(),
+                        kind: Kind::Alias,
+                    });
+                }
+            }
+        }
         match ctx.target {
             Target::Expression => matches.expressions(&ctx, schemas),
             Target::Alias => {

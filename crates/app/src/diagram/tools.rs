@@ -24,6 +24,14 @@ impl Diagram {
                     .collect::<Vec<_>>()
                     .join(","),
             ),
+            database::Engine::SqlServer => mssql_query(
+                spec,
+                &seeds
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            ),
             database::Engine::Oracle => {
                 let ids = seeds
                     .iter()

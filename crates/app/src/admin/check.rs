@@ -21,27 +21,53 @@ impl Expected {
         })
     }
     pub(super) fn from_center(center: &Center) -> Option<Box<Self>> {
-        if center.report != Report::Settings {
-            return None;
-        }
+        let owner = center.owner.clone()?;
+        let source = &center.data.as_ref()?.rows;
+        let sql_server = owner.engine == database::Engine::SqlServer;
+        let rows = match center.report {
+            // A reviewed batch can contain rows other than the current selection.
+            Report::Roles | Report::Grants | Report::Access if sql_server => source.clone(),
+            Report::Settings => vec![source.get(center.grid.selected_row()?)?.clone()],
+            Report::Tables | Report::Indexes | Report::Constraints if sql_server => {
+                let mut row = source.get(center.grid.selected_row()?)?.clone();
+                // The UI interpolates a local Δ bytes after the size column.
+                if center.report == Report::Tables && row.len() == 13 {
+                    row.remove(3);
+                }
+                vec![row]
+            }
+            _ => return None,
+        };
         Some(Box::new(Self {
-            owner: center.owner.clone()?,
+            owner,
             report: center.report,
-            rows: vec![
-                center
-                    .data
-                    .as_ref()?
-                    .rows
-                    .get(center.grid.selected_row()?)?
-                    .clone(),
-            ],
+            rows,
         }))
     }
     fn unchanged(&self, now: &[Vec<Option<String>>]) -> bool {
-        if self.report == Report::Settings {
-            self.rows.iter().all(|r| now.contains(r))
-        } else {
-            self.rows == now
+        match self.report {
+            Report::Settings | Report::Constraints => self.rows.iter().all(|r| now.contains(r)),
+            Report::Tables | Report::Indexes => {
+                // Live counts, page use and statistics timestamps change naturally.
+                // Include physical IDs and schema changes in the comparison.
+                let (len, variable) = if self.report == Report::Tables {
+                    (12, 2..6)
+                } else {
+                    (20, 11..16)
+                };
+                self.rows.iter().all(|before| {
+                    before.len() == len
+                        && now.iter().any(|row| {
+                            row.len() == len
+                                && row
+                                    .iter()
+                                    .zip(before)
+                                    .enumerate()
+                                    .all(|(i, (a, b))| variable.contains(&i) || a == b)
+                        })
+                })
+            }
+            _ => self.rows == now,
         }
     }
 }
@@ -80,7 +106,9 @@ impl App {
                 tab: tab.id,
                 connection: conn.id,
                 reader,
-                query: expected.report.sql(conn.profile.engine, None)?,
+                query: expected
+                    .report
+                    .sql(conn.profile.engine, Some(&expected.owner.schema))?,
                 sql: sql.to_string(),
                 all,
             })
@@ -155,4 +183,25 @@ fn changed_or_removed_column_invalidates_preview() {
     changed[0][2] = Some("text".into());
     assert!(!check.unchanged(&changed));
     assert!(!check.unchanged(&[]));
+}
+
+#[test]
+fn mssql_generated_changes_reject_replaced_targets_but_allow_counters_to_advance() {
+    let mut check = Expected::structure(database::WorkspaceContext::default().into(), vec![]);
+    for (report, len, metric, id) in [(Report::Tables, 12, 3, 11), (Report::Indexes, 20, 11, 17)] {
+        check.report = report;
+        check.rows = vec![vec![Some("1".into()); len]];
+        let mut current = check.rows.clone();
+        current[0][metric] = Some("42".into());
+        assert!(check.unchanged(&current));
+        current[0][id] = Some("2".into());
+        assert!(!check.unchanged(&current));
+        assert!(!check.unchanged(&[]));
+    }
+    check.report = Report::Access;
+    check.rows = vec![
+        vec![Some("principal A".into())],
+        vec![Some("principal B".into())],
+    ];
+    assert!(!check.unchanged(&check.rows[0..1]));
 }

@@ -12,6 +12,38 @@ fn target<'a>(catalog: &'a Catalog, marked: &str) -> Option<ObjectLink<'a>> {
 }
 
 #[test]
+fn mssql_navigation_resolves_bracketed_columns_and_exec() {
+    let mut cat = catalog();
+    cat.engine = Engine::SqlServer;
+    cat.schemas[0].name = "dbo".into();
+    let mut proc = table("Read]Rows", &[]);
+    proc.kind = Kind::Procedure;
+    cat.schemas[0].objects.push(proc);
+    assert!(
+        matches!(target(&cat, "SELECT a.[or|der] FROM [dbo].[tbvideos] a"),
+        Some(ObjectLink::Column("dbo", _, c)) if c.name == "order")
+    );
+    assert!(matches!(target(&cat, "EXEC dbo.[Read]]|Rows]"),
+        Some(ObjectLink::Object("dbo", obj)) if obj.name == "Read]Rows"));
+    assert!(target(&cat, "SELECT N'|tbvideos'").is_none());
+    assert!(
+        target(
+            &cat,
+            "WITH tbvideos AS (SELECT 1 AS id) SELECT * FROM |TBVIDEOS"
+        )
+        .is_none()
+    );
+    assert!(
+        target(
+            &cat,
+            "WITH tbvideos AS (SELECT * FROM |TBVIDEOS) SELECT * FROM TBVIDEOS"
+        )
+        .is_none()
+    );
+    assert!(target(&cat, "SELECT a.|id FROM [db].[dbo].[tbvideos] a").is_none());
+}
+
+#[test]
 fn sources_respect_owner_case_quoting_and_query_block() {
     let mut cat = catalog();
     for sql in [

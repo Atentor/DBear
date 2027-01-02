@@ -52,6 +52,29 @@ fn catalog(objects: Vec<DbObject>) -> Catalog {
 }
 
 #[test]
+fn mssql_access_opens_the_original_routine_without_offering_table_data() {
+    let sql_server = Engine::SqlServer;
+    let access = row(&[
+        "App",
+        "run",
+        "analyst",
+        "EXECUTE",
+        "GRANT",
+        "dbo",
+        "",
+        "SQL_STORED_PROCEDURE",
+        "0",
+        "152",
+    ]);
+    let target = target(Report::Access, sql_server, &access, 0, &owner(sql_server)).unwrap();
+    assert!(!target.pages().contains(&"Dados"));
+    assert!(target.object.matches(&object(Kind::Procedure, "run", 152)));
+    assert!(!target.object.matches(&object(Kind::Table, "run", 152)));
+    assert!(!target.object.matches(&object(Kind::Procedure, "run", 154)));
+    assert_eq!(target.resolve(None).unwrap().1, Some("Permissões"));
+}
+
+#[test]
 fn foreign_key_drilldown_and_related_links_reject_remote_or_vanished_targets() {
     let pg = Engine::PostgreSql;
     let ora = Engine::Oracle;

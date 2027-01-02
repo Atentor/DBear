@@ -9,6 +9,10 @@ impl ObjectSpec {
             return false;
         }
         match (self.engine(), &self.key) {
+            (Engine::SqlServer, Key::Schema(_)) => {
+                matches!(page, "Views" | "Funções" | "Procedures" | "Triggers")
+            }
+            (Engine::SqlServer, Key::Object(Kind::Table | Kind::View, _)) => page == "Triggers",
             (Engine::MySql, Key::Database | Key::Schema(_)) => {
                 crate::menu::mysql::child(page, false).is_some()
             }
@@ -82,6 +86,25 @@ impl ObjectSpec {
             return None;
         }
         match (self.engine(), &self.key) {
+            (Engine::SqlServer, _) => {
+                use database::mssql_sql::literal;
+                let owner = literal(self.owner()?);
+                let selected = rows
+                    .iter()
+                    .map(|&(pos, row)| {
+                        let name = literal(pg::field(set, row, "Nome")?);
+                        let id = pg::field(set, row, "ID")?.parse::<u32>().ok()?;
+                        Some(format!("({pos},{id},{name})"))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                let fields = crate::menu::mssql::MODULE_FIELDS;
+                Some(format!("SELECT {fields}
+                    FROM (VALUES {}) AS requested(pos,id,name)
+                    LEFT JOIN sys.objects o ON o.object_id=requested.id AND o.name=requested.name
+                        AND o.schema_id=SCHEMA_ID({owner}) AND o.type IN ('V','FN','TF','IF','P','TR')
+                    LEFT JOIN sys.sql_modules m ON m.object_id=o.object_id
+                    ORDER BY requested.pos",selected.join(",")))
+            }
             (Engine::MySql, _) => {
                 use database::mysql_sql::quote_ident;
                 let schema = quote_ident(self.owner().unwrap_or(&self.title));

@@ -666,7 +666,12 @@ impl Connection {
             return Ok(None);
         }
         let visible = sidebar && self.open;
-        if live.reader.refresh_requested && live.session.engine != database::Engine::PostgreSql {
+        if live.reader.refresh_requested
+            && matches!(
+                live.session.engine,
+                database::Engine::Oracle | database::Engine::MySql
+            )
+        {
             if matches!(live.oracle_context, Some(Err(_)))
                 && (live.activity.inspect_after_refresh || live.activity.pending.is_some())
             {

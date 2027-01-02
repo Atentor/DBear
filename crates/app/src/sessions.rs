@@ -261,7 +261,9 @@ impl SessionsView {
         {
             let source = target.oracle.as_ref().map_or_else(
                 || {
-                    if self.engine == database::Engine::MySql {
+                    if self.engine == database::Engine::SqlServer {
+                        format!("Plano compilado em cache · SPID {}", target.pid)
+                    } else if self.engine == database::Engine::MySql {
                         format!("Plano em execução · Conexão {}", target.pid)
                     } else {
                         format!("Estimativa do monitor · PID {}", target.pid)
@@ -444,7 +446,8 @@ impl SessionsView {
             }
         });
         if self.section == Section::Locks {
-            self.locks.show(ui, &self.rows, &mut self.selected);
+            self.locks
+                .show(ui, &self.rows, &mut self.selected, self.engine);
         } else if let Some(choice) = self.grid(ui, controls) {
             intent = Some(choice);
         }
@@ -531,6 +534,8 @@ impl SessionsView {
                     "{} {}   ·   {}   ·   {}",
                     if row.oracle.is_some() {
                         "SID"
+                    } else if self.engine == database::Engine::SqlServer {
+                        "SPID"
                     } else if self.engine == database::Engine::MySql {
                         "Conexão"
                     } else {
@@ -608,6 +613,7 @@ fn inspector_view(
     let p = palette(ui);
     let oracle = row.is_some_and(|r| r.oracle.is_some());
     let mysql = engine == database::Engine::MySql;
+    let mssql = engine == database::Engine::SqlServer;
     let wide = ui.available_width() >= 730.;
     let mut intent = None;
     if wide {
@@ -621,7 +627,7 @@ fn inspector_view(
                 bar(ui, 31., 9., p.subtle, |ui| {
                     ui.label(RichText::new("Detalhes da sessão").font(bold(13.)));
                 });
-                properties(ui, row, mysql);
+                properties(ui, row, engine);
             });
     }
     if wide && *page == InspectorPage::Details {
@@ -685,7 +691,7 @@ fn inspector_view(
                         });
                 });
         }
-        InspectorPage::Details => properties(ui, row, mysql),
+        InspectorPage::Details => properties(ui, row, engine),
         InspectorPage::Plan => {
             let available = row.and_then(SessionActivity::plan_target).is_some();
             bar(ui, 32., 6., p.surface, |ui| {
@@ -694,6 +700,8 @@ fn inspector_view(
                     Icon::ListTree,
                     if oracle {
                         "Consultar plano do cursor"
+                    } else if mssql {
+                        "Consultar plano em cache"
                     } else if mysql {
                         "Consultar plano em execução"
                     } else {
@@ -715,7 +723,7 @@ fn inspector_view(
                     if let Some(plan) = plan {
                         ui.add(egui::Label::new(RichText::new(plan).monospace().size(13.)).extend().selectable(true));
                     } else if available {
-                        ui.label(RichText::new(if oracle { "Plano do cursor da consulta atual no Oracle." } else if mysql { "EXPLAIN FOR CONNECTION consulta o plano ativo sem executar o SQL da sessão." } else { "Estimativa do PostgreSQL com os parâmetros do monitor." }).color(p.muted));
+                        ui.label(RichText::new(if oracle { "Plano do cursor da consulta atual no Oracle." } else if mysql { "EXPLAIN FOR CONNECTION consulta o plano ativo sem executar o SQL da sessão." } else if mssql {"O plano compilado vem do cache do SQL Server. A consulta da sessão não será executada novamente."} else { "Estimativa do PostgreSQL com os parâmetros do monitor." }).color(p.muted));
                     } else {
                         ui.label(RichText::new(if oracle {"Selecione outra sessão com SQL_ID e cursor filho identificados."} else {"Selecione uma consulta de outra sessão do mesmo usuário e banco de dados."}).color(p.muted));
                     }
@@ -726,7 +734,9 @@ fn inspector_view(
     intent
 }
 
-fn properties(ui: &mut Ui, row: Option<&SessionActivity>, mysql: bool) {
+fn properties(ui: &mut Ui, row: Option<&SessionActivity>, engine: database::Engine) {
+    let mysql = engine == database::Engine::MySql;
+    let mssql = engine == database::Engine::SqlServer;
     let p = palette(ui);
     ScrollArea::vertical()
         .id_salt("session-details")
@@ -744,7 +754,7 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>, mysql: bool) {
                     |key| format!("{},{} · instância {}", row.pid, key.serial, key.instance),
                 );
                 let port = row.client_port.map(|v| v.to_string());
-                let blocked_by = locks::blockers(row);
+                let blocked_by = locks::blockers(row, engine);
                 let tx = locks::elapsed(row.diagnostics.transaction_ms);
                 let wait = locks::elapsed(row.diagnostics.wait_ms);
                 let oid = row.oracle.as_ref();
@@ -758,6 +768,8 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>, mysql: bool) {
                             (
                                 if row.oracle.is_some() {
                                     "SID, SERIAL#"
+                                } else if mssql {
+                                    "SPID"
                                 } else if mysql {
                                     "Conexão"
                                 } else {
@@ -779,7 +791,10 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>, mysql: bool) {
                             ("Duração da espera", Some(&wait)),
                             ("Duração da transação", Some(&tx)),
                             ("Tipo de processo", row.backend_type.as_deref()),
-                            ("Tipo de espera", row.wait_event_type.as_deref()),
+                            (
+                                if mssql { "Comando" } else { "Tipo de espera" },
+                                row.wait_event_type.as_deref(),
+                            ),
                             ("Evento de espera", row.wait_event.as_deref()),
                         ],
                     ),
@@ -805,6 +820,8 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>, mysql: bool) {
                     (
                         if mysql {
                             "Performance Schema"
+                        } else if mssql {
+                            "Identificação e horários"
                         } else {
                             "Horários"
                         },
@@ -812,6 +829,8 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>, mysql: bool) {
                             (
                                 if mysql {
                                     "THREAD_ID"
+                                } else if mssql {
+                                    "Login e conexão"
                                 } else {
                                     "Início da sessão"
                                 },
@@ -821,12 +840,21 @@ fn properties(ui: &mut Ui, row: Option<&SessionActivity>, mysql: bool) {
                             (
                                 if mysql {
                                     "EVENT_ID"
+                                } else if mssql {
+                                    "Início e requisição"
                                 } else {
                                     "Início da consulta"
                                 },
                                 row.query_start.as_deref(),
                             ),
-                            ("Mudança de estado", row.state_change.as_deref()),
+                            (
+                                if mssql {
+                                    "Fim da última requisição"
+                                } else {
+                                    "Mudança de estado"
+                                },
+                                row.state_change.as_deref(),
+                            ),
                         ],
                     ),
                 ];

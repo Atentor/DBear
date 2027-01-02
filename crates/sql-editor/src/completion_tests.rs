@@ -54,6 +54,58 @@ pub(super) fn catalog() -> Catalog {
 }
 
 #[test]
+fn mssql_unclosed_identifier_never_eats_the_following_query() {
+    let mut catalog = catalog();
+    catalog.engine = database::Engine::SqlServer;
+    catalog.default_schema = "public".into();
+    for tail in [" WHERE col = \"text\"", " -- closing escape ]]"] {
+        let prefix = "SELECT * FROM [tbv";
+        let sql = format!("{prefix}{tail}");
+        let suggestions = Completion::suggest(&sql, prefix.len(), Some(&catalog), true).unwrap();
+        assert_eq!(&sql[suggestions.replace], "[tbv");
+    }
+}
+
+#[test]
+fn mssql_completion_handles_brackets_native_variables_and_routines() {
+    let mut catalog = catalog();
+    catalog.engine = database::Engine::SqlServer;
+    catalog.default_schema = "dbo".into();
+    let mut procedure = table("Listar", &[]);
+    procedure.kind = ObjectKind::Procedure;
+    procedure.routine_name = Some(procedure.name.clone());
+    catalog.schemas[0].name = "dbo".into();
+    catalog.schemas[0].objects.push(procedure);
+    catalog.schemas[1]
+        .objects
+        .push(table("A]B", &["order", "Preço"]));
+    let suggestions = |sql: &str| {
+        let cursor = sql.find('|').unwrap();
+        Completion::suggest(&sql.replace('|', ""), cursor, Some(&catalog), true)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.insert)
+            .collect::<Vec<_>>()
+    };
+    assert!(suggestions("SELECT * FROM [Loja 1].[A]]B|]").contains(&"[A]]B] a".into()));
+    assert!(suggestions("SELECT p.| FROM [Loja 1].[A]]B] p").contains(&"[order]".into()));
+    assert!(suggestions("SELECT p.| FROM [DBO].TbVideos p").contains(&"titulo".into()));
+    assert!(suggestions("EXEC List|").contains(&"dbo.Listar".into()));
+    assert!(suggestions("SELECT STRING_AG|").contains(&"STRING_AGG".into()));
+    assert!(suggestions("SELECT @@VER|").contains(&"@@VERSION".into()));
+    let columns = suggestions("SELECT * FROM dbo.tbvideos a\nSELECT a.| FROM dbo.tbautores a");
+    assert!(columns.contains(&"nome".into()));
+    assert!(!columns.contains(&"titulo".into()));
+    let prefix = "WITH tbvideos AS (SELECT 1 AS n) SELECT a.";
+    let sql = format!("{prefix} FROM TBVIDEOS a");
+    assert!(Completion::suggest(&sql, prefix.len(), Some(&catalog), true).is_none());
+    let vars = suggestions("DECLARE @origem int;\nGO\nDECLARE @outro int; SELECT @o|");
+    assert!(vars.contains(&"@outro".into()));
+    assert!(!vars.contains(&"@origem".into()));
+}
+
+#[test]
 fn mysql_completion_uses_the_current_database_and_backticks() {
     let mut catalog = catalog();
     catalog.engine = database::Engine::MySql;

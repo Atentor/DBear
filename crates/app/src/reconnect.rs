@@ -123,7 +123,7 @@ impl Connection {
                 && p.tls == self.profile.tls
                 && p.ca_file == self.profile.ca_file
                 && p.credential_id == self.profile.credential_id
-                && (p.credential_id.is_some() || lost.password.is_some())
+                && (p.windows_login() || p.credential_id.is_some() || lost.password.is_some())
         })
     }
 
@@ -138,7 +138,9 @@ impl Connection {
         let profile = self.worker_profile();
         let ctx = ctx.clone();
         let wake = move || ctx.request_repaint();
-        let session = if profile.credential_id.is_some() {
+        let session = if profile.windows_login() {
+            Session::connect(profile, String::new(), wake)
+        } else if profile.credential_id.is_some() {
             Session::saved(profile, database::SessionPurpose::Editor, wake)
         } else if let Some(secret) = self.reconnect.as_ref().and_then(|r| r.password.as_ref()) {
             Session::connect(profile, secret.to_string(), wake)

@@ -140,6 +140,7 @@ impl SqlEditor {
         // (e.g. an IF pasted without CREATE FUNCTION). Use the formatter's
         // open blocks, never broaden what Ctrl+Enter would execute.
         if scope.start > 0
+            && self.engine != Engine::SqlServer
             && context.start == 0
             && let Some(start) = indent::fragment_start(self.engine, &self.text[..scope.start])
         {

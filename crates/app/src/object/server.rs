@@ -61,7 +61,9 @@ fn number(ty: &str) -> bool {
     )
 }
 fn quoted(engine: Engine, name: &str) -> String {
-    if engine == Engine::MySql {
+    if engine == Engine::SqlServer {
+        database::mssql_sql::quote_ident(name)
+    } else if engine == Engine::MySql {
         database::mysql_sql::quote_ident(name)
     } else {
         ident(name)
@@ -69,7 +71,9 @@ fn quoted(engine: Engine, name: &str) -> String {
 }
 
 fn value_sql(engine: Engine, value: &str) -> String {
-    if engine == Engine::MySql {
+    if engine == Engine::SqlServer {
+        database::mssql_sql::literal(value)
+    } else if engine == Engine::MySql {
         database::mysql_sql::literal(value)
     } else {
         literal(value, engine == Engine::PostgreSql)
@@ -122,7 +126,13 @@ impl Server {
                     .unwrap_or_default()
                     .to_ascii_uppercase()
                     .as_str(),
-                "UUID" | "VARCHAR" | "VARCHAR2" | "TEXT" | "CHARACTER VARYING"
+                "UUID"
+                    | "VARCHAR"
+                    | "NVARCHAR"
+                    | "UNIQUEIDENTIFIER"
+                    | "VARCHAR2"
+                    | "TEXT"
+                    | "CHARACTER VARYING"
             ) {
                 value_sql(spec.engine(), value)
             } else {
@@ -140,7 +150,11 @@ impl Server {
         let ident = |name: &str| quoted(spec.engine(), name);
         let keys = spec.data_keys.iter().map(|k| ident(k)).collect::<Vec<_>>();
         let base = spec.data.as_deref().expect("inspector data");
-        let mut sql = if keys.is_empty() {
+        let mut sql = if spec.engine() == Engine::SqlServer && keys.is_empty() {
+            base.strip_suffix("\nORDER BY (SELECT NULL)")
+                .unwrap_or(base)
+                .to_owned()
+        } else if keys.is_empty() {
             base.to_owned()
         } else {
             base.strip_suffix(&format!("\nORDER BY {}", keys.join(", ")))
@@ -205,6 +219,8 @@ impl Server {
         }
         if !order.is_empty() {
             sql.push_str(&format!("\nORDER BY {}", order.join(", ")))
+        } else if spec.engine() == Engine::SqlServer {
+            sql.push_str("\nORDER BY (SELECT NULL)")
         }
         match window {
             Some((limit, offset)) => {
@@ -215,17 +231,40 @@ impl Server {
             None => sql,
         }
     }
-    fn profile(&self, spec: &ObjectSpec, column: &str, group: bool) -> String {
-        let col = quoted(spec.engine(), column);
-        let base = self.sql(spec, (!self.full).then_some((1000, 0)));
+    fn analysis_source(&self, spec: &ObjectSpec) -> String {
+        let mut sql = self.sql(spec, (!self.full).then_some((1000, 0)));
+        // SQL Server requires OFFSET when a derived table includes ORDER BY.
+        if self.full && spec.engine() == Engine::SqlServer {
+            sql.push_str("\nOFFSET 0 ROWS");
+        }
+        sql
+    }
+    fn profile(&self, spec: &ObjectSpec, column: &str, data_type: &str, group: bool) -> String {
+        let mut col = quoted(spec.engine(), column);
+        let mut count = "COUNT";
+        if spec.engine() == Engine::SqlServer {
+            count = "COUNT_BIG";
+            // SQL Server cannot aggregate a bit with MIN/MAX and does not
+            // support GROUP BY or DISTINCT over XML and legacy LOB types.
+            let ty = match data_type.to_ascii_lowercase().as_str() {
+                "bit" | "bitn" => Some("tinyint"),
+                "text" | "ntext" | "xml" | "json" => Some("nvarchar(max)"),
+                "image" => Some("varbinary(max)"),
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                col = format!("CONVERT({ty},{col})");
+            }
+        }
+        let base = self.analysis_source(spec);
         let base = base.trim_end_matches(';');
         if group {
             format!(
-                "SELECT {col}, COUNT(*) AS occurrences\nFROM (\n{base}\n) src\nGROUP BY {col}\nORDER BY COUNT(*) DESC"
+                "SELECT {col}, {count}(*) AS occurrences\nFROM (\n{base}\n) src\nGROUP BY {col}\nORDER BY {count}(*) DESC"
             )
         } else {
             format!(
-                "SELECT COUNT(*) AS total, COUNT(*) - COUNT({col}) AS nulls_count,\n       COUNT(DISTINCT {col}) AS distinct_count,\n       COUNT({col}) - COUNT(DISTINCT {col}) AS repeated_count,\n       MIN({col}) AS min_value, MAX({col}) AS max_value\nFROM (\n{base}\n) src"
+                "SELECT {count}(*) AS total, {count}(*) - {count}({col}) AS nulls_count,\n       {count}(DISTINCT {col}) AS distinct_count,\n       {count}({col}) - {count}(DISTINCT {col}) AS repeated_count,\n       MIN({col}) AS min_value, MAX({col}) AS max_value\nFROM (\n{base}\n) src"
             )
         }
     }
@@ -472,7 +511,8 @@ impl Server {
                 (Icon::ChartColumn, "Distribuição", true),
             ] {
                 if action(ui, icon, label, Kind::Plain).clicked() {
-                    task = Some(Task::SectionQuery(self.profile(spec, col, group)));
+                    let ty=set.column_types.get(self.column).map_or("",String::as_str);
+                    task = Some(Task::SectionQuery(self.profile(spec, col,ty, group)));
                 }
             }
             if let Some(key) = set.column_keys.get(self.column) {
@@ -481,7 +521,8 @@ impl Server {
                         .on_hover_text("Verifica esta coluna isoladamente. Para uma FK composta inclua as demais colunas.")
                         .clicked()
                     {
-                        let base = self.sql(spec, (!self.full).then_some((1000, 0)));
+                        let base = self.analysis_source(spec);
+                        let ident=|name:&str|quoted(spec.engine(),name);
                         let name = ident(col);
                         task = Some(Task::SectionQuery(format!(
                             "SELECT s.* FROM (\n{}\n) s\nWHERE s.{name} IS NOT NULL AND NOT EXISTS (\n SELECT 1 FROM {}.{} p WHERE p.{} = s.{name}\n)",
@@ -545,6 +586,21 @@ fn section_label(ui: &mut Ui, label: &str) -> egui::Response {
 mod tests {
     use super::*;
     #[test]
+    fn sql_server_profile_uses_aggregate_types_and_one_offset() {
+        let mut catalog = super::super::tests::tables();
+        catalog.engine = Engine::SqlServer;
+        let spec = ObjectSpec::relation(&catalog, 10).unwrap();
+        let mut server = Server::default();
+        let sql = server.profile(&spec, "is]active", "bit", false);
+        assert!(sql.contains("COUNT_BIG(DISTINCT CONVERT(tinyint,[is]]active]))"));
+        assert!(sql.contains("MIN(CONVERT(tinyint,[is]]active]))"));
+        assert_eq!(sql.matches("OFFSET").count(), 1);
+        server.full = true;
+        let sql = server.profile(&spec, "xml", "xml", true);
+        assert!(sql.contains("GROUP BY CONVERT(nvarchar(max),[xml])"));
+        assert!(sql.contains("ORDER BY (SELECT NULL)\nOFFSET 0 ROWS\n) src"));
+    }
+    #[test]
     fn composite_anchor_keeps_text_keys_escaped() {
         let mut spec = ObjectSpec::relation(&super::super::tests::tables(), 10).unwrap();
         spec.data_keys = vec!["id".into(), "code".into()];
@@ -591,7 +647,7 @@ mod tests {
         assert!(!server.sql(&spec, None).contains("> 301"));
         assert!(
             server
-                .profile(&spec, "id", false)
+                .profile(&spec, "id", "", false)
                 .contains("LIMIT 1000 OFFSET 0\n) src")
         );
     }

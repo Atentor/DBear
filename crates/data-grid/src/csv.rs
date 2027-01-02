@@ -66,7 +66,9 @@ pub fn validate_import(
         .to_ascii_lowercase();
     match kind.as_str() {
         "int2" | "smallint" if text.parse::<i16>().is_err() => Err("inteiro de 16 bits inválido"),
-        "int4" | "integer" if text.parse::<i32>().is_err() => Err("inteiro de 32 bits inválido"),
+        "int" | "int4" | "integer" if text.parse::<i32>().is_err() => {
+            Err("inteiro de 32 bits inválido")
+        }
         "int8" | "bigint" if text.parse::<i64>().is_err() => Err("inteiro de 64 bits inválido"),
         "boolean" | "bool"
             if !matches!(
@@ -76,7 +78,9 @@ pub fn validate_import(
         {
             Err("booleano inválido")
         }
-        "number" | "numeric" | "decimal" if super::numeric::parse(text).is_none() => {
+        "number" | "numeric" | "decimal" | "money" | "smallmoney"
+            if super::numeric::parse(text).is_none() =>
+        {
             Err("número inválido")
         }
         "jsonb" | "json" if serde_json::from_str::<serde_json::Value>(text).is_err() => {
@@ -169,6 +173,18 @@ impl DataGrid {
         out: &mut impl Write,
         mut progress: impl FnMut() -> io::Result<()>,
     ) -> io::Result<()> {
+        // A truncated page must never shift a mask, silently drop JSON
+        // fields or panic while indexing an earlier grid selection.
+        if set.rows.iter().any(|row| row.len() != set.columns.len())
+            || scope != CsvScope::All && self.order.iter().any(|r| r >= set.rows.len())
+            || scope == CsvScope::Selection
+                && (self.selection.rows.iter().any(|&r| r >= self.order.len())
+                    || self.selection.cols.iter().any(|&c| c >= set.columns.len()))
+        {
+            return Err(io::Error::other(
+                "A estrutura da página mudou ou está incompleta. Atualize a grade.",
+            ));
+        }
         let columns: Vec<_> = if scope == CsvScope::Selection {
             self.selection
                 .cols
@@ -286,6 +302,40 @@ fn record<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mssql_export_rejects_partial_rows_and_invalid_selection_before_writing() {
+        let mut set = ResultSet {
+            columns: vec!["id".into(), "segredo".into()],
+            rows: vec![vec![Some("1".into()), Some("oculto".into())]],
+            ..Default::default()
+        };
+        let mut grid = DataGrid::default();
+        grid.prepare(&set);
+        grid.select((0, 1), false);
+        grid.masked.insert(1);
+        set.rows[0].remove(0);
+        for scope in [CsvScope::Selection, CsvScope::Visible, CsvScope::All] {
+            for format in [TransferFormat::Csv, TransferFormat::JsonLines] {
+                let mut bytes = vec![];
+                assert!(
+                    grid.write_rows(&set, scope, format, true, &mut bytes, || Ok(()))
+                        .is_err()
+                );
+                assert!(bytes.is_empty());
+            }
+        }
+        set.columns.pop();
+        assert!(
+            grid.write_csv(&set, CsvScope::Selection, true, &mut vec![], || Ok(()))
+                .is_err()
+        );
+        set.rows.clear();
+        assert!(
+            grid.write_csv(&set, CsvScope::Visible, true, &mut vec![], || Ok(()))
+                .is_err()
+        );
+    }
 
     #[test]
     fn masks_follow_physical_columns_in_clipboard_and_every_export_scope() {

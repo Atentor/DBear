@@ -258,6 +258,9 @@ fn space_before(
 
 // Don't reflow inline COPY data, client directives, or embedded Java source.
 fn unsupported(engine: Engine, tokens: &[Token<'_>], source: &str) -> bool {
+    if engine == Engine::SqlServer {
+        return false;
+    }
     if engine == Engine::MySql {
         // DELIMITER is line-oriented. Never move it into SQL or split its value.
         return tokens
@@ -354,18 +357,20 @@ fn format_script(engine: Engine, source: &str, eol: &str, mode: Mode) -> (String
             && !custom_operator;
         let newline = gap.contains(['\n', '\r']);
         let blank = sql::blank_lines(gap).is_some();
+        let go = engine == Engine::SqlServer && word == "GO" && newline;
         let slash = oracle
             && raw == "/"
             && newline
             && tokens.get(i + 1).is_none_or(|t| t.1.contains(['\n', '\r']));
         if slash
+            || go
             || before == ";"
             || blank && stack.is_empty() && !block.open() && (query_head(&word) || word == "WITH")
         {
             margin = "";
-            scope = Scope::new(if slash { 0 } else { scope.level }, false);
+            scope = Scope::new(if slash || go { 0 } else { scope.level }, false);
             stack.clear();
-            if slash {
+            if slash || go {
                 block = Blocks::default();
             }
         }
@@ -400,6 +405,8 @@ fn format_script(engine: Engine, source: &str, eol: &str, mode: Mode) -> (String
             level += 1;
         }
         let break_line = layout.before.is_some()
+            // GO is line-oriented, and T-SQL commands often omit semicolons.
+            || engine == Engine::SqlServer && newline
             || after_line && !comment
             || clause.is_some()
             || closing_query.is_some()

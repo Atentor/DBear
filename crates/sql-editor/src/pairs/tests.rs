@@ -40,6 +40,7 @@ fn complete_sql_is_identical_in_one_frame_or_separate_keystrokes() {
         (PostgreSql, r"f(E'água\'s', E'\\', a[1])"),
         (PostgreSql, r#"f('D''Ávila', "A""B", g(1))"#),
         (Oracle, "f(N'Á', q'<ação>', nq'[D'Ávila]')"),
+        (Engine::SqlServer, "f([id], N'ação', @n)"),
         (Oracle, "p(q'!a(b)!', q'{\"nome\"}', q'(x)')"),
         (Engine::MySql, "f(`id`, 'a;ç', @n)"),
     ] {

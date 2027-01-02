@@ -1,5 +1,5 @@
 use crate::{ACTION_HEIGHT, Kind, action, dialog, dialog_body_height, glyph, palette, tool};
-use database::{Engine, Profile, TlsMode};
+use database::{Engine, Profile, SqlServerAuth, TlsMode};
 use egui::{RichText, TextEdit, Ui, vec2};
 use std::collections::HashMap;
 use theme::{Icon, bold};
@@ -74,6 +74,16 @@ fn certificate_hint(message: &str) -> Option<&'static str> {
 
 impl ConnectionForm {
     pub fn new(mut profile: Profile, remember: bool) -> Self {
+        if profile.engine != Engine::SqlServer {
+            profile.sql_server_auth = SqlServerAuth::Login;
+        }
+        if profile.sql_server_auth != SqlServerAuth::Login {
+            profile.credential_id = None;
+            profile.user.clear();
+        }
+        if profile.sql_server_auth == SqlServerAuth::Entra {
+            profile.tls = TlsMode::VerifyFull;
+        }
         let saved_profile = profile.credential_id.as_ref().map(|_| profile.clone());
         profile.credential_id = None;
         if !profile.can_allow_oracle_10g() {
@@ -105,6 +115,7 @@ impl ConnectionForm {
         let saved = self.saved_profile.as_ref()?;
         let draft = &self.profile;
         if saved.engine == draft.engine
+            && draft.sql_server_auth == SqlServerAuth::Login
             && saved.mysql_key_file == draft.mysql_key_file.trim()
             && saved.mysql_cert_file == draft.mysql_cert_file.trim()
             && saved.oracle_allow_10g == draft.oracle_allow_10g
@@ -249,15 +260,32 @@ impl ConnectionForm {
         }
     }
 
+    fn sql_server_auth(&mut self, mode: SqlServerAuth) {
+        if mode == self.profile.sql_server_auth {
+            return;
+        }
+        self.profile.sql_server_auth = mode;
+        self.password.zeroize();
+        self.remember_password = false;
+        self.show_password = false;
+        self.status = None;
+        self.available_databases = None;
+        if mode == SqlServerAuth::Entra {
+            self.set_tls(TlsMode::VerifyFull);
+        }
+    }
     fn validated(&self) -> Result<Profile, String> {
         let mut p = self.profile.clone();
-        p.port = self
-            .port
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port > 0)
-            .ok_or("Informe uma porta de 1 a 65535.")?;
+        p.port = if p.named_sql_server() {
+            p.engine.default_port()
+        } else {
+            self.port
+                .trim()
+                .parse::<u16>()
+                .ok()
+                .filter(|port| *port > 0)
+                .ok_or("Informe uma porta de 1 a 65535.")?
+        };
         p.host = p.host.trim().to_string();
         p.oracle_wallet_dir = p.oracle_wallet_dir.trim().to_owned();
         if p.oracle_legacy || p.tls != TlsMode::VerifyFull || p.engine != Engine::Oracle {
@@ -315,6 +343,25 @@ impl ConnectionForm {
             p.schema.clear();
             if p.show_all_databases && p.database.trim().is_empty() {
                 p.database = "information_schema".into();
+            }
+        } else if p.engine == Engine::SqlServer {
+            p.sql_server_endpoint()?;
+            if p.windows_login() {
+                if !cfg!(windows) {
+                    return Err("A autenticação integrada exige o Windows.".into());
+                }
+                p.user = "Windows".into();
+            } else if p.sql_server_auth == SqlServerAuth::Entra {
+                if self.password.trim().is_empty() {
+                    return Err("Informe um token de acesso do Microsoft Entra.".into());
+                }
+                if p.tls != TlsMode::VerifyFull {
+                    return Err("Microsoft Entra exige TLS verificado.".into());
+                }
+                p.user = "Microsoft Entra".into();
+            }
+            if p.show_all_databases && p.database.trim().is_empty() {
+                p.database = "master".into();
             }
         } else if p.show_all_databases && p.database.trim().is_empty() {
             p.database = "postgres".into();
@@ -419,12 +466,18 @@ impl ConnectionForm {
                 "Verificar certificado e host",
             )
             .on_hover_text("verify-full · Exige TLS e verifica a identidade do servidor.");
-            if !oracle {
+            if !oracle && self.profile.sql_server_auth != SqlServerAuth::Entra {
                 ui.radio_value(&mut tls, TlsMode::Require, "Exigir criptografia")
                     .on_hover_text("require · Exige TLS sem validar a CA ou o nome do servidor.");
             }
-            ui.radio_value(&mut tls, TlsMode::Disable, "Desativado")
-                .on_hover_text("disable · Conecta sem TLS.");
+            if self.profile.sql_server_auth != SqlServerAuth::Entra {
+                ui.radio_value(&mut tls, TlsMode::Disable, "Desativado")
+                    .on_hover_text(if self.profile.engine == Engine::SqlServer {
+                        "O servidor ainda pode exigir TLS."
+                    } else {
+                        "disable · Conecta sem TLS."
+                    });
+            }
         });
         self.set_tls(tls);
         if self.profile.tls == TlsMode::VerifyFull {
@@ -503,9 +556,15 @@ impl ConnectionForm {
         let oracle = self.profile.engine == Engine::Oracle;
         let (resp, browse) = labeled_input(
             ui,
-            "Certificado CA opcional",
+            if self.profile.engine == Engine::SqlServer {
+                "Certificado do servidor (opcional)"
+            } else {
+                "Certificado CA opcional"
+            },
             TextEdit::singleline(&mut self.profile.ca_file).hint_text(
-                if self.profile.engine != Engine::PostgreSql {
+                if self.profile.engine == Engine::SqlServer {
+                    "Arquivo PEM do próprio servidor para comparação exata"
+                } else if self.profile.engine != Engine::PostgreSql {
                     "Usar autoridades públicas do driver"
                 } else {
                     "Usar certificados do sistema"
@@ -567,7 +626,7 @@ impl ConnectionForm {
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.remember, "Salvar perfil");
             ui.add_enabled(
-                self.remember,
+                self.remember && self.profile.sql_server_auth==SqlServerAuth::Login,
                 egui::Checkbox::new(&mut self.remember_password, "Salvar senha"),
             )
             .on_hover_text("Guarda a senha no cofre de senhas do sistema após conectar. Testar não salva alterações.");
@@ -636,12 +695,17 @@ impl ConnectionForm {
                     ui,
                     "Host",
                     &mut self.profile.host,
-                    "Servidor ou endereço IP",
+                    if self.profile.engine==Engine::SqlServer{r"Servidor, IP ou servidor\instância"}else{"Servidor ou endereço IP"},
                 )
                 .changed();
             });
             ui.vertical(|ui| {
                 ui.set_width(port_width);
+                if self.profile.named_sql_server() {
+                    ui.label("Porta");
+                    ui.label("Auto").on_hover_text("O SQL Server Browser informa a porta da instância. Para indicar a porta manualmente, use somente o host.");
+                    return;
+                }
                 changed |= field(
                     ui,
                     "Porta",
@@ -671,6 +735,21 @@ impl ConnectionForm {
         } else {
             ui.label(title);
         }
+        if self.profile.engine == Engine::SqlServer {
+            let mut mode = self.profile.sql_server_auth;
+            ui.horizontal_wrapped(|ui| {
+                ui.radio_value(&mut mode, SqlServerAuth::Login, "Login SQL");
+                if cfg!(windows) {
+                    ui.radio_value(&mut mode, SqlServerAuth::Windows, "Windows")
+                        .on_hover_text("Autenticação integrada do Windows");
+                }
+                ui.radio_value(&mut mode, SqlServerAuth::Entra, "Microsoft Entra")
+                    .on_hover_text(
+                        "Usar um token de acesso já emitido. O token fica apenas na memória.",
+                    );
+            });
+            self.sql_server_auth(mode);
+        }
         ui.horizontal(|ui| {
             let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
             ui.vertical(|ui| {
@@ -694,7 +773,11 @@ impl ConnectionForm {
                     {
                         "Padrão: information_schema"
                     } else if self.profile.show_all_databases {
-                        "Padrão: postgres"
+                        if self.profile.engine == Engine::SqlServer {
+                            "Padrão: master"
+                        } else {
+                            "Padrão: postgres"
+                        }
                     } else {
                         "Nome do banco"
                     },
@@ -703,6 +786,15 @@ impl ConnectionForm {
             });
             ui.vertical(|ui| {
                 ui.set_width(width);
+                if self.profile.sql_server_auth != SqlServerAuth::Login {
+                    ui.label("Usuário");
+                    ui.label(if self.profile.windows_login() {
+                        "Conta atual do Windows"
+                    } else {
+                        "Identidade do token"
+                    });
+                    return;
+                }
                 changed |= field(
                     ui,
                     "Usuário",
@@ -711,6 +803,8 @@ impl ConnectionForm {
                         "Usuário Oracle"
                     } else if self.profile.engine == Engine::MySql {
                         "Usuário MySQL"
+                    } else if self.profile.engine == Engine::SqlServer {
+                        "Login SQL Server"
                     } else {
                         "Usuário PostgreSQL"
                     },
@@ -723,6 +817,8 @@ impl ConnectionForm {
         }
         let schema_hint = if oracle {
             "Padrão: usuário autenticado"
+        } else if self.profile.engine == Engine::SqlServer {
+            "Padrão do usuário (geralmente dbo)"
         } else {
             "Padrão: primeiro schema do search_path"
         };
@@ -739,6 +835,13 @@ impl ConnectionForm {
         if oracle && changed {
             self.clear_destination();
         }
+        if self.profile.windows_login() {
+            if changed {
+                self.status = None;
+                self.available_databases = None;
+            }
+            return;
+        }
         let saved = self.using_saved_password();
         if saved {
             self.show_password = false;
@@ -749,14 +852,19 @@ impl ConnectionForm {
             Icon::Eye
         };
         // The mask is only visual. It is never sent to a server or written to the vault.
-        let hint = if saved {
+        let entra = self.profile.sql_server_auth == SqlServerAuth::Entra;
+        let hint = if entra {
+            RichText::new("Token temporário para o SQL Server")
+        } else if saved {
             RichText::new("••••••••••••").color(palette(ui).text)
         } else {
             RichText::new("Senha do banco")
         };
         let (resp, toggle) = labeled_input(
             ui,
-            if saved {
+            if entra {
+                "Token de acesso · somente nesta sessão"
+            } else if saved {
                 if cfg!(windows) {
                     "Senha · salva no Windows"
                 } else {
@@ -768,7 +876,7 @@ impl ConnectionForm {
             TextEdit::singleline(&mut self.password)
                 .password(!self.show_password)
                 .hint_text(hint),
-            (!saved).then_some((eye, "Mostrar ou ocultar senha")),
+            (!saved && !entra).then_some((eye, "Mostrar ou ocultar senha")),
         );
         // Do not retain a previous dialog's password in egui's undo history.
         if let Some(mut state) = TextEdit::load_state(ui.ctx(), resp.id) {
@@ -804,9 +912,7 @@ impl ConnectionForm {
             }
             if self.profile.show_all_databases
                 && action(ui, Icon::List, "Listar bancos", Kind::Plain)
-                    .on_hover_text(
-                        "Consultar os bancos disponíveis com o usuário e a senha informados.",
-                    )
+                    .on_hover_text("Consultar os bancos disponíveis com as credenciais informadas.")
                     .clicked()
             {
                 match self.validated() {
@@ -873,7 +979,7 @@ impl ConnectionForm {
                         });
                     self.change_engine(engine);
                 });
-                if self.profile.engine == Engine::MySql {
+                if matches!(self.profile.engine, Engine::MySql | Engine::SqlServer) {
                     egui::Frame::NONE
                         .fill(p.warning.gamma_multiply(0.10))
                         .stroke((1., p.warning.gamma_multiply(0.40)))
@@ -883,7 +989,10 @@ impl ConnectionForm {
                             ui.label(RichText::new("BETA").font(bold(12.)).color(p.warning));
                         })
                         .response
-                        .on_hover_text("O suporte ao MySQL no DBear está em fase beta.");
+                        .on_hover_text(format!(
+                            "O suporte ao {} no DBear está em fase beta.",
+                            self.profile.engine.label()
+                        ));
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if tool(ui, Icon::X, "Fechar") {
@@ -1056,7 +1165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mysql_beta_badge_follows_the_selected_provider_in_both_themes() {
+    fn beta_badge_follows_the_selected_provider_in_both_themes() {
         use egui::{Pos2, RawInput, Rect, Shape};
 
         for dark in [false, true] {
@@ -1068,6 +1177,7 @@ mod tests {
             for (engine, busy) in [
                 (Engine::MySql, false),
                 (Engine::MySql, true),
+                (Engine::SqlServer, false),
                 (Engine::Oracle, false),
                 (Engine::PostgreSql, false),
             ] {
@@ -1097,16 +1207,76 @@ mod tests {
                     })
                 };
                 let badge = visible("BETA");
-                assert_eq!(badge.is_some(), engine == Engine::MySql);
+                assert_eq!(
+                    badge.is_some(),
+                    matches!(engine, Engine::MySql | Engine::SqlServer)
+                );
                 if let Some(badge) = badge {
-                    let mysql = visible("MySQL").unwrap();
+                    let provider = visible(engine.label()).unwrap();
                     assert!(
-                        badge.left() > mysql.right() && badge.y_range().intersects(mysql.y_range())
+                        badge.left() > provider.right()
+                            && badge.y_range().intersects(provider.y_range())
                     );
                     assert!(visible("Testar").is_some() && visible("Conectar").is_some());
                 }
                 frame.drop_without_applying_deltas();
             }
+        }
+    }
+
+    #[test]
+    fn sql_server_named_instance_and_entra_secret_are_isolated() {
+        let mut f = saved_form();
+        f.change_engine(Engine::SqlServer);
+        f.profile.host = r"sql\SQLEXPRESS".into();
+        f.profile.user = "tester".into();
+        f.profile.database = "demo".into();
+        f.port = "".into();
+        let p = f.validated().unwrap();
+        assert_eq!(
+            p.sql_server_endpoint().unwrap(),
+            ("sql", Some("SQLEXPRESS"))
+        );
+        assert_eq!(p.endpoint_label(), r"sql\SQLEXPRESS");
+        f.profile.tls = TlsMode::Require;
+        f.remember_password = true;
+        f.password = "secret".into();
+        f.sql_server_auth(SqlServerAuth::Entra);
+        assert!(f.password.is_empty() && !f.remember_password && !f.using_saved_password());
+        assert!(f.validated().is_err());
+        f.password = "temporary".into();
+        let p = f.validated().unwrap();
+        assert_eq!(p.tls, TlsMode::VerifyFull);
+        assert_eq!(p.user, "Microsoft Entra");
+        assert!(p.credential_id.is_none());
+        f.sql_server_auth(SqlServerAuth::Login);
+        assert!(f.password.is_empty());
+        f.profile.host = r"sql\X,1433".into();
+        assert!(f.validated().is_err());
+        f.profile.host = "sql".into();
+        assert!(f.validated().is_err());
+    }
+    #[test]
+    fn sql_server_draft_and_authentication_are_isolated() {
+        let mut f = saved_form();
+        f.change_engine(Engine::SqlServer);
+        assert_eq!(f.port, "1433");
+        f.profile.host = "sql".into();
+        f.profile.show_all_databases = true;
+        f.profile.user = "dev".into();
+        f.profile.schema = "app".into();
+        f.password = "senha".into();
+        assert_eq!(f.validated().unwrap().database, "master");
+        f.change_engine(Engine::MySql);
+        assert!(f.password.is_empty());
+        f.change_engine(Engine::SqlServer);
+        assert_eq!(f.password, "senha");
+        assert_eq!(f.validated().unwrap().schema, "app");
+        if cfg!(windows) {
+            f.sql_server_auth(SqlServerAuth::Windows);
+            f.profile.user.clear();
+            let p = f.validated().unwrap();
+            assert!(p.credential_id.is_none() && p.user == "Windows");
         }
     }
 

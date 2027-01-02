@@ -367,6 +367,15 @@ impl Center {
             });
             ui.weak(Actions::hint(self.report, engine));
         }
+        if engine == Engine::SqlServer
+            && let Some(owner) = self.owner.as_ref()
+            && let Some((label, sql)) = dbear_mssql::admin::detail(self.report, &owner.schema)
+            && action(ui, Icon::FileCode, label, Kind::Plain)
+                .on_hover_text("Abrir consulta de diagnóstico no editor para conferir e executar")
+                .clicked()
+        {
+            *intent = Some(Intent::Script(sql));
+        }
         if matches!(self.report, Report::Jobs | Report::Runs) {
             if let Some(next) = self.jobs.show(ui, engine, self.report) {
                 *intent = Some(Intent::Visit(next, None));
@@ -415,6 +424,14 @@ impl Center {
         }
         if matches!(self.report, Report::Top | Report::Replica | Report::Audit) {
             ui.small(Actions::hint(self.report, engine));
+        }
+        if engine == Engine::SqlServer
+            && matches!(
+                self.report,
+                Report::Health | Report::Tx | Report::Wait | Report::Progress
+            )
+        {
+            ui.small("As DMVs limitam a visibilidade da atividade conforme as permissões do login. As taxas usam contadores acumulados da instância.");
         }
         if engine == Engine::MySql
             && matches!(
@@ -746,7 +763,7 @@ fn session_pid(report: Report, engine: Engine, set: &ResultSet, row: usize) -> O
     let col = match (report, engine) {
         (Report::Tx, _)
         | (Report::Progress, Engine::Oracle)
-        | (Report::Progress | Report::Wait, Engine::MySql) => 0,
+        | (Report::Progress | Report::Wait, Engine::MySql | Engine::SqlServer) => 0,
         (Report::Progress, Engine::PostgreSql) => 1,
         (Report::Slots, Engine::PostgreSql) => 4,
         _ => return None,

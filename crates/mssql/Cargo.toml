@@ -1,0 +1,21 @@
+[package]
+name = "dbear-mssql"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+database.workspace = true
+mssql-rs = "0.5.0"
+mssql-tds = "0.5.0"
+tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
+chrono = "0.4"
+tempfile = "3"
+serde_json.workspace = true
+quick-xml = "0.41"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Unify the TLS backend used by mssql-tds and native-tls. AppImage hosts
+# need a trust store, but should not need a matching libssl/libcrypto ABI.
+openssl = { version = "0.10", features = ["vendored"] }

@@ -25,6 +25,8 @@ data-grid.workspace = true
 restgo-postgres.workspace = true
 dbear-oracle = { path = "../oracle" }
 dbear-mysql = { path = "../mysql" }
+dbear-mssql = { path = "../mssql" }
+quick-xml = "0.41"
 sqlparser = { version = "0.64.0", default-features = false, features = ["std"] }
 ring = "0.17.14"
 semver = "1"

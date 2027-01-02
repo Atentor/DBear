@@ -131,8 +131,10 @@ impl App {
                     && tab.dirty()
                     && !tab.running()
                     && self.connection(tab.connection).is_some_and(|conn| {
-                        matches!(conn.profile.engine, Engine::PostgreSql | Engine::MySql)
-                            && conn.live.as_ref().is_some_and(|live| !live.busy())
+                        matches!(
+                            conn.profile.engine,
+                            Engine::PostgreSql | Engine::MySql | Engine::SqlServer
+                        ) && conn.live.as_ref().is_some_and(|live| !live.busy())
                     })
             })
     }

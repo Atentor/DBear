@@ -106,8 +106,10 @@ impl Refresh {
 
 impl Live {
     pub(in crate::model) fn reconciling_oracle(&self) -> bool {
-        self.session.engine != database::Engine::PostgreSql
-            && (self.reader.refresh.is_some() || self.reader.refresh_requested)
+        matches!(
+            self.session.engine,
+            database::Engine::MySql | database::Engine::Oracle
+        ) && (self.reader.refresh.is_some() || self.reader.refresh_requested)
     }
 
     pub(in crate::model) fn queue_oracle_refresh(&mut self, changed: bool) {

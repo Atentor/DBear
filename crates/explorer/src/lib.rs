@@ -139,7 +139,7 @@ fn section_icon(label: &str) -> Option<Icon> {
         "Serviços e instâncias" | "Servidores estrangeiros" => Icon::Server,
         "Esquemas" => Icon::FolderTree,
         "Administrar" => Icon::Settings2,
-        "Armazenamento" | "Espaços de tabelas" => Icon::HardDrive,
+        "Armazenamento" | "Espaços de tabelas" | "Grupos de arquivos" => Icon::HardDrive,
         "Informações do sistema" => Icon::Info,
         "Papéis" | "Usuários" => Icon::Users,
         "Sessões" => Icon::Activity,

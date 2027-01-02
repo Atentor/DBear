@@ -24,6 +24,23 @@ fn type_text(ctx: &Context, editor: &mut SqlEditor, text: &str) {
 }
 
 #[test]
+fn mssql_templates_leave_transaction_and_try_headers_available() {
+    for keyword in ["BEGIN", "DECLARE", "FOR", "LOOP", "CASE"] {
+        let (ctx, mut ed) = editor_at(Engine::SqlServer, &format!("{keyword}|"), true);
+        type_text(&ctx, &mut ed, " ");
+        expect_caret(&ed, &format!("{keyword} |"));
+    }
+    for keyword in ["IF", "WHILE"] {
+        let (ctx, mut ed) = editor_at(Engine::SqlServer, &format!("{keyword}|"), true);
+        type_text(&ctx, &mut ed, " ");
+        expect_caret(&ed, &format!("{keyword} | BEGIN\n    \nEND;"));
+        type_text(&ctx, &mut ed, "@x < 10");
+        frame(&ctx, &mut ed, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(ed.text.contains("BEGIN\n    \nEND;"), "{}", ed.text);
+    }
+}
+
+#[test]
 fn mysql_while_template_uses_do_and_transaction_begin_stays_literal() {
     for prefix in ["BEGIN", "DECLARE", "FOR", "FOREACH"] {
         let (ctx, mut ed) = editor_at(Engine::MySql, &format!("{prefix}|"), false);

@@ -67,9 +67,11 @@ fn compare(engine: Engine, before: &str, after: &str, routines: bool) -> bool {
     let mut prev = (Kind::Space, "");
     let mut custom_op = false;
     let mut exponent = false;
+    let mut go = false;
     for a in parts(engine, before) {
         let Some(b) = output.next() else { return false };
         let (kind, raw) = a.token;
+        go |= engine == Engine::SqlServer && kind == Kind::Word && raw.eq_ignore_ascii_case("go");
         if a.token != b.token
             && !(routines
                 && kind == Kind::Literal
@@ -122,7 +124,7 @@ fn compare(engine: Engine, before: &str, after: &str, routines: bool) -> bool {
             && (custom_op && a.gap.is_empty() || "~!@#%^&|`?".contains(raw));
         prev = a.token;
     }
-    output.next().is_none()
+    output.next().is_none() && (!go || database::mssql_sql::preserves_batches(before, after))
 }
 
 // Oracle uses a slash alone on its line to end a PL/SQL unit.

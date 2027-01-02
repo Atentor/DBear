@@ -7,6 +7,7 @@ use shortcuts::Action as Binding;
 use theme::Icon;
 
 mod inspect;
+mod mssql;
 mod mysql;
 mod oracle;
 pub use inspect::{ObjectIdentity, ObjectSpec};
@@ -77,6 +78,10 @@ impl Change {
                 if name.len() > 128 || name.contains('"') {
                     return Err("Use até 128 bytes sem aspas duplas no identificador Oracle.");
                 }
+            } else if self.dialect.engine == Engine::SqlServer {
+                if name.encode_utf16().count() > 128 || name.ends_with(' ') {
+                    return Err("Use até 128 unidades UTF-16 e remova espaços finais do nome.");
+                }
             } else if self.dialect.engine == Engine::MySql {
                 if name.chars().count() > 64 || name.ends_with(' ') {
                     return Err("Use até 64 caracteres e remova espaços finais do nome.");
@@ -87,7 +92,9 @@ impl Change {
             if name == &self.original {
                 return Err("Escolha um nome diferente.");
             }
-            if self.dialect.engine == Engine::MySql {
+            if self.dialect.engine == Engine::SqlServer {
+                sql.push_str(&database::mssql_sql::literal(name));
+            } else if self.dialect.engine == Engine::MySql {
                 sql.push_str(&database::mysql_sql::quote_ident(name));
             } else {
                 sql.push_str(&quote(name));
@@ -516,6 +523,135 @@ FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamesp
 WHERE n.nspname = {literal} ORDER BY c.relname;"#));
     menu.common(name, Some(&q), None);
     menu.ddl("SCHEMA", name, &q);
+}
+
+fn inspector_actions(menu: &mut Menu, target: Target<'_>, dialect: Dialect) {
+    let Some(Action::Inspect { spec, .. }) = target.inspect_for(dialect, None) else {
+        return;
+    };
+    if spec.sections.is_empty() {
+        return;
+    }
+    menu.add(
+        Icon::Info,
+        "Propriedades",
+        Shortcut::Bound(Binding::ExplorerProperties),
+        Action::Inspect {
+            spec: spec.clone(),
+            page: None,
+        },
+    );
+    if spec.has_script() {
+        menu.open_script();
+        menu.add(
+            Icon::FileCode,
+            "Ver definição",
+            Shortcut::None,
+            Action::Inspect {
+                spec: spec.clone(),
+                page: Some("DDL"),
+            },
+        );
+    }
+    if spec.data.is_some() {
+        menu.add(
+            Icon::Rows3,
+            "Visualizar 200 linhas",
+            Shortcut::None,
+            Action::Inspect {
+                spec: spec.clone(),
+                page: Some("Dados"),
+            },
+        );
+    }
+    if spec.diagram.is_some() {
+        menu.add(
+            Icon::Network,
+            "Diagrama",
+            Shortcut::None,
+            Action::Inspect {
+                spec,
+                page: Some("Diagrama"),
+            },
+        );
+    }
+}
+
+fn dml_scripts(menu: &mut Menu, obj: &DbObject, q: &str, ident: fn(&str) -> String) {
+    let mut scripts = Menu::default();
+    let columns = obj
+        .columns
+        .iter()
+        .map(|c| ident(&c.name))
+        .collect::<Vec<_>>();
+    let mut fields = obj
+        .columns
+        .iter()
+        .filter(|c| {
+            c.details.generated.is_empty()
+                && !c.details.identity.contains("auto_increment")
+                && !c.details.identity.starts_with("IDENTITY(")
+        })
+        .peekable();
+    let projection = if columns.is_empty() {
+        "*".into()
+    } else {
+        columns.join(", ")
+    };
+    scripts.script(
+        Icon::SquareTerminal,
+        "SELECT",
+        format!("SELECT {projection}\nFROM {q};"),
+        false,
+    );
+    if obj.kind == Kind::Table && fields.peek().is_some() {
+        let fields = fields.map(|c| ident(&c.name)).collect::<Vec<_>>();
+        let args = (1..=fields.len())
+            .map(|i| format!(":valor{i}"))
+            .collect::<Vec<_>>();
+        scripts.script(
+            Icon::SquareTerminal,
+            "INSERT",
+            format!(
+                "INSERT INTO {q} ({})\nVALUES ({});",
+                fields.join(", "),
+                args.join(", ")
+            ),
+            false,
+        );
+        let assignments = fields
+            .iter()
+            .zip(args)
+            .map(|(f, v)| format!("{f} = {v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let key = obj
+            .columns
+            .iter()
+            .filter(|c| c.primary_key)
+            .enumerate()
+            .map(|(i, c)| format!("{} = :chave{}", ident(&c.name), i + 1))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let filter = if key.is_empty() {
+            "1 = 0".to_owned()
+        } else {
+            key
+        };
+        scripts.script(
+            Icon::SquareTerminal,
+            "UPDATE",
+            format!("UPDATE {q}\nSET {assignments}\nWHERE {filter};"),
+            false,
+        );
+        scripts.script(
+            Icon::SquareTerminal,
+            "DELETE",
+            format!("DELETE FROM {q}\nWHERE {filter};"),
+            false,
+        );
+    }
+    menu.sub(Icon::FileCode, "Gerar SQL", scripts);
 }
 
 fn object_kind(o: &DbObject) -> &'static str {
@@ -1227,6 +1363,7 @@ impl Target<'_> {
         match dialect.engine {
             Engine::PostgreSql => build(self),
             Engine::Oracle => oracle::build(self, dialect),
+            Engine::SqlServer => mssql::build(self, dialect),
             Engine::MySql => mysql::build(self, dialect),
         }
     }

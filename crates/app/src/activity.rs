@@ -244,13 +244,26 @@ impl Activity {
             TxRequest::Savepoint(n)
                 if self.sequence.checked_add(1) == Some(n) && self.savepoints.len() < 64 =>
             {
-                Command::Execute(format!("SAVEPOINT {}", self.marker(n)))
+                let verb = if engine == database::Engine::SqlServer {
+                    "SAVE TRANSACTION"
+                } else {
+                    "SAVEPOINT"
+                };
+                Command::Execute(format!("{verb} {}", self.marker(n)))
             }
             TxRequest::RollbackTo(n) if self.savepoints.contains(&n) => {
-                Command::Execute(format!("ROLLBACK TO SAVEPOINT {}", self.marker(n)))
+                let verb = if engine == database::Engine::SqlServer {
+                    "ROLLBACK TRANSACTION"
+                } else {
+                    "ROLLBACK TO SAVEPOINT"
+                };
+                Command::Execute(format!("{verb} {}", self.marker(n)))
             }
             TxRequest::Release(n)
-                if engine != database::Engine::Oracle && self.savepoints.contains(&n) =>
+                if matches!(
+                    engine,
+                    database::Engine::PostgreSql | database::Engine::MySql
+                ) && self.savepoints.contains(&n) =>
             {
                 Command::Execute(format!("RELEASE SAVEPOINT {}", self.marker(n)))
             }
@@ -284,6 +297,19 @@ impl Activity {
         if engine == database::Engine::MySql && database::mysql_sql::resets_transaction(sql) {
             self.observed = None;
             self.savepoints.clear();
+            return;
+        }
+        if engine == database::Engine::SqlServer {
+            if database::mssql_sql::tokens(sql).any(|(k, t)| {
+                k == database::mssql_sql::Kind::Word
+                    && matches!(
+                        t.to_ascii_uppercase().as_str(),
+                        "COMMIT" | "ROLLBACK" | "SAVE" | "EXEC" | "EXECUTE"
+                    )
+            }) {
+                self.observed = None;
+                self.savepoints.clear();
+            }
             return;
         }
         let mut first = true;

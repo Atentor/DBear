@@ -52,18 +52,25 @@ fn find<'a>(
 ) -> Resolution<(&'a str, &'a DbObject)> {
     let default = match (catalog.engine, catalog.default_schema.as_str()) {
         (Engine::PostgreSql, "") => "public",
+        (Engine::SqlServer, "") => "dbo",
         (_, schema) => schema,
     };
     let in_schema = |s: &'a database::Schema| {
         s.objects
             .iter()
             .map(move |obj| (s.name.as_str(), obj))
-            .filter(|(_, o)| o.routine_name.as_deref().unwrap_or(&o.name) == name && accepts(o))
+            .filter(|(_, o)| {
+                relations::matches(
+                    catalog.engine,
+                    o.routine_name.as_deref().unwrap_or(&o.name),
+                    name,
+                ) && accepts(o)
+            })
     };
     let mut preferred = catalog
         .schemas
         .iter()
-        .filter(|s| s.name == owner.unwrap_or(default))
+        .filter(|s| relations::matches(catalog.engine, &s.name, owner.unwrap_or(default)))
         .flat_map(in_schema);
     if let Some(first) = preferred.next() {
         if preferred.next().is_some() {
@@ -112,6 +119,7 @@ fn find<'a>(
         .filter(|s| {
             s.name != default
                 && (catalog.engine == Engine::PostgreSql
+                    || (catalog.engine == Engine::SqlServer && s.name == "dbo")
                     || (catalog.engine == Engine::Oracle && s.name == "PUBLIC"))
         })
         .flat_map(in_schema);
@@ -129,7 +137,7 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Resolution
     let previous = ctx.previous.to_ascii_uppercase();
     let source = matches!(ctx.target, Target::Relation | Target::AliasedRelation);
     let lookup = |schema: Option<&str>, table: &str| {
-        if schema.is_none() && ctx.ctes.iter().any(|cte| cte == table) {
+        if ctx.is_cte(engine, schema, table) {
             return Resolution::Unresolved;
         }
         find(catalog, schema, table, relation)
@@ -141,7 +149,7 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Resolution
         let mut package = Resolution::Unresolved;
         if !source && ctx.next == "." {
             if let Some(s) = ctx.sources.iter().find(|s| {
-                s.qualifier() == name
+                relations::matches(engine, s.qualifier(), &name)
                     && qualifier.is_none_or(|q| s.schema.as_deref() == Some(q) && s.alias.is_none())
             }) {
                 return lookup(s.schema.as_deref(), &s.name)
@@ -160,7 +168,7 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Resolution
         if let Some(schema) = catalog
             .schemas
             .iter()
-            .find(|s| s.name == name && qualifier.is_none())
+            .find(|s| relations::matches(engine, &s.name, &name) && qualifier.is_none())
         {
             return Resolution::Link(ObjectLink::Schema(&schema.name));
         }
@@ -171,6 +179,7 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Resolution
     }
     let kind = match previous.as_str() {
         "CALL" | "PROCEDURE" => Some(Kind::Procedure),
+        "EXEC" | "EXECUTE" | "PROC" if engine == Engine::SqlServer => Some(Kind::Procedure),
         "FUNCTION" => Some(Kind::Function),
         "AGGREGATE" => Some(Kind::Aggregate),
         "INDEX" => Some(Kind::Index),
@@ -204,7 +213,7 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Resolution
         let mut result = None;
         let mut pending = None;
         for s in &ctx.sources {
-            if qualifier.is_some_and(|q| q != s.qualifier())
+            if qualifier.is_some_and(|q| !relations::matches(engine, q, s.qualifier()))
                 || ctx
                     .owner
                     .as_ref()
@@ -215,7 +224,7 @@ fn resolve<'a>(catalog: &'a Catalog, ctx: &Context<'_>, raw: &str) -> Resolution
             match lookup(s.schema.as_deref(), &s.name) {
                 Resolution::Link((schema, table)) => {
                     if let Some(column) = table.columns.iter().find(|col| {
-                        col.name == name
+                        relations::matches(engine, &col.name, &name)
                             || engine == Engine::MySql && col.name.eq_ignore_ascii_case(&name)
                     }) {
                         if result
@@ -260,6 +269,9 @@ fn link_context<'t>(catalog: &Catalog, text: &'t str, byte: usize) -> Option<Con
     if !ctx.replace.contains(&byte)
         || (raw.starts_with('"') && !raw.ends_with('"'))
         || (raw.starts_with('`') && !raw.ends_with('`'))
+        || (catalog.engine == Engine::SqlServer
+            && raw.starts_with(['[', '"'])
+            && !database::mssql_sql::quote_closed(raw))
     {
         return None;
     }

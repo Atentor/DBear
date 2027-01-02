@@ -540,6 +540,16 @@ fn outcome(
     if matches!(after, Transaction::Unknown | Transaction::Aborted) {
         return "Estado da transação incerto ou abortado";
     }
+    if engine == Engine::SqlServer {
+        // A GO batch can include DML, savepoints and rollbacks, including
+        // statements without a semicolon. Trust only the final server state.
+        return match (verb.as_str(), second.as_str(), after) {
+            ("SAVE", "TRAN" | "TRANSACTION", Transaction::Open) => "Ponto de salvamento criado",
+            ("ROLLBACK", _, Transaction::Open) => "Reversão parcial. Transação aberta",
+            (_, _, Transaction::Open) => "Lote concluído com transação aberta",
+            _ => "Lote concluído sem transação aberta",
+        };
+    }
     match verb.as_str() {
         "COMMIT" | "END" if before == Transaction::Aborted => "Transação abortada e revertida",
         "COMMIT" | "END" if before == Transaction::Open => "Transação confirmada",
@@ -759,7 +769,8 @@ impl Steps {
                 }
                 self.stopped = matches!(after, Transaction::Unknown | Transaction::Aborted);
                 let action = verb.to_ascii_uppercase();
-                if matches!(action.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")
+                if self.engine != Engine::SqlServer
+                    && matches!(action.as_str(), "INSERT" | "UPDATE" | "DELETE" | "MERGE")
                     || self.engine == Engine::MySql && action == "REPLACE"
                 {
                     self.pending_dml.push(self.index + 1);
@@ -789,7 +800,7 @@ impl Steps {
                     });
                 } else if after == Transaction::Idle {
                     let confirmed = self.autocommit && self.before == Transaction::Idle
-                        || self.engine != Engine::PostgreSql
+                        || matches!(self.engine, Engine::Oracle | Engine::MySql)
                             && matches!(action.as_str(), "CREATE" | "DROP" | "ALTER" | "TRUNCATE");
                     self.resolve_dml(if confirmed {
                         "confirmadas"
@@ -872,6 +883,27 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |ui| app.sql_workbench(ui.ctx()))
             .drop_without_applying_deltas();
         assert!(app.history.is_empty() && !app.tab().unwrap().running());
+    }
+
+    #[test]
+    fn mssql_steps_track_source_line_for_each_repetition_and_preserve_local_scope() {
+        let sql = "-- comentário\r\nDECLARE @x int = 2;\r\nSELECT @x;\r\nGO 2\r\nSELECT 3;";
+        let steps = script_offsets(Engine::SqlServer, sql).unwrap();
+        assert_eq!(steps.len(), 3);
+        assert_eq!(steps[0], steps[1]);
+        assert_eq!(steps[0].0, 2);
+        assert_eq!(steps[2].0, 5);
+        assert_eq!(&sql[steps[2].1.clone()], "SELECT 3;");
+        assert_eq!(
+            outcome(
+                Engine::SqlServer,
+                "INSERT dbo.t VALUES(1); ROLLBACK TRANSACTION;",
+                Transaction::Open,
+                Transaction::Idle,
+                true
+            ),
+            "Lote concluído sem transação aberta"
+        );
     }
 
     #[test]

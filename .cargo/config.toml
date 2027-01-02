@@ -1,2 +1,6 @@
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]
+
+[env]
+# Keep local Intel and Apple Silicon builds on the same minimum as the DMG.
+MACOSX_DEPLOYMENT_TARGET = "12.0"

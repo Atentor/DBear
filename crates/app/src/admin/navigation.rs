@@ -18,6 +18,7 @@ enum Match {
 struct Object {
     name: String,
     kind: Match,
+    oid: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -96,14 +97,15 @@ pub(super) fn target(
         Some(Object {
             name: value(n)?.to_owned(),
             kind,
+            oid: None,
         })
     };
     let mut related = None;
     let mut child = None;
     let mut default = None;
-    let primary = match report {
+    let mut primary = match report {
         Report::Tables if local(0) => object(1, Match::Relation)?,
-        Report::Indexes if local(0) && engine == Engine::MySql => {
+        Report::Indexes if local(0) && matches!(engine, Engine::MySql | Engine::SqlServer) => {
             // Index names (notably PRIMARY) are local to each MySQL table.
             child = Some(Child::Item("Índices", value(1)?.into()));
             object(2, Match::Exact(Kind::Table))?
@@ -146,6 +148,7 @@ pub(super) fn target(
             let ty = value(0)?;
             if local(3)
                 && (engine != Engine::Oracle || matches!(row.get(6), Some(None)))
+                && (engine != Engine::SqlServer || (value(6).is_none() && value(7).is_none()))
                 && let Some(k) = value(5).and_then(|v| kind(v, pg))
             {
                 related = object(4, k);
@@ -171,7 +174,21 @@ pub(super) fn target(
             default = Some("Permissões");
             object(
                 1,
-                if engine != Engine::Oracle {
+                if engine == Engine::SqlServer {
+                    Match::Exact(match value(7)? {
+                        "USER_TABLE" => Kind::Table,
+                        "VIEW" => Kind::View,
+                        "SQL_STORED_PROCEDURE" | "CLR_STORED_PROCEDURE" => Kind::Procedure,
+                        "SQL_SCALAR_FUNCTION"
+                        | "SQL_TABLE_VALUED_FUNCTION"
+                        | "SQL_INLINE_TABLE_VALUED_FUNCTION"
+                        | "CLR_SCALAR_FUNCTION"
+                        | "CLR_TABLE_VALUED_FUNCTION" => Kind::Function,
+                        "SEQUENCE_OBJECT" => Kind::Sequence,
+                        "SYNONYM" => Kind::Synonym,
+                        _ => return None,
+                    })
+                } else if engine != Engine::Oracle {
                     Match::Relation
                 } else {
                     Match::OracleGrant
@@ -184,6 +201,19 @@ pub(super) fn target(
         }
         _ => return None,
     };
+    if engine == Engine::SqlServer {
+        // Names can be reused between the report and a fresh catalog lookup.
+        let field = match report {
+            Report::Tables => row.len().checked_sub(1),
+            Report::Indexes => Some(16),
+            Report::Constraints => Some(12),
+            Report::Access => Some(9),
+            _ => None,
+        };
+        if let Some(i) = field {
+            primary.oid = Some(value(i)?.parse().ok()?);
+        }
+    }
     Some(Target {
         owner: owner.clone(),
         report,
@@ -231,7 +261,7 @@ impl Target {
             Report::Structure | Report::Constraints | Report::DefaultAccess => {
                 &["Tabela", "Dados", "DDL", "Impacto"]
             }
-            Report::Indexes if self.owner.engine == Engine::MySql => {
+            Report::Indexes if matches!(self.owner.engine, Engine::MySql | Engine::SqlServer) => {
                 &["Tabela", "Colunas", "DDL", "Impacto"]
             }
             Report::Indexes if self.related.is_some() => &["Tabela", "Colunas", "DDL", "Impacto"],
@@ -251,6 +281,12 @@ impl Target {
                 "Impacto",
                 "Permissões",
             ],
+            Report::Access
+                if self.owner.engine == Engine::SqlServer
+                    && !matches!(self.object.kind, Match::Exact(Kind::Table | Kind::View)) =>
+            {
+                &["DDL", "Impacto"]
+            }
             Report::Access if self.owner.engine != Engine::Oracle => &["Dados", "DDL", "Impacto"],
             Report::Dependencies if self.related.is_some() => &["Referência", "DDL", "Impacto"],
             Report::Code if self.owner.engine == Engine::Oracle => {
@@ -270,7 +306,10 @@ impl Target {
         }
         self.child = None;
         let requested = match page {
-            "Tabela" if self.report != Report::Indexes || self.owner.engine == Engine::MySql => {
+            "Tabela"
+                if self.report != Report::Indexes
+                    || matches!(self.owner.engine, Engine::MySql | Engine::SqlServer) =>
+            {
                 None
             }
             "Tabela" | "Tabela pai" | "Referência" => {
@@ -357,6 +396,9 @@ impl Target {
 impl Object {
     fn matches(&self, obj: &DbObject) -> bool {
         use Kind::*;
+        if self.oid.is_some_and(|oid| oid != obj.oid) {
+            return false;
+        }
         if let Match::Routine(args) = &self.kind {
             return matches!(obj.kind, Function | Procedure)
                 && obj.routine_name.as_ref() == Some(&self.name)

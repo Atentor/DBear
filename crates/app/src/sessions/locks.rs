@@ -40,20 +40,22 @@ pub(super) fn elapsed(value: Option<i64>) -> String {
     }
 }
 
-fn label(key: Blocker) -> String {
+fn label(key: Blocker, engine: database::Engine) -> String {
     match key.instance {
         Some(i) => format!("SID {} @{}", key.pid, i),
         None if key.pid == 0 => "Transação preparada".into(),
+        None if engine == database::Engine::SqlServer => format!("SPID {}", key.pid),
+        None if engine == database::Engine::MySql => format!("Conexão {}", key.pid),
         None => format!("PID {}", key.pid),
     }
 }
 
-pub(super) fn blockers(row: &SessionActivity) -> String {
+pub(super) fn blockers(row: &SessionActivity, engine: database::Engine) -> String {
     row.diagnostics
         .blockers
         .iter()
         .copied()
-        .map(label)
+        .map(|key| label(key, engine))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -153,7 +155,13 @@ impl Locks {
         serde_json::json!({"sessoes_bloqueadas":self.blocked,"cadeia":items}).to_string()
     }
 
-    pub fn show(&self, ui: &mut Ui, rows: &[SessionActivity], selected: &mut Option<usize>) {
+    pub fn show(
+        &self,
+        ui: &mut Ui,
+        rows: &[SessionActivity],
+        selected: &mut Option<usize>,
+        engine: database::Engine,
+    ) {
         let p = palette(ui);
         if self.entries.is_empty() {
             ui.centered_and_justified(|ui| {
@@ -201,7 +209,7 @@ impl Locks {
                     let mut title = format!(
                         "{}{}  ·  {role}",
                         if e.depth > 0 { "└ " } else { "" },
-                        label(e.id)
+                        label(e.id, engine)
                     );
                     if e.children > 0 {
                         title.push_str(&format!(" ({})", e.children));

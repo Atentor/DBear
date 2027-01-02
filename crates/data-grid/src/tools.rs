@@ -556,7 +556,9 @@ impl DataGrid {
         let Some(target) = target else { return false };
         // Reuse the same local intents and write review as the toolbar.
         self.intent = Some(match command {
-            Some(GridToggle) if target.columns[col].data_type == "boolean" => Intent::Toggle,
+            Some(GridToggle) if super::toggle_type(&target.columns[col].data_type) => {
+                Intent::Toggle
+            }
             Some(GridDelete) => Intent::Delete,
             Some(GridNull) => Intent::Null,
             Some(GridDuplicate) => Intent::Add(true),

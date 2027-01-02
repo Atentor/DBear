@@ -111,11 +111,17 @@ fn context(engine: Engine, text: &str, at: usize, outer: bool) -> Context {
             {
                 return Context::OracleClose;
             }
-            if at + 1 == end && text[at..].starts_with(['\'', '"', '`']) && !raw.starts_with('$') {
+            if at + 1 == end
+                && (text[at..].starts_with(['\'', '"', '`'])
+                    || engine == Engine::SqlServer
+                        && raw.starts_with('[')
+                        && text[at..].starts_with(']'))
+                && !raw.starts_with('$')
+            {
                 return Context::EndQuote {
                     empty: matches!(
                         raw,
-                        "''" | "``" | "\"\"" | "e''" | "E''" | "n''" | "N''" | ":\"\""
+                        "''" | "``" | "\"\"" | "[]" | "e''" | "E''" | "n''" | "N''" | ":\"\""
                     ),
                 };
             }

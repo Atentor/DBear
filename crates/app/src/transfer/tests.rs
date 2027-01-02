@@ -34,6 +34,7 @@ fn query(app: &mut App, sql: String, script: bool) -> &QueryResult {
         assert!(
             sql == format!("DROP TABLE {table}")
                 || sql == format!("DROP TABLE {mysql}")
+                || sql == format!("DROP TABLE dbo.dbear_mssql_resume_{}", std::process::id())
                 || sql.starts_with(&format!("CREATE TABLE {mysql}("))
                 || sql
                     == format!(
@@ -81,6 +82,94 @@ fn postgres() -> App {
     app.connections[0].connecting = Some(Session::connect(profile, var("PGPASSWORD"), || {}));
     wait(&mut app);
     app
+}
+
+#[test]
+fn mssql_import_does_not_duplicate_data_across_case_sensitive_columns() {
+    let destination = ["Id", "ID", "name"].map(|name| database::GridColumn {
+        name: name.into(),
+        attnum: 1,
+        key: false,
+        generated: false,
+        defaulted: false,
+        nullable: true,
+        data_type: "int".into(),
+    });
+    let source = ["ID".to_owned(), "NAME".to_owned()];
+    assert_eq!(mapped_source("ID", &source, &destination), Some(0));
+    assert_eq!(mapped_source("Id", &source, &destination), None);
+    assert_eq!(mapped_source("name", &source, &destination), Some(1));
+    assert_eq!(
+        mapped_source("name", &["Name".into(), "NAME".into()], &destination),
+        None
+    );
+}
+
+#[test]
+#[ignore = "Requires DBEAR_MSSQL_PORT and DBEAR_MSSQL_PASSWORD on a disposable loopback SQL Server"]
+fn mssql_csv_resume_composite_key_and_save() {
+    let profile = Profile {
+        engine: database::Engine::SqlServer,
+        host: "127.0.0.1".into(),
+        user: "sa".into(),
+        port: env::var("DBEAR_MSSQL_PORT").unwrap().parse().unwrap(),
+        database: "dbear".into(),
+        tls: TlsMode::Require,
+        ..Default::default()
+    };
+    let mut app = App::new(
+        &egui::Context::default(),
+        Ok(Settings {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        }),
+    );
+    app.connections[0].connecting = Some(Session::connect(
+        profile,
+        env::var("DBEAR_MSSQL_PASSWORD").unwrap(),
+        || {},
+    ));
+    wait(&mut app);
+    let table = format!("dbo.dbear_mssql_resume_{}", std::process::id());
+    query(&mut app, format!(
+        "CREATE TABLE {table}(id int NOT NULL,city nvarchar(32) COLLATE Latin1_General_100_CI_AS NOT NULL,note nvarchar(200),PRIMARY KEY(id,city));
+         GO
+         INSERT INTO {table} VALUES(1,N'Curitiba',N'old');"), true);
+    let select = format!("SELECT note,id,city FROM {table} ORDER BY id");
+    let result = query(&mut app, select.clone(), false);
+    assert!(
+        result.grid.as_ref().is_some_and(Result::is_ok),
+        "{:?}",
+        result.grid
+    );
+    let csv = "id,city,note\n01,Curitiba,old\n2,Belém,D'Ávila\n";
+    // A non-binary collation recognizes both inputs as the same physical
+    // row. It is unsafe to offer the second spelling as a missing key.
+    let ambiguous = "id,city,note\n1,Curitiba,old\n1,CURITIBA,old\n";
+    assert!(matches!(try_resume(&mut app, ambiguous, &[1, 2]), Err(e) if e.contains("collation")));
+    let checked = check_resume(&mut app, csv, &[1, 2]);
+    assert_eq!(checked.reconciled.as_ref().unwrap().present, 1);
+    assert_eq!(checked.records, [2]);
+    let tab = app.tab_mut().unwrap();
+    let Output::Finished(result) = &mut tab.output else {
+        panic!("missing target")
+    };
+    tab.grid
+        .stage_import(
+            &mut result.sets[0],
+            result.grid.as_ref().unwrap().as_ref().unwrap(),
+            checked.rows,
+        )
+        .unwrap();
+    tab.saving = Some(Saving::Waiting);
+    wait(&mut app);
+    assert!(!app.tab().unwrap().grid.dirty());
+    let rows = &query(&mut app, select, false).sets[0].rows;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1][0].as_deref(), Some("D'Ávila"));
+    assert_eq!(rows[1][2].as_deref(), Some("Belém"));
+    assert!(check_resume(&mut app, csv, &[1, 2]).rows.is_empty());
+    query(&mut app, format!("DROP TABLE {table}"), false);
 }
 
 #[test]
@@ -218,6 +307,10 @@ fn postgres_stage_validate_save_and_reconcile() {
 }
 
 fn check_resume(app: &mut App, data: &str, keys: &[usize]) -> Checked {
+    try_resume(app, data, keys).unwrap()
+}
+
+fn try_resume(app: &mut App, data: &str, keys: &[usize]) -> Result<Checked, String> {
     app.begin_transfer();
     let Some(Dialog::Transfer(mut form)) = app.dialog.take() else {
         panic!("missing form")
@@ -243,8 +336,9 @@ fn check_resume(app: &mut App, data: &str, keys: &[usize]) -> Checked {
         form.poll();
         std::thread::sleep(Duration::from_millis(2));
     }
-    assert!(form.error.is_none(), "{:?}", form.error);
-    form.checked.unwrap()
+    form.checked
+        .take()
+        .ok_or_else(|| form.error.expect("missing reconciliation result"))
 }
 
 #[test]

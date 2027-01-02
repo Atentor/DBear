@@ -274,6 +274,18 @@ fn kinds(engine: Engine) -> impl Iterator<Item = Kind> {
             Kind::Package | Kind::PackageBody | Kind::Synonym | Kind::Trigger | Kind::Event
         ),
         Engine::Oracle => !matches!(kind, Kind::ForeignTable | Kind::Aggregate | Kind::Event),
+        Engine::SqlServer => matches!(
+            kind,
+            Kind::Table
+                | Kind::View
+                | Kind::Function
+                | Kind::Procedure
+                | Kind::Sequence
+                | Kind::DataType
+                | Kind::Aggregate
+                | Kind::Synonym
+                | Kind::Trigger
+        ),
         Engine::MySql => matches!(
             kind,
             Kind::Table
@@ -460,7 +472,9 @@ impl Projection {
                             view.section(tree, catalog, 3, (db.with(name), name), Owner::Root, db);
                     }
                 }
-                let storage: &[&str] = if catalog.engine != Engine::PostgreSql {
+                let storage: &[&str] = if catalog.engine == Engine::SqlServer {
+                    &["Grupos de arquivos"]
+                } else if catalog.engine != Engine::PostgreSql {
                     &["Espaços de tabelas"]
                 } else {
                     &["Espaços de tabelas", "Servidores estrangeiros"]
@@ -818,6 +832,9 @@ impl Projection {
             }
             if catalog.engine != Engine::PostgreSql && matches!(name, "Regras" | "Políticas")
                 || catalog.engine == Engine::MySql && obj.kind == Kind::View
+                || catalog.engine == Engine::SqlServer
+                    && obj.kind == Kind::View
+                    && !matches!(name, "Índices" | "Triggers")
             {
                 continue;
             }

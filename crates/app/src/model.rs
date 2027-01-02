@@ -88,7 +88,9 @@ pub(crate) fn profile_driver(profile: &Profile) -> &'static str {
 
 pub(crate) fn target_kind(profile: &Profile) -> &'static str {
     match profile.engine {
-        database::Engine::PostgreSql | database::Engine::MySql => "Banco",
+        database::Engine::PostgreSql | database::Engine::MySql | database::Engine::SqlServer => {
+            "Banco"
+        }
         database::Engine::Oracle if profile.oracle_sid => "SID",
         database::Engine::Oracle => "Serviço",
     }
@@ -174,7 +176,10 @@ impl Live {
             || self.probing()
             || self.reading_script_on_session()
             || self.loading
-                && self.session.engine == database::Engine::PostgreSql
+                && matches!(
+                    self.session.engine,
+                    database::Engine::PostgreSql | database::Engine::SqlServer
+                )
                 && !self.reader.active()
             || self.activity.pending.is_some()
             || self.designing.is_some()
@@ -207,11 +212,14 @@ impl Live {
     }
 
     pub fn refresh(&mut self) -> Result<(), String> {
-        if self.session.engine != database::Engine::PostgreSql {
+        if matches!(
+            self.session.engine,
+            database::Engine::Oracle | database::Engine::MySql
+        ) {
             self.queue_oracle_refresh(true);
             return Ok(());
         }
-        // PostgreSQL DDL may be uncommitted or depend on local temporary
+        // PostgreSQL and SQL Server DDL may be uncommitted or depend on local temporary
         // objects, SET ROLE or search_path on the editor connection.
         self.session.send(Command::LoadCatalog)?;
         self.reader = Default::default();
@@ -345,7 +353,9 @@ impl Connection {
         let profile = self.profile.clone();
         let manual = live.session_password.clone();
         Ok(move || {
-            if profile.credential_id.is_some() {
+            if profile.windows_login() {
+                Ok(Zeroizing::new(String::new()))
+            } else if profile.credential_id.is_some() {
                 credentials::load(&profile)
                     .map(Zeroizing::new)
                     .map_err(|_| {
@@ -632,6 +642,7 @@ pub enum Dialog {
     Transfer(Box<transfer::Transfer>),
     Backup(Box<crate::backup::BackupDialog>),
     MysqlBackup(Box<crate::backup::MysqlBackupDialog>),
+    SqlServerBackup(Box<crate::backup::SqlServerBackup>),
     DataPump(Box<crate::backup::DataPumpDialog>),
     Choose(ChooseAction),
     Login(Box<Login>),
@@ -935,6 +946,9 @@ impl App {
             }
         }
         self.connections[index].profile.read_only = enable;
+        if let Some(live) = &self.connections[index].live {
+            live.session.set_read_only(enable);
+        }
         self.notice = None;
         if self.connections[index].saved {
             self.persist();
@@ -1039,9 +1053,9 @@ impl App {
     pub fn activate(&mut self, id: Option<Id>) {
         self.focus_tab(id);
         if let Some(id) = self.tab().and_then(|t| t.connection)
-            && self
-                .connection(Some(id))
-                .is_some_and(|c| c.profile.credential_id.is_some() || c.can_resume())
+            && self.connection(Some(id)).is_some_and(|c| {
+                c.profile.windows_login() || c.profile.credential_id.is_some() || c.can_resume()
+            })
         {
             self.connect(id);
         }
@@ -1924,7 +1938,10 @@ impl App {
             .iter_mut()
             .find(|c| c.id == id)
             .and_then(|c| c.live.as_mut())
-            && live.session.engine != database::Engine::PostgreSql
+            && matches!(
+                live.session.engine,
+                database::Engine::Oracle | database::Engine::MySql
+            )
         {
             live.queue_oracle_refresh(false);
             self.notice = None;
@@ -2707,6 +2724,7 @@ fn commit_profile(
 
 fn same_driver(a: &Profile, b: &Profile) -> bool {
     a.engine == b.engine
+        && a.sql_server_auth == b.sql_server_auth
         && (a.engine != database::Engine::MySql
             || (a.mysql_key_file == b.mysql_key_file && a.mysql_cert_file == b.mysql_cert_file))
         && (a.engine != database::Engine::Oracle

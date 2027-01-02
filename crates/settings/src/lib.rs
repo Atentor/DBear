@@ -531,6 +531,23 @@ mod tests {
     }
 
     #[test]
+    fn sql_server_profile_accepts_earlier_auth_flag_and_round_trips_current_modes() {
+        use database::SqlServerAuth;
+        let old = r#"{"engine":"SqlServer","name":"Local","host":"db","port":1433,"database":"a","user":"dev","tls":"VerifyFull","sql_server_integrated":true}"#;
+        let mut p: Profile = serde_json::from_str(old).unwrap();
+        assert!(p.windows_login());
+        for mode in [
+            SqlServerAuth::Entra,
+            SqlServerAuth::Login,
+            SqlServerAuth::Windows,
+        ] {
+            p.sql_server_auth = mode;
+            let json = serde_json::to_string(&p).unwrap();
+            assert_eq!(serde_json::from_str::<Profile>(&json).unwrap(), p);
+        }
+    }
+
+    #[test]
     fn autocommit_defaults_on_and_round_trips_per_profile() {
         let old = r#"{"name":"Local","host":"db","port":5432,"database":"a","user":"dev","tls":"Disable"}"#;
         let mut profile: Profile = serde_json::from_str(old).unwrap();

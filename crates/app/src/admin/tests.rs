@@ -331,29 +331,39 @@ fn integration(engine: Engine) {
     let pg = engine == Engine::PostgreSql;
     let var = |k| env::var(k).unwrap();
     let [host, port, database, user, password] = match engine {
-        Engine::PostgreSql => ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"],
+        Engine::SqlServer => [
+            "127.0.0.1".into(),
+            var("DBEAR_MSSQL_PORT"),
+            "dbear".into(),
+            "sa".into(),
+            var("DBEAR_MSSQL_PASSWORD"),
+        ],
+        Engine::PostgreSql => ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"].map(var),
         Engine::Oracle => [
             "ORACLE_HOST",
             "ORACLE_PORT",
             "ORACLE_SERVICE",
             "ORACLE_USER",
             "ORACLE_PASSWORD",
-        ],
+        ]
+        .map(var),
         Engine::MySql => [
             "MYSQL_HOST",
             "MYSQL_TCP_PORT",
             "MYSQL_DATABASE",
             "MYSQL_USER",
             "MYSQL_PASSWORD",
-        ],
+        ]
+        .map(var),
     };
-    let profile = Profile {
+    let mssql = engine == Engine::SqlServer;
+    let mut profile = Profile {
         engine,
-        host: var(host),
-        port: var(port).parse().unwrap(),
-        database: var(database),
-        user: var(user),
-        tls: if engine == Engine::MySql {
+        host,
+        port: port.parse().unwrap(),
+        database,
+        user,
+        tls: if matches!(engine, Engine::MySql | Engine::SqlServer) {
             TlsMode::Require
         } else {
             TlsMode::Disable
@@ -361,6 +371,31 @@ fn integration(engine: Engine) {
         ..Profile::default()
     };
     assert_eq!(profile.host, "127.0.0.1");
+    let schema = format!("DBEAR_DBA_{}", std::process::id());
+    let recv = |s: &Session| {
+        let started = Instant::now();
+        loop {
+            if let Some(event) = s.try_recv() {
+                break event;
+            }
+            assert!(started.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let setup = mssql.then(|| {
+        let s = Session::connect(profile.clone(), password.clone(), || {});
+        assert!(matches!(recv(&s), Event::Connected(_)));
+        s.send(Command::Execute(format!("CREATE SCHEMA {schema}")))
+            .unwrap();
+        assert!(matches!(recv(&s), Event::Finished(_)));
+        profile.schema = schema.clone();
+        s
+    });
+    let protected = mssql.then(|| {
+        let mut p = profile.clone();
+        p.read_only = true;
+        (p, password.clone())
+    });
     let mut app = App::new(
         &egui::Context::default(),
         Ok(Settings {
@@ -368,22 +403,20 @@ fn integration(engine: Engine) {
             ..Settings::default()
         }),
     );
-    app.connections[0].connecting = Some(Session::connect(profile, var(password), || {}));
+    app.connections[0].connecting = Some(Session::connect(profile, password, || {}));
     wait(&mut app, |a| {
         a.connections[0].live.as_ref().is_some_and(|l| !l.busy())
     });
     let table = format!("DBEAR_TX_{}", std::process::id());
+    let relation = if mssql {
+        format!("{schema}.{table}")
+    } else {
+        table.clone()
+    };
     // Keep at least one populated dictionary entry in the result, including a LONG default on Oracle.
     let response = |s: &Session, sql: &str| {
         s.send(Command::Execute(sql.into())).unwrap();
-        let start = Instant::now();
-        loop {
-            if let Some(event) = s.try_recv() {
-                break event;
-            }
-            assert!(start.elapsed() < Duration::from_secs(30));
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        recv(s)
     };
     let execute = |s: &Session, sql: &str| match response(s, sql) {
         Event::Finished(result) => result,
@@ -392,8 +425,32 @@ fn integration(engine: Engine) {
     };
     execute(
         &app.connections[0].live.as_ref().unwrap().session,
-        &format!("CREATE TABLE {table} (id INT DEFAULT 11 PRIMARY KEY)"),
+        &format!("CREATE TABLE {relation} (id INT DEFAULT 11 PRIMARY KEY)"),
     );
+    if let Some((profile, password)) = protected {
+        let s = Session::connect(profile.clone(), password.clone(), || {});
+        assert!(matches!(recv(&s), Event::Connected(_)));
+        for report in Report::list(engine) {
+            let sql = report.sql(engine, Some(&schema)).unwrap();
+            assert_eq!(execute(&s, &sql).sets.len(), 1, "{report:?}");
+            if let Some((_, detail)) = dbear_mssql::admin::detail(report, &schema) {
+                assert_eq!(execute(&s, &detail).sets.len(), 1, "{report:?}");
+            }
+        }
+        assert!(matches!(
+            response(&s, &format!("UPDATE {relation} SET id=id WHERE 1=0")),
+            Event::Error(e) if e.contains("somente leitura")
+        ));
+        let m = Session::connect_monitor(profile, password, || {});
+        assert!(matches!(recv(&m), Event::Connected(_)));
+        let plan = |measure| Command::ExplainSelection {
+            sql: format!("SELECT id FROM {relation} WHERE id=11"),
+            measure,
+        };
+        assert!(m.send(plan(true)).unwrap_err().contains("somente leitura"));
+        m.send(plan(false)).unwrap();
+        assert!(matches!(recv(&m), Event::SessionPlan(xml) if xml.join("").contains("RelOp")));
+    }
     app.open_admin(0);
     let mut errors = Vec::new();
     let mut structure = None;
@@ -472,12 +529,19 @@ fn integration(engine: Engine) {
     let session = |i: usize| &app.connections[i].live.as_ref().unwrap().session;
     let run = |i: usize, sql: &str| execute(session(i), sql);
     if engine != Engine::Oracle {
-        run(0, "BEGIN");
-        run(1, "BEGIN");
+        let begin = if mssql { "BEGIN TRANSACTION" } else { "BEGIN" };
+        run(0, begin);
+        run(1, begin);
     }
-    run(0, &format!("INSERT INTO {table} VALUES (1)"));
+    run(0, &format!("INSERT INTO {relation} VALUES (1)"));
     let count = |i| {
-        run(i, &format!("SELECT count(*) FROM {table}")).sets[0].rows[0][0]
+        // SQL Server READ COMMITTED normally waits for a locked new row.
+        let hint = if mssql && i == 1 {
+            " WITH (READPAST, READCOMMITTEDLOCK)"
+        } else {
+            ""
+        };
+        run(i, &format!("SELECT count(*) FROM {relation}{hint}")).sets[0].rows[0][0]
             .clone()
             .unwrap()
     };
@@ -499,8 +563,11 @@ fn integration(engine: Engine) {
         run(0, sql);
     }
     let source = source.clone();
-    run(1, &format!("ALTER TABLE {table} ADD changed_elsewhere INT"));
-    let sql = if pg {
+    run(
+        1,
+        &format!("ALTER TABLE {relation} ADD changed_elsewhere INT"),
+    );
+    let sql = if pg || mssql {
         "SELECT 42"
     } else {
         "SELECT 42 FROM dual"
@@ -529,7 +596,7 @@ fn integration(engine: Engine) {
     execute(
         &app.connections[0].live.as_ref().unwrap().session,
         &format!(
-            "DROP TABLE {table}{}",
+            "DROP TABLE {relation}{}",
             if engine == Engine::Oracle {
                 " PURGE"
             } else {
@@ -537,6 +604,14 @@ fn integration(engine: Engine) {
             }
         ),
     );
+    if let Some(s) = setup {
+        execute(&s, &format!("DROP SCHEMA {schema}"));
+    }
+}
+#[test]
+#[ignore = "Requires disposable SQL Server on loopback with DBEAR_MSSQL_PORT and DBEAR_MSSQL_PASSWORD"]
+fn mssql_admin_integration() {
+    integration(Engine::SqlServer);
 }
 #[test]
 #[ignore = "Requires disposable MySQL 8 with administrative privileges on loopback and MYSQL_*"]

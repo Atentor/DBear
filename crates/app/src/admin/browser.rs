@@ -199,6 +199,7 @@ pub(super) fn links(
     };
     let cell = |n: usize| row.get(n).and_then(Option::as_deref);
     let pg = engine == Engine::PostgreSql;
+    let mssql = engine == Engine::SqlServer;
     let mut out = Vec::new();
     let mut add = |r: Report, name: &'static str, col: usize, value: Option<&str>| {
         if report != r
@@ -213,6 +214,7 @@ pub(super) fn links(
         }
     };
     let table = match report {
+        Access if mssql && cell(7) != Some("USER_TABLE") => None,
         Tables | Access if cell(0) == Some(schema) => cell(1),
         Indexes
             if cell(0) == Some(schema)
@@ -241,15 +243,42 @@ pub(super) fn links(
         add(Dependencies, "Dependências diretas", 1, Some(t));
     }
     match report {
-        Roles | Grants | Access => {
-            let role = cell(if report == Access { 2 } else { 0 });
+        Roles | Grants | Access | DefaultAccess if report != DefaultAccess || mssql => {
+            let role = cell(if matches!(report, Access | DefaultAccess) {
+                2
+            } else {
+                0
+            });
             add(Roles, "Usuário ou papel", 0, role);
             add(Grants, "Papéis herdados", 0, role);
             add(Access, "Objetos concedidos", 2, role);
-            if !pg {
+            if mssql {
+                add(DefaultAccess, "Permissões no banco e schema", 2, role);
+                if report == Grants {
+                    add(Roles, "Papel concedido", 0, cell(1));
+                }
+                if report == Access
+                    && cell(0) == Some(schema)
+                    && matches!(
+                        cell(7),
+                        Some(
+                            "VIEW"
+                                | "SQL_STORED_PROCEDURE"
+                                | "SQL_SCALAR_FUNCTION"
+                                | "SQL_INLINE_TABLE_VALUED_FUNCTION"
+                                | "SQL_TABLE_VALUED_FUNCTION"
+                        )
+                    )
+                {
+                    add(Code, "Código do objeto", 0, cell(1));
+                    add(Dependencies, "Dependências diretas", 1, cell(1));
+                }
+            } else if !pg {
                 add(DefaultAccess, "Privilégios de sistema", 0, role);
             }
         }
+        Files if mssql => add(Space, "Ocupação do filegroup", 2, cell(4)),
+        Space if mssql => add(Files, "Arquivos do filegroup", 4, cell(2)),
         Files if engine == Engine::Oracle => {
             add(Space, "Uso do tablespace", 0, cell(0));
             add(Tables, "Tabelas", 7, cell(0));
@@ -275,6 +304,42 @@ mod tests {
             columns: values.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
+    }
+    #[test]
+    fn mssql_links_follow_the_grantee_and_preserve_object_type() {
+        let engine = Engine::SqlServer;
+        let proc = set(&[
+            "s",
+            "p",
+            "u",
+            "EXECUTE",
+            "GRANT",
+            "dbo",
+            "",
+            "SQL_STORED_PROCEDURE",
+        ]);
+        let items = links(Report::Access, engine, "s", &proc, 0);
+        assert!(
+            items
+                .iter()
+                .any(|l| l.report == Report::DefaultAccess && l.column == 2 && l.value == "u")
+        );
+        assert!(
+            items
+                .iter()
+                .any(|l| l.report == Report::Code && l.value == "p")
+        );
+        assert!(
+            !items
+                .iter()
+                .any(|l| matches!(l.report, Report::Tables | Report::Indexes))
+        );
+        let permissions = set(&["SCHEMA", "s", "u", "SELECT", "GRANT", "dbo"]);
+        assert!(
+            links(Report::DefaultAccess, engine, "s", &permissions, 0)
+                .iter()
+                .any(|l| l.report == Report::Roles && l.value == "u")
+        );
     }
     #[test]
     fn related_objects_are_exact_and_local() {

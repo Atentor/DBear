@@ -43,7 +43,7 @@ pub(super) fn getting_started(ui: &mut Ui) {
     for (title, body) in [
         (
             "1. Crie uma conexão",
-            "Em Arquivo → Nova conexão, escolha PostgreSQL, Oracle ou MySQL e informe os dados de acesso.",
+            "Em Arquivo → Nova conexão, escolha PostgreSQL, Oracle, MySQL ou SQL Server e informe os dados de acesso.",
         ),
         (
             "2. Abra uma consulta",
@@ -78,6 +78,7 @@ pub(super) fn about(ui: &mut Ui) {
     ui.label("PostgreSQL");
     ui.label("Oracle Database");
     ui.label("MySQL");
+    ui.label("Microsoft SQL Server");
     ui.label("O modo Oracle Legado (OCI) requer um Oracle Client compatível.");
 
     ui.add_space(4.);
@@ -98,6 +99,7 @@ pub(super) fn credits(ui: &mut Ui) {
         ("egui e winit", "Interface e integração com o sistema"),
         ("tokio-postgres", "Driver PostgreSQL"),
         ("rust-mysql-simple", "Driver MySQL"),
+        ("mssql-rs", "Driver Microsoft SQL Server"),
         ("rust-oracledb, rust-oracle e ODPI-C", "Drivers Oracle"),
         ("Lucide e Feather", "Ícones da interface"),
         ("JetBrains Mono e JetBrains Mono NL", "Fontes do editor"),

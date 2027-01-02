@@ -44,8 +44,10 @@ impl Designer {
         let fixed = self.spec.parent.is_some();
         let oracle = matches!(self.form, Form::Oracle(_));
         let mysql = matches!(self.form, Form::MySql(_));
-        let select_table = k == "INDEX" || ((oracle || mysql) && k == "TRIGGER");
-        if !fixed && self.spec.schema.is_some() && !(mysql && k == "DATABASE") {
+        let mssql = matches!(self.form, Form::SqlServer(_));
+        let select_table = k == "INDEX" || ((oracle || mysql || mssql) && k == "TRIGGER");
+        let global = (mysql && k == "DATABASE") || (mssql && matches!(k, "DATABASE" | "SCHEMA"));
+        if !fixed && self.spec.schema.is_some() && !global {
             let before = self.schema.clone();
             field(ui, "Esquema", |ui| {
                 ComboBox::from_id_salt("design-schema")
@@ -94,12 +96,14 @@ impl Designer {
                     form.reset_selection();
                 } else if let Form::MySql(form) = &mut self.form {
                     form.selected.clear();
+                } else if let Form::SqlServer(form) = &mut self.form {
+                    form.reset_selection();
                 } else {
                     self.form = Form::Relation(Box::new(RelationForm::new(k)));
                 }
             }
         }
-        if (oracle || mysql) && matches!(k, "EDIT COLUMN" | "EDIT TABLE") {
+        if (oracle || mysql || mssql) && matches!(k, "EDIT COLUMN" | "EDIT TABLE") {
             return;
         }
         if k == "EXTENSION"
@@ -187,6 +191,9 @@ impl Designer {
         let parent = self.parent(catalog);
         let block = primary_block(parent);
         match &mut self.form {
+            Form::SqlServer(form) => {
+                form.show(ui, &self.spec, catalog, &self.schema, &self.relation)
+            }
             Form::Oracle(form) => form.show(ui, &self.spec, catalog, &self.schema, &self.relation),
             Form::MySql(form) => form.show(ui, &self.spec, catalog, &self.schema, &self.relation),
             Form::Properties(form) => form.show(ui, catalog),

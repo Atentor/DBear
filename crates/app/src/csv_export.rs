@@ -128,6 +128,23 @@ impl Writer {
                 "Carregue os LOBs antes de exportar a grade.",
             ));
         }
+        let set = source.result.sets.get(source.set).ok_or_else(|| {
+            io::Error::other("Resultado indisponível. Execute a consulta novamente.")
+        })?;
+        if self.scope == CsvScope::All
+            && self.table_sql.is_none()
+            && (source.result.truncated
+                || source.result.sets.len() != 1
+                || source
+                    .result
+                    .cursor
+                    .as_ref()
+                    .is_none_or(|c| c.lease.is_closed()))
+        {
+            return Err(io::Error::other(
+                "O resultado está incompleto ou o cursor encerrou. Execute a consulta novamente.",
+            ));
+        }
         let mut file =
             tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| Path::new(".")))?;
         let mut out = BufWriter::with_capacity(128 * 1024, &mut file);
@@ -136,7 +153,6 @@ impl Writer {
             self.progress.check()
         };
         let mut header = self.header;
-        let set = &source.result.sets[source.set];
         let mut command = if let Some(sql) = self.table_sql.take() {
             Some(Command::GridQuery(sql))
         } else {
@@ -412,10 +428,14 @@ impl App {
                 };
                 let all = live.as_ref().is_some_and(|l| !l.busy())
                     && (table
-                        || result.cursor.as_ref().is_some_and(|c| !c.lease.is_closed())
+                        || result.sets.len() == 1
+                            && result.cursor.as_ref().is_some_and(|c| !c.lease.is_closed())
                             && !result.truncated)
                     && !tab.grid.dirty();
-                (&mut tab.grid, &result.sets[tab.set], all)
+                let Some(set) = result.sets.get(tab.set) else {
+                    return;
+                };
+                (&mut tab.grid, set, all)
             };
             let mut save = false;
             let modal = ui::dialog(ctx, id, 460., |ui| {
@@ -682,6 +702,72 @@ mod tests {
             assert!(started.elapsed() < Duration::from_secs(60));
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    #[ignore = "Requires DBEAR_MSSQL_PORT and DBEAR_MSSQL_PASSWORD on a disposable loopback SQL Server"]
+    fn mssql_csv_pages_preserve_unicode_and_do_not_reexecute_sql() {
+        let profile = Profile {
+            engine: database::Engine::SqlServer,
+            host: "127.0.0.1".into(),
+            port: env::var("DBEAR_MSSQL_PORT").unwrap().parse().unwrap(),
+            database: "dbear".into(),
+            user: "sa".into(),
+            tls: TlsMode::Require,
+            ..Default::default()
+        };
+        let mut app = App::new(
+            &egui::Context::default(),
+            Ok(Settings {
+                profiles: vec![profile.clone()],
+                ..Default::default()
+            }),
+        );
+        app.connections[0].connecting = Some(Session::connect(
+            profile,
+            env::var("DBEAR_MSSQL_PASSWORD").unwrap(),
+            || {},
+        ));
+        wait(&mut app);
+        app.new_tab(
+            None,
+            "SELECT TOP (3234) ROW_NUMBER() OVER (ORDER BY a.object_id,b.object_id) AS id,
+            N'Belém, PA' AS city, NEWID() AS nonce
+            FROM sys.all_objects AS a CROSS JOIN sys.all_objects AS b ORDER BY id;"
+                .into(),
+            Some(0),
+        );
+        app.execute(false);
+        wait(&mut app);
+        let initial = result(app.tab().unwrap());
+        let first = initial.sets[0].rows[0][2].clone().unwrap();
+        assert_eq!(initial.sets[0].rows.len(), 100);
+        assert!(initial.cursor.is_some());
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("sqlserver.csv");
+        assert_eq!(export(&mut app, &csv, false), 3234);
+        let data = fs::read_to_string(&csv).unwrap();
+        let mut lines = data.lines();
+        assert_eq!(lines.next(), Some("id,city,nonce"));
+        assert_eq!(lines.next().unwrap(), format!("1,\"Belém, PA\",{first}"));
+        for id in 2..=3234 {
+            assert!(
+                lines
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("{id},\"Belém, PA\","))
+            );
+        }
+        assert!(lines.next().is_none());
+        assert_eq!(result(app.tab().unwrap()).sets[0].rows.len(), 100);
+        app.execute(false);
+        wait(&mut app);
+        assert!(export(&mut app, &csv, true) < 3234);
+        assert_eq!(fs::read_to_string(&csv).unwrap(), data);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        let remaining = result(app.tab().unwrap());
+        assert!(remaining.cursor.is_none() && remaining.truncated);
+        assert_eq!(remaining.sets[0].rows.len(), 100);
     }
 
     #[test]

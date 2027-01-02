@@ -9,7 +9,11 @@ pub(super) fn supported(ty: &str) -> bool {
             .trim()
             .to_ascii_lowercase()
             .as_str(),
-        "smallint"
+        "tinyint"
+            | "smallint"
+            | "int"
+            | "money"
+            | "smallmoney"
             | "integer"
             | "bigint"
             | "int2"

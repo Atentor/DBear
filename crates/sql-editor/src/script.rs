@@ -43,6 +43,9 @@ impl ProjectSearch {
 /// Unlike cursor execution, whitespace alone never terminates a script step.
 /// Return slices of the original buffer for exact line and column mapping.
 pub fn script_parts(engine: Engine, sql: &str) -> Result<Vec<&str>, String> {
+    if engine == Engine::SqlServer {
+        return database::mssql_sql::checked_statements(sql);
+    }
     if engine == Engine::MySql {
         return database::mysql_sql::checked_statements(sql);
     }
@@ -94,6 +97,10 @@ pub fn format_sql(engine: Engine, sql: &str) -> Result<String, String> {
     let mut result = String::with_capacity(sql.len());
     for part in script_parts(engine, sql)? {
         let offset = part.as_ptr() as usize - sql.as_ptr() as usize;
+        // GO n runs a batch n times but its source text appears once.
+        if offset < pos {
+            continue;
+        }
         result.push_str(&sql[pos..offset]);
         pos = offset + part.len();
         let mut words =
@@ -214,6 +221,9 @@ pub fn format_sql(engine: Engine, sql: &str) -> Result<String, String> {
         result.push_str(pending);
     }
     result.push_str(&sql[pos..]);
+    if engine == Engine::SqlServer && !database::mssql_sql::preserves_batches(sql, &result) {
+        return Ok(sql.to_owned());
+    }
     Ok(result)
 }
 
@@ -250,6 +260,41 @@ mod tests {
             script_parts(Engine::Oracle, sql).unwrap(),
             ["BEGIN x(); y(); END;", "select q'[a;b]' from dual"]
         );
+    }
+
+    #[test]
+    fn mssql_formatter_does_not_turn_identifiers_into_batch_delimiters() {
+        let db = Engine::SqlServer;
+        for sql in [
+            "select 1 as\ngo from dbo.t",
+            "select 1 as\ngo /* alias */ from dbo.t",
+        ] {
+            assert_eq!(script_parts(db, sql).unwrap().len(), 1);
+            for result in [
+                format_sql(db, sql).unwrap(),
+                crate::indent::format_sql(db, sql, "\n"),
+            ] {
+                assert_eq!(script_parts(db, &result).unwrap().len(), 1, "{result}");
+            }
+        }
+    }
+
+    #[test]
+    fn mssql_format_keeps_go_and_only_edits_each_batch_once() {
+        let sql =
+            "SELECT @x, [a]]b] FROM [dbo].[t] WHERE k=:v;\nGO 2 -- repeat\nSELECT N'á\nGO\nx';";
+        let db = Engine::SqlServer;
+        for formatted in [
+            format_sql(db, sql).unwrap(),
+            crate::indent::format_sql(db, sql, "\n"),
+        ] {
+            assert!(formatted.contains("\nGO 2 -- repeat\n"), "{formatted}");
+            assert_eq!(formatted.matches("@x").count(), 1);
+            let batches = script_parts(db, &formatted).unwrap();
+            assert_eq!(batches.len(), 3);
+            assert_eq!(batches[0], batches[1]);
+            assert!(batches[2].contains("N'á\nGO\nx'"));
+        }
     }
 
     #[test]

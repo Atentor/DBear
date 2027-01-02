@@ -2,7 +2,7 @@
 
 **Análise de 30/12/2026 · Código avaliado em `38a666a` · PostgreSQL e Oracle**
 
-Para a cobertura posterior do MySQL, consulte [Administração e diagnóstico](mysql.md#administração-e-diagnóstico).
+Para os provedores adicionados depois desta análise, consulte os guias de [MySQL](mysql.md#administração-e-diagnóstico) e [SQL Server](sql-server.md#administração-e-diagnóstico).
 
 A implementação adiciona a **Central DBA**, a comparação de resultados e ambientes, ferramentas para transações independentes e controles para mudanças em produção. O quadro a seguir descreve cada uma das 30 frentes e seus limites. Os critérios de aceite originais estão preservados como referência para a homologação.
 

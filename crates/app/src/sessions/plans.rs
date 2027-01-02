@@ -3,6 +3,8 @@ use super::*;
 use database::{Engine, SessionContext};
 use serde_json::Value;
 use std::collections::BTreeMap;
+#[path = "plans/mssql.rs"]
+mod mssql;
 
 #[derive(Default)]
 struct Node {
@@ -20,7 +22,12 @@ struct Node {
 }
 
 impl Node {
-    fn mismatch(&self) -> Option<String> {
+    fn mismatch(&self, engine: Engine) -> Option<String> {
+        if engine == Engine::SqlServer && self.loops != "1" {
+            // EstimateRows is per execution. Imported totals can cover multiple
+            // workers and executions, so a direct comparison would be misleading.
+            return None;
+        }
         let mut estimated = self.rows.parse::<f64>().ok()?;
         let actual = self.actual.parse::<f64>().ok()?;
         // Oracle A-Rows sums all Starts, PostgreSQL Actual Rows is per loop.
@@ -266,6 +273,12 @@ impl Capture {
             (Engine::PostgreSql, nodes, settings)
         } else if raw.trim_start().starts_with("-> ") {
             (Engine::MySql, mysql_tree(&raw), String::new())
+        } else if raw
+            .trim_start_matches([' ', '\r', '\n', '\t', '\u{feff}'])
+            .starts_with('<')
+        {
+            let (nodes, settings) = mssql::parse(&raw)?;
+            (Engine::SqlServer, nodes, settings)
         } else {
             let settings = raw
                 .lines()
@@ -339,7 +352,7 @@ impl Plans {
         let mut import = false;
         let modal = ui::dialog(ui.ctx(), ui.scope_id().with("paste-plan"), 500., |ui| {
             ui.label(RichText::new("Abrir plano capturado").font(bold(17.)));
-            ui.label("Cole EXPLAIN em JSON ou DBMS_XPLAN em texto. A leitura é local.");
+            ui.label("Cole EXPLAIN em JSON ou TREE, Showplan XML ou DBMS_XPLAN em texto. A leitura é local.");
             ui.add(
                 egui::TextEdit::multiline(paste)
                     .code_editor()
@@ -443,6 +456,9 @@ impl Plans {
                 context.schema
             ));
             ui.weak("Sessão auxiliar com o contexto inicial do perfil. Dados não confirmados, tabelas temporárias e alterações de sessão do editor não são compartilhados.");
+            if context.engine == Engine::SqlServer {
+                ui.weak("SHOWPLAN_XML compila o SELECT sem executá-lo. Qualifique os objetos pelo schema. Exige a permissão SHOWPLAN.");
+            }
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(ready, egui::Button::new("Estimar"))
@@ -450,13 +466,15 @@ impl Plans {
                 {
                     request = Some(SessionRequest::Selection(false));
                 }
-                if matches!(context.engine, Engine::PostgreSql | Engine::MySql)
-                    && ui
-                        .add_enabled(ready && !read_only, egui::Button::new("Executar e medir…"))
-                        .on_disabled_hover_text(
-                            "Exige monitor disponível e perfil sem restrição de escrita.",
-                        )
-                        .clicked()
+                if matches!(
+                    context.engine,
+                    Engine::PostgreSql | Engine::MySql | Engine::SqlServer
+                ) && ui
+                    .add_enabled(ready && !read_only, egui::Button::new("Executar e medir…"))
+                    .on_disabled_hover_text(
+                        "Exige monitor disponível e perfil sem restrição de escrita.",
+                    )
+                    .clicked()
                 {
                     self.confirm = true;
                 }
@@ -468,7 +486,9 @@ impl Plans {
                         "{}@{}:{}  ·  {}  ·  {}",
                         context.user, context.host, context.port, context.database, context.schema
                     ));
-                    let warning = if context.engine == Engine::MySql {
+                    let warning = if context.engine == Engine::SqlServer {
+                        "SET STATISTICS XML executa o SELECT na sessão do monitor e descarta os dados. A transação termina com rollback. A consulta pode consumir recursos, adquirir bloqueios e produzir efeitos externos que o rollback não desfaz."
+                    } else if context.engine == Engine::MySql {
                         "EXPLAIN ANALYZE executa o SELECT em uma transação de leitura, seguida de rollback. Funções podem produzir efeitos externos."
                     } else {
                         "EXPLAIN ANALYZE executa o SELECT com limite de 30 s em transação de leitura, seguida de rollback. Funções podem produzir efeitos externos."
@@ -512,6 +532,10 @@ impl Plans {
             reference = None;
         }
         ui.label(capture.summary());
+        if capture.engine == Engine::SqlServer && capture.nodes.iter().any(|n| !n.actual.is_empty())
+        {
+            ui.weak("Captura com execução. Linhas estimadas por execução, valores reais somados entre threads e maior tempo por operador.");
+        }
         if let Some(a) = reference {
             if capture.context != a.context
                 || capture.origin != a.origin
@@ -571,7 +595,7 @@ impl Plans {
                                 ui.colored_label(p.warning,format!("{}  →",a.title()));
                             } else if before.is_none() && reference.is_some(){ui.colored_label(p.accent,"Novo em B");}
                             ui.label(RichText::new(node.title()).font(bold(13.)));
-                            if let Some(mismatch)=node.mismatch(){ui.colored_label(p.warning,mismatch);}
+                            if let Some(mismatch)=node.mismatch(capture.engine){ui.colored_label(p.warning,mismatch);}
                         });
                         let attr=|f:fn(&Node)->&str| {
                             let shown=|s:&str|if s.is_empty(){"—".to_owned()}else{s.to_owned()};
@@ -603,7 +627,7 @@ mod tests {
         assert_eq!(plan.nodes.len(), 2);
         assert_eq!(plan.nodes[0].actual, "1");
         assert_eq!(plan.nodes[0].predicate, "(t.n > 5)");
-        assert!(plan.nodes[0].mismatch().is_some());
+        assert!(plan.nodes[0].mismatch(plan.engine).is_some());
         assert_eq!(plan.nodes[1].depth, 1);
         assert_eq!(plan.nodes[1].rows, "9");
     }
@@ -617,7 +641,7 @@ mod tests {
         assert_eq!(n.depth, 1);
         assert!(n.title().contains("idx"));
         assert!(n.predicate.contains("id"));
-        assert!(n.mismatch().is_some());
+        assert!(n.mismatch(Engine::PostgreSql).is_some());
         assert_eq!(n.temp, "gravados 0");
         assert!(n.time.is_empty());
     }
@@ -628,6 +652,6 @@ mod tests {
         assert!(capture.settings.contains("123"));
         assert_eq!(capture.nodes[1].predicate, "access(ID=1)");
         assert_eq!(capture.nodes[1].depth, 1);
-        assert!(capture.nodes[1].mismatch().is_none());
+        assert!(capture.nodes[1].mismatch(capture.engine).is_none());
     }
 }

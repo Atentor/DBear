@@ -15,9 +15,40 @@ pub(crate) fn query_for(spec: &explorer::ObjectSpec) -> String {
     match spec.engine() {
         database::Engine::PostgreSql => query(oid),
         database::Engine::MySql => mysql_query(spec, &oid.to_string()),
+        database::Engine::SqlServer => mssql_query(spec, &oid.to_string()),
         database::Engine::Oracle if spec.oracle_legacy() => legacy_query(&oid.to_string()),
         database::Engine::Oracle => oracle_query(oid, &oid.to_string()),
     }
+}
+
+// SQL Server stores the exact column pairs, including composite keys. Keep
+// both endpoints in the workspace even when another schema references it.
+fn mssql_query(spec: &explorer::ObjectSpec, seeds: &str) -> String {
+    let root = spec.diagram.expect("diagram root");
+    let schema = database::mssql_sql::literal(spec.owner().expect("table owner"));
+    format!(
+        r#"WITH links AS (
+    SELECT x.parent_object_id AS src,x.parent_column_id AS src_col,
+           x.referenced_object_id AS dst,x.referenced_column_id AS dst_col,f.name AS fk_name
+    FROM sys.foreign_key_columns x JOIN sys.foreign_keys f ON f.object_id=x.constraint_object_id
+    WHERE (x.parent_object_id IN ({seeds}) OR x.referenced_object_id IN ({seeds}))
+      AND OBJECT_SCHEMA_NAME(x.parent_object_id)={schema}
+      AND OBJECT_SCHEMA_NAME(x.referenced_object_id)={schema}
+), nodes AS (
+    SELECT {root} AS id UNION SELECT src FROM links UNION SELECT dst FROM links
+)
+SELECT t.object_id,SCHEMA_NAME(t.schema_id) AS owner_name,t.name,c.column_id,c.name,TYPE_NAME(c.user_type_id) AS type_name,
+    CASE WHEN EXISTS (
+        SELECT 1 FROM sys.indexes i JOIN sys.index_columns k ON i.object_id=k.object_id AND i.index_id=k.index_id
+        WHERE i.is_primary_key=1 AND k.object_id=c.object_id AND k.column_id=c.column_id AND k.key_ordinal>0
+    ) THEN N't' ELSE N'f' END AS is_pk,
+    l.dst,l.dst_col,l.fk_name
+FROM nodes n JOIN sys.tables t ON t.object_id=n.id
+JOIN sys.columns c ON c.object_id=t.object_id
+LEFT JOIN links l ON l.src=t.object_id AND l.src_col=c.column_id
+WHERE t.schema_id=SCHEMA_ID({schema})
+ORDER BY CASE WHEN t.object_id={root} THEN 0 ELSE 1 END,t.name,c.column_id,l.fk_name"#
+    )
 }
 
 // KEY_COLUMN_USAGE already pairs each referencing and referenced column.

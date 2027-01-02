@@ -114,10 +114,17 @@ impl Role {
                     return Self::Constant;
                 }
                 _ if engine == Engine::PostgreSql && data_type(word) => return Self::DataType,
-                _ if engine == Engine::MySql && word.starts_with('@') => return Self::Parameter,
+                _ if matches!(engine, Engine::SqlServer | Engine::MySql)
+                    && word.starts_with('@') =>
+                {
+                    return Self::Parameter;
+                }
+                _ if engine == Engine::SqlServer && dialect::mssql_type(word) => {
+                    return Self::DataType;
+                }
                 _ if engine == Engine::MySql && dialect::mysql_type(word) => return Self::DataType,
                 "CURRENT_USER" | "CURRENT_DATE" | "CURRENT_TIME" | "CURRENT_TIMESTAMP"
-                    if engine == Engine::MySql =>
+                    if matches!(engine, Engine::MySql | Engine::SqlServer) =>
                 {
                     return Self::Constant;
                 }

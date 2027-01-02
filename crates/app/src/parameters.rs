@@ -81,15 +81,21 @@ impl Parameters {
         sql: &str,
         saved: &settings::ParameterValues,
     ) -> Option<Self> {
-        if !(sql.contains([':', '$']) || profile.engine == Engine::MySql && sql.contains('?')) {
+        if !(sql.contains([':', '$'])
+            || matches!(profile.engine, Engine::MySql | Engine::SqlServer) && sql.contains('?'))
+        {
             return None;
         }
         let engine = profile.engine;
         let scope = scope(profile);
-        // MySQL client DELIMITER directives and their terminators (including
-        // arbitrary strings such as ??) are outside the SQL sent to the server.
-        let mysql_parts = (engine == Engine::MySql).then(|| database::mysql_sql::statements(sql));
-        let parts = mysql_parts
+        // Scan only server-side SQL. DELIMITER values can contain markers,
+        // and GO n repeats the same source range without adding form fields.
+        let server_parts = match engine {
+            Engine::MySql => Some(database::mysql_sql::statements(sql)),
+            Engine::SqlServer => Some(database::mssql_sql::checked_statements(sql).ok()?),
+            _ => None,
+        };
+        let parts = server_parts
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&sql));
         let mut indices = HashMap::new();
@@ -97,7 +103,12 @@ impl Parameters {
         let mut options = Vec::new();
         let mut occurrences = Vec::new();
         let mut positional = 0;
+        let mut previous = None;
         for &part in parts {
+            if previous == Some(part.as_ptr()) {
+                continue;
+            }
+            previous = Some(part.as_ptr());
             let mut tokens = sql_editor::tokens(engine, part).peekable();
             let mut offset = part.as_ptr() as usize - sql.as_ptr() as usize;
             while let Some((kind, token)) = tokens.next() {
@@ -124,7 +135,7 @@ impl Parameters {
                 // A bare ? denotes a new argument even when surrounded by named
                 // markers. Number these in SQL order for the form and its history.
                 let position;
-                let name = if engine == Engine::MySql && token == "?" {
+                let name = if matches!(engine, Engine::MySql | Engine::SqlServer) && token == "?" {
                     positional += 1;
                     position = format!("?{positional}");
                     &position[..]
@@ -179,6 +190,11 @@ impl Parameters {
             focus_first: true,
         };
         form.bind = match engine {
+            Engine::SqlServer => {
+                !script
+                    && form.occurrences.len() <= 2098
+                    && matches!(parts, [batch] if mssql_bindable(batch))
+            }
             Engine::MySql => matches!(parts, [part] if matches!(
                 database::mysql_sql::verb(part).to_ascii_uppercase().as_str(),
                 "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "REPLACE" | "CALL"
@@ -274,6 +290,20 @@ impl Parameters {
 
     pub(super) fn prepare(&self, engine: Engine) -> Result<(String, Prepared), String> {
         self.validate()?;
+        if engine == Engine::SqlServer {
+            for ((name, value), option) in self.fields.iter().zip(&self.options) {
+                let text = value.trim();
+                if matches!(option.kind, SqlType::Number | SqlType::Auto)
+                    && numeric(text)
+                    && !text.contains(['e', 'E'])
+                    && mssql_precision(text).0 > 38
+                {
+                    return Err(format!(
+                        "{name} excede os 38 dígitos de precisão do SQL Server. Use Texto para manter o valor original."
+                    ));
+                }
+            }
+        }
         let mut binds = Vec::new();
         let sql = self.rewrite(|n, i| {
             let raw = &self.fields[i].1;
@@ -287,7 +317,7 @@ impl Parameters {
                 SqlType::Null => None,
                 SqlType::Auto if v.eq_ignore_ascii_case("NULL") => None,
                 SqlType::Text => Some(raw.clone()),
-                SqlType::Auto if !number => Some(unquote(raw)),
+                SqlType::Auto if !number => Some(unquote(engine, raw)),
                 _ => Some(v.to_owned()),
             };
             binds.push(value);
@@ -323,6 +353,22 @@ impl Parameters {
                 // MySQL infers the parameter type from its context. In particular
                 // LIMIT and OFFSET accept a marker but not a CAST expression.
                 Engine::MySql => "?".into(),
+                Engine::SqlServer if kind == SqlType::Date => format!("CONVERT(date, @P{n}, 23)"),
+                Engine::SqlServer if number => {
+                    let ty = if v.parse::<i32>().is_ok() {
+                        "int".to_owned()
+                    } else if v.parse::<i64>().is_ok() {
+                        "bigint".to_owned()
+                    } else if v.contains(['e', 'E']) {
+                        "float".to_owned()
+                    } else {
+                        let (precision, scale) = mssql_precision(v);
+                        format!("decimal({precision},{scale})")
+                    };
+                    // TOP also accepts expressions when parenthesized.
+                    format!("(CAST(@P{n} AS {ty}))")
+                }
+                Engine::SqlServer => format!("@P{n}"),
             }
         });
         if !binds.is_empty()
@@ -352,6 +398,58 @@ impl Parameters {
 
 fn numeric(value: &str) -> bool {
     value.bytes().any(|c| c.is_ascii_digit()) && value.parse::<f64>().is_ok()
+}
+
+// sp_executesql introduces its own scope. Do not move a session change or
+// creation of a temporary table into that scope. Preserve native @Pn names.
+fn mssql_bindable(batch: &str) -> bool {
+    let verb = database::mssql_sql::verb(batch).to_ascii_uppercase();
+    if !matches!(
+        verb.as_str(),
+        "SELECT" | "WITH" | "INSERT" | "UPDATE" | "DELETE" | "MERGE"
+    ) {
+        return false;
+    }
+    let mut started = false;
+    let mut ended = false;
+    for (kind, text) in database::mssql_sql::tokens(batch) {
+        if matches!(kind, Kind::Space | Kind::Comment) {
+            continue;
+        }
+        if text == ";" {
+            ended = started;
+            continue;
+        }
+        if ended {
+            return false;
+        }
+        started = true;
+        if kind != Kind::Word {
+            continue;
+        }
+        if text.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("@p"))
+            && text.len() > 2
+            && text[2..].bytes().all(|b| b.is_ascii_digit())
+        {
+            return false;
+        }
+        match text.to_ascii_uppercase().as_str() {
+            "INTO" if matches!(verb.as_str(), "SELECT" | "WITH") => return false,
+            "SET" if !matches!(verb.as_str(), "UPDATE" | "WITH" | "MERGE") => return false,
+            "CREATE" | "ALTER" | "DROP" | "USE" | "DECLARE" | "EXEC" | "EXECUTE" => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn mssql_precision(value: &str) -> (usize, usize) {
+    let digits = value.trim_start_matches(['+', '-']);
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    (
+        (int.trim_start_matches('0').len() + frac.len()).max(1),
+        frac.len(),
+    )
 }
 
 fn date(value: &str) -> bool {
@@ -389,15 +487,20 @@ fn typed_literal(engine: Engine, kind: SqlType, raw: &str) -> String {
         SqlType::Auto => literal(engine, raw),
         SqlType::Text => quote(engine, raw),
         SqlType::Number => raw.trim().into(),
+        SqlType::Date if engine == Engine::SqlServer => {
+            format!("CONVERT(date, N'{}', 23)", raw.trim())
+        }
         SqlType::Date => format!("DATE '{}'", raw.trim()),
         SqlType::Null => "NULL".into(),
     }
 }
 
-fn unquote(value: &str) -> String {
-    value
-        .trim()
-        .strip_prefix('\'')
+fn unquote(engine: Engine, value: &str) -> String {
+    let mut text = value.trim();
+    if engine == Engine::SqlServer {
+        text = text.strip_prefix(['N', 'n']).unwrap_or(text);
+    }
+    text.strip_prefix('\'')
         .and_then(|s| s.strip_suffix('\''))
         .map(|s| s.replace("''", "'"))
         .unwrap_or_else(|| value.to_string())
@@ -411,10 +514,13 @@ fn literal(engine: Engine, value: &str) -> String {
     if numeric(trimmed) {
         return trimmed.into();
     }
-    quote(engine, &unquote(value))
+    quote(engine, &unquote(engine, value))
 }
 
 fn quote(engine: Engine, value: &str) -> String {
+    if engine == Engine::SqlServer {
+        return database::mssql_sql::literal(value);
+    }
     if engine == Engine::MySql {
         return database::mysql_sql::literal(value);
     }
@@ -760,6 +866,108 @@ mod tests {
             assert!(p.fields.iter().all(|(_, v)| v.is_empty()));
             assert!(p.options[3].retention == Retention::Sensitive);
             assert!(!date("2026-02-29"));
+        }
+    }
+
+    #[test]
+    fn mssql_binds_never_change_go_count_or_lifetime_of_temporary_tables() {
+        let engine = Engine::SqlServer;
+        let profile = Profile {
+            engine,
+            ..Default::default()
+        };
+        for sql in ["SELECT 1\nGO :count", "SELECT 1\nGO ?"] {
+            assert!(Parameters::new(&profile, 1, 0, true, sql, &Default::default()).is_none());
+            assert!(database::mssql_sql::checked_statements(sql).is_err());
+        }
+        for sql in [
+            "SELECT :name AS n INTO #tmp",
+            "SELECT :name; CREATE TABLE #t(x int)",
+            "SELECT :name\nUSE dbear",
+        ] {
+            let mut form =
+                Parameters::new(&profile, 1, 0, false, sql, &Default::default()).unwrap();
+            form.fields[0].1 = "O'Brien".into();
+            let (rendered, prepared) = form.prepare(engine).unwrap();
+            assert!(prepared.binds.is_empty(), "{sql}");
+            assert!(rendered.contains("N'O''Brien'"));
+        }
+    }
+
+    #[test]
+    fn mssql_binds_keep_variables_comments_and_exact_parameter_types() {
+        let engine = Engine::SqlServer;
+        let profile = Profile {
+            engine,
+            ..Default::default()
+        };
+        let sql = "SELECT @v, @@VERSION, :name, :NAME, ?, ?, :day, :n, @old, [?:no], N'?:no @P1' /* ? /* :no */ */";
+        let mut p = Parameters::new(&profile, 1, 0, false, sql, &Default::default()).unwrap();
+        assert_eq!(
+            p.fields.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(),
+            [":name", "?1", "?2", ":day", ":n"]
+        );
+        for ((_, field), v) in
+            p.fields
+                .iter_mut()
+                .zip(["N'D''Ávila'", "2", "12.300", "2024-02-29", "NULL"])
+        {
+            *field = v.into();
+        }
+        p.options[3].kind = SqlType::Date;
+        let (sent, prepared) = p.prepare(engine).unwrap();
+        assert_eq!(prepared.template, sql);
+        assert_eq!(prepared.binds.len(), 6);
+        assert_eq!(prepared.binds[0].as_deref(), Some("D'Ávila"));
+        assert_eq!(prepared.binds[0], prepared.binds[1]);
+        assert_eq!(prepared.binds[5], None);
+        assert!(sent.contains("SELECT @v, @@VERSION,  @P1 ,  @P2 "));
+        assert!(sent.contains("CAST(@P3 AS int)"));
+        assert!(sent.contains("CAST(@P4 AS decimal(5,3))"));
+        assert!(sent.contains("CONVERT(date, @P5, 23)"));
+        assert!(!sent.contains("Ávila"));
+        p.fields[2].1 = "0.000000000000000000000000000000000000001".into();
+        assert!(p.prepare(engine).is_err());
+    }
+
+    #[test]
+    fn mssql_parameter_fallback_is_unicode_safe_and_does_not_duplicate_go_inputs() {
+        let engine = Engine::SqlServer;
+        let profile = Profile {
+            engine,
+            ..Default::default()
+        };
+        assert!(
+            Parameters::new(
+                &profile,
+                1,
+                0,
+                false,
+                "SELECT @v, @@version, geography::Point(1,2,4326), [a]]?], N':no' -- ?",
+                &Default::default()
+            )
+            .is_none()
+        );
+        for (sql, script, n) in [
+            ("SELECT @p1, ?", false, 1),
+            ("DECLARE @x nvarchar(100) = :x; SELECT @x", false, 1),
+            ("SELECT ?\nGO 2\nSELECT :x", true, 3),
+            ("SELECT :x\nGO\nSELECT ?", false, 2),
+        ] {
+            let mut p = Parameters::new(&profile, 1, 0, script, sql, &Default::default()).unwrap();
+            assert_eq!(p.fields.len(), if n > 1 { 2 } else { 1 });
+            for (_, value) in &mut p.fields {
+                *value = "aç'ão\nGO\n;--".into();
+            }
+            let (sent, prepared) = p.prepare(engine).unwrap();
+            assert!(prepared.binds.is_empty());
+            assert!(sent.contains("N'aç''ão\nGO\n;--'"));
+            assert_eq!(
+                database::mssql_sql::checked_statements(&sent)
+                    .unwrap()
+                    .len(),
+                n
+            );
         }
     }
 

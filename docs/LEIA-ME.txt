@@ -5,7 +5,7 @@ DBear.exe pela primeira vez, confira a origem do pacote e siga as instruções
 de verificação da versão oficial em
 https://github.com/Atentor/DBear/blob/main/docs/distribuicao-windows.md
 
-PostgreSQL, MySQL e Oracle nativo já estão incluídos. Para Oracle 10g ou 11g,
+PostgreSQL, MySQL, SQL Server e Oracle nativo já estão incluídos. Para Oracle 10g ou 11g,
 consulte o modo legado abaixo.
 
 Assistente de configuração
@@ -202,8 +202,8 @@ e abra o programa novamente.
 
 Primeira conexão
 
-1. Clique em Nova conexão e escolha PostgreSQL, MySQL ou Oracle.
-2. Informe o host, a porta, o usuário e a senha. No PostgreSQL e no MySQL, informe
+1. Clique em Nova conexão e escolha PostgreSQL, MySQL, SQL Server ou Oracle.
+2. Informe o host, a porta, o usuário e a senha. No PostgreSQL, MySQL e SQL Server, informe
    o banco de dados. No Oracle, use o Service Name ou SID indicado pelo administrador.
 3. Mantenha a verificação de certificado e host. Para Oracle nativo, use
    a porta do listener TCPS. Se o servidor usar uma CA privada, indique o certificado
@@ -212,6 +212,15 @@ Primeira conexão
    Gerenciador de Credenciais do Windows. Os perfis ficam na conta local do
    Windows e não acompanham o executável.
 5. Marque Produção para destacar o perfil e confirmar o SQL antes de enviá-lo.
+
+Microsoft SQL Server (BETA)
+
+Use o host e a porta TCP da instância (padrão 1433) ou servidor\instância
+com o SQL Server Browser. Use um login SQL, a autenticação integrada do Windows
+ou um token do Microsoft Entra com TLS verificado. Se deixar o schema vazio,
+o DBear usa o schema padrão do usuário. O PEM opcional identifica o
+certificado do próprio servidor. Consulte sql-server.md para exemplos
+de T-SQL, lotes GO, diagnóstico e backup .bak no servidor.
 
 MySQL
 

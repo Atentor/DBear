@@ -13,6 +13,7 @@ fn provider(engine: Engine) -> &'static dyn DatabaseProvider {
         Engine::PostgreSql => &restgo_postgres::Provider,
         Engine::Oracle => &dbear_oracle::Provider,
         Engine::MySql => &dbear_mysql::Provider,
+        Engine::SqlServer => &dbear_mssql::Provider,
     }
 }
 
@@ -28,6 +29,9 @@ pub(crate) fn debug(
             restgo_postgres::debug::run(profile, password, target, commands, emit)
         }
         Engine::Oracle => dbear_oracle::debug::run(profile, password, target, commands, emit),
+        Engine::SqlServer => {
+            Err("A depuração passo a passo não está disponível para SQL Server.".into())
+        }
         Engine::MySql => {
             Err("O MySQL não oferece depuração passo a passo de rotinas nesta interface.".into())
         }
@@ -122,6 +126,11 @@ impl DatabaseSession for Saved {
     fn cancel(&self) {
         if let Some(worker) = self.worker.get() {
             worker.cancel();
+        }
+    }
+    fn set_read_only(&self, enabled: bool) {
+        if let Some(worker) = self.worker.get() {
+            worker.set_read_only(enabled);
         }
     }
     fn operation_status(&self) -> Option<database::OperationStatus> {
@@ -302,6 +311,9 @@ impl Session {
 
     pub fn cancel(&self) {
         self.worker.cancel()
+    }
+    pub fn set_read_only(&self, enabled: bool) {
+        self.worker.set_read_only(enabled);
     }
 
     pub fn take_catalog_change(&self) -> database::CatalogChange {
