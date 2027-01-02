@@ -869,7 +869,7 @@ version = "0.1.0"
 dependencies = [
  "database",
  "egui",
- "quick-xml",
+ "quick-xml 0.43.0",
  "rfd",
  "serde_json",
  "shortcuts",
@@ -902,7 +902,7 @@ dependencies = [
  "image",
  "libc",
  "lzma-rust2",
- "quick-xml",
+ "quick-xml 0.43.0",
  "restgo-postgres",
  "rfd",
  "ring",
@@ -937,7 +937,7 @@ dependencies = [
  "mssql-rs",
  "mssql-tds",
  "openssl",
- "quick-xml",
+ "quick-xml 0.43.0",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3459,6 +3459,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5186,7 +5195,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "338e30461b3a2b67d70eb30a6d89f8e0c93a833e07d2ae89085cd070c4a00ac0"
 dependencies = [
  "proc-macro2",
- "quick-xml",
+ "quick-xml 0.41.0",
  "quote",
 ]
 

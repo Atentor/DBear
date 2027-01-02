@@ -12,6 +12,6 @@ theme.workspace = true
 ui.workspace = true
 shortcuts.workspace = true
 serde_json = {workspace = true, features = ["raw_value"]}
-quick-xml = "0.41"
+quick-xml = "0.43"
 rfd = "0.17"
 tempfile = "3"

@@ -17,7 +17,7 @@ tokio = { version = "1", features = ["rt", "time", "net", "sync", "macros"] }
 chrono = "0.4"
 tempfile = "3"
 serde_json.workspace = true
-quick-xml = "0.41"
+quick-xml = "0.43"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libloading = "0.8"
