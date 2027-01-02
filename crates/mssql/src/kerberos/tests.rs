@@ -39,6 +39,54 @@ fn sql_server_kerberos_installs_only_on_the_requested_profile() {
     assert!(ctx.security_context_provider.is_none());
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn sql_server_kerberos_apple_gss_imports_service_principal() {
+    // Exercise the framework ABI without requesting any local ticket.
+    gss::Initiator::new("MSSQLSvc/sql.dbear.test:15433@DBEAR.TEST").unwrap();
+}
+
+#[cfg(feature = "kerberos-test")]
+fn check_realm(cache: &str) {
+    // Never exercise the local user's own credentials or realm.
+    let dir = std::env::var("DBEAR_KRB5_TEST_ROOT").expect("run scripts/test-kerberos.sh");
+    assert_eq!(
+        std::env::var("KRB5_CONFIG").unwrap(),
+        format!("{dir}/krb5.conf")
+    );
+    assert_eq!(
+        std::env::var("KRB5CCNAME").unwrap(),
+        format!("FILE:{dir}/{cache}")
+    );
+    assert_eq!(
+        std::env::var("KRB5_KTNAME").unwrap(),
+        format!("FILE:{dir}/server.keytab")
+    );
+    assert_eq!(
+        std::env::var("KRB5_CLIENT_KTNAME").unwrap(),
+        format!("FILE:{dir}/unused.keytab")
+    );
+}
+
+#[cfg(feature = "kerberos-test")]
+#[test]
+#[ignore = "scripts/test-kerberos.sh supplies a private empty cache"]
+fn sql_server_kerberos_without_ticket() {
+    check_realm("empty");
+    let p = profile();
+    let mut ctx = crate::config(&p, String::new())
+        .unwrap()
+        .to_client_context();
+    let proof = install(&p, &mut ctx).unwrap().unwrap();
+    let hook = ctx.security_context_provider.unwrap();
+    let mut client = hook
+        .create_context(&IntegratedAuthConfig::default(), &p.host, p.port)
+        .unwrap();
+    let err = client.generate_token(None).unwrap_err().to_string();
+    assert!(err.contains("kinit") && err.contains("klist"));
+    assert!(proof.verify().is_err());
+}
+
 #[cfg(feature = "kerberos-test")]
 #[test]
 #[ignore = "scripts/test-kerberos.sh provides an isolated MIT realm and local acceptor"]
@@ -48,20 +96,7 @@ fn sql_server_kerberos_with_local_kdc() {
         process::{Command, Stdio},
     };
 
-    // Never exercise the local user's own credentials or realm.
-    let dir = std::env::var("DBEAR_KRB5_TEST_ROOT").expect("run scripts/test-kerberos.sh");
-    assert_eq!(
-        std::env::var("KRB5_CONFIG").unwrap(),
-        format!("{dir}/krb5.conf")
-    );
-    assert_eq!(
-        std::env::var("KRB5CCNAME").unwrap(),
-        format!("FILE:{dir}/cache")
-    );
-    assert_eq!(
-        std::env::var("KRB5_KTNAME").unwrap(),
-        format!("FILE:{dir}/server.keytab")
-    );
+    check_realm("cache");
     let mut p = profile();
     p.host = r"SQL.DBEAR.TEST\NAMED".into();
     p.port = 1433; // SQL Browser supplied the actual port to TDS.

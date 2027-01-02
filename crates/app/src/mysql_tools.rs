@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-pub(super) struct Package {
+struct Package {
     id: &'static str,
     url: &'static str,
     bytes: u64,
@@ -30,7 +30,14 @@ const MAC_FILES: [&str; 6] = [
 // Package hashes pinned after checking the MySQL Release Engineering detached
 // signatures (BCA43417C3B485DD128EC6D4B7B3B788A8D3785C). Keep the archive URL
 // for Intel Macs, for which 8.4.13.1 has no official binary.
-fn package_for(os: &str, arch: &str) -> Option<&'static Package> {
+fn package_for(os: &str, arch: &str, macos: Option<&str>) -> Option<&'static Package> {
+    if os == "macos"
+        && macos
+            .and_then(|s| s.trim().split('.').next()?.parse::<u32>().ok())
+            .is_none_or(|major| major < 14)
+    {
+        return None;
+    }
     Some(match (os, arch) {
         ("windows", "x86_64") => &Package {
             id: "mysql-8.4.13.1-winx64",
@@ -82,12 +89,32 @@ fn package_for(os: &str, arch: &str) -> Option<&'static Package> {
     })
 }
 
+// Only the background discovery/installation worker initializes this cell.
+// Rendering must neither start a process nor wait for its result.
+static PACKAGE: std::sync::OnceLock<Option<&'static Package>> = std::sync::OnceLock::new();
+
 fn package() -> Option<&'static Package> {
-    package_for(std::env::consts::OS, std::env::consts::ARCH)
+    *PACKAGE.get_or_init(|| {
+        let version = if cfg!(target_os = "macos") {
+            std::process::Command::new("/usr/bin/sw_vers")
+                .arg("-productVersion")
+                .output()
+                .ok()
+                .filter(|v| v.status.success())
+                .and_then(|v| String::from_utf8(v.stdout).ok())
+        } else {
+            None
+        };
+        package_for(
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            version.as_deref(),
+        )
+    })
 }
 
 pub(super) fn label() -> Option<String> {
-    let p = package()?;
+    let p = PACKAGE.get().copied().flatten()?;
     let version = p.id.split('-').nth(1)?;
     Some(format!(
         "Baixar utilitários MySQL {version} · {:.0} MiB",
@@ -177,22 +204,6 @@ fn install_in(root: &Path, progress: impl Fn(f32) -> bool) -> Result<PathBuf, St
     let destination = root.join(pkg.id);
     if destination.exists() {
         return verified_bin(pkg, &destination);
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let version = std::process::Command::new("/usr/bin/sw_vers")
-            .arg("-productVersion")
-            .output()
-            .map_err(io)?;
-        if !version.status.success()
-            || String::from_utf8_lossy(&version.stdout)
-                .split('.')
-                .next()
-                .and_then(|v| v.parse::<u32>().ok())
-                .is_none_or(|v| v < 14)
-        {
-            return Err("O pacote oficial requer macOS 14 ou superior. Selecione a pasta de clientes compatíveis já instalados.".into());
-        }
     }
     fs::create_dir_all(root).map_err(io)?;
     let mut file = tempfile::tempfile_in(root).map_err(io)?;
@@ -337,7 +348,104 @@ fn extract(_: &Package, _: File, _: &Path) -> Result<(), String> {
     Err("Escolha uma instalação local.".into())
 }
 
-#[cfg(test)]
+#[test]
+fn mysql_tools_only_offer_macos_downloads_where_the_official_clients_can_run() {
+    for arch in ["aarch64", "x86_64"] {
+        for old in [
+            None,
+            Some(""),
+            Some("unknown"),
+            Some("12.7.6"),
+            Some("13.7.8\n"),
+        ] {
+            assert!(package_for("macos", arch, old).is_none());
+        }
+        for supported in ["14.0\n", "15.3.2", "26.1"] {
+            assert!(package_for("macos", arch, Some(supported)).is_some());
+        }
+    }
+}
+
+#[test]
+fn mysql_tools_manifests_pin_both_the_archive_and_the_installed_files() {
+    for (os, arch) in [
+        ("windows", "x86_64"),
+        ("linux", "x86_64"),
+        ("macos", "x86_64"),
+        ("macos", "aarch64"),
+    ] {
+        let pkg = package_for(os, arch, Some("15.0")).unwrap();
+        assert!(pkg.url.starts_with("https://cdn.mysql.com/"));
+        assert!(pkg.url.contains(pkg.id));
+        for digest in [pkg.digest, pkg.installed_digest] {
+            assert_eq!(digest.len(), 64);
+            assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
+        }
+        assert_ne!(pkg.digest, pkg.installed_digest);
+        let dir = tempfile::tempdir().unwrap();
+        for name in pkg.files {
+            assert!(
+                Path::new(name)
+                    .components()
+                    .all(|c| matches!(c, std::path::Component::Normal(_)))
+            );
+            write_file(dir.path(), name, &b"not the original bytes"[..]).unwrap();
+        }
+        assert!(check_files(pkg, dir.path()).is_err());
+    }
+    assert!(package_for("linux", "unknown", None).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn mysql_tools_tar_never_extracts_links_or_unlisted_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let pkg = package_for("macos", "aarch64", Some("14.0")).unwrap();
+    for linked in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let stage = temp.path().join("stage");
+        let mut tar = tar::Builder::new(Vec::new());
+        for name in ["unlisted.sql"].into_iter().chain(pkg.files) {
+            let path = format!("{}/{name}", pkg.id);
+            let mut header = tar::Header::new_ustar();
+            header.set_mode(0o777);
+            if linked && name == "bin/mysql" {
+                header.set_entry_type(tar::EntryType::Symlink);
+                header.set_size(0);
+                tar.append_link(&mut header, path, "../../outside").unwrap();
+            } else {
+                header.set_size(3);
+                tar.append_data(&mut header, path, &b"abc"[..]).unwrap();
+            }
+        }
+        let body = tar.into_inner().unwrap();
+        let result = extract_tar(pkg, body.as_slice(), &stage);
+        assert!(!stage.join("unlisted.sql").exists());
+        assert!(!temp.path().join("outside").exists());
+        let program = stage.join("bin/mysql");
+        if linked {
+            assert!(result.is_err());
+            assert!(program.symlink_metadata().is_err());
+        } else {
+            result.unwrap();
+            assert_eq!(
+                program.metadata().unwrap().permissions().mode() & 0o777,
+                0o700
+            );
+            assert_eq!(
+                stage
+                    .join("lib/libssl.3.dylib")
+                    .metadata()
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+    }
+}
+
 #[test]
 #[ignore = "downloads the official MySQL Community clients for this platform"]
 fn mysql_tools_install_and_start() {

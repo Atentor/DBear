@@ -6,7 +6,7 @@ O suporte está em **BETA**. O executável incorpora o [mssql-rs da Microsoft](h
 
 1. Em **Nova conexão**, selecione **SQL Server**. Informe o DNS ou IP e a porta TCP da instância. O padrão é `1433`. Para uma instância nomeada, use `servidor\SQLEXPRESS`. O campo **Porta** muda para **Auto**. O [SQL Server Browser](https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/sql-server-browser-service-database-engine-and-ssas?view=sql-server-ver17) precisa estar acessível por UDP na porta 1434. Se o serviço estiver desativado, use somente o host e preencha a porta TCP do serviço SQL.
 2. Preencha **Banco de dados**. Para descobrir bancos, marque **Exibir todos os bancos de dados** e clique em **Listar bancos**. Com o campo vazio, a descoberta começa em `master`. Quem não tem acesso a `master` deve informar um banco acessível.
-3. Em **Login SQL**, preencha o usuário e a senha. **Windows** usa a identidade atual no Windows. **Microsoft Entra** recebe um token de acesso já emitido para o SQL Server e requer TLS verificado. A IDE não faz login pelo navegador nem renova o token. Ao expirar, abra o perfil e informe um token novo. Somente o login SQL permite salvar senha.
+3. Em **Login SQL**, preencha o usuário e a senha. **Windows** usa a identidade atual no Windows. No Linux e macOS, **Kerberos** usa o ticket da conta conectada. **Microsoft Entra** recebe um token de acesso já emitido para o SQL Server e requer TLS verificado. A IDE não faz login pelo navegador nem renova o token. Ao expirar, abra o perfil e informe um token novo. Somente o login SQL permite salvar senha.
 4. O schema em branco usa o padrão do usuário do banco, geralmente `dbo`. O schema escolhido limita o catálogo e a edição da grade. As ferramentas qualificam nomes com o schema. O SQL digitado pelo usuário segue as regras de resolução do servidor.
 5. Mantenha a verificação de certificado e host. Clique em **Testar** e, em seguida, em **Conectar**.
 
@@ -15,6 +15,12 @@ SELECT @@VERSION AS versao, @@SPID AS sessao,
        DB_NAME() AS banco, SCHEMA_NAME() AS [schema],
        SUSER_SNAME() AS login_sql, USER_NAME() AS usuario;
 ```
+
+### Kerberos no Linux e macOS
+
+Use o nome DNS completo do servidor, por exemplo `sql.empresa.com`, e mantenha a verificação de certificado e host. O serviço precisa ter o [principal de serviço](https://learn.microsoft.com/en-us/sql/database-engine/configure-windows/register-a-service-principal-name-for-kerberos-connections?view=sql-server-ver17) `MSSQLSvc/sql.empresa.com:1433` registrado para a porta real do SQL Server. O DBear pede autenticação mútua sem delegar o ticket. Um perfil Windows não muda de método ao abrir em outra plataforma. Use o endereço final do serviço. A IDE recusa redirecionamentos para outro host e não tenta NTLM. No Unix, o driver não transmite o vínculo de canal TLS (*channel binding*). Se a política do servidor exigir esse vínculo, a conexão pode ser recusada.
+
+No Linux, instale a biblioteca GSSAPI do sistema (`libgssapi-krb5-2` no Ubuntu). No macOS, o DBear usa o framework GSS do sistema. Confira o ticket com `klist`. Se necessário, obtenha um ticket com `kinit` antes de abrir a IDE. O DBear não solicita nem armazena a senha do domínio.
 
 ### Certificado e host
 
@@ -83,3 +89,5 @@ Os testes usam Docker com contêineres Linux, Cargo e SQL Server Developer. Ao i
 ```
 
 A suíte cobre TLS, autenticação SQL, reconexão, T-SQL, parâmetros, cancelamento, transações, metadados, grade, designer, CSV, sessões, planos, relatórios e backup com restauração. Há testes de configuração do driver para Windows e Microsoft Entra. A autenticação real com SSPI ou Microsoft Entra, o SQL Server Browser corporativo, o Azure SQL, o Always On, os jobs ativos do SQL Server Agent e as versões anteriores a 2022 exigem validação em ambientes próprios.
+
+Em Linux, `bash scripts/test-kerberos.sh` inicia um KDC MIT temporário em loopback e testa a troca de credenciais GSSAPI, o principal com porta, a autenticação mútua e a ausência de delegação. O teste é independente do SQL Server. A confirmação do login completo exige uma instância integrada ao domínio. No Ubuntu, instale `krb5-kdc`, `krb5-admin-server`, `krb5-user`, `python3-gssapi` e `openssl`. Execute o teste como usuário comum.

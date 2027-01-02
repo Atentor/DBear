@@ -33,6 +33,7 @@ enum Preparation {
 
 enum Status {
     Progress(f32),
+    Detected(PathBuf),
     Done(Result<PathBuf, String>),
 }
 
@@ -45,6 +46,7 @@ pub(crate) struct MysqlBackupDialog {
     tables: String,
     file: Option<PathBuf>,
     bin: Option<PathBuf>,
+    detected: bool,
     preparing: Option<mpsc::Receiver<Status>>,
     progress: Option<f32>,
     stage: Stage,
@@ -100,6 +102,7 @@ impl MysqlBackupDialog {
             tables: String::new(),
             file: None,
             bin: None,
+            detected: false,
             preparing: None,
             progress: None,
             stage: Stage::Options,
@@ -124,6 +127,7 @@ impl MysqlBackupDialog {
 
     fn prepare(&mut self, ctx: &egui::Context, source: Preparation) {
         self.bin = None;
+        self.detected = false;
         self.error = None;
         self.progress = None;
         let op = self.operation();
@@ -134,7 +138,17 @@ impl MysqlBackupDialog {
             .name("dbear-mysql-tools".into())
             .spawn(move || {
                 let result = match source {
-                    Preparation::Discover => discover(op),
+                    Preparation::Discover => match tools::cached() {
+                        Some(result) => result,
+                        None => match discover(op) {
+                            Ok(path) => {
+                                let _ = tx.send(Status::Detected(path));
+                                ctx.request_repaint();
+                                return;
+                            }
+                            Err(e) => Err(e),
+                        },
+                    },
                     Preparation::Selected(bin) => op.validate_bin(&bin).map(|_| bin),
                     Preparation::Download => tools::install(|p| {
                         ctx.request_repaint();
@@ -154,6 +168,10 @@ impl MysqlBackupDialog {
         while let Some(rx) = &self.preparing {
             let result = match rx.try_recv() {
                 Ok(Status::Done(result)) => result,
+                Ok(Status::Detected(path)) => {
+                    self.detected = true;
+                    Ok(path)
+                }
                 Ok(Status::Progress(p)) => {
                     self.progress = Some(p);
                     continue;
@@ -258,7 +276,15 @@ impl MysqlBackupDialog {
             }));
         } else if self.preparing.is_some() {
             ui.weak("Localizando utilitários…");
-        } else if self.bin.is_none() {
+        } else if self.bin.is_none() || self.detected {
+            if self.detected {
+                ui.weak("Cliente detectado. Confira se a pasta é confiável. A versão será verificada antes do uso, sem enviar a senha.");
+                if action(ui, Icon::Check, "Verificar versão", Kind::Plain).clicked()
+                    && let Some(bin) = self.bin.clone()
+                {
+                    self.prepare(ui.ctx(), Preparation::Selected(bin));
+                }
+            }
             if let Some(label) = tools::label()
                 && action(ui, Icon::Download, &label, Kind::Plain).clicked()
             {
@@ -273,6 +299,8 @@ impl MysqlBackupDialog {
             #[cfg(target_os = "linux")]
             ui.weak("O pacote requer glibc 2.28 ou superior. Para restaurar, instale também libncurses6 e libtinfo6.");
             ui.weak("Use os clientes oficiais MySQL 8.4 ou superior. Para uma instalação local, selecione a pasta bin de confiança.");
+        } else {
+            ui.weak("Cliente MySQL 8.4 ou superior verificado.");
         }
         if !self.restore {
             ui.separator();
@@ -488,9 +516,6 @@ impl MysqlBackupDialog {
 
 fn discover(op: Operation) -> Result<PathBuf, String> {
     let mut bins = Vec::new();
-    if let Some(result) = tools::cached() {
-        return result;
-    }
     #[cfg(windows)]
     if let Some(dir) = std::env::var_os("ProgramFiles") {
         let root = PathBuf::from(dir).join("MySQL");

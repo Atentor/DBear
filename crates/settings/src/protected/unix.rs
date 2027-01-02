@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use zbus_secret_service_keyring_store::Store;
 use zeroize::Zeroizing;
 
-pub(super) const PREFIX: &str = "DBear-v1:";
+pub(crate) const PREFIX: &str = "DBear-v1:";
 const UNAVAILABLE: &str =
     "Chave dos dados privados indisponível. Desbloqueie o cofre do sistema e reabra o DBear.";
 const INVALID: &str = "Não foi possível autenticar os dados privados do editor.";
@@ -92,6 +92,16 @@ fn with_vault<T>(f: impl FnOnce(&Vault) -> T) -> T {
 
 pub(crate) fn available() -> bool {
     with_vault(|vault| !matches!(vault.key.get(), Some(Err(_))))
+}
+
+// A caller can save a new public snapshot without reading the existing
+// settings first. Never mint a replacement key in front of existing data.
+pub(crate) fn require_existing_key() {
+    with_vault(|vault| {
+        if vault.key.get().is_none() {
+            let _ = vault.key(false);
+        }
+    });
 }
 
 pub(super) fn seal(section: &str, mut data: Zeroizing<Vec<u8>>) -> Result<Vec<u8>, &'static str> {
@@ -259,6 +269,16 @@ mod tests {
         check();
 
         item.0.delete_credential().unwrap();
+        reopen(&account);
+        let mut changed = Settings::default();
+        changed
+            .parameter_values
+            .entry("x".into())
+            .or_default()
+            .insert(":other".into(), ParameterValue::Legacy("new secret".into()));
+        assert!(changed.write(&path).is_err());
+        assert!(matches!(item.0.get_secret(), Err(Error::NoEntry)));
+        assert_eq!(fs::read(&private).unwrap(), before);
         reopen(&account);
         let mut locked = Settings::read(&path).unwrap();
         assert!(locked.private_warning.is_some());

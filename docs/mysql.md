@@ -78,7 +78,16 @@ A **Central DBA** conta com 27 relatórios MySQL para saúde, SQL, transações,
 
 ## Gerar e restaurar backup
 
-Use **Gerar backup** ou **Restaurar backup** no banco selecionado. O assistente usa os clientes oficiais `mysqldump` e `mysql` 8.4 ou superiores. Selecione uma pasta `bin` confiável ou, no Windows x64, use **Baixar utilitários MySQL 8.4**. O download oficial tem cerca de 268 MiB. O DBear confere tamanho e SHA-256 antes de extrair os clientes, bibliotecas e licença.
+Use **Gerar backup** ou **Restaurar backup** no banco selecionado. O assistente usa os clientes oficiais `mysqldump` e `mysql` 8.4 ou superiores. Selecione uma pasta `bin` confiável ou use **Baixar utilitários MySQL 8.4**. O DBear confere o tamanho e o SHA-256 do pacote, extrai somente os clientes, as bibliotecas e os avisos da licença e verifica os programas antes de utilizá-los.
+
+| Plataforma | Pacote da Oracle | Requisitos |
+|---|---|---|
+| Windows x64 | 8.4.13.1, 268 MiB | Windows x64 |
+| Linux x86-64 | 8.4.13.1, 76 MiB | glibc 2.28 ou posterior, `libncurses.so.6` e `libtinfo.so.6` |
+| macOS Apple Silicon | 8.4.13.1, 158 MiB | macOS 14 ou posterior |
+| macOS Intel | 8.4.11, 164 MiB | macOS 14 ou posterior |
+
+No macOS 12 e 13, selecione uma pasta com clientes compatíveis já instalados. Os utilitários são opcionais para a conexão e a edição SQL.
 
 1. Para gerar um arquivo `.sql`, escolha **Estrutura e dados**, **Somente estrutura** ou **Somente dados**. Ao incluir estrutura, confira as opções de triggers, procedures, functions e events. Para um subconjunto, informe os nomes exatos de tabelas e views, um por linha. A seleção exclui rotinas, events e dependências externas.
 2. A operação usa outra conexão. Confirme as alterações que devem entrar na cópia. Evite DDL durante a exportação. O modo `--single-transaction` oferece uma leitura consistente para tabelas InnoDB. O arquivo não inclui contas, permissões globais, definições de tablespaces nem configuração de replicação. Veja o [manual do mysqldump](https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html).
@@ -96,7 +105,7 @@ Use Docker com contêineres Linux e a cadeia de compilação Rust do projeto. No
 
 Use **`-Complete`** com `8.0`, `8.4` ou `lts` para executar todos os testes do provedor e os testes MySQL da IDE. O roteiro prepara uma origem e uma réplica descartáveis, cria uma conta `REQUIRE X509`, emite um certificado de servidor para loopback e testa a perda de conexões com e sem transação aberta. A verificação de replicação exige a chegada de uma linha gravada na origem e confere o UUID e o estado dos serviços de recepção e aplicação no relatório da Central DBA.
 
-No Windows x64, o modo completo baixa o ZIP oficial do MySQL, verifica o pacote e usa seus clientes para gerar e restaurar backups com TLS e mTLS. Em outras plataformas, passe também `-Bin` com o caminho dos clientes compatíveis. Sem `-Complete`, o roteiro usa um servidor e só inclui o teste de backup com TLS se você informar `-Bin`.
+O modo completo baixa o pacote oficial, verifica os clientes, gera e restaura backups com TLS e mTLS. Use `-Bin` para indicar outro conjunto de clientes compatíveis. Sem `-Complete`, o roteiro usa um servidor e só inclui o teste de backup com TLS se você informar `-Bin`.
 
 Os servidores usam senhas temporárias e apenas o banco de teste da IDE publica uma porta aleatória em `127.0.0.1`. Os testes incluem uma conta restrita a leitura. Alguns cenários internos usam loopback sem TLS. Ao terminar, o roteiro restaura as variáveis de ambiente e remove os contêineres, volumes, rede e arquivos temporários que criou.
 
@@ -107,4 +116,8 @@ Os servidores usam senhas temporárias e apenas o banco de teste da IDE publica 
 | `mysql:8.4` | 8.4.13 | Roteiro completo com Central DBA, sessões, planos, bloqueios, replicação e backup. |
 | `mysql:lts` | 9.7.4 | Roteiro completo. A versão dessa imagem pode mudar. |
 
-Os ensaios usaram o DBear em Windows x64 e servidores MySQL locais descartáveis. A replicação foi testada com um único canal, uma origem e uma réplica. Não foram avaliados failover, serviços gerenciados, MariaDB, Linux ou macOS como plataformas do cliente.
+A matriz acima usa o DBear em Windows x64 e servidores MySQL locais descartáveis. A replicação foi testada com um único canal, uma origem e uma réplica. Não foram avaliados failover, serviços gerenciados nem MariaDB.
+
+### Testes nativos de Linux e macOS
+
+Em uma conta comum com Rust, Python 3, OpenSSL e `mysqld` no PATH, execute `bash scripts/test-unix-mysql.sh`. No Ubuntu 22.04 instale `mysql-server-core-8.0`, `libncurses6` e `libtinfo6`. No macOS 14 ou posterior, use `brew install mysql@8.4` e `export PATH="$(brew --prefix mysql@8.4)/bin:$PATH"`. O teste cria uma instância temporária em loopback, roda os clientes baixados pela IDE, verifica TLS, mTLS, backup e restauração e descarta a instância.

@@ -23,7 +23,7 @@ trap cleanup EXIT
 export DBEAR_KRB5_TEST_ROOT="$dir"
 export KRB5_CONFIG="$dir/krb5.conf" KRB5_KDC_PROFILE="$dir/kdc.conf"
 export KRB5CCNAME="FILE:$dir/cache" KRB5_KTNAME="FILE:$dir/server.keytab"
-export KRB5_CLIENT_KTNAME="FILE:$dir/client.keytab"
+export KRB5_CLIENT_KTNAME="FILE:$dir/unused.keytab"
 unset KRB5_TRACE
 port="$(/usr/bin/python3 -I -c 'import socket
 with socket.socket() as s:
@@ -71,6 +71,12 @@ for _ in {1..50}; do
     if [[ -s "$dir/pid" ]]; then break; fi
     sleep 0.1
 done
+test_provider() {
+    local test="kerberos::tests::sql_server_kerberos_$1"
+    cargo test --locked -p dbear-mssql --lib --features kerberos-test -- \
+        --ignored --exact "$test" --color never | tee "$dir/test.log"
+    grep -Fq "test $test ... ok" "$dir/test.log"
+}
+KRB5CCNAME="FILE:$dir/empty" test_provider without_ticket
 kinit -F -k -t "$dir/client.keytab" dbearclient@DBEAR.TEST
-cargo test --locked -p dbear-mssql --lib --features kerberos-test -- \
-    --ignored --exact kerberos::tests::sql_server_kerberos_with_local_kdc
+test_provider with_local_kdc

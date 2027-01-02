@@ -512,6 +512,46 @@ mod tests {
     }
 
     #[test]
+    fn mysql_official_version_checks_executable_and_supported_options() {
+        for name in [
+            r"C:\Program Files\MySQL\bin\mysql.exe  Ver 8.4.13 for Win64 on x86_64 (MySQL Community Server - GPL)",
+            "/Users/a/Library/Application Support/mysql  Ver 8.4.11 for macos15 on arm64",
+            "/usr/bin/mysql  Ver 9.7.4 for Linux on x86_64 (MySQL Community Server - GPL)",
+        ] {
+            assert!(compatible("mysql", name), "{name}");
+        }
+        for name in [
+            "mysqldump  Ver 10.13 Distrib 8.0.45, for Linux (x86_64)",
+            "mysqldump  Ver 11.4.1 for Linux (MariaDB)",
+            "mysqldump  Ver 8.0.41 for Linux",
+            "mysql  Ver 8.4.13 for Linux",
+            "mysqldump  Ver 9 for Linux",
+            "mysqldump",
+        ] {
+            assert!(!compatible("mysqldump", name), "{name}");
+        }
+        assert!(compatible(
+            "mysqldump",
+            "mysqldump  Ver 8.4.13 for Linux on x86_64"
+        ));
+        assert!(Operation::Restore.check_file(Path::new("bin")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mysql_discovery_does_not_start_a_local_executable_or_assume_it_is_runnable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mysql");
+        std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Operation::Restore.check_file(dir.path()).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Operation::Restore.check_file(dir.path()).is_ok());
+        assert!(Operation::Restore.validate_bin(dir.path()).is_err());
+    }
+
+    #[test]
     fn mysql_password_is_escaped_and_never_part_of_the_command() {
         let secret = "a \" b # \\ end";
         let pass = passfile(secret).unwrap();

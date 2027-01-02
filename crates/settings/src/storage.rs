@@ -33,7 +33,13 @@ impl Settings {
         let public = read_document(path)?;
         let private = read_document(&private_path(path));
         let combined = PRIVATE_FIELDS.iter().any(|key| public.contains_key(*key));
-        let legacy = public.contains_key(LEGACY_PARAMETERS);
+        let legacy = public.contains_key(LEGACY_PARAMETERS)
+            || cfg!(unix)
+                && private.as_ref().is_ok_and(|doc| {
+                    [PARAMETERS, LIBRARIES]
+                        .iter()
+                        .any(|key| doc.get(*key).is_some_and(Value::is_object))
+                });
         if private.is_ok() && (combined || legacy) {
             let migrated = with_lock(path, || {
                 let mut public = read_document(path)?;
@@ -218,6 +224,14 @@ fn separate(
 ) -> io::Result<()> {
     let mut public_next = public.clone();
     let mut private_next = private.clone();
+    #[cfg(unix)]
+    if public.values().chain(private.values()).any(|value| {
+        value
+            .as_str()
+            .is_some_and(|v| v.starts_with(protected::unix::PREFIX))
+    }) {
+        protected::unix::require_existing_key();
+    }
     #[cfg(unix)]
     for doc in [&mut public_next, &mut private_next] {
         // Old combined files may contain these two maps as JSON. Protect
