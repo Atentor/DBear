@@ -3,6 +3,8 @@
 mod download;
 #[cfg(windows)]
 mod download;
+#[cfg(windows)]
+pub(crate) mod elevation;
 #[cfg(unix)]
 #[path = "version.rs"]
 mod feed;
@@ -33,6 +35,8 @@ enum Status {
     Current,
     Downloading(Version),
     Installed(Version),
+    #[cfg(windows)]
+    Declined,
     Failed(String),
 }
 
@@ -108,6 +112,8 @@ impl Updater {
                 report(match result {
                     Ok(Some(version)) => Status::Installed(version),
                     Ok(None) => Status::Current,
+                    #[cfg(windows)]
+                    Err(message) if message == elevation::CANCELLED => Status::Declined,
                     Err(message) => Status::Failed(message),
                 });
             });
@@ -140,6 +146,10 @@ impl Updater {
             }
         }
         if matches!(self.status, Status::Installed(_) | Status::Paused) {
+            return;
+        }
+        #[cfg(windows)]
+        if matches!(self.status, Status::Declined) {
             return;
         }
         if Instant::now() >= self.next {
@@ -181,6 +191,12 @@ impl Updater {
                 p.accent,
                 "A nova versão será usada quando você reabrir o DBear.".into(),
             ),
+            #[cfg(windows)]
+            Status::Declined => (
+                "Autorizar atualização".into(),
+                p.warning,
+                "Instalação cancelada. Clique para tentar novamente com autorização do Windows.".into(),
+            ),
             Status::Failed(error) => (
                 "Verificar atualização".into(),
                 p.warning,
@@ -188,6 +204,8 @@ impl Updater {
             ),
         };
         let clickable = matches!(self.status, Status::Current | Status::Failed(_));
+        #[cfg(windows)]
+        let clickable = clickable || matches!(self.status, Status::Declined);
         let sense = if clickable {
             Sense::click()
         } else {
@@ -205,6 +223,7 @@ impl Updater {
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .clicked()
         {
+            self.status = Status::Checking;
             self.next = Instant::now();
             ui.ctx().request_repaint();
         }
@@ -273,6 +292,19 @@ mod tests {
             },
             tx,
         )
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn declined_elevation_waits_for_manual_retry() {
+        let (mut updater, tx) = pending();
+        tx.send(Status::Declined).unwrap();
+        let ctx = Context::default();
+        updater.poll(&ctx);
+        updater.next = Instant::now();
+        updater.poll(&ctx);
+        assert!(updater.worker.is_none());
+        assert!(matches!(updater.status, Status::Declined));
     }
 
     #[test]

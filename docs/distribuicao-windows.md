@@ -13,7 +13,7 @@ O [workflow de release](../.github/workflows/release-windows.yml) testa o commit
 Quem usa uma versão que ainda atualiza por ZIP ou uma compilação manual precisa baixar e verificar o novo `DBear.exe` oficial estável uma vez. A partir dele, o DBear usa a chave pública incorporada durante a compilação para conferir a assinatura Ed25519 de cada novo executável. A verificação do projeto dispensa certificado de assinatura do Windows e carimbo de tempo. O Windows pode exibir o aplicativo como de editor desconhecido.
 
 1. Obtenha a chave pública do projeto por um canal confiável, independente do download. A chave deve ter 64 dígitos hexadecimais, com as letras em minúsculas. Use uma cópia confiável do [script de verificação](../scripts/update-signature.mjs). Se não puder confirmar a chave ou a origem do script, interrompa a instalação.
-2. Baixe `DBear.exe` da [versão estável](https://github.com/Atentor/DBear/releases) e salve em uma pasta com permissão de gravação.
+2. Baixe `DBear.exe` da [versão estável](https://github.com/Atentor/DBear/releases) e salve na pasta de instalação. Para copiar em `Program Files`, autorize a gravação quando o Windows solicitar.
 3. Com Node.js instalado, abra uma nova janela do PowerShell na raiz da cópia confiável do repositório e execute os comandos abaixo. Informe o caminho completo do executável baixado.
 
    ```powershell
@@ -30,6 +30,12 @@ Quem usa uma versão que ainda atualiza por ZIP ou uma compilação manual preci
 4. Feche a janela do PowerShell. Abra `DBear.exe` somente se a verificação terminar com **Assinatura válida**. Para atualizar uma instalação existente, feche o DBear e copie o executável verificado sobre o anterior. Mantenha o nome do arquivo. As próximas verificações ocorrem no próprio DBear e dispensam Node.js.
 
 A assinatura do projeto autentica o executável. O atualizador também confere o tamanho e o SHA-256 informados pelo GitHub. A atualização automática exige uma compilação oficial de tag estável com a chave pública incorporada.
+
+## Atualização em pastas protegidas
+
+Quando o Windows nega a gravação na pasta do programa, o DBear prepara o arquivo na pasta temporária do usuário e verifica a assinatura e a versão antes de solicitar autorização pelo UAC. Apenas uma segunda instância do DBear instalado recebe a elevação. Ela confere novamente a assinatura, copia o arquivo para a pasta de instalação, valida a cópia e troca o executável mantendo o backup. Essa instância encerra sem abrir a IDE ou carregar os perfis.
+
+Ao cancelar, a versão instalada permanece em uso. Clique em **Autorizar atualização** na barra inferior ou reabra a IDE para tentar novamente. Em instalações protegidas até a versão 0.3.2, faça a primeira troca manual conforme descrito acima. Para usar `--rollback` em uma pasta protegida, abra o PowerShell como administrador.
 
 ## Gerar o executável manual de uma tag existente
 

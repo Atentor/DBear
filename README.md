@@ -36,7 +36,7 @@ Para os backups PostgreSQL, instale os utilitários `pg_dump` e `pg_restore` com
 
 ## Executar no Windows
 
-**Para usar o DBear no Windows x64**, baixe `DBear.exe` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases). Salve o executável em uma pasta onde você possa gravar arquivos e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abri-lo. Os drivers PostgreSQL e **Oracle nativo** já vêm no executável. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
+**Para usar o DBear no Windows x64**, baixe `DBear.exe` de uma versão estável na [página de versões](https://github.com/Atentor/DBear/releases). Salve o executável na pasta de instalação e [verifique a assinatura](docs/distribuicao-windows.md#primeira-instalação-assinada) antes de abri-lo. Os drivers PostgreSQL e **Oracle nativo** já vêm no executável. A [configuração do Cargo](.cargo/config.toml) incorpora o runtime do MSVC ao executável. Para servidores com CA privada, disponibilize o certificado público da CA em PEM.
 
 Em **Nova conexão → Oracle → Legado (OCI)**, o DBear procura um cliente Oracle x64. Se precisar do **Oracle Instant Client Basic 19.33**, clique em **Baixar Instant Client**. O DBear baixa o ZIP por HTTPS diretamente da Oracle, confere o SHA-256 e extrai o pacote na pasta do usuário sem exigir administrador nem alterar o `PATH` do sistema. Para selecionar outra versão compatível com o servidor ou obter o runtime do Visual C++ quando necessário, consulte o [guia do modo Legado (OCI)](docs/oracle-legado.md).
 
@@ -50,7 +50,9 @@ Escolha o tema, ajuste as fontes e configure ou importe os atalhos. Use **Voltar
 
 **Se a sua versão ainda atualiza por ZIP ou foi compilada sem assinatura**, baixe e [valide o novo `DBear.exe` de uma versão estável](docs/distribuicao-windows.md#primeira-instalação-assinada). Feche o DBear e substitua o executável uma vez. As atualizações seguintes são automáticas nas versões oficiais compiladas a partir de uma tag estável com a chave pública do projeto.
 
-Mantenha o nome `DBear.exe` e a permissão de gravação na pasta. O DBear verifica as versões estáveis do GitHub ao abrir e a cada quatro horas. Clique na versão exibida na barra inferior para verificar novamente. Se a consulta ou a instalação falhar, passe o mouse sobre **Verificar atualização** para ver o motivo. O DBear tenta de novo após 30 minutos.
+Mantenha o nome `DBear.exe`. O DBear verifica as versões estáveis do GitHub ao abrir e a cada quatro horas. Clique na versão exibida na barra inferior para verificar novamente. Se a consulta ou a instalação falhar, passe o mouse sobre **Verificar atualização** para ver o motivo. O DBear tenta de novo após 30 minutos.
+
+Se a pasta for protegida, como `C:\Program Files\Atentor`, o Windows pedirá autorização (UAC) apenas para instalar a atualização. A IDE continua com as permissões normais. Se cancelar, clique em **Autorizar atualização** para tentar de novo ou reabra o DBear. Nas versões até a 0.3.2, substitua o executável manualmente uma vez nessa pasta pela primeira versão com suporte ao UAC.
 
 O download ocorre em segundo plano. O DBear confere o tamanho e o SHA-256 do executável com os dados do GitHub. Antes da troca, verifica o nome e a versão do produto e valida a assinatura Ed25519 com a chave pública incorporada. Só o `DBear.exe` é substituído. A cópia anterior fica em `DBear.exe.bak`. Suas consultas e conexões continuam abertas. **A versão nova entra em uso na próxima abertura.**
 

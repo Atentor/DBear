@@ -59,10 +59,11 @@ fn update_with(
         return Ok(None);
     }
     let folder = target.parent().ok_or("Pasta do DBear indisponível.")?;
-    let staged = match release.format {
+    let stage = |folder: &Path| match release.format {
         Format::Executable => stage_executable(package.as_slice(), release.size, folder),
         Format::LegacyZip => unpack(&package, folder),
-    }?;
+    };
+    let (staged, protected) = prepare(folder, stage)?;
     drop(package);
     // Closing can abandon a download or verification. Only replacement
     // needs the exit lock.
@@ -71,42 +72,67 @@ fn update_with(
     if !*open {
         return Ok(None);
     }
-    install::replace(target, verified, current, &release.version)?;
+    if protected {
+        super::elevation::request(target, &verified, current, &release.version)?;
+    } else {
+        install::replace(target, verified, current, &release.version)?;
+    }
     Ok(Some(release.version))
 }
 
-fn unpack(package: &[u8], folder: &Path) -> Result<tempfile::TempPath, String> {
-    let invalid = "Pacote de atualização inválido.";
-    let mut archive = zip::ZipArchive::new(Cursor::new(package)).map_err(|_| invalid)?;
+fn prepare(
+    folder: &Path,
+    stage: impl Fn(&Path) -> io::Result<tempfile::TempPath>,
+) -> Result<(tempfile::TempPath, bool), String> {
+    match stage(folder) {
+        Ok(file) => Ok((file, false)),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let file = stage(&std::env::temp_dir())
+                .map_err(|e| format!("Não foi possível preparar a atualização temporária. {e}"))?;
+            Ok((file, true))
+        }
+        Err(e) => Err(format!("Não foi possível gravar na pasta do DBear. {e}")),
+    }
+}
+
+fn unpack(package: &[u8], folder: &Path) -> io::Result<tempfile::TempPath> {
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Pacote de atualização inválido.",
+        )
+    };
+    let mut archive = zip::ZipArchive::new(Cursor::new(package)).map_err(|_| invalid())?;
     if archive.has_duplicate_names() {
-        return Err(invalid.into());
+        return Err(invalid());
     }
     // Never use an archive entry as a path on the user's machine.
-    let entry = archive.by_name("DBear.exe").map_err(|_| invalid)?;
+    let entry = archive.by_name("DBear.exe").map_err(|_| invalid())?;
     let size = entry.size();
     if !entry.is_file() || entry.is_symlink() || !(1..=MAX_EXE).contains(&size) {
-        return Err(invalid.into());
+        return Err(invalid());
     }
     stage_executable(entry, size, folder)
 }
 
-fn stage_executable(
+pub(super) fn stage_executable(
     executable: impl Read,
     size: u64,
     folder: &Path,
-) -> Result<tempfile::TempPath, String> {
-    let write_error = |e| format!("Não foi possível gravar na pasta do DBear. {e}");
+) -> io::Result<tempfile::TempPath> {
     // ReplaceFileW keeps the staged file's attributes. Use a normal file
     // with automatic cleanup instead of marking the installed EXE temporary.
     let mut file = tempfile::Builder::new()
         .prefix(".DBear-update-")
         .suffix(".exe")
-        .make_in(folder, |path| std::fs::File::create_new(path))
-        .map_err(write_error)?;
-    if io::copy(&mut executable.take(size + 1), &mut file).map_err(write_error)? != size {
-        return Err("Tamanho inválido do executável de atualização.".into());
+        .make_in(folder, |path| std::fs::File::create_new(path))?;
+    if io::copy(&mut executable.take(size + 1), &mut file)? != size {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Tamanho inválido do executável de atualização.",
+        ));
     }
-    file.as_file().sync_all().map_err(write_error)?;
+    file.as_file().sync_all()?;
     Ok(file.into_temp_path())
 }
 
@@ -115,6 +141,32 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::{fs, io::Write};
+
+    #[test]
+    fn only_access_denied_requests_elevation() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = |path: &Path| stage_executable(&b"test"[..], 4, path);
+        let (local, protected) = prepare(dir.path(), stage).unwrap();
+        assert!(!protected);
+        assert_eq!(local.parent(), Some(dir.path()));
+        let (temporary, protected) = prepare(dir.path(), |path| {
+            if path == dir.path() {
+                return Err(io::Error::from_raw_os_error(5));
+            }
+            stage(path)
+        })
+        .unwrap();
+        assert!(protected);
+        assert_eq!(temporary.parent(), Some(std::env::temp_dir().as_path()));
+        assert_eq!(fs::read(&temporary).unwrap(), b"test");
+        assert!(
+            prepare(dir.path(), |path| {
+                assert_eq!(path, dir.path());
+                Err(io::ErrorKind::StorageFull.into())
+            })
+            .is_err()
+        );
+    }
 
     // Only GitHub responses are simulated. Verification and installation use
     // the same code as DBear.
@@ -235,6 +287,37 @@ mod tests {
         let err = simulate(&target, &executable, &sha256(&executable), None, true).unwrap_err();
         assert!(err.contains("assinatura"), "{err}");
         *executable.last_mut().unwrap() ^= 1;
+
+        // Run the real installer entry point without prompting CI for UAC.
+        // Both processes use a disposable directory and the test signing key.
+        {
+            let dir = tempfile::Builder::new()
+                .prefix("DBear teste ")
+                .tempdir()
+                .unwrap();
+            let installed = dir.path().join("DBear.exe");
+            let candidate = dir.path().join("nova versão.exe");
+            fs::write(&installed, &old).unwrap();
+            let helper = |version: &str| {
+                std::process::Command::new(&installed)
+                    .args(["--install-signed-update", version])
+                    .arg(&candidate)
+                    .status()
+                    .unwrap()
+                    .success()
+            };
+            fs::write(&candidate, b"invalid").unwrap();
+            assert!(!helper("0.1.1"));
+            fs::write(&candidate, &executable).unwrap();
+            assert!(!helper("0.1.0"));
+            assert!(!helper("0.1.2"));
+            assert_eq!(fs::read(&installed).unwrap(), old);
+            let _held = trust::verify(&candidate).unwrap();
+            assert!(helper("0.1.1"));
+            assert_eq!(fs::read(&installed).unwrap(), executable);
+            assert_eq!(fs::read(dir.path().join("DBear.exe.bak")).unwrap(), old);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 3);
+        }
 
         // Older stable releases remain usable through the original ZIP path.
         {

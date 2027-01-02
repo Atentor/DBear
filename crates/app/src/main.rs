@@ -23,6 +23,10 @@ mod workspace;
 
 fn main() -> native::Result {
     #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(code) = model::update::elevation::installer_exit_code() {
+        std::process::exit(code);
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--rollback")) {
         model::update::rollback();
         return Ok(());
