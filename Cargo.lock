@@ -898,8 +898,10 @@ dependencies = [
  "egui",
  "egui-winit",
  "explorer",
+ "flate2",
  "image",
  "libc",
+ "lzma-rust2",
  "quick-xml",
  "restgo-postgres",
  "rfd",
@@ -913,6 +915,7 @@ dependencies = [
  "softbuffer",
  "sql-editor",
  "sqlparser",
+ "tar",
  "tempfile",
  "theme",
  "ui",
@@ -930,6 +933,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "database",
+ "libloading",
  "mssql-rs",
  "mssql-tds",
  "openssl",
@@ -1391,6 +1395,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.11",
+]
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
 ]
 
 [[package]]
@@ -2223,6 +2237,15 @@ name = "lucide-icons"
 version = "1.96.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f770f62dc763b3c3680f3fdc2dda8754043e20540374fa01795f6887b2d43381"
+
+[[package]]
+name = "lzma-rust2"
+version = "0.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "20067898f0c218545f6e00c366a15d9e266ef4214de13dd68923f4d57a62ce9f"
+dependencies = [
+ "sha2 0.11.3",
+]
 
 [[package]]
 name = "md-5"
@@ -3986,6 +4009,7 @@ dependencies = [
  "directories",
  "getrandom 0.4.4",
  "keyring-core",
+ "ring",
  "serde",
  "serde_json",
  "sha2 0.11.3",
@@ -4386,6 +4410,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.11",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

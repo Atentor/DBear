@@ -407,8 +407,8 @@ impl Ledger {
     }
 
     fn preferences(&mut self, ui: &mut egui::Ui) {
-        if cfg!(windows) {
-            ui.weak("O Windows protege as pendências até a conferência ou o descarte. O registro local não comprova commit nem substitui a auditoria do servidor.");
+        if settings::private_available() {
+            ui.weak("A conta do sistema protege as pendências até a conferência ou o descarte. O registro local não comprova commit nem substitui a auditoria do servidor.");
             if ui
                 .checkbox(
                     &mut self.retain,
@@ -419,7 +419,7 @@ impl Ledger {
                 self.dirty = true;
             }
         } else {
-            ui.weak("Registro disponível apenas nesta execução. Confira a auditoria do servidor.");
+            ui.weak("Registro apenas em memória. Desbloqueie o cofre do sistema e reabra o DBear para recuperar as pendências salvas.");
         }
         if self.failed {
             ui.horizontal_wrapped(|ui| {
@@ -427,7 +427,7 @@ impl Ledger {
                     ui::palette(ui).danger,
                     "Registro local não salvo. As mudanças podem se perder ao sair.",
                 );
-                if ui.button("Tentar salvar registro").clicked() {
+                if settings::private_available() && ui.button("Tentar salvar registro").clicked() {
                     self.dirty = true;
                 }
             });
@@ -545,9 +545,7 @@ impl App {
         if !self.ledger.dirty || self.writing_preferences() {
             return;
         }
-        if !cfg!(windows) {
-            self.ledger.dirty = false;
-        } else if self.settings_writer.is_some() {
+        if settings::private_available() && self.settings_writer.is_some() {
             self.persist();
         } else {
             self.ledger.dirty = false;
@@ -634,7 +632,6 @@ mod tests {
         assert_eq!(loaded.snapshot().records.len(), 2);
     }
 
-    #[cfg(windows)]
     fn wait_for_settings(app: &mut App) {
         let start = std::time::Instant::now();
         while app.writing_preferences() || app.ledger.dirty {
@@ -743,7 +740,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn local_failure_is_visible_and_retry_saves_only_a_settings_snapshot() {
         let mut app = App::new(&Default::default(), Ok(Default::default()));

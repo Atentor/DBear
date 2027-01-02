@@ -4,13 +4,13 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 type Document = Map<String, Value>;
-type LegacyKeys = BTreeMap<String, BTreeSet<String>>;
+pub(super) type LegacyKeys = BTreeMap<String, BTreeSet<String>>;
 pub(super) const LEGACY_PARAMETERS: &str = "parameter_values";
 pub(super) const PARAMETERS: &str = "protected_parameters";
 pub(super) const LIBRARIES: &str = "sql_libraries";
 pub(super) const HISTORY: &str = "operation_history";
 pub(super) const PRIVATE_RECOVERY: &str = "private_recovery";
-const LEGACY_KEYS: &str = "imported_parameter_keys";
+pub(super) const LEGACY_KEYS: &str = "imported_parameter_keys";
 const PRIVATE_FIELDS: [&str; 4] = [PARAMETERS, LIBRARIES, HISTORY, PRIVATE_RECOVERY];
 
 #[derive(Serialize)]
@@ -33,7 +33,13 @@ impl Settings {
         let public = read_document(path)?;
         let private = read_document(&private_path(path));
         let combined = PRIVATE_FIELDS.iter().any(|key| public.contains_key(*key));
-        let legacy = cfg!(windows) && public.contains_key(LEGACY_PARAMETERS);
+        let legacy = public.contains_key(LEGACY_PARAMETERS)
+            || cfg!(unix)
+                && private.as_ref().is_ok_and(|doc| {
+                    [PARAMETERS, LIBRARIES]
+                        .iter()
+                        .any(|key| doc.get(*key).is_some_and(Value::is_object))
+                });
         if private.is_ok() && (combined || legacy) {
             let migrated = with_lock(path, || {
                 let mut public = read_document(path)?;
@@ -106,7 +112,7 @@ impl Settings {
             if let Some(legacy) = public.get(LEGACY_PARAMETERS) {
                 next_public.insert(LEGACY_PARAMETERS.into(), legacy.clone());
             }
-            if cfg!(windows) {
+            if private_available() {
                 let before = private.clone();
                 update_private(
                     &mut private,
@@ -140,6 +146,13 @@ impl Settings {
                 if private != before {
                     write_document(&private_file, &private)?;
                 }
+            } else if !self.parameter_values.is_empty()
+                || !self.sql_libraries.is_empty()
+                || self.operation_history_base.is_some()
+            {
+                return Err(io::Error::other(
+                    "Dados privados não salvos. Desbloqueie o cofre e reabra o DBear.",
+                ));
             }
             if next_public != public {
                 write_document(path, &next_public)?;
@@ -194,6 +207,12 @@ fn decode(mut public: Document, mut private: Document) -> io::Result<Settings> {
             unavailable.join(", ")
         ));
     }
+    if !private_available() {
+        settings.warn_private(
+            "Desbloqueie o cofre do sistema e reabra o DBear para recuperar os dados privados."
+                .into(),
+        );
+    }
     Ok(settings)
 }
 
@@ -205,6 +224,31 @@ fn separate(
 ) -> io::Result<()> {
     let mut public_next = public.clone();
     let mut private_next = private.clone();
+    #[cfg(unix)]
+    if public.values().chain(private.values()).any(|value| {
+        value
+            .as_str()
+            .is_some_and(|v| v.starts_with(protected::unix::PREFIX))
+    }) {
+        protected::unix::require_existing_key();
+    }
+    #[cfg(unix)]
+    for doc in [&mut public_next, &mut private_next] {
+        // Old combined files may contain these two maps as JSON. Protect
+        // them before moving or stashing any values in the private file.
+        for key in [PARAMETERS, LIBRARIES] {
+            if let Some(value) = doc.get_mut(key)
+                && value.is_object()
+            {
+                let old = std::mem::take(value);
+                *value = if key == PARAMETERS {
+                    protected::encode(&serde_json::from_value::<ParameterValues>(old)?)?
+                } else {
+                    protected::encode(&serde_json::from_value::<SqlLibraries>(old)?)?
+                };
+            }
+        }
+    }
     for key in [PARAMETERS, LIBRARIES, HISTORY] {
         if let Some(combined) = public_next.remove(key) {
             if let Some(stored) = private_next.get(key) {
@@ -226,10 +270,7 @@ fn separate(
             other => keep_recovery(&mut private_next, other),
         }
     }
-    if cfg!(windows)
-        && import_legacy
-        && let Some(legacy) = public_next.remove(LEGACY_PARAMETERS)
-    {
+    if import_legacy && let Some(legacy) = public_next.remove(LEGACY_PARAMETERS) {
         migrate_parameters(&mut private_next, legacy)?;
     }
     // Preserve the source until the full private document is durable. A failure
@@ -269,6 +310,28 @@ pub(super) fn read_document(path: &Path) -> io::Result<Document> {
 }
 
 fn write_document(path: &Path, data: &Document) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        // A legacy window may have written unprotected binds between load
+        // and save. Avoid re-emitting them or replacing them with stale data.
+        let opaque = |v: &Value| v.is_string() || v.is_null();
+        if data.contains_key(LEGACY_PARAMETERS)
+            || [PARAMETERS, LIBRARIES, HISTORY, LEGACY_KEYS]
+                .iter()
+                .any(|k| data.get(*k).is_some_and(|v| !opaque(v)))
+            || data.get(PRIVATE_RECOVERY).is_some_and(|entries| {
+                entries.as_array().is_none_or(|items| {
+                    items
+                        .iter()
+                        .any(|item| !item.get("value").is_some_and(opaque))
+                })
+            })
+        {
+            return Err(io::Error::other(
+                "Dados privados em formato antigo ou inválido. O arquivo original foi preservado. Reabra o DBear para importar os parâmetros.",
+            ));
+        }
+    }
     write_atomic(path, &serde_json::to_vec_pretty(data)?)
 }
 
@@ -288,7 +351,7 @@ fn with_lock<T>(path: &Path, update: impl FnOnce() -> io::Result<T>) -> io::Resu
     update()
 }
 
-fn update_private<T: Serialize + DeserializeOwned + Default + PartialEq>(
+fn update_private<T: Serialize + DeserializeOwned + Default + PartialEq + protected::Section>(
     data: &mut Document,
     key: &str,
     next: &T,
@@ -304,7 +367,7 @@ fn update_private<T: Serialize + DeserializeOwned + Default + PartialEq>(
     write_section(data, key, next, empty)
 }
 
-fn write_section<T: Serialize>(
+fn write_section<T: Serialize + protected::Section>(
     data: &mut Document,
     key: &str,
     next: &T,
@@ -323,7 +386,7 @@ fn stash_private(data: &mut Document, key: &str, value: Value) {
 }
 
 fn keep_recovery(data: &mut Document, entry: Value) {
-    // Opaque values can be restored with the original Windows account.
+    // Opaque values can be restored with the original account and vault.
     let recovered = data
         .entry(PRIVATE_RECOVERY.to_string())
         .or_insert_with(|| Value::Array(Vec::new()));

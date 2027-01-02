@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -59,11 +59,113 @@ impl Operation {
         bin.join(format!("{}{}", self.tool(), env::consts::EXE_SUFFIX))
     }
 
-    pub fn validate_bin(self, bin: &Path) -> Result<(), String> {
+    /// Discovery never starts a program found on PATH. Only execute it after
+    /// the user has selected the directory or confirmed the operation.
+    pub fn check_file(self, bin: &Path) -> Result<(), String> {
         if !bin.is_absolute() || !self.executable(bin).is_file() {
             return Err(format!("Selecione a pasta bin que contém {}.", self.tool()));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if self
+                .executable(bin)
+                .metadata()
+                .map_err(io_error)?
+                .permissions()
+                .mode()
+                & 0o111
+                == 0
+            {
+                return Err(format!(
+                    "O arquivo {} não tem permissão de execução.",
+                    self.tool()
+                ));
+            }
+        }
         Ok(())
+    }
+
+    pub fn validate_bin(self, bin: &Path) -> Result<(), String> {
+        self.check_file(bin)?;
+        let mut cmd = Command::new(self.executable(bin));
+        client_env(&mut cmd);
+        let mut out = tempfile::tempfile().map_err(io_error)?;
+        let mut child = cmd
+            .args(["--no-defaults", "--no-login-paths", "--version"])
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().map_err(io_error)?)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Não foi possível iniciar {}. {e}", self.tool()))?;
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(None) if started.elapsed() < Duration::from_secs(8) => {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Falha ao validar {}. Confira a arquitetura, as bibliotecas e a versão do cliente MySQL (8.4 ou superior).",
+                        self.tool()
+                    ));
+                }
+            }
+        }
+        out.rewind().map_err(io_error)?;
+        let mut bytes = Vec::new();
+        out.take(4096).read_to_end(&mut bytes).map_err(io_error)?;
+        if !compatible(self.tool(), &String::from_utf8_lossy(&bytes)) {
+            return Err(format!(
+                "Escolha o cliente oficial {} do MySQL 8.4 ou superior.",
+                self.tool()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn compatible(tool: &str, output: &str) -> bool {
+    let Some((program, version)) = output.trim().split_once(" Ver ") else {
+        return false;
+    };
+    let program = program
+        .trim_end()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    if !program.trim_end_matches(".exe").eq_ignore_ascii_case(tool)
+        || version.to_ascii_lowercase().contains("mariadb")
+        || version.contains("Distrib")
+    {
+        return false;
+    }
+    let mut parts = version
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .split('.');
+    let mut number = || parts.next()?.parse::<u32>().ok();
+    matches!((number(),number(),number()), (Some(major),Some(minor),Some(_)) if (major,minor) >= (8,4))
+}
+
+fn client_env(cmd: &mut Command) {
+    for (name, _) in env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("MYSQL")
+        {
+            cmd.env_remove(name);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
     }
 }
 
@@ -198,15 +300,7 @@ fn configure(
             "Use nomes de tabelas e views sem hífen inicial apenas na geração de backup.".into(),
         );
     }
-    for (name, _) in env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("MYSQL")
-        {
-            cmd.env_remove(name);
-        }
-    }
+    client_env(cmd);
     cmd.arg(format!("--defaults-file={}", pass.display()))
         .arg("--no-login-paths")
         .args([
@@ -287,11 +381,6 @@ fn configure(
         .args(tables)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
     Ok(())
 }
 
@@ -420,6 +509,46 @@ mod tests {
             tls: TlsMode::Require,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn mysql_official_version_checks_executable_and_supported_options() {
+        for name in [
+            r"C:\Program Files\MySQL\bin\mysql.exe  Ver 8.4.13 for Win64 on x86_64 (MySQL Community Server - GPL)",
+            "/Users/a/Library/Application Support/mysql  Ver 8.4.11 for macos15 on arm64",
+            "/usr/bin/mysql  Ver 9.7.4 for Linux on x86_64 (MySQL Community Server - GPL)",
+        ] {
+            assert!(compatible("mysql", name), "{name}");
+        }
+        for name in [
+            "mysqldump  Ver 10.13 Distrib 8.0.45, for Linux (x86_64)",
+            "mysqldump  Ver 11.4.1 for Linux (MariaDB)",
+            "mysqldump  Ver 8.0.41 for Linux",
+            "mysql  Ver 8.4.13 for Linux",
+            "mysqldump  Ver 9 for Linux",
+            "mysqldump",
+        ] {
+            assert!(!compatible("mysqldump", name), "{name}");
+        }
+        assert!(compatible(
+            "mysqldump",
+            "mysqldump  Ver 8.4.13 for Linux on x86_64"
+        ));
+        assert!(Operation::Restore.check_file(Path::new("bin")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mysql_discovery_does_not_start_a_local_executable_or_assume_it_is_runnable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mysql");
+        std::fs::write(&path, "#!/bin/sh\nexit 1\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Operation::Restore.check_file(dir.path()).is_err());
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Operation::Restore.check_file(dir.path()).is_ok());
+        assert!(Operation::Restore.validate_bin(dir.path()).is_err());
     }
 
     #[test]

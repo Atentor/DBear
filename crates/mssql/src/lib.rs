@@ -3,6 +3,8 @@ pub mod admin;
 pub mod backup;
 mod catalog;
 mod grid;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod kerberos;
 mod query;
 mod sessions;
 pub use catalog::{column_fingerprint, module_ddl};
@@ -54,12 +56,17 @@ fn config(profile: &Profile, password: String) -> Result<Config, String> {
     if profile.host.trim().is_empty() || profile.port == 0 || profile.database.trim().is_empty() {
         return Err("Informe host, porta e banco do SQL Server.".into());
     }
+    profile.sql_server_auth.check_platform()?;
     let (host, instance) = profile.sql_server_endpoint()?;
     let auth = match profile.sql_server_auth {
-        SqlServerAuth::Windows => {
-            if !cfg!(windows) {
+        SqlServerAuth::Windows => AuthMethod::integrated(),
+        SqlServerAuth::Kerberos => {
+            if profile.tls != TlsMode::VerifyFull {
+                return Err("Kerberos exige TLS com verificação de certificado e host.".into());
+            }
+            if profile.credential_id.is_some() || !password.is_empty() {
                 return Err(
-                    "A autenticação integrada do Windows requer o DBear para Windows.".into(),
+                    "Kerberos usa apenas o ticket do sistema. Remova a senha do perfil.".into(),
                 );
             }
             AuthMethod::integrated()
@@ -132,11 +139,17 @@ async fn connect(
     // Only DBear may replace a lost editor session, after checking its work.
     let mut ctx = cfg.to_client_context();
     ctx.connect_retry_count = 0;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let kerberos = kerberos::install(profile, &mut ctx)?;
     let mut conn =
         mssql_tds::connection_provider::tds_connection_provider::TdsConnectionProvider {}
             .create_client(ctx, &cfg.datasource_string(), None)
             .await
             .map_err(error)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if let Some(provider) = kerberos {
+        provider.verify()?;
+    }
     query::rows(&mut conn,"SET QUOTED_IDENTIFIER ON; SET ANSI_NULLS ON; SET ANSI_WARNINGS ON; SET ANSI_PADDING ON; SET ARITHABORT ON; SET CONCAT_NULL_YIELDS_NULL ON; SET NUMERIC_ROUNDABORT OFF").await?;
     let id = identity(&mut conn).await?;
     let schema = if profile.schema.is_empty() {
@@ -590,6 +603,47 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sql_server_kerberos_requires_fqdn_verified_tls_and_no_password() {
+        let mut p = Profile {
+            engine: Engine::SqlServer,
+            sql_server_auth: SqlServerAuth::Kerberos,
+            port: 1433,
+            database: "master".into(),
+            ..Default::default()
+        };
+        for host in [
+            "localhost",
+            ".",
+            "127.0.0.1",
+            "[::1]",
+            "sql..test",
+            "sql:99.test",
+            "sql.dbear.test@REALM",
+            "user/host.test",
+        ] {
+            p.host = host.into();
+            assert!(p.sql_server_endpoint().is_err(), "{host}");
+        }
+        p.host = "sql.dbear.test".into();
+        assert_eq!(p.sql_server_endpoint().unwrap(), ("sql.dbear.test", None));
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Profile>(&json).unwrap(), p);
+        assert!(p.integrated_login() && !p.windows_login());
+        assert_eq!(
+            config(&p, String::new()).is_ok(),
+            cfg!(any(target_os = "linux", target_os = "macos"))
+        );
+        assert!(config(&p, "old-secret".into()).is_err());
+        p.credential_id = Some("stale-vault-entry".into());
+        assert!(config(&p, String::new()).is_err());
+        p.credential_id = None;
+        for tls in [TlsMode::Disable, TlsMode::Require] {
+            p.tls = tls;
+            assert!(config(&p, String::new()).is_err());
+        }
+    }
 
     #[test]
     fn sql_server_auth_and_instance_reach_the_microsoft_driver() {

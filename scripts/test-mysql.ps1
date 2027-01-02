@@ -131,7 +131,8 @@ try {
             Invoke-MySqlCargoTest -p dbear --bin DBear '--' --include-ignored mysql --test-threads=1
         } catch { $failures += "DBear: $_" }
         if (-not $Bin) {
-            $dump = Get-ChildItem -LiteralPath $scratch -Recurse -File -Filter 'mysqldump.exe' | Select-Object -First 1
+            $dumpName = if ([Environment]::OSVersion.Platform -eq 'Win32NT') { 'mysqldump.exe' } else { 'mysqldump' }
+            $dump = Get-ChildItem -LiteralPath $scratch -Recurse -File -Filter $dumpName | Select-Object -First 1
             if (-not $dump) { throw 'Supply -Bin with MySQL 8.4+ clients for this platform.' }
             $Bin = $dump.DirectoryName
         }

@@ -286,7 +286,7 @@ impl App {
         heading(ui, "Histórico e trechos SQL");
         let scope = self
             .connection(connection)
-            .filter(|c| c.saved && cfg!(windows))
+            .filter(|c| c.saved && settings::private_available())
             .map(|c| parameters::scope(&c.profile));
         let mut temp = SqlLibrary::default();
         let lib = if let Some(key) = &scope {
@@ -319,12 +319,12 @@ impl App {
                     changed = true;
                 }
             });
-            ui.weak("O Windows protege o histórico local. Favoritos ficam salvos até a remoção. Literais digitados no SQL também são salvos.");
+            ui.weak("A conta do sistema protege o histórico local. Favoritos ficam salvos até a remoção. Literais digitados no SQL também são salvos.");
         } else {
-            ui.weak(if cfg!(windows) {
+            ui.weak(if settings::private_available() {
                 "Histórico em memória. Para guardar favoritos, salve o perfil."
             } else {
-                "Histórico disponível durante esta sessão."
+                "Histórico e parâmetros apenas em memória. Desbloqueie o cofre do sistema e reabra o DBear para recuperar os dados salvos."
             });
             if ui.button("Limpar histórico desta conexão").clicked() {
                 self.history.retain(|r| r.connection != connection);

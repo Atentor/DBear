@@ -472,7 +472,9 @@ fn open_catalog_session(
     let ctx = ctx.clone();
     let wake = move || ctx.request_repaint();
     let purpose = SessionPurpose::Catalog(oracle_context.clone().transpose()?);
-    if profile.credential_id.is_some() {
+    if profile.integrated_login() {
+        Ok(Session::open(profile, String::new(), wake, purpose))
+    } else if profile.credential_id.is_some() {
         Ok(Session::saved(profile, purpose, wake))
     } else {
         let password = password

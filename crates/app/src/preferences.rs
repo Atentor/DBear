@@ -135,8 +135,13 @@ impl App {
             }
         }
         let pos = slot.unwrap_or(profiles.len());
-        let mut parameter_values = self.parameter_values.clone();
-        let mut sql_libraries = self.sql_libraries.clone();
+        // Keep public profile edits available while the private vault is locked.
+        // The storage layer also skips the private file in this state.
+        let (mut parameter_values, mut sql_libraries) = if settings::private_available() {
+            (self.parameter_values.clone(), self.sql_libraries.clone())
+        } else {
+            Default::default()
+        };
         if !parameter_values.is_empty() || !sql_libraries.is_empty() {
             let saved: HashSet<_> = self
                 .connections
@@ -178,7 +183,9 @@ impl App {
             return;
         };
         let (mut settings, _) = self.snapshot(None);
-        settings.operation_history_base = self.ledger.saving(&settings.operation_history);
+        if settings::private_available() {
+            settings.operation_history_base = self.ledger.saving(&settings.operation_history);
+        }
         self.writes.running = Some(Job::start(&self.ctx, move || {
             write(&settings).map_err(|e| format!("Não foi possível salvar as configurações. {e}"))
         }));

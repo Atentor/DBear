@@ -353,7 +353,7 @@ impl Connection {
         let profile = self.profile.clone();
         let manual = live.session_password.clone();
         Ok(move || {
-            if profile.windows_login() {
+            if profile.integrated_login() {
                 Ok(Zeroizing::new(String::new()))
             } else if profile.credential_id.is_some() {
                 credentials::load(&profile)
@@ -1054,7 +1054,9 @@ impl App {
         self.focus_tab(id);
         if let Some(id) = self.tab().and_then(|t| t.connection)
             && self.connection(Some(id)).is_some_and(|c| {
-                c.profile.windows_login() || c.profile.credential_id.is_some() || c.can_resume()
+                c.profile.can_login_integrated()
+                    || c.profile.credential_id.is_some()
+                    || c.can_resume()
             })
         {
             self.connect(id);

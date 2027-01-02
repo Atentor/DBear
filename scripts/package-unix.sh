@@ -22,10 +22,19 @@ cd "$work"
 case "$(uname -s)" in
     Linux)
         test "$(uname -m)" = x86_64
+        # Fail packaging on an accidental OPENSSL_NO_VENDOR build. The host
+        # supplies CA roots, not a particular OpenSSL ABI.
+        dependencies="$(readelf -d "$binary")"
+        if grep -Eq 'NEEDED.*lib(crypto|ssl)\.so' <<<"$dependencies"; then
+            echo "O AppImage exige OpenSSL incorporado. Confira OPENSSL_NO_VENDOR." >&2
+            exit 1
+        fi
         mkdir -p AppDir/usr/share/doc/DBear
         cp "$binary" AppDir/AppRun
         cp "$project/assets/Logo.png" AppDir/DBear.png
         install_notices AppDir/usr/share/doc/DBear
+        mkdir -p AppDir/usr/share/doc/DBear/vendor/openssl
+        cp "$project/vendor/openssl/LICENSE.txt" AppDir/usr/share/doc/DBear/vendor/openssl/
         cat > AppDir/DBear.desktop <<'DESKTOP'
 [Desktop Entry]
 Type=Application
@@ -49,6 +58,11 @@ DESKTOP
         arch="$(uname -m)"
         case "$arch" in arm64|x86_64) ;; *) exit 1 ;; esac
         lipo "$binary" -verify_arch "$arch"
+        # LC_BUILD_VERSION must agree with LSMinimumSystemVersion.
+        xcrun vtool -show-build "$binary" | awk '
+            $1 == "minos" && $2 ~ /^12\.0(\.0)?$/ { valid=1 }
+            END { exit !valid }
+        '
         version="${DBEAR_RELEASE_TAG#v}"
         # CFBundleShortVersionString requires three numeric components.
         numeric_version="${version%%-*}"

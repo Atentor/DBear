@@ -28,13 +28,13 @@ Baixe o pacote da sua plataforma na [página de versões do DBear](https://githu
 | macOS Apple Silicon | `DBear-macos-arm64.dmg` | Abra o DMG e arraste DBear para Aplicativos. |
 | macOS Intel | `DBear-macos-x86_64.dmg` | Abra o DMG e arraste DBear para Aplicativos. |
 
-O AppImage é compilado no Ubuntu 22.04. Os diálogos de arquivos usam o portal de desktop XDG da sessão gráfica. Os DMGs têm como alvo macOS 12 ou superior e usam assinatura ad hoc. O Gatekeeper pode pedir autorização em **Privacidade e Segurança** na primeira abertura.
+O AppImage é compilado no Ubuntu 22.04 e inclui o OpenSSL usado pelo driver SQL Server. Mantenha os certificados de confiança da distribuição atualizados. Os diálogos de arquivos usam o portal de desktop XDG da sessão gráfica. Os DMGs têm como alvo macOS 12 ou superior e usam assinatura ad hoc. O Gatekeeper pode pedir autorização em **Privacidade e Segurança** na primeira abertura.
 
 O DBear verifica a assinatura do pacote e instala a atualização em segundo plano. Se a pasta exigir autorização, apenas o instalador solicita privilégios administrativos e confere novamente a assinatura antes da troca. No Linux, isso requer o Polkit com `/usr/bin/pkexec` e um agente de autenticação na sessão gráfica. No macOS, o sistema exibe o pedido de autorização. Abra a cópia instalada em Aplicativos, pois o DMG é somente leitura.
 
 Se cancelar, clique em **Autorizar atualização** na barra inferior ou reabra a IDE para tentar novamente. A versão nova entra em uso na próxima abertura. Quem usa a versão 0.3.1 ou anterior precisa atualizar manualmente uma vez. Na versão 0.3.2, essa troca manual também é necessária se a pasta for protegida.
 
-**Salvar senha** usa o Secret Service da sessão gráfica no Linux e as Chaves do macOS. É possível conectar digitando a senha quando o cofre está indisponível. O DBear recupera as abas e os rascunhos pelo arquivo local `workspace.dat`, acessível apenas ao usuário pelas permissões Unix. O histórico SQL, os valores de parâmetros e o registro de operações ficam em memória nessas plataformas. Salvar capturas protegidas de comparações em arquivo depende da DPAPI no Windows.
+**Salvar senha** usa o Secret Service da sessão gráfica no Linux e as Chaves do macOS. É possível conectar digitando a senha quando o cofre está indisponível. O DBear recupera as abas e os rascunhos pelo arquivo local `workspace.dat`, acessível apenas ao usuário pelas permissões Unix. O DBear salva o histórico SQL, os parâmetros e o registro de operações em seções criptografadas com AES-256-GCM. A chave fica no cofre da conta. Se o cofre estiver bloqueado, desbloqueie-o e reabra a IDE. Uma cópia do arquivo privado sozinha não permite recuperar esses dados em outra conta. Salvar capturas protegidas de comparações em arquivo depende da DPAPI no Windows.
 
 Para os backups PostgreSQL, instale os utilitários `pg_dump` e `pg_restore` compatíveis com a versão do servidor. Para **Oracle Legado (OCI)**, instale o Instant Client do sistema e da arquitetura do DBear conforme o [guia de conexão](docs/oracle-legado.md).
 
@@ -91,7 +91,9 @@ A compilação gera os ícones do Windows e as imagens da interface a partir de 
 
 ### Compilar no Linux ou macOS
 
-Use Rust estável, um compilador C/C++ e CMake. No Ubuntu, instale também `build-essential`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev` e `libxcb-shm0-dev`. No macOS, use as ferramentas de linha de comando do Xcode. Execute `cargo run --locked` na raiz do repositório. Para testar uma compilação otimizada, use `cargo run --release --locked`.
+Use Rust estável, um compilador C/C++ e CMake. No Ubuntu, instale também `build-essential`, `perl`, `ca-certificates`, `pkg-config`, `libxkbcommon-dev`, `libwayland-dev`, `libx11-dev` e `libxcb-shm0-dev`. No macOS, use as ferramentas de linha de comando do Xcode. O projeto define `MACOSX_DEPLOYMENT_TARGET=12.0` para Intel e Apple Silicon. Execute `cargo run --locked` na raiz do repositório. Para testar uma compilação otimizada, use `cargo run --release --locked`.
+
+O [workflow de validação Unix](.github/workflows/verify-unix.yml) pode ser iniciado manualmente em **Actions**. Ele abre os pacotes nativos, testa o cofre e executa a integração MySQL no Ubuntu e nas duas arquiteturas do macOS. No Ubuntu, também testa o SQL Server e um domínio Kerberos descartável. A execução de verificação não publica uma versão.
 
 ## Publicar uma versão para Windows, Linux e macOS
 
@@ -139,7 +141,7 @@ No PostgreSQL, o modo manual abre a transação no primeiro comando do editor, i
 ## Conectar ao SQL Server
 
 1. Em **Nova conexão → SQL Server** (BETA), informe o host, a porta TCP da instância (padrão `1433`) e o banco. Para descobrir os bancos disponíveis, marque **Exibir todos os bancos de dados** e clique em **Listar bancos**.
-2. Use **Login SQL**, **Windows** ou um token do **Microsoft Entra**. Para localizar uma instância nomeada, informe `servidor\instância` no host. Confira a política de TLS. Se usar um arquivo PEM, selecione o certificado do próprio servidor.
+2. Use **Login SQL**, **Windows** no Windows, **Kerberos** no Linux e macOS ou um token do **Microsoft Entra**. Para localizar uma instância nomeada, informe `servidor\instância` no host. Confira a política de TLS. Se usar um arquivo PEM, selecione o certificado do próprio servidor.
 3. Clique em **Testar** e em **Conectar**. Execute `SELECT @@VERSION, DB_NAME(), SUSER_SNAME(), SCHEMA_NAME();`.
 
 O driver [mssql-rs da Microsoft](https://github.com/microsoft/mssql-rs) está incluído. Consulte o [guia do SQL Server](docs/sql-server.md) para lotes `GO`, grade, transações, Central DBA, backups e testes.
@@ -148,7 +150,7 @@ O driver [mssql-rs da Microsoft](https://github.com/microsoft/mssql-rs) está in
 
 1. Em **Nova conexão → MySQL**, informe o host, a porta (padrão `3306`), o banco, o usuário e a senha. O banco selecionado é o schema do workspace. Para escolher entre os bancos visíveis, use **Exibir todos os bancos de dados → Listar bancos**.
 2. Mantenha **Verificar certificado e host**. Para uma CA privada, selecione o PEM. Em **Certificado de cliente (mTLS)**, informe o certificado e a chave PEM sem senha quando a conta exigir.
-3. Clique em **Testar** e **Conectar**. Execute `SELECT VERSION(), DATABASE(), CURRENT_USER()`. O driver está no DBear. Somente o assistente de backup requer os clientes oficiais `mysqldump` e `mysql`, disponíveis para download pelo DBear no Windows x64.
+3. Clique em **Testar** e **Conectar**. Execute `SELECT VERSION(), DATABASE(), CURRENT_USER()`. O driver está no DBear. Somente o assistente de backup requer os clientes oficiais `mysqldump` e `mysql`, disponíveis para [download pelo DBear](docs/mysql.md) no Windows x64, Linux x86-64 e macOS 14 ou posterior (Intel e Apple Silicon).
 
 O [guia do MySQL](docs/mysql.md) mostra como executar scripts com `DELIMITER`, usar parâmetros, editar tabelas InnoDB, inspecionar locks e planos, comparar ambientes e restaurar um backup. Resolva as transações pendentes antes do DDL. O MySQL pode confirmar o trabalho anterior mesmo com o autocommit desligado.
 
