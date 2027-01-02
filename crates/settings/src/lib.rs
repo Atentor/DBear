@@ -8,6 +8,18 @@ pub use operations::{
 };
 pub use workspace::WorkspaceFile;
 
+/// This only inspects cached state. It never opens the vault on a UI frame.
+pub fn private_available() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(unix)]
+    {
+        protected::unix::available()
+    }
+}
+
 use database::Profile;
 use directories::ProjectDirs;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -230,7 +242,7 @@ fn location() -> io::Result<PathBuf> {
 
 #[cfg(test)]
 use storage::private_path;
-#[cfg(all(test, windows))]
+#[cfg(test)]
 use storage::{HISTORY, LEGACY_PARAMETERS, LIBRARIES, PARAMETERS, PRIVATE_RECOVERY, read_document};
 
 impl Settings {
@@ -276,7 +288,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn migrates_private_sql_and_preserves_unreadable_sections() {
         let dir = tempfile::tempdir().unwrap();
@@ -362,7 +373,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn failed_migration_preserves_legacy_values_and_loads_connections() {
         let dir = tempfile::tempdir().unwrap();

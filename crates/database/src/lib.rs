@@ -41,9 +41,29 @@ pub enum SqlServerAuth {
     Login,
     Windows,
     Entra,
+    /// Use the current Unix Kerberos credential cache. Never reinterpret a
+    /// Windows integrated profile as consent to use another identity.
+    Kerberos,
 }
 
 impl SqlServerAuth {
+    pub fn requires_verified_tls(self) -> bool {
+        matches!(self, Self::Entra | Self::Kerberos)
+    }
+
+    pub fn check_platform(self) -> Result<(), String> {
+        match self {
+            Self::Windows if !cfg!(windows) => Err(
+                "Este perfil usa a conta do Windows. Selecione outro modo de autenticação.".into(),
+            ),
+            Self::Kerberos if !cfg!(any(target_os = "linux", target_os = "macos")) => Err(
+                "Este perfil usa Kerberos no Linux ou macOS. Selecione outro modo de autenticação."
+                    .into(),
+            ),
+            _ => Ok(()),
+        }
+    }
+
     fn is_login(&self) -> bool {
         *self == Self::Login
     }
@@ -167,6 +187,13 @@ impl Profile {
     pub fn windows_login(&self) -> bool {
         self.engine == Engine::SqlServer && self.sql_server_auth == SqlServerAuth::Windows
     }
+    pub fn integrated_login(&self) -> bool {
+        self.windows_login()
+            || (self.engine == Engine::SqlServer && self.sql_server_auth == SqlServerAuth::Kerberos)
+    }
+    pub fn can_login_integrated(&self) -> bool {
+        self.integrated_login() && self.sql_server_auth.check_platform().is_ok()
+    }
     pub fn sql_server_endpoint(&self) -> Result<(&str, Option<&str>), String> {
         let host = self.host.trim();
         let (host, instance) = host
@@ -187,6 +214,25 @@ impl Profile {
                     .any(|c| !c.is_alphanumeric() && !matches!(c, '_' | '$' | '-' | '#')))
         {
             return Err(r"Confira o nome da instância. Exemplo: servidor\SQLEXPRESS.".into());
+        }
+        if self.sql_server_auth == SqlServerAuth::Kerberos {
+            // The Kerberos target is a principal, not an IP, a DNS search
+            // suffix or an arbitrary string containing realm delimiters.
+            if host.len() > 253
+                || !host.contains('.')
+                || !host.bytes().any(|c| c.is_ascii_alphabetic())
+                || host.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                })
+            {
+                return Err("Kerberos exige o nome DNS completo (FQDN) do SQL Server, como sql.empresa.com.".into());
+            }
         }
         Ok((if host == "." { "localhost" } else { host }, instance))
     }

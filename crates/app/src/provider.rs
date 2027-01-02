@@ -237,9 +237,7 @@ impl Session {
         password: String,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let secret = profile
-            .credential_id
-            .is_none()
+        let secret = (profile.credential_id.is_none() && !profile.integrated_login())
             .then(|| zeroize::Zeroizing::new(password.clone()));
         let mut session = Self::open(profile, password, wake, SessionPurpose::Editor);
         session.manual_password = secret;

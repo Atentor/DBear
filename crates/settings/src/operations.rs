@@ -160,7 +160,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     fn pending(origin: Option<[u64; 2]>) -> OperationRecord {
         OperationRecord {
             origin,
@@ -184,7 +183,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn protected_operation_history_round_trips_and_preserves_corruption() {
         let tmp = tempfile::tempdir().unwrap();
@@ -245,7 +243,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn concurrent_ledger_changes_merge_and_stale_preferences_leave_them_alone() {
         let tmp = tempfile::tempdir().unwrap();
@@ -303,7 +300,6 @@ mod tests {
         assert!(final_history.records[0].pending());
     }
 
-    #[cfg(windows)]
     #[test]
     fn v015_preferences_resave_keeps_private_data_and_cleared_legacy_binds() {
         use crate::{ParameterValue, SavedSql, SqlLibrary};
@@ -411,7 +407,6 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
     #[test]
     fn retry_after_partial_move_of_combined_settings_is_idempotent() {
         use std::fs;

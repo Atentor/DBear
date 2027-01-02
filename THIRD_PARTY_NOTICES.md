@@ -29,6 +29,8 @@ SOFTWARE.
 
 ## Microsoft SQL Server
 
+No Linux, o executável inclui o [OpenSSL](https://openssl-library.org/) sob a [licença Apache 2.0](vendor/openssl/LICENSE.txt). Copyright © The OpenSSL Project Authors.
+
 O DBear usa [mssql-rs e mssql-tds 0.5.0](https://github.com/microsoft/mssql-rs) sob licença MIT.
 
     MIT License

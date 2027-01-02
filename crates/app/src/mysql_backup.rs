@@ -11,7 +11,6 @@ use std::{
 use theme::{Icon, bold};
 use ui::{Kind, action, palette};
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 #[path = "mysql_tools.rs"]
 mod tools;
 
@@ -29,12 +28,10 @@ enum Stage {
 enum Preparation {
     Discover,
     Selected(PathBuf),
-    #[cfg(all(windows, target_arch = "x86_64"))]
     Download,
 }
 
 enum Status {
-    #[cfg(all(windows, target_arch = "x86_64"))]
     Progress(f32),
     Done(Result<PathBuf, String>),
 }
@@ -139,7 +136,6 @@ impl MysqlBackupDialog {
                 let result = match source {
                     Preparation::Discover => discover(op),
                     Preparation::Selected(bin) => op.validate_bin(&bin).map(|_| bin),
-                    #[cfg(all(windows, target_arch = "x86_64"))]
                     Preparation::Download => tools::install(|p| {
                         ctx.request_repaint();
                         tx.send(Status::Progress(p)).is_ok()
@@ -158,7 +154,6 @@ impl MysqlBackupDialog {
         while let Some(rx) = &self.preparing {
             let result = match rx.try_recv() {
                 Ok(Status::Done(result)) => result,
-                #[cfg(all(windows, target_arch = "x86_64"))]
                 Ok(Status::Progress(p)) => {
                     self.progress = Some(p);
                     continue;
@@ -264,14 +259,8 @@ impl MysqlBackupDialog {
         } else if self.preparing.is_some() {
             ui.weak("Localizando utilitários…");
         } else if self.bin.is_none() {
-            #[cfg(all(windows, target_arch = "x86_64"))]
-            if action(
-                ui,
-                Icon::Download,
-                "Baixar utilitários MySQL 8.4 · 268 MiB",
-                Kind::Plain,
-            )
-            .clicked()
+            if let Some(label) = tools::label()
+                && action(ui, Icon::Download, &label, Kind::Plain).clicked()
             {
                 self.prepare(ui.ctx(), Preparation::Download);
             }
@@ -279,7 +268,11 @@ impl MysqlBackupDialog {
                 "Download oficial do MySQL Community Server",
                 "https://dev.mysql.com/downloads/mysql/8.4.html",
             );
-            ui.weak("Use os clientes oficiais MySQL 8.4 ou superior. Se preferir o ZIP, extraia e selecione a pasta bin.");
+            #[cfg(target_os = "macos")]
+            ui.weak("O pacote oficial requer macOS 14 ou superior. Para versões anteriores, selecione uma instalação compatível.");
+            #[cfg(target_os = "linux")]
+            ui.weak("O pacote requer glibc 2.28 ou superior. Para restaurar, instale também libncurses6 e libtinfo6.");
+            ui.weak("Use os clientes oficiais MySQL 8.4 ou superior. Para uma instalação local, selecione a pasta bin de confiança.");
         }
         if !self.restore {
             ui.separator();
@@ -495,9 +488,8 @@ impl MysqlBackupDialog {
 
 fn discover(op: Operation) -> Result<PathBuf, String> {
     let mut bins = Vec::new();
-    #[cfg(all(windows, target_arch = "x86_64"))]
-    if let Ok(root) = tools::root() {
-        bins.push(root.join(tools::PACKAGE).join("bin"));
+    if let Some(result) = tools::cached() {
+        return result;
     }
     #[cfg(windows)]
     if let Some(dir) = std::env::var_os("ProgramFiles") {
@@ -507,12 +499,24 @@ fn discover(op: Operation) -> Result<PathBuf, String> {
         }
     }
     #[cfg(unix)]
-    bins.extend(["/usr/bin", "/opt/homebrew/bin", "/usr/local/mysql/bin"].map(PathBuf::from));
+    bins.extend(
+        [
+            "/usr/local/mysql/bin",
+            "/opt/homebrew/opt/mysql-client/bin",
+            "/opt/homebrew/opt/mysql-client@8.4/bin",
+            "/usr/local/opt/mysql-client/bin",
+            "/usr/local/opt/mysql-client@8.4/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+        ]
+        .map(PathBuf::from),
+    );
     if let Some(path) = std::env::var_os("PATH") {
         bins.extend(std::env::split_paths(&path));
     }
     bins.into_iter()
-        .find(|dir| op.validate_bin(dir).is_ok())
+        .find(|dir| op.check_file(dir).is_ok())
         .ok_or_else(|| {
             format!(
                 "{} não foi localizado. Escolha uma pasta confiável ou baixe os utilitários.",

@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, RecvTimeoutError, Sender},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
@@ -59,11 +59,113 @@ impl Operation {
         bin.join(format!("{}{}", self.tool(), env::consts::EXE_SUFFIX))
     }
 
-    pub fn validate_bin(self, bin: &Path) -> Result<(), String> {
+    /// Discovery never starts a program found on PATH. Only execute it after
+    /// the user has selected the directory or confirmed the operation.
+    pub fn check_file(self, bin: &Path) -> Result<(), String> {
         if !bin.is_absolute() || !self.executable(bin).is_file() {
             return Err(format!("Selecione a pasta bin que contém {}.", self.tool()));
         }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if self
+                .executable(bin)
+                .metadata()
+                .map_err(io_error)?
+                .permissions()
+                .mode()
+                & 0o111
+                == 0
+            {
+                return Err(format!(
+                    "O arquivo {} não tem permissão de execução.",
+                    self.tool()
+                ));
+            }
+        }
         Ok(())
+    }
+
+    pub fn validate_bin(self, bin: &Path) -> Result<(), String> {
+        self.check_file(bin)?;
+        let mut cmd = Command::new(self.executable(bin));
+        client_env(&mut cmd);
+        let mut out = tempfile::tempfile().map_err(io_error)?;
+        let mut child = cmd
+            .args(["--no-defaults", "--no-login-paths", "--version"])
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().map_err(io_error)?)
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Não foi possível iniciar {}. {e}", self.tool()))?;
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(None) if started.elapsed() < Duration::from_secs(8) => {
+                    std::thread::sleep(Duration::from_millis(40));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "Falha ao validar {}. Confira a arquitetura, as bibliotecas e a versão do cliente MySQL (8.4 ou superior).",
+                        self.tool()
+                    ));
+                }
+            }
+        }
+        out.rewind().map_err(io_error)?;
+        let mut bytes = Vec::new();
+        out.take(4096).read_to_end(&mut bytes).map_err(io_error)?;
+        if !compatible(self.tool(), &String::from_utf8_lossy(&bytes)) {
+            return Err(format!(
+                "Escolha o cliente oficial {} do MySQL 8.4 ou superior.",
+                self.tool()
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn compatible(tool: &str, output: &str) -> bool {
+    let Some((program, version)) = output.trim().split_once(" Ver ") else {
+        return false;
+    };
+    let program = program
+        .trim_end()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default();
+    if !program.trim_end_matches(".exe").eq_ignore_ascii_case(tool)
+        || version.to_ascii_lowercase().contains("mariadb")
+        || version.contains("Distrib")
+    {
+        return false;
+    }
+    let mut parts = version
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .split('.');
+    let mut number = || parts.next()?.parse::<u32>().ok();
+    matches!((number(),number(),number()), (Some(major),Some(minor),Some(_)) if (major,minor) >= (8,4))
+}
+
+fn client_env(cmd: &mut Command) {
+    for (name, _) in env::vars_os() {
+        if name
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("MYSQL")
+        {
+            cmd.env_remove(name);
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
     }
 }
 
@@ -198,15 +300,7 @@ fn configure(
             "Use nomes de tabelas e views sem hífen inicial apenas na geração de backup.".into(),
         );
     }
-    for (name, _) in env::vars_os() {
-        if name
-            .to_string_lossy()
-            .to_ascii_uppercase()
-            .starts_with("MYSQL")
-        {
-            cmd.env_remove(name);
-        }
-    }
+    client_env(cmd);
     cmd.arg(format!("--defaults-file={}", pass.display()))
         .arg("--no-login-paths")
         .args([
@@ -287,11 +381,6 @@ fn configure(
         .args(tables)
         .stdin(Stdio::null())
         .stdout(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x08000000);
-    }
     Ok(())
 }
 

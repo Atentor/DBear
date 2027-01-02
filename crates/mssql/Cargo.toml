@@ -5,6 +5,10 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# Only scripts/test-kerberos.sh provisions the temporary MIT realm.
+kerberos-test = []
+
 [dependencies]
 database.workspace = true
 mssql-rs = "0.5.0"
@@ -14,6 +18,9 @@ chrono = "0.4"
 tempfile = "3"
 serde_json.workspace = true
 quick-xml = "0.41"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+libloading = "0.8"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Unify the TLS backend used by mssql-tds and native-tls. AppImage hosts

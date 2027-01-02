@@ -81,7 +81,7 @@ impl ConnectionForm {
             profile.credential_id = None;
             profile.user.clear();
         }
-        if profile.sql_server_auth == SqlServerAuth::Entra {
+        if profile.sql_server_auth.requires_verified_tls() {
             profile.tls = TlsMode::VerifyFull;
         }
         let saved_profile = profile.credential_id.as_ref().map(|_| profile.clone());
@@ -270,7 +270,7 @@ impl ConnectionForm {
         self.show_password = false;
         self.status = None;
         self.available_databases = None;
-        if mode == SqlServerAuth::Entra {
+        if mode.requires_verified_tls() {
             self.set_tls(TlsMode::VerifyFull);
         }
     }
@@ -345,12 +345,18 @@ impl ConnectionForm {
                 p.database = "information_schema".into();
             }
         } else if p.engine == Engine::SqlServer {
+            p.sql_server_auth.check_platform()?;
             p.sql_server_endpoint()?;
-            if p.windows_login() {
-                if !cfg!(windows) {
-                    return Err("A autenticação integrada exige o Windows.".into());
+            if p.integrated_login() {
+                if p.sql_server_auth == SqlServerAuth::Kerberos && p.tls != TlsMode::VerifyFull {
+                    return Err("Kerberos exige TLS com verificação de certificado e host.".into());
                 }
-                p.user = "Windows".into();
+                p.user = if p.windows_login() {
+                    "Windows"
+                } else {
+                    "Kerberos"
+                }
+                .into();
             } else if p.sql_server_auth == SqlServerAuth::Entra {
                 if self.password.trim().is_empty() {
                     return Err("Informe um token de acesso do Microsoft Entra.".into());
@@ -466,11 +472,11 @@ impl ConnectionForm {
                 "Verificar certificado e host",
             )
             .on_hover_text("verify-full · Exige TLS e verifica a identidade do servidor.");
-            if !oracle && self.profile.sql_server_auth != SqlServerAuth::Entra {
+            if !oracle && !self.profile.sql_server_auth.requires_verified_tls() {
                 ui.radio_value(&mut tls, TlsMode::Require, "Exigir criptografia")
                     .on_hover_text("require · Exige TLS sem validar a CA ou o nome do servidor.");
             }
-            if self.profile.sql_server_auth != SqlServerAuth::Entra {
+            if !self.profile.sql_server_auth.requires_verified_tls() {
                 ui.radio_value(&mut tls, TlsMode::Disable, "Desativado")
                     .on_hover_text(if self.profile.engine == Engine::SqlServer {
                         "O servidor ainda pode exigir TLS."
@@ -691,11 +697,18 @@ impl ConnectionForm {
             let port_width = 76.;
             ui.vertical(|ui| {
                 ui.set_width(width - port_width);
+                let host_hint = if self.profile.sql_server_auth == SqlServerAuth::Kerberos {
+                    "sql.empresa.com"
+                } else if self.profile.engine == Engine::SqlServer {
+                    r"Servidor, IP ou servidor\instância"
+                } else {
+                    "Servidor ou endereço IP"
+                };
                 changed |= field(
                     ui,
                     "Host",
                     &mut self.profile.host,
-                    if self.profile.engine==Engine::SqlServer{r"Servidor, IP ou servidor\instância"}else{"Servidor ou endereço IP"},
+                    host_hint,
                 )
                 .changed();
             });
@@ -742,6 +755,9 @@ impl ConnectionForm {
                 if cfg!(windows) {
                     ui.radio_value(&mut mode, SqlServerAuth::Windows, "Windows")
                         .on_hover_text("Autenticação integrada do Windows");
+                } else if cfg!(any(target_os = "linux", target_os = "macos")) {
+                    ui.radio_value(&mut mode, SqlServerAuth::Kerberos, "Kerberos")
+                        .on_hover_text("Autenticação integrada via GSSAPI com o ticket do sistema e TLS verificado. Sem delegação de credenciais.");
                 }
                 ui.radio_value(&mut mode, SqlServerAuth::Entra, "Microsoft Entra")
                     .on_hover_text(
@@ -749,6 +765,9 @@ impl ConnectionForm {
                     );
             });
             self.sql_server_auth(mode);
+            if let Err(message) = mode.check_platform() {
+                ui.colored_label(palette(ui).warning, message);
+            }
         }
         ui.horizontal(|ui| {
             let width = (ui.available_width() - ui.spacing().item_spacing.x) / 2.;
@@ -788,10 +807,10 @@ impl ConnectionForm {
                 ui.set_width(width);
                 if self.profile.sql_server_auth != SqlServerAuth::Login {
                     ui.label("Usuário");
-                    ui.label(if self.profile.windows_login() {
-                        "Conta atual do Windows"
-                    } else {
-                        "Identidade do token"
+                    ui.label(match self.profile.sql_server_auth {
+                        SqlServerAuth::Windows => "Conta atual do Windows",
+                        SqlServerAuth::Kerberos => "Ticket Kerberos atual",
+                        _ => "Identidade do token",
                     });
                     return;
                 }
@@ -835,7 +854,11 @@ impl ConnectionForm {
         if oracle && changed {
             self.clear_destination();
         }
-        if self.profile.windows_login() {
+        if self.profile.integrated_login() {
+            if self.profile.sql_server_auth == SqlServerAuth::Kerberos {
+                ui.small("Use o nome DNS completo do servidor. Confira seu ticket com klist ou obtenha um com kinit.")
+                    .on_hover_text("O SPN é MSSQLSvc/servidor:porta. Para instâncias nomeadas, a porta vem do SQL Server Browser.");
+            }
             if changed {
                 self.status = None;
                 self.available_databases = None;
@@ -1256,6 +1279,36 @@ mod tests {
         f.profile.host = "sql".into();
         assert!(f.validated().is_err());
     }
+    #[test]
+    fn sql_server_kerberos_is_a_separate_passwordless_identity() {
+        let mut f = saved_form();
+        f.change_engine(Engine::SqlServer);
+        f.profile.host = r"sql.dbear.test\NAMED".into();
+        f.profile.database = "master".into();
+        f.profile.tls = TlsMode::Require;
+        f.profile.user = "sql_user".into();
+        f.password = "secret".into();
+        f.remember_password = true;
+        f.sql_server_auth(SqlServerAuth::Kerberos);
+        assert!(f.password.is_empty() && !f.remember_password && !f.using_saved_password());
+        assert_eq!(f.profile.tls, TlsMode::VerifyFull);
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            let validated = f.validated().unwrap();
+            assert!(validated.can_login_integrated() && validated.credential_id.is_none());
+            assert_eq!(validated.user, "Kerberos");
+            f.profile.host = "localhost".into();
+            assert!(f.validated().unwrap_err().contains("FQDN"));
+            f.profile.host = "sql.dbear.test".into();
+            f.sql_server_auth(SqlServerAuth::Windows);
+            assert!(f.validated().is_err());
+        } else {
+            assert!(f.validated().is_err());
+        }
+        f.sql_server_auth(SqlServerAuth::Login);
+        assert_eq!(f.validated().unwrap().user, "sql_user");
+        assert!(f.password.is_empty());
+    }
+
     #[test]
     fn sql_server_draft_and_authentication_are_isolated() {
         let mut f = saved_form();

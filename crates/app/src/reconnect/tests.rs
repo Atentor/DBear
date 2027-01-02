@@ -51,6 +51,34 @@ fn ready() -> (App, Fake) {
 }
 
 #[test]
+fn sql_server_kerberos_resume_uses_the_same_mode_without_a_password() {
+    let (mut app, _) = ready();
+    let c = &mut app.connections[0];
+    c.profile.engine = Engine::SqlServer;
+    c.profile.sql_server_auth = database::SqlServerAuth::Kerberos;
+    c.profile.host = "sql.dbear.test".into();
+    c.profile.port = 1433;
+    assert!(c.utility_password().unwrap().is_empty());
+    c.reconnect = Some(Box::new(Lost {
+        profile: c.profile.clone(),
+        password: None,
+        refresh_catalog: false,
+    }));
+    assert_eq!(
+        c.can_resume(),
+        cfg!(any(target_os = "linux", target_os = "macos"))
+    );
+    for mode in [
+        database::SqlServerAuth::Login,
+        database::SqlServerAuth::Windows,
+        database::SqlServerAuth::Entra,
+    ] {
+        c.profile.sql_server_auth = mode;
+        assert!(!c.can_resume());
+    }
+}
+
+#[test]
 fn idle_disconnect_retains_only_this_login_until_explicit_disconnect() {
     let (mut app, fake) = ready();
     fake.push(Event::Disconnected("10054".into()));
