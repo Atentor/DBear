@@ -2234,9 +2234,9 @@ checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
 
 [[package]]
 name = "lucide-icons"
-version = "1.96.0"
+version = "1.98.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f770f62dc763b3c3680f3fdc2dda8754043e20540374fa01795f6887b2d43381"
+checksum = "90acd5d63d829649f08c26883629c97b9ca55ed5694aad9913b6378be80e48e8"
 
 [[package]]
 name = "lzma-rust2"
