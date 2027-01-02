@@ -134,7 +134,12 @@ exit
         }
         Invoke-DbearCargo test --locked -p restgo-postgres --test native --test grid --test sessions --test workspace --test backup '--' --ignored --test-threads=1
         Invoke-DbearCargo test --locked -p explorer '--' --ignored --test-threads=1
-        Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --ignored 'designer::' 'model::csv_export::' 'model::transfer::' 'model::catalog_reader::' --skip 'designer::oracle::' --skip oracle_reader_roundtrip --skip oracle_resume_composite_key --test-threads=1
+        # The other designers run with their own database fixtures.
+        Invoke-DbearCargo test --locked -p dbear --bin DBear '--' --ignored `
+            'designer::' 'model::csv_export::tests::postgres_' `
+            'model::transfer::tests::postgres_' 'model::catalog_reader::tests::postgres_' `
+            --skip 'designer::oracle::' --skip 'designer::mssql::' --skip 'designer::mysql::' `
+            --test-threads=1
         if ($env:GITHUB_STEP_SUMMARY) {
             $commit = git rev-parse HEAD
             $pgVersion = Invoke-DbearDocker exec $pg postgres --version
