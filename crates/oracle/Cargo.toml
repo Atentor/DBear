@@ -18,7 +18,7 @@ zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 dunce = "1"
-windows-registry = "0.6"
+windows-registry = "0.101"
 
 [dev-dependencies]
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
